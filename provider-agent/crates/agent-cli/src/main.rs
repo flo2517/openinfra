@@ -2894,6 +2894,8 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     // Managed databases (ADR-058, ADR-075): off by default. With the switch on, new databases
                     // are admitted (behind the prerequisite gate). With it off, no new one is admitted, but a
                     // held database keeps its maintenance: the fence, the start loop and the erase run.
+                    // DP126: the path is started by a retry every minute until it starts, so a chain or Docker
+                    // that does not answer at start does not leave the held databases unfenced until a restart.
                     let switch = agent_pgdb::epoch_source::managed_databases_switch(
                         std::env::var(agent_pgdb::epoch_source::MANAGED_DATABASES_ENV)
                             .ok()
@@ -2903,32 +2905,54 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                         switch,
                         database_records_held(&local_state),
                     ) {
-                        match managed_database_admission(
-                            Arc::clone(&managed_operations),
-                            Arc::clone(&managed_executor),
-                            &config.executor,
-                            verifier,
-                            &local_state,
-                            account,
-                            pause_gate.clone(),
-                            Arc::clone(&epoch_board),
-                        )
-                        .await
+                        let deferred = Arc::new(agent_pgdb::epoch_source::DeferredAdmission::new());
                         {
-                            Ok(admission) if switch => {
-                                handler = handler.with_database_admission(admission);
-                                warn!(
-                                    "managed databases are ON and experimental: a database does not survive a \
-                                     host reboot in this build, because its encrypted copy is not in it yet"
-                                );
-                            }
-                            Ok(_) => info!(
+                            let deferred = Arc::clone(&deferred);
+                            let operations = Arc::clone(&managed_operations);
+                            let executor = Arc::clone(&managed_executor);
+                            let settings = config.executor.clone();
+                            let verifier = Arc::clone(verifier);
+                            let state = Arc::clone(&local_state);
+                            let board = Arc::clone(&epoch_board);
+                            let pause = pause_gate.clone();
+                            tokio::spawn(async move {
+                                loop {
+                                    match managed_database_admission(
+                                        Arc::clone(&operations),
+                                        Arc::clone(&executor),
+                                        &settings,
+                                        &verifier,
+                                        &state,
+                                        account,
+                                        pause.clone(),
+                                        Arc::clone(&board),
+                                    )
+                                    .await
+                                    {
+                                        Ok(admission) => {
+                                            deferred.set(admission);
+                                            info!("the managed database path is running");
+                                            break;
+                                        }
+                                        Err(error) => warn!(
+                                            %error,
+                                            "the managed database path has not started; no new database is admitted, and the held ones are not maintained, until it does: trying again in a minute"
+                                        ),
+                                    }
+                                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                                }
+                            });
+                        }
+                        if switch {
+                            handler = handler.with_database_admission(deferred);
+                            warn!(
+                                "managed databases are ON and experimental: a database does not survive a \
+                                 host reboot in this build, because its encrypted copy is not in it yet"
+                            );
+                        } else {
+                            info!(
                                 "managed databases are off: no new one is admitted; the held ones keep their maintenance"
-                            ),
-                            Err(error) => error!(
-                                %error,
-                                "the managed database path did not start: no new database is admitted, and the held ones are not maintained until this is fixed"
-                            ),
+                            );
                         }
                     }
                     // ADR-039 Amendment 1: RUNNING for each pull deploy, when the
