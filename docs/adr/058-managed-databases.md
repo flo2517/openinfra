@@ -515,7 +515,7 @@ Problem (review DP24). Section 7.4 created a role per job. The admin role is NOL
 
 Decision.
 1. Names (BR1). At init the role `openinfra_backup` is created: `LOGIN REPLICATION NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`, with no password. Both name checks refuse any tenant role or database whose name starts with `openinfra_`, and the words `all`, `replication`, `sameuser`, `samerole` and `samegroup` as names. Names are written quoted; the unquoted form in init is removed.
-2. Access file (BR2). One line, placed after the tenant's line and before the rejects: `hostssl replication openinfra_backup samenet cert clientcert=verify-full`. Not `0.0.0.0/0`. Its database column is `replication`, so no normal connection by this role matches a line.
+2. Access file (BR2). One line, placed after the tenant's line and before the rejects: `hostssl replication openinfra_backup <tenant network subnet> cert clientcert=verify-full`, where the subnet is the one Docker gives the tenant network, read back at create and again before each start. Not `0.0.0.0/0`. Its database column is `replication`, so no normal connection by this role matches a line.
 3. Two certificate purposes (BR3, BR8). One CA per database, with path length 0, signs two kinds of leaf and nothing else:
    - the server's certificate, with extended key usage serverAuth only and a SAN naming the host the job dials. It is issued for the public key the tenant made (section 4, option A: the tenant keeps the server key, the Agent never holds it). Clients pin that key and see no change; the job verifies the certificate through the CA. The server key is ECDSA P-256 as section 4 says;
    - the job's leaf, with extended key usage clientAuth only, CN `openinfra_backup`, valid ten minutes.

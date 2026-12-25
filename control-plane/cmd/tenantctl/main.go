@@ -212,7 +212,7 @@ func run(args []string) error {
 	var secretFlags repeatedFlag
 	flags.Var(&secretFlags, "secret", "a deploy-time secret NAME=FILE (repeatable, ADR-051): the file's bytes are written to the workload's read-only secret mount; at most 16, 64 KiB each, and the sealed spec must fit one 256 KiB envelope")
 	var volumeFlags repeatedFlag
-	flags.Var(&volumeFlags, "volume", "a volume to mount, <volume-uuid>:<mount-path> (repeatable): the provider's Agent creates it for your account, and only your leases there can mount it")
+	flags.Var(&volumeFlags, "volume", "a volume to mount, <volume-uuid>:<mount-path> (repeatable): the provider's Agent creates it for your account, and only your leases there can mount it (a container only, not a VM, function or database)")
 	flags.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: tenantctl submit --wallet <seed-file> --chain <json-rpc> --mailboxes <url[,url]> --image <ref> --cpu-millicores <n> --ram-mb <n> --storage-gb <n> --duration-blocks <n> [flags]")
 		flags.PrintDefaults()

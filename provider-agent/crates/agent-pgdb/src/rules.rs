@@ -410,6 +410,52 @@ pub fn check_subnet(subnet: &str) -> Result<(), PgError> {
     }
 }
 
+/// The mesh's address range (ADR-058 Amendment 6, point 6). A tenant network whose subnet overlaps it is refused
+/// for an attach.
+pub const MESH_RANGE: &str = "10.254.0.0/27";
+
+/// Whether `subnet` (IPv4 CIDR) shares an address with `range` (IPv4 CIDR). A subnet that does not parse is an error.
+pub fn subnets_overlap(subnet: &str, range: &str) -> Result<bool, PgError> {
+    fn span(cidr: &str) -> Option<(u32, u32)> {
+        let (address, bits) = cidr.split_once('/')?;
+        let address: std::net::Ipv4Addr = address.parse().ok()?;
+        let bits: u32 = bits.parse().ok().filter(|b| (0..=32).contains(b))?;
+        let mask = if bits == 0 {
+            0
+        } else {
+            u32::MAX << (32 - bits)
+        };
+        let first = u32::from(address) & mask;
+        Some((first, first | !mask))
+    }
+    match (span(subnet), span(range)) {
+        (Some((a, b)), Some((c, d))) => Ok(a <= d && c <= b),
+        _ => Err(PgError::Refused(
+            "the tenant network's subnet is not one IPv4 network: nothing is attached".into(),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod overlap_tests {
+    use super::*;
+
+    #[test]
+    fn a_subnet_that_shares_an_address_with_the_mesh_range_overlaps_it() {
+        assert!(subnets_overlap("10.254.0.0/16", MESH_RANGE).unwrap());
+        assert!(subnets_overlap("10.254.0.16/28", MESH_RANGE).unwrap());
+        assert!(subnets_overlap("10.0.0.0/8", MESH_RANGE).unwrap());
+        assert!(!subnets_overlap("10.254.0.32/27", MESH_RANGE).unwrap());
+        assert!(!subnets_overlap("10.210.0.0/16", MESH_RANGE).unwrap());
+    }
+
+    #[test]
+    fn a_subnet_that_does_not_parse_is_refused_not_passed() {
+        assert!(subnets_overlap("samenet", MESH_RANGE).is_err());
+        assert!(subnets_overlap("10.1.0.0/33", MESH_RANGE).is_err());
+    }
+}
+
 /// The access file with its backup line naming `subnet`, and nothing else changed. A file without that line
 /// is refused: the start never writes a line it did not make.
 pub fn with_backup_subnet(conf: &str, subnet: &str) -> Result<String, PgError> {
