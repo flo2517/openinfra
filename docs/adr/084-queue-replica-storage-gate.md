@@ -215,7 +215,7 @@ Steps, in order:
 2. **Carry over.** Each answering survivor takes from any answering peer every body up to the highest tip it has seen, and keeps
    each one that verifies (producer signature, chain link, the answering node's certificate). Two valid bodies at one sequence
    are a fork: both are kept and reported with their signatures. Carry-over does not give a vote back to a replica that lost its
-   disk (QG100).
+   disk (see the replica that lost its disk in Amendment 2).
 3. **Statement 2.** After carry-over, each answering survivor signs statement 2: "I hold every body up to P(k), for every k", and
    names the set of answering survivors it has the bodies from. A tip counts for P only once its bodies have reached two other
    answering survivors within a set time. A survivor that names a tip and does not deliver is left out. Statement 2 counts only
