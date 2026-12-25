@@ -529,6 +529,7 @@ The rule for a pull that someone waits for:
 The rule for a waiter: a waiter counts for a pull when a cut of that pull could let it in, that is, when its own account's share of pulls is not full, or when the waiter and the pull are both gRPC pulls (no tenant). A pull with less than half the disk floor free ends at its next tick, with no cut gap. An Agent that cannot read the free space of Docker's root folder logs one warning and checks no disk for pulls; in Compose the provider container does not mount that folder, so this is the case there. An Agent that refuses a pull for lack of free space logs one line when the refusal starts, and logs again only after a pull has been admitted.
 
 The accepted limit: from five accounts that each keep a long image running, no rule of this kind keeps the wait of an honest image short. The answer there is the cost of a lease and of kept layers (ADR-077), and it is accepted as the limit.
+
 ## Amendment 2: signer policy, unsigned images, and the proof on the test stack (Proposed)
 
 Status: Proposed. Text only. No code depends on it. Florian accepts or rejects it; nothing in this amendment
@@ -544,67 +545,78 @@ image signatures, which is why the image key is separate. A spec with no signer 
 refuses nothing, so every image signed by today's tool keeps working.
 
 **The signer policy (the field).** A spec may carry a signer policy, a new field of the workload spec inside the
-envelope of ADR-045 §3. The field number is chosen from the numbers reserved for it. The policy lists the public key
-or key id of each accepted signer. The policy is committed by `spec_hash` and is covered by spec v3 like fields 17
-to 20. The field is MUST-UNDERSTAND: an Agent that does not know the field refuses the spec. An older Agent
-therefore never runs a spec that asks for a check it cannot make, and never runs it unchecked while the customer
-believes it is checked.
+envelope of ADR-045 §3. It is field 14 of `DeployRequest`, one message with two parts: the mode (`any` or `all`)
+and the list of accepted signers, one to four, each named by its 32-byte key id (the BLAKE2b-256 of the composite
+public key, ADR-050 §1). Field 15 stays reserved. A policy that is present always requires a signature: there is no
+policy that only reports. An empty list, a repeated signer, more than four signers or an unknown mode is refused.
+The policy is committed by `spec_hash`. The field is MUST-UNDERSTAND: the same change adds 14 to the
+must-understand list in Rust and in Go (17 to 20 today), so a spec that carries it commits under spec v3, and an
+Agent that does not know the field refuses the spec. An older Agent therefore never runs a spec that asks for a
+check it cannot make, and never runs it unchecked while the customer believes it is checked.
 
 **What a provider that does not check yet does.** Stage 1 (report-only) checks the signature set and logs the
 result. It never refuses or delays a deployment. Report-only does not satisfy a policy that requires a signature:
-a spec whose policy requires a signature is refused before any pull, on every provider, including a provider in
-report-only. A provider that is report-only and receives a spec with a policy therefore refuses that spec, and
-does not run it unchecked. Without a policy, report-only runs the spec as today.
+a spec with a policy is refused before any pull by every provider that does not enforce, whether its report-only
+switch is on or off, with the reason "this provider does not check image signatures". The Agent decides on the
+policy before it looks at the payment, so a customer who has not funded the escrow yet never does so for a refused
+spec. Without a policy, the spec runs as today.
 
 **Before the payment.** The tenant's tool (`tenantctl submit`) refuses by itself a submit whose policy requires a
-signature and has none, or whose signature does not verify under a key the policy names. It also reads from the
-provider whether that provider enforces, and says so before any payment. A customer is not charged for a
-submit the tool can already see will be refused.
+signature and has none, or whose signatures do not satisfy the policy by the rules below. It also asks the chosen
+provider whether it enforces. If the provider answers no, or does not answer, the tool refuses and pays nothing.
 
-**The money, exactly.** A lease that a provider refuses stays pending. `tenantctl stop` returns the deposit and
-the escrow only from the block 200 blocks after the lease was scheduled. An earlier stop burns the deposit. An
-abandon does not close a funded escrow by itself. The customer is told these numbers before paying. "Both are
-returned" without the delay is not true and is not written anywhere.
+**The money, exactly.** A lease that a provider refuses stays pending. `tenantctl stop` ends it at any time and
+returns the escrow in the same call. From 200 blocks after the lease was scheduled (about 10 minutes) it returns the
+whole deposit too; earlier, the base deposit is burned. An abandon returns the deposit but does not close a funded
+escrow: the customer then asks for it with `tenantctl escrow refund`. The transaction fees are never returned. The
+tool prints this with the refusal.
 
 **Several signatures and several keys.**
 - The policy states whether one valid signature is enough (`any`) or every named key must sign (`all`).
-- At most four signatures are checked per request. A request with more is checked on its first four, and the
-  log says so.
-- A signature larger than the composite size (Ed25519 plus ML-DSA-65) is refused as unsupported.
-- Under `any`, a bad signature does not count and does not stop a good one. Under `all`, any bad signature fails
-  the check. The log lists each signature's outcome.
+- Without a policy, report-only checks the first four signatures and its log line gives the number carried. With a
+  policy, a spec that carries more than four signatures is refused.
+- A key or a signature that does not have the exact size of the composite scheme (Ed25519 plus ML-DSA-65) counts
+  as one that does not verify.
+- A signature by a key that the policy does not name is ignored in both modes. `any` passes when one named signer
+  has a signature that verifies. `all` passes when every named signer has one. A bad signature never hides a good
+  one.
 
 **Which images the check covers.**
 - Covered: ordinary image pulls, layer images (the same manifest digest, through the local mirror), and function
   images.
-- Not covered by this amendment: VM images and the gRPC push path. A spec with a policy that names one of them is
-  refused there.
+- Not covered by this amendment: managed database images (field 19), VM images and the gRPC push path. A request with
+  a policy is refused there, with the reason "image signatures are not checked for this kind of workload".
 - On every start, and on every redeploy or restart, the digest in the spec is the one verified. A spec's digest
   cannot change after it is signed without changing `spec_hash`.
 
-**Refusal reasons the Agent can tell apart.** With a policy, the Agent refuses with one of two reasons:
-"the signer is not named by the spec" (a valid signature by a key the policy does not name) and "the signature does
-not verify for this digest" (a signature that does not match the digest or the key). Without a policy, a
-report-only log line says "valid", "does not verify", "unsupported key" or "unsigned". "Valid" is never a check of
-who signed: report-only says only that the signature matches the key attached to it.
+**Refusal reasons the Agent can tell apart.** With a policy, an enforcing Agent refuses with the first that applies:
+1. "the spec requires an image signature and carries none";
+2. "no signature is by a signer the spec names" (every signature carried is by another key);
+3. "the signature of a named signer is missing or does not verify for this digest" (this covers an image changed
+   after signing: the Agent sees a digest and a signature that do not match, not why).
+
+Without a policy, a report-only log line says "valid for the key it carries", "does not verify", "unsupported key" or
+"unsigned". It is never a check of who signed.
 
 **Limits of the protection.**
 - The digest already pins the image. The customer writes that digest into the spec, so a signature adds nothing
   against a provider or a registry that serves the wrong bytes under a correct digest, which the digest already
   catches.
-- A signature by the customer's own key protects only if that key is kept somewhere other than the wallet, for
-  example on a build machine.
+- The policy travels in the spec, and the spec is written with the wallet. Whoever holds the wallet can write a spec
+  with no policy, or with their own key in it. The check therefore does not protect against a stolen wallet. A policy
+  tied to the account on the chain would, and that is a later decision.
+- What it does protect: a customer who gets the digest from somewhere else, for example a build machine that holds
+  the image key. A digest that was swapped on the way to the person or script that submits is refused, first by the
+  customer's own tool, then by the Agent.
 - There is no revocation of an image key. Revocation is an open question (Q4). Until it is decided, a stolen image
   key can sign images that a policy accepts. The customer must rotate the key and change the policy.
 
 **Enforcement and the test stack.** Enforcement (stage 2) is a code path behind its own switch. Nothing in the code
 stops a real provider from turning that switch on. For v4.0 the proof of enforcement is a test-stack suite only:
 with enforcement on, a correctly signed image runs, and each of these is refused with its own reason, each with its
-control (the same spec signed by the right key runs): a signer the spec does not name, and a signature that does not
-verify for the digest. Turning enforcement on for a real provider needs its own decision. This amendment changes the
-stage 2 gate in §7 for the test stack only: the test-stack proof does not wait for stage 1 data. Real providers stay
-report-only until stage 1 has data on a three-provider network.
-
-**Open for the security review.** The field's number and encoding; the MUST-UNDERSTAND behaviour; the refusal before
-pull under report-only; the payment check in the tool and the block delay; the limits of four signatures and the
-composite size; the covered image kinds; the two refusal reasons; the revocation gap.
+control (the same spec signed by the right key runs): no signature, a signer the spec does not name, and a signature
+made for another digest. The suite reads the Agent's reason, not only that nothing ran. It also shows that a provider
+that does not enforce refuses the policy, and that a stop gives the money back as written above. Turning enforcement
+on for a real provider needs its own decision. This amendment changes the stage 2 gate in §7 for the test stack only:
+the test-stack proof does not wait for stage 1 data. Real providers stay report-only until stage 1 has data on a
+three-provider network.
