@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -175,8 +176,10 @@ func TestQueueRepairAcrossRealProcesses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pol := tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 7, MaxReceives: 5,
-		Producers: [][]byte{prodPub}, Consumers: [][32]byte{{1}}}
+	var tenantID [32]byte
+	copy(tenantID[:], tenant)
+	pol := tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 7, MaxReceives: 5, MaxBytes: 2 << 20,
+		Producers: [][]byte{prodPub}, Consumers: [][32]byte{tenantID}}
 	copy(pol.Owner[:], owner.PublicKey()[:32])
 	accountKeys := make([]ed25519.PrivateKey, 5)
 	accounts := make([][32]byte, 5)
@@ -282,12 +285,20 @@ func TestQueueRepairAcrossRealProcesses(t *testing.T) {
 	if err := os.WriteFile(replicasPath, replicasJSON, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	pk, _, err := hybridkem.GenerateKey()
+	pk, sk, err := hybridkem.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
 	consumerKey := filepath.Join(dir, "consumer.hex")
 	if err := os.WriteFile(consumerKey, []byte(h(pk.Bytes())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	consumerPriv := filepath.Join(dir, "consumer.sk")
+	if err := os.WriteFile(consumerPriv, []byte(h(sk.Bytes())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	producerPub := filepath.Join(dir, "producer.pub")
+	if err := os.WriteFile(producerPub, []byte(h(prodPub)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	send := func(label, payload string, extra ...string) string {
@@ -319,4 +330,24 @@ func TestQueueRepairAcrossRealProcesses(t *testing.T) {
 	if !strings.Contains(out, "confirmed by 5 of 5") {
 		t.Fatalf("the restarted replica did not catch up with no traffic; its log:\n%s", nodes[4].log())
 	}
+
+	// Receive and ack through the quorum, from the same replicas file as the send: each replica is asked with its
+	// own lease. The consumer is the wallet's account (listed in the policy) and opens the entry with its key pair.
+	producerShort := compositesig.ShortID(prodPub)
+	// With --replicas-file the file names each replica's address, provider and lease: no --agent or --provider-hex.
+	quorumArgs := []string{"--wallet", wallet, "--genesis-hex", h(genesis[:]), "--queue-id-hex", h(b.QueueID),
+		"--producer-hex", h(producerShort[:]), "--bundle", bundle, "--chain-rpc", srv.URL, "--replicas-file", replicasPath}
+	var recv bytes.Buffer
+	if err := runQueueReceive(append(append([]string{}, quorumArgs...),
+		"--consumer-private-file", consumerPriv, "--producer-pub-file", producerPub), &recv); err != nil {
+		t.Fatalf("receive from the quorum: %v", err)
+	}
+	if !strings.Contains(recv.String(), base64.StdEncoding.EncodeToString([]byte("one"))) {
+		t.Fatalf("receive did not open the first entry: %q", recv.String())
+	}
+	var ack bytes.Buffer
+	if err := runQueueAck(append(append([]string{}, quorumArgs...), "--sequence", "1"), &ack); err != nil {
+		t.Fatalf("ack at the quorum: %v", err)
+	}
+	t.Logf("receive: %q ack: %q", recv.String(), ack.String())
 }

@@ -1,14 +1,24 @@
 package main
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
+	"os"
 	"time"
 
+	"google.golang.org/grpc/credentials"
+
+	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/hybridkem"
 	"github.com/openinfra/network/internal/queueconsume"
+	"github.com/openinfra/network/internal/queuequorum"
+	"github.com/openinfra/network/internal/queuetls"
+	"github.com/openinfra/network/pkg/tenantclient"
 	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
 )
 
@@ -25,7 +35,92 @@ type quorumSource struct {
 	chainURL   string
 	pallet     string
 	addresses  replicaList
-	timeout    time.Duration
+	// replicasPath is --replicas-file: one lease per replica, from the same file as send. It replaces addresses.
+	replicasPath string
+	timeout      time.Duration
+}
+
+// useReplicasFile checks the flags for the file: a file names each replica's address and lease itself, so
+// --lease-id and --replica are refused with it, and the read or ack then takes the lease of each replica.
+func (src *quorumSource) useReplicasFile(f *queueFlags) error {
+	if src.replicasPath == "" {
+		return nil
+	}
+	if f.leaseID != 0 {
+		return errors.New("--lease-id and --replicas-file cannot be combined: the file names the lease of each replica")
+	}
+	if len(src.addresses) > 0 {
+		return errors.New("--replica and --replicas-file cannot be combined: the file names each replica")
+	}
+	if src.bundlePath == "" {
+		return errors.New("--replicas-file needs --bundle: the replicas the file names are confirmed by the bundle")
+	}
+	f.perReplicaLease = true
+	return nil
+}
+
+// replicasFor binds the replicas of the confirmed policy: from --replica addresses, or from --replicas-file.
+// tls is true where the call dials every replica over TLS (receive and ack); the other calls stay on loopback.
+func (src quorumSource) replicasFor(policy [][32]byte, tls bool) ([]replicaRef, error) {
+	if src.replicasPath == "" {
+		return bindReplicas(policy, src.addresses)
+	}
+	routes, err := loadReplicasFile(src.replicasPath)
+	if err != nil {
+		return nil, err
+	}
+	// Without TLS (dead-letter, recover) every replica must be on loopback, as --replica requires.
+	seenAddr := map[string]bool{}
+	for _, r := range routes {
+		host, _, err := net.SplitHostPort(r.url)
+		if err != nil {
+			return nil, fmt.Errorf("--replicas-file: %w", err)
+		}
+		if ip := net.ParseIP(host); !tls && (ip == nil || !ip.IsLoopback()) {
+			return nil, fmt.Errorf("--replicas-file: replica %x address %s must be a loopback address: the tenant path has no TLS yet", r.entry.Provider[:4], r.url)
+		}
+		if seenAddr[r.url] {
+			return nil, fmt.Errorf("--replicas-file: address %s is listed twice", r.url)
+		}
+		seenAddr[r.url] = true
+	}
+	return bindRoutes(policy, routes)
+}
+
+// bindRoutes matches a replicas file to the policy's replica set. Each policy replica has exactly one entry,
+// and a node key counts once: two entries that share a node key are refused, not counted twice.
+func bindRoutes(policy [][32]byte, routes []replicaRoute) ([]replicaRef, error) {
+	byProvider := map[[32]byte]replicaRoute{}
+	providerOfKey := map[[32]byte][32]byte{}
+	for _, r := range routes {
+		p := r.entry.Provider
+		if _, dup := byProvider[p]; dup {
+			return nil, fmt.Errorf("--replicas-file lists %x twice", p[:4])
+		}
+		if other, dup := providerOfKey[r.entry.Key]; dup {
+			return nil, fmt.Errorf("--replicas-file: %x and %x share one node key; a node counts once", other[:4], p[:4])
+		}
+		byProvider[p] = r
+		providerOfKey[r.entry.Key] = p
+	}
+	inPolicy := map[[32]byte]bool{}
+	for _, id := range policy {
+		inPolicy[id] = true
+	}
+	for p := range byProvider {
+		if !inPolicy[p] {
+			return nil, fmt.Errorf("--replicas-file names %x, which is not a replica of the policy", p[:4])
+		}
+	}
+	out := make([]replicaRef, 0, len(policy))
+	for _, id := range policy {
+		r, ok := byProvider[id]
+		if !ok {
+			return nil, fmt.Errorf("the policy replica %x is not in --replicas-file", id[:4])
+		}
+		out = append(out, replicaRef{providerHex: hex.EncodeToString(id[:]), provider: id, addr: r.url, lease: r.lease})
+	}
+	return out, nil
 }
 
 // quorumReceive asks every replica for the next message and decides with
@@ -80,6 +175,9 @@ func receiveFrom(f queueFlags, req *queuev1.ReceiveRequest) func(replicaRef) (*q
 		fr := f
 		fr.agent = r.addr
 		fr.providerHex = r.providerHex
+		if r.lease != 0 {
+			fr.leaseID = r.lease
+		}
 		var resp queuev1.ReceiveResponse
 		if err := callQueue(&fr, "Receive", req, &resp); err != nil {
 			return nil, err
@@ -97,6 +195,9 @@ func ackFrom(f queueFlags, queueBytes []byte, producer [32]byte) func(replicaRef
 		fr := f
 		fr.agent = r.addr
 		fr.providerHex = r.providerHex
+		if r.lease != 0 {
+			fr.leaseID = r.lease
+		}
 		req := &queuev1.AckRequest{QueueId: queueBytes, ProducerKey: producer[:], Sequence: seq,
 			EntryHash: want[:], DeadLetter: dead}
 		var resp queuev1.AckResponse
@@ -246,7 +347,10 @@ func receiveQuorum(out io.Writer, f *queueFlags, queueBytes []byte, req *queuev1
 	if err != nil {
 		return fmt.Errorf("refusing: the replica set and quorum are not confirmed by the finalized chain: %w", err)
 	}
-	replicas, err := bindReplicas(pol.replicas, src.addresses)
+	if err := setReplicaDial(f, src, pol.replicas); err != nil {
+		return fmt.Errorf("refusing: %w", err)
+	}
+	replicas, err := src.replicasFor(pol.replicas, f.dial != nil)
 	if err != nil {
 		return fmt.Errorf("refusing: %w", err)
 	}
@@ -348,7 +452,10 @@ func ackQuorum(out io.Writer, f *queueFlags, queueBytes []byte, producer [32]byt
 	if err != nil {
 		return fmt.Errorf("refusing: the replica set and quorum are not confirmed by the finalized chain: %w", err)
 	}
-	replicas, err := bindReplicas(pol.replicas, src.addresses)
+	if err := setReplicaDial(f, src, pol.replicas); err != nil {
+		return fmt.Errorf("refusing: %w", err)
+	}
+	replicas, err := src.replicasFor(pol.replicas, f.dial != nil)
 	if err != nil {
 		return fmt.Errorf("refusing: %w", err)
 	}
@@ -380,4 +487,62 @@ func markQuorum(recPath string, queueBytes []byte, producer [32]byte) error {
 	}
 	rec.Quorum = true
 	return saveConsumerRecord(recPath, rec)
+}
+
+// replicaDial is the transport for one replica of the confirmed policy.
+type replicaDial func(addr string, provider [32]byte) (credentials.TransportCredentials, error)
+
+// newReplicaDial builds the dialer for a quorum read or ack: TLS off loopback, with the replica's certificate checked
+// under the provider's present key at the finalized head and the policy's replica set, exactly as send checks it.
+func newReplicaDial(chainURL string, genesis [32]byte, replicaSet [][32]byte) (replicaDial, error) {
+	endpoints, err := tenantclient.ParseEndpoints(chainURL)
+	if err != nil {
+		return nil, fmt.Errorf("--chain-rpc: %w", err)
+	}
+	if err := checkChainTrust(endpoints, false, os.Stderr); err != nil {
+		return nil, err
+	}
+	rpc, err := blockchainbridge.NewRPCClient(endpoints[0], &http.Client{Timeout: 10 * time.Second})
+	if err != nil {
+		return nil, err
+	}
+	reg, err := blockchainbridge.NewReadOnlyRegistrar(rpc)
+	if err != nil {
+		return nil, err
+	}
+	reader := queuequorum.RegistrarReader{R: reg}
+	presentKeyAt := func(ctx context.Context, p [32]byte) ([32]byte, error) {
+		head, err := reader.R.ReadHead(ctx)
+		if err != nil {
+			return [32]byte{}, err
+		}
+		return reader.R.PresentKeyAt(ctx, head, p)
+	}
+	return func(addr string, provider [32]byte) (credentials.TransportCredentials, error) {
+		p := provider
+		return replicaCredentials(addr, queuetls.Expect{
+			Genesis: genesis, ReplicaSet: replicaSet, Provider: &p,
+			PresentKey: func(x [32]byte) ([32]byte, error) { return presentKeyAt(context.Background(), x) },
+			Now:        time.Now,
+		})
+	}, nil
+}
+
+// setReplicaDial makes the quorum's calls TLS to every replica off loopback, checked as send checks them.
+// Without a chain endpoint there is nothing to check a certificate against, so no dialer is set: the replicas
+// must then all be on loopback, which the replicas-file guard enforces.
+func setReplicaDial(f *queueFlags, src quorumSource, replicaSet [][32]byte) error {
+	if src.chainURL == "" {
+		return nil
+	}
+	genesis, err := queueHex32("--genesis-hex", f.genesisHex)
+	if err != nil {
+		return err
+	}
+	dial, err := newReplicaDial(src.chainURL, genesis, replicaSet)
+	if err != nil {
+		return err
+	}
+	f.dial = dial
+	return nil
 }

@@ -23,15 +23,18 @@ package queuenode
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"github.com/openinfra/network/internal/queueregistry"
 	"log"
+	"math"
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -90,10 +93,18 @@ type LeaseChecker interface {
 type Config struct {
 	// Enabled must be true for Start to bind anything (E6).
 	Enabled bool
-	// ListenAddr must be a loopback address such as 127.0.0.1:0.
+	// Limits bound a node that listens beyond loopback: connections, handshake time, streams.
+	Limits ConnLimits
+	// PublicListen is the separate, off-by-default option to listen beyond loopback (ADR-084 Amendment 3, QG123).
+	// Its limits and load test come first (QG96). It needs TLS as well.
+	PublicListen bool
+	// ListenAddr is a loopback address such as 127.0.0.1:0, served in plain TCP. Any other address needs TLS
+	// (ADR-084 Amendment 3): TLS must then be set.
 	ListenAddr string
-	Store      *queuestore.Store
-	Leases     LeaseChecker
+	// TLS is the listener's TLS 1.3 configuration (queuetls.ServerConfig). Nil on loopback.
+	TLS    *tls.Config
+	Store  *queuestore.Store
+	Leases LeaseChecker
 	// Genesis is the chain's genesis hash (no cross-chain replay).
 	Genesis [32]byte
 	// Provider is the receiving Agent's provider account (audience).
@@ -103,6 +114,11 @@ type Config struct {
 	ReplayDir string
 	// Now is injected for tests. Nil means time.Now.
 	Now func() time.Time
+	// MaxQueueBytes is the most this node accepts for one queue, and MaxTotalBytes the most for all queues
+	// together, counting what it has promised (the owners' sizes). A queue is admitted only when both hold
+	// after it. Zero refuses every queue: a node with no size set serves nothing.
+	MaxQueueBytes int64
+	MaxTotalBytes int64
 	// Admissions holds the queues the node has admitted (ADR-073 policy
 	// amendment). A nil store refuses every queue: nothing is served unadmitted.
 	Admissions AdmissionStore
@@ -140,7 +156,82 @@ func (n *Node) admit(queueID []byte) (*queueregistry.Admitted, error) {
 	if err := a.Current(n.cfg.Registry); err != nil {
 		return nil, err
 	}
+	n.cfg.Store.SetQueueProducers(queueID, len(a.Policy.Producers))
+	if err := n.ReserveQueue(queueID, a.Policy.MaxBytes); err != nil {
+		return nil, err
+	}
 	return a, nil
+}
+
+// ErrNoRoom is a refusal at admission: the queue's size does not fit this node's own settings, or the policy
+// states none. It is refused before the first entry, never in the middle of a queue.
+var ErrNoRoom = errors.New("queuenode: no room for the queue")
+
+// ReserveQueue admits a queue's size on this node. It is ReserveQueueAt without the closed report.
+func (n *Node) ReserveQueue(queueID []byte, policyBytes uint64) error {
+	_, err := n.ReserveQueueAt(queueID, policyBytes)
+	return err
+}
+
+// ReserveQueueAt admits a queue's size on this node and reports whether the queue is closed. A queue that does
+// not fit is refused (ErrNoRoom) before it stores anything. A queue this node already holds entries for does
+// not stop serving: it is closed instead, which keeps its reads and acknowledgements and refuses new entries
+// (closed is true). A lower size stops new entries only; stored entries are never deleted for it. A raised
+// size needs room in the node's total; without it the raise is not granted and the size stays as it was.
+func (n *Node) ReserveQueueAt(queueID []byte, policyBytes uint64) (closed bool, err error) {
+	if policyBytes == 0 {
+		return false, fmt.Errorf("%w: the policy states no size", ErrNoRoom)
+	}
+	if policyBytes > math.MaxInt64 || n.cfg.MaxQueueBytes <= 0 || n.cfg.MaxTotalBytes <= 0 {
+		return false, fmt.Errorf("%w: the size is larger than this node accepts or this node has no size set", ErrNoRoom)
+	}
+	want := int64(policyBytes)
+	n.promMu.Lock()
+	defer n.promMu.Unlock()
+	if n.promised == nil {
+		n.promised = map[string]int64{}
+	}
+	key := hex.EncodeToString(queueID)
+	old, reserved := n.promised[key]
+	held := n.cfg.Store.QueueBytes(queueID)
+	// refuse is what happens when the queue does not fit: a queue with entries stays open for reads and
+	// acknowledgements, and a queue with none is refused.
+	refuse := func(reason error) (bool, error) {
+		if held == 0 {
+			// Nothing stored: the queue is not served, and what it promised is released.
+			delete(n.promised, key)
+			n.cfg.Store.SetQueueLimit(queueID, 0)
+			return false, fmt.Errorf("%w: %v", ErrNoRoom, reason)
+		}
+		n.promised[key] = held
+		n.cfg.Store.SetQueueLimit(queueID, held)
+		return true, nil
+	}
+	if want > n.cfg.MaxQueueBytes {
+		return refuse(fmt.Errorf("the queue asks for %d bytes, this node accepts at most %d per queue", want, n.cfg.MaxQueueBytes))
+	}
+	// The node keeps room for what the queue holds, even above its size: lowering a size frees nothing that
+	// is still on disk. The append limit is still the size the owner states.
+	keep := want
+	if held > keep {
+		keep = held
+	}
+	if keep > old {
+		var total int64
+		for _, v := range n.promised {
+			total += v
+		}
+		if free := n.cfg.MaxTotalBytes - total; keep-old > free {
+			if reserved {
+				// A raise without room is not granted: the queue keeps the size it had.
+				return false, nil
+			}
+			return refuse(fmt.Errorf("the queue asks for %d more bytes, this node has %d left for all queues", want-old, free))
+		}
+	}
+	n.promised[key] = keep
+	n.cfg.Store.SetQueueLimit(queueID, want)
+	return false, nil
 }
 
 // admitError maps an admission failure to its status. A chain that cannot be
@@ -149,6 +240,9 @@ func (n *Node) admit(queueID []byte) (*queueregistry.Admitted, error) {
 func admitError(err error) error {
 	if errors.Is(err, queueregistry.ErrChainUnreadable) {
 		return status.Error(codes.Unavailable, err.Error())
+	}
+	if errors.Is(err, ErrNoRoom) {
+		return status.Error(codes.ResourceExhausted, err.Error())
 	}
 	return status.Error(codes.PermissionDenied, err.Error())
 }
@@ -180,11 +274,16 @@ func (n *Node) admitConsumer(queueID []byte, account [32]byte) error {
 
 // Node serves the four queue operations over loopback gRPC.
 type Node struct {
-	cfg      Config
-	replay   *replayCache
-	listener net.Listener
-	server   *grpc.Server
-	held     queryLimiter
+	cfg Config
+	// cert is the replica certificate the node uses now: it starts as Config.Certificate and is
+	// replaced by RenewCertificate, so a renewal needs no restart.
+	cert atomic.Pointer[queuereplica.Certificate]
+	// replicaCerts bounds ReplicaCertificate per node: the route has no caller to limit by (ADR-084 Amendment 3).
+	replicaCerts windowLimiter
+	replay       *replayCache
+	listener     net.Listener
+	server       *grpc.Server
+	held         queryLimiter
 	// autoRepair is the self-started repair for chains this node is behind on (QG56), when configured.
 	autoRepair *AutoRepair
 	// repairLimit bounds the repair routes per caller and per node (QG83).
@@ -196,6 +295,9 @@ type Node struct {
 	// sees a height newer than the entries it looks at.
 	gate  sync.Mutex
 	floor *heightFloor
+	// promised is what this node has promised each queue (its owner's size), by queue id in hex.
+	promMu   sync.Mutex
+	promised map[string]int64
 }
 
 var (
@@ -237,6 +339,20 @@ func (rawCodec) Unmarshal(data []byte, v any) error {
 // message bytes. The default proto codec is equivalent for proto messages.
 func RawCodec() encoding.Codec { return rawCodec{} }
 
+// checkListenAddr refuses an address beyond loopback unless the separate PublicListen option and TLS are both
+// given (ADR-084 Amendment 3, QG123).
+func checkListenAddr(cfg Config) error {
+	host, _, err := net.SplitHostPort(cfg.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("queuenode: listen address: %w", err)
+	}
+	ip := net.ParseIP(host)
+	if (ip == nil || !ip.IsLoopback()) && (!cfg.PublicListen || cfg.TLS == nil) {
+		return ErrNotLoopback
+	}
+	return nil
+}
+
 // New validates the config and returns a node that is not yet listening.
 func New(cfg Config) (*Node, error) {
 	if !cfg.Enabled {
@@ -253,33 +369,19 @@ func New(cfg Config) (*Node, error) {
 		}
 	}
 	if cfg.Signer != nil && cfg.Certificate != nil {
-		// The certificate must name the key the node signs with, for this chain.
-		if cfg.Certificate.NodeKey != cfg.Signer.PublicKey() || cfg.Certificate.Genesis != cfg.Genesis {
-			return nil, errors.New("queuenode: the replica certificate does not match the node's key or chain")
-		}
-		// QG32: the provider account must be this node's, and an end date near at hand is
-		// logged, since a certificate that ends stops the node from voting.
-		if cfg.Certificate.Provider != cfg.Provider {
-			return nil, errors.New("queuenode: the replica certificate names another provider")
-		}
 		now := time.Now()
 		if cfg.Now != nil {
 			now = cfg.Now()
 		}
-		if !now.Before(time.Unix(int64(cfg.Certificate.NotAfter), 0)) {
-			return nil, errors.New("queuenode: the replica certificate has expired; renew it before the node starts")
+		if err := checkCertificate(cfg.Certificate, cfg.Signer.PublicKey(), cfg.Genesis, cfg.Provider, now); err != nil {
+			return nil, err
 		}
 		if left := time.Unix(int64(cfg.Certificate.NotAfter), 0).Sub(now); left < 48*time.Hour {
 			log.Printf("queuenode: the replica certificate ends in %s; renew it or the node stops voting", left.Round(time.Minute))
 		}
 	}
-	host, _, err := net.SplitHostPort(cfg.ListenAddr)
-	if err != nil {
-		return nil, fmt.Errorf("queuenode: listen address: %w", err)
-	}
-	ip := net.ParseIP(host)
-	if ip == nil || !ip.IsLoopback() {
-		return nil, ErrNotLoopback
+	if err := checkListenAddr(cfg); err != nil {
+		return nil, err
 	}
 	if cfg.ReplayDir == "" {
 		return nil, ErrNoReplayDir
@@ -295,7 +397,45 @@ func New(cfg Config) (*Node, error) {
 	if err != nil {
 		return nil, fmt.Errorf("queuenode: height floor: %w", err)
 	}
-	return &Node{cfg: cfg, replay: rc, floor: floor, autoRepair: cfg.Repair}, nil
+	n := &Node{cfg: cfg, replay: rc, floor: floor, autoRepair: cfg.Repair,
+		replicaCerts: windowLimiter{max: replicaCertPerNodePerMinute}}
+	n.cert.Store(cfg.Certificate)
+	return n, nil
+}
+
+// checkCertificate is the one check of a replica certificate: it names this node's key and chain and this
+// provider, and it has not ended (ADR-084 Amendment 3). New and RenewCertificate both use it.
+func checkCertificate(c *queuereplica.Certificate, key, genesis, provider [32]byte, now time.Time) error {
+	if c.NodeKey != key || c.Genesis != genesis {
+		return errors.New("queuenode: the replica certificate does not match the node's key or chain")
+	}
+	if c.Provider != provider {
+		return errors.New("queuenode: the replica certificate names another provider")
+	}
+	if !now.Before(time.Unix(int64(c.NotAfter), 0)) {
+		return errors.New("queuenode: the replica certificate has expired; renew it before the node starts")
+	}
+	return nil
+}
+
+// Certificate is the replica certificate the node uses now.
+func (n *Node) Certificate() *queuereplica.Certificate { return n.cert.Load() }
+
+// RenewCertificate switches the node to a new replica certificate, with the same checks as at start-up.
+// A certificate that is refused leaves the current one in place.
+func (n *Node) RenewCertificate(c *queuereplica.Certificate) error {
+	if n.cfg.Signer == nil {
+		return errors.New("queuenode: the node has no signer; nothing to renew")
+	}
+	now := time.Now()
+	if n.cfg.Now != nil {
+		now = n.cfg.Now()
+	}
+	if err := checkCertificate(c, n.cfg.Signer.PublicKey(), n.cfg.Genesis, n.cfg.Provider, now); err != nil {
+		return err
+	}
+	n.cert.Store(c)
+	return nil
 }
 
 // Start binds the loopback listener and serves in the background.
@@ -304,7 +444,15 @@ func (n *Node) Start() error {
 	if err != nil {
 		return err
 	}
-	srv := grpc.NewServer(grpc.ForceServerCodec(rawCodec{}))
+	// Plain TCP on loopback, TLS 1.3 everywhere else (ADR-084 Amendment 3). A node given TLS material
+	// serves it only off loopback, so local tools and tests keep their plain connection.
+	limits := n.cfg.Limits.withDefaults()
+	if n.cfg.TLS != nil && !loopbackListen(n.cfg.ListenAddr) {
+		ln = newLimitListener(ln, n.cfg.TLS, limits)
+	}
+	srv := grpc.NewServer(grpc.ForceServerCodec(rawCodec{}),
+		grpc.MaxConcurrentStreams(limits.Streams),
+		grpc.MaxRecvMsgSize(2*maxMessageBytes), grpc.MaxSendMsgSize(2*maxMessageBytes))
 	srv.RegisterService(n.serviceDesc(), n)
 	n.listener = ln
 	n.server = srv
@@ -548,11 +696,12 @@ func (n *Node) doAppend(msg []byte, _ callerauth.Request) (proto.Message, error)
 // signConfirmation fills the signed fields of an append reply. Without a signer, or
 // when the node may not confirm, the fields stay empty and the reply never votes.
 func (n *Node) signConfirmation(resp *queuev1.AppendResponse, e queueentry.Entry) {
-	if n.cfg.Signer == nil || n.cfg.Certificate == nil {
+	cert := n.cert.Load()
+	if n.cfg.Signer == nil || cert == nil {
 		// Without the certificate the node does not know which provider it signs for (QG47).
 		return
 	}
-	if uint64(n.cfg.Now().Unix()) >= n.cfg.Certificate.NotAfter {
+	if uint64(n.cfg.Now().Unix()) >= cert.NotAfter {
 		// The certificate has ended while the node runs: it stops voting (the start check refuses an expired one).
 		return
 	}
@@ -560,7 +709,7 @@ func (n *Node) signConfirmation(resp *queuev1.AppendResponse, e queueentry.Entry
 	if err != nil {
 		return
 	}
-	st, sig, err := n.cfg.Signer.SignConfirmation(n.cfg.Genesis, n.cfg.Certificate.Provider, hash, e.Sequence, true, n.cfg.Store.CaughtUp())
+	st, sig, err := n.cfg.Signer.SignConfirmation(n.cfg.Genesis, cert.Provider, hash, e.Sequence, true, n.cfg.Store.CaughtUp())
 	if err != nil {
 		return
 	}
@@ -586,7 +735,10 @@ func (n *Node) replicaCertificateHandler() grpc.MethodHandler {
 }
 
 func (n *Node) doReplicaCertificate() (proto.Message, error) {
-	c := n.cfg.Certificate
+	if !n.replicaCerts.allow(n.cfg.Now()) {
+		return nil, status.Error(codes.ResourceExhausted, "too many certificate requests; try again later")
+	}
+	c := n.cert.Load()
 	if c == nil {
 		return nil, status.Error(codes.FailedPrecondition, "this node holds no replica certificate")
 	}
@@ -792,4 +944,14 @@ func (n *Node) doDeadLetters(msg []byte, caller callerauth.Request) (proto.Messa
 	var pk [32]byte
 	copy(pk[:], b.ProducerKey)
 	return &queuev1.DeadLettersResponse{Sequences: n.cfg.Store.DeadLetters(b.QueueId, pk, caller.Account)}, nil
+}
+
+// loopbackListen reports whether addr is a loopback address (plain TCP is allowed there).
+func loopbackListen(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }

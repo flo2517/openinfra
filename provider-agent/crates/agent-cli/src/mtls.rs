@@ -239,6 +239,11 @@ impl LivePortalKeys {
         self.read().keys.len()
     }
 
+    /// The keys as they are now.
+    pub fn snapshot(&self) -> PortalKeys {
+        self.read().keys.clone()
+    }
+
     /// True once a set that names keys is too old to be honoured. An empty
     /// set, such as the tenant listener's, has nothing to expire.
     pub fn is_stale(&self) -> bool {

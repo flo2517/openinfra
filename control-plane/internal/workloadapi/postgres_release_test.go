@@ -203,6 +203,18 @@ func TestGivingUpAfterADeployRecordsAStopThatKeepsTheData(t *testing.T) {
 	if got := due(); !slices.Equal(got, []string{first, second, third}) {
 		t.Fatalf("due = %v, want %v", got, []string{first, second, third})
 	}
+	// Each stop names the lease it is made under.
+	stops, err := repository.ListKeepDataStops(ctx, []string{"provider-a"}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leases := []string{}
+	for _, stop := range stops {
+		leases = append(leases, stop.LeaseID)
+	}
+	if want := []string{"1", "2", "3"}; !slices.Equal(leases, want) {
+		t.Fatalf("leases = %v, want %v", leases, want)
+	}
 	if absent, err := repository.ListKeepDataStops(ctx, []string{"provider-b"}, 10); err != nil || len(absent) != 0 {
 		t.Fatalf("another provider's stops = %v, err = %v", absent, err)
 	}
@@ -299,7 +311,7 @@ func TestATenantsStopOfAFailedWorkloadIsRecorded(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		want := []workloadapi.KeepDataStop{{WorkloadID: failed, ProviderID: "provider-a", TenantAsked: true}}
+		want := []workloadapi.KeepDataStop{{WorkloadID: failed, ProviderID: "provider-a", TenantAsked: true, LeaseID: "1"}}
 		if got := due(); !slices.Equal(got, want) {
 			t.Fatalf("due = %v, want %v", got, want)
 		}

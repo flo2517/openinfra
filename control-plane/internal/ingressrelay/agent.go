@@ -42,7 +42,7 @@ type wireMsg struct {
 	Msg     string `json:"msg,omitempty"`
 	Sig     string `json:"sig,omitempty"`
 	Answer  string `json:"answer,omitempty"`
-	// The key statement reply (hex, 5389 bytes): read with statementFrame, not maxFrame.
+	// The key statement reply (hex, 5433 bytes): read with statementFrame, not maxFrame.
 	Statement string `json:"statement,omitempty"`
 }
 

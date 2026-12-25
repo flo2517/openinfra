@@ -16,12 +16,15 @@ import (
 // read (ADR-084 Amendment 2). It is a named constant so a change is one line and a review point.
 const RepairWindowBlocks = 64
 
+// RepairAheadBlocks is how far above its own finalized head a peer's answer may be.
+const RepairAheadBlocks = 2
+
 // ErrRepairWindow is returned for an answer read outside the window around the checking replica's
 // finalized head (stale, or from the future).
 var ErrRepairWindow = errors.New("repair answer height is outside the window")
 
 // RepairAnswer is one healthy replica's signed statement that it holds entry Sequence with
-// EntryHash (QG56). Signature is by the node key, which must be the provider's present key at the
+// EntryHash. Signature is by the node key, which must be the provider's present key at the
 // height the answer was read at.
 type RepairAnswer struct {
 	Key       [32]byte // the answering replica's node key
@@ -29,8 +32,11 @@ type RepairAnswer struct {
 	EntryHash [32]byte
 	Height    uint64
 	Signature []byte
+	// Expired is set on a "not held" answer when the node removed the sequence by retention. It is a
+	// definite answer: a gap, never the end of the chain.
+	Expired bool
 	// Certificate is the answering node's replica certificate, as the peer sent it. The repairer
-	// verifies it under the provider's present key before the answer counts (QG99).
+	// verifies it under the provider's present key before the answer counts.
 	Certificate []byte
 }
 
@@ -93,9 +99,9 @@ func CheckRepairEntry(c RepairCheck) (AcceptedRepair, error) {
 		}
 		members[r.Key][r.Provider] = true
 	}
-	// QG80: every valid answer is a vote for its hash. A lying replica can only add a vote for a
+	// every valid answer is a vote for its hash. A lying replica can only add a vote for a
 	// hash of its own; it cannot block the vote the honest answers make for the body's hash.
-	// QG81: one vote per node key (and per provider), as for a send.
+	// one vote per node key (and per provider), as for a send.
 	type votes struct {
 		keys      map[[32]byte]bool
 		providers map[[32]byte]bool
@@ -151,7 +157,9 @@ func checkAnswer(c RepairCheck, members map[[32]byte]map[[32]byte]bool, a Repair
 	if !members[a.Key][a.Provider] {
 		return errors.New("answer key is not in the replica set for its provider")
 	}
-	if a.Height > c.Head || c.Head-a.Height > RepairWindowBlocks {
+	// an answer may name a block up to RepairAheadBlocks above this replica's head, since two nodes are
+	// often a block or two apart. The answer is signed over a fresh challenge; the height only bounds its age.
+	if a.Height > c.Head+RepairAheadBlocks || (a.Height <= c.Head && c.Head-a.Height > RepairWindowBlocks) {
 		return ErrRepairWindow
 	}
 	if !ed25519.Verify(ed25519.PublicKey(a.Key[:]),
@@ -197,4 +205,18 @@ func (b *ChallengeBook) Redeem(c [32]byte) bool {
 	}
 	delete(b.open, c)
 	return true
+}
+
+// CheckRepairAnswer verifies one answer the way CheckRepairEntry does: its key is listed for its provider, its
+// height is in the window, and its signature covers this challenge and sequence. A probe calls it before it
+// counts a vote.
+func CheckRepairAnswer(c RepairCheck, a RepairAnswer) error {
+	members := make(map[[32]byte]map[[32]byte]bool, len(c.ReplicaSet))
+	for _, r := range c.ReplicaSet {
+		if members[r.Key] == nil {
+			members[r.Key] = map[[32]byte]bool{}
+		}
+		members[r.Key][r.Provider] = true
+	}
+	return checkAnswer(c, members, a)
 }

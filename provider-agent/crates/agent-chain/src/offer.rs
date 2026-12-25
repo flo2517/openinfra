@@ -293,6 +293,10 @@ pub enum OfferError {
     },
     #[error(transparent)]
     Codec(#[from] CodecError),
+    /// The pause was lifted while a retry was waiting: nothing is sent, and an offer that stands is the
+    /// running Agent's to withdraw again.
+    #[error("the pause was lifted before the withdrawal was retried, so nothing was sent")]
+    WithdrawAbandoned,
     #[error(transparent)]
     Chain(#[from] ChainError),
 }
@@ -368,12 +372,110 @@ pub async fn withdraw_and_confirm(
     account: &[u8; 32],
     timing: &SubmitTiming,
 ) -> Result<bool, OfferError> {
+    withdraw_and_confirm_while(verifier, identity, account, timing, &|| true).await
+}
+
+/// [`withdraw_and_confirm`], for a withdrawal that may be retried: `still_wanted` is asked before each
+/// retry, so a `resume` during the wait stops the withdrawal instead of acting on a pause that is over.
+pub async fn withdraw_and_confirm_while(
+    verifier: &dyn ChainVerifier,
+    identity: &dyn IdentityManager,
+    account: &[u8; 32],
+    timing: &SubmitTiming,
+    still_wanted: &(dyn Fn() -> bool + Sync),
+) -> Result<bool, OfferError> {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match withdraw_and_confirm_once(verifier, identity, account, timing).await {
+            Ok(withdrawn) => return Ok(withdrawn),
+            Err(error) if withdraw_is_worth_retrying(tries, &error) => {
+                // A stopped Agent's last extrinsic can still be in the best block: the nonce read from the
+                // finalized head is then stale, and the chain never answers, or answers "Stale". The next
+                // try reads the offer and the nonce again, after the wait that finality needs.
+                warn!(
+                    retry_in_secs = timing.finality_wait.as_secs(),
+                    "the offer may still stand on the chain: the withdrawal is tried again after this wait"
+                );
+                tokio::time::sleep(timing.finality_wait).await;
+                if !still_wanted() {
+                    return Err(OfferError::WithdrawAbandoned);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// How many times the operator's withdrawal is tried when the chain does not answer in time.
+pub const WITHDRAW_TRIES: u32 = 3;
+
+/// Whether a failed withdrawal is tried again: a chain that did not answer in time, or a node that
+/// refused the extrinsic as stale (its nonce was used by an extrinsic still in the best block), and only
+/// while tries are left. Any other refusal, a codec failure or a bad zone is final.
+pub fn withdraw_is_worth_retrying(tries: u32, error: &OfferError) -> bool {
+    if tries >= WITHDRAW_TRIES {
+        return false;
+    }
+    match error {
+        OfferError::Chain(ChainError::Timeout) => true,
+        OfferError::Chain(ChainError::Rpc(message)) => message.contains("Stale"),
+        _ => false,
+    }
+}
+
+async fn withdraw_and_confirm_once(
+    verifier: &dyn ChainVerifier,
+    identity: &dyn IdentityManager,
+    account: &[u8; 32],
+    timing: &SubmitTiming,
+) -> Result<bool, OfferError> {
     let mut outcome = withdraw_once(verifier, identity, account, timing).await?;
     if outcome == OfferOutcome::InSync {
         tokio::time::sleep(timing.finality_wait).await;
         outcome = withdraw_once(verifier, identity, account, timing).await?;
     }
     Ok(outcome == OfferOutcome::Published(OfferPlan::Withdraw))
+}
+
+#[cfg(test)]
+mod withdraw_retry_tests {
+    use super::*;
+
+    #[test]
+    fn a_timeout_is_tried_again_and_only_while_tries_are_left() {
+        let timeout = OfferError::Chain(ChainError::Timeout);
+        assert!(withdraw_is_worth_retrying(1, &timeout));
+        assert!(withdraw_is_worth_retrying(WITHDRAW_TRIES - 1, &timeout));
+        assert!(!withdraw_is_worth_retrying(WITHDRAW_TRIES, &timeout));
+        let refused = OfferError::Chain(ChainError::Source("refused".into()));
+        assert!(!withdraw_is_worth_retrying(1, &refused));
+        assert!(!withdraw_is_worth_retrying(
+            1,
+            &OfferError::ZoneTooLong { len: 999 }
+        ));
+        assert!(!withdraw_is_worth_retrying(
+            1,
+            &OfferError::WithdrawAbandoned
+        ));
+    }
+
+    #[test]
+    fn a_stale_answer_from_the_node_is_tried_again() {
+        // The text an operator node returns for an extrinsic whose nonce is already used (the RPC layer
+        // wraps the node's error object as `author_submitExtrinsic: {...}`).
+        let stale = OfferError::Chain(ChainError::Rpc(
+            r#"author_submitExtrinsic: {"code":1010,"message":"Invalid Transaction","data":"Stale"}"#
+                .into(),
+        ));
+        assert!(withdraw_is_worth_retrying(1, &stale));
+        assert!(!withdraw_is_worth_retrying(WITHDRAW_TRIES, &stale));
+        // Another refusal from the node is not a stale nonce, and is not tried again.
+        let priority = OfferError::Chain(ChainError::Rpc(
+            r#"author_submitExtrinsic: {"code":1014,"message":"Priority is too low"}"#.into(),
+        ));
+        assert!(!withdraw_is_worth_retrying(1, &priority));
+    }
 }
 
 /// The first wait of [`withdraw_left_offer`] after a failure; it doubles up to
@@ -500,6 +602,28 @@ pub fn spawn_offer_loop(
     state_path: PathBuf,
     can_start: watch::Receiver<bool>,
 ) {
+    spawn_offer_loop_live(
+        verifier,
+        identity,
+        account,
+        move || desired.clone(),
+        local_state,
+        state_path,
+        can_start,
+    );
+}
+
+/// As `spawn_offer_loop`, but the offer is read at each pass: a fact that is only known after the
+/// Agent started (the VM backend has started) reaches the chain without a restart.
+pub fn spawn_offer_loop_live(
+    verifier: Arc<dyn ChainVerifier>,
+    identity: Arc<dyn IdentityManager>,
+    account: [u8; 32],
+    desired: impl Fn() -> DesiredOffer + Send + 'static,
+    local_state: Arc<LocalState>,
+    state_path: PathBuf,
+    can_start: watch::Receiver<bool>,
+) {
     tokio::spawn(async move {
         let timing = SubmitTiming::default();
         let mut last_quiet: Option<&'static str> = None;
@@ -531,6 +655,7 @@ pub fn spawn_offer_loop(
             // The next sleep: 1 s after a published step (announce is followed
             // at once by declare_offer_attributes), the short retry interval
             // while the offer is not yet published, the steady one when in sync.
+            let desired = desired();
             let wanted = (!paused).then_some(&desired);
             let next = match one_step(&*verifier, &*identity, &account, wanted, &timing).await {
                 // The short cadence, so that `resume` is seen within seconds.

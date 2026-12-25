@@ -2,8 +2,8 @@
 
 ## Status
 
-Proposed (Refs #343, #58). The text describes the code in the tenant log wiring change, which
-the security read covers before this amendment is accepted.
+Accepted on 2026-12-25 by the owner, who answered yes to the question put to him in the project chat
+(Refs #343, #58). The text describes the code in the tenant log wiring change.
 
 ## Decision
 
@@ -50,3 +50,10 @@ the security read covers before this amendment is accepted.
 - A session reserves sequence numbers in blocks of 256 in its stream's marker before issuing them,
   so after a kill the next start declares the reserved range as an unknown gap. A clean stop, or the
   drain bound, writes the exact count of lines offered.
+
+### Restarts of the Agent and cuts
+
+- A line without its Docker time may be written twice after a cut, because the position is only
+  advanced by lines that carry a time.
+- When the Agent restarts, it tells the log session again about every container that was running
+  before the restart, so containers already running at the start are recorded, not skipped.

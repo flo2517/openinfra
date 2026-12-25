@@ -134,7 +134,7 @@ func (d *successfulDispatcher) DeployAndConfirm(_ context.Context, _ agentmanage
 	d.mu.Unlock()
 	return "container-" + request.WorkloadId, nil
 }
-func (d *successfulDispatcher) StopAndConfirm(_ context.Context, _ agentmanager.RegisteredProvider, _ string) error {
+func (d *successfulDispatcher) StopAndConfirm(_ context.Context, _ agentmanager.RegisteredProvider, _, _ string) error {
 	return nil
 }
 

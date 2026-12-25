@@ -81,6 +81,10 @@ pub trait OnLeaseTerminal<AccountId, BlockNumber> {
     /// scheduling-side end inside pallet-scheduling itself -- an
     /// abandoned lease never reaches a terminal arm here.
     fn release_scheduling(lease_id: u64);
+
+    /// `lease_id` was closed before it ever started. Unlike the calls above,
+    /// no work was done under it, so its escrow owes the provider nothing.
+    fn closed_unstarted(lease_id: u64);
 }
 
 pub trait WeightInfo {
@@ -100,6 +104,7 @@ pub trait WeightInfo {
     /// it (registered under `pallet_openinfra_lease`, which the Benchmarks
     /// CI job already runs).
     fn request_completion() -> Weight;
+    fn close_unstarted_lease() -> Weight;
 }
 
 impl WeightInfo for () {
@@ -121,12 +126,16 @@ impl WeightInfo for () {
     fn request_completion() -> Weight {
         Weight::zero()
     }
+    fn close_unstarted_lease() -> Weight {
+        Weight::zero()
+    }
 }
 
 #[frame_support::pallet]
 pub mod pallet {
     use super::{OnLeaseTerminal, ProviderLookup, WeightInfo, RESERVED_ID_BASE};
     use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
+    use frame_support::sp_runtime::traits::Saturating;
     use frame_support::{
         ensure,
         pallet_prelude::*,
@@ -155,6 +164,61 @@ pub mod pallet {
         Completed,
         Expired,
         Disputed,
+    }
+
+    /// Why a lease ended (ADR-045 Amendment 10). It decides no money: it is
+    /// what a reader is told.
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        Decode,
+        DecodeWithMemTracking,
+        Encode,
+        Eq,
+        MaxEncodedLen,
+        PartialEq,
+        TypeInfo,
+    )]
+    pub enum EndReason {
+        /// The tenant stopped it (`request_completion`).
+        TenantStopped,
+        /// The escrow accepted the provider's closing statement.
+        ProviderClosed,
+        /// Its term was over (`expire_lease`).
+        TermOver,
+        /// Governance ruled on its dispute (`resolve_lease_dispute`).
+        GovernanceRuling,
+        /// It never started: the tenant cancelled or closed it.
+        CancelledBeforeStart,
+        /// It never started, and another account ended it after the timeout.
+        AbandonedBeforeStart,
+    }
+
+    /// What a transition's check decides.
+    enum Next {
+        Active,
+        Disputed,
+        /// `Completed`, or `Expired` for `EndReason::TermOver`.
+        Ended(EndReason),
+    }
+
+    /// Why and when a lease ended.
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        Decode,
+        DecodeWithMemTracking,
+        Encode,
+        Eq,
+        MaxEncodedLen,
+        PartialEq,
+        TypeInfo,
+    )]
+    pub struct LeaseEnd<BlockNumber> {
+        pub reason: EndReason,
+        pub at: BlockNumber,
     }
 
     #[derive(
@@ -189,6 +253,9 @@ pub mod pallet {
         type OnLeaseTerminal: OnLeaseTerminal<Self::AccountId, BlockNumberFor<Self>>;
         #[pallet::constant]
         type MaxDuration: Get<BlockNumberFor<Self>>;
+        /// Blocks after which anyone may close a lease that never started.
+        #[pallet::constant]
+        type UnstartedTimeout: Get<BlockNumberFor<Self>>;
         type WeightInfo: WeightInfo;
     }
 
@@ -198,6 +265,13 @@ pub mod pallet {
     #[pallet::storage]
     #[pallet::getter(fn leases)]
     pub type Leases<T: Config> = StorageMap<_, Blake2_128Concat, LeaseId, Lease<T>, OptionQuery>;
+
+    /// Why and when each ended lease ended, kept as long as the lease. Storage
+    /// and not only an event: a node keeps it when it prunes the block. A lease
+    /// that ended before version 45 has no entry.
+    #[pallet::storage]
+    pub type LeaseEnds<T: Config> =
+        StorageMap<_, Blake2_128Concat, LeaseId, LeaseEnd<BlockNumberFor<T>>, OptionQuery>;
 
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
@@ -220,6 +294,9 @@ pub mod pallet {
             lease_id: LeaseId,
             reason_hash: [u8; 32],
         },
+        /// A lease that never started was closed. It stays `Created`, its
+        /// `end` is this block and it can no longer be activated.
+        LeaseClosedUnstarted { lease_id: LeaseId },
     }
 
     #[pallet::error]
@@ -245,6 +322,9 @@ pub mod pallet {
         LeaseEnded,
         /// Ids from `RESERVED_ID_BASE` upward belong to on-chain scheduling.
         LeaseIdReserved,
+        /// Only the consumer may close an unstarted lease before
+        /// `UnstartedTimeout`.
+        UnstartedTimeoutNotElapsed,
     }
 
     impl<T: Config> Pallet<T> {
@@ -309,14 +389,21 @@ pub mod pallet {
         /// the `check`s of the calls that use it.
         fn transition(
             lease_id: LeaseId,
-            check: impl FnOnce(&Lease<T>) -> Result<LeaseState, DispatchError>,
+            check: impl FnOnce(&Lease<T>) -> Result<Next, DispatchError>,
         ) -> DispatchResult {
             Leases::<T>::try_mutate(lease_id, |maybe_lease| -> DispatchResult {
                 let lease = maybe_lease.as_mut().ok_or(Error::<T>::LeaseNotFound)?;
                 let old_state = lease.state;
-                let new_state = check(lease)?;
+                let next = check(lease)?;
+                let new_state = match next {
+                    Next::Active => LeaseState::Active,
+                    Next::Disputed => LeaseState::Disputed,
+                    Next::Ended(EndReason::TermOver) => LeaseState::Expired,
+                    Next::Ended(_) => LeaseState::Completed,
+                };
                 lease.state = new_state;
-                if matches!(new_state, LeaseState::Completed | LeaseState::Expired) {
+                if let Next::Ended(reason) = next {
+                    Self::record_end(lease_id, reason);
                     Self::apply_terminal_effects(lease_id);
                 }
                 Self::deposit_event(Event::LeaseStateChanged {
@@ -424,7 +511,7 @@ pub mod pallet {
                     lease.state == LeaseState::Active,
                     Error::<T>::InvalidStateTransition
                 );
-                Ok(LeaseState::Completed)
+                Ok(Next::Ended(EndReason::ProviderClosed))
             });
         }
 
@@ -433,12 +520,23 @@ pub mod pallet {
         /// scheduling record is abandoned (ADR-045 Amendment 2: after that
         /// there is no lease left to activate). A no-op unless `Created`;
         /// the record itself is kept, as every lease record is.
-        pub fn close_unstarted(lease_id: LeaseId) {
+        pub fn close_unstarted(lease_id: LeaseId, reason: EndReason) {
             let now = frame_system::Pallet::<T>::block_number();
             Leases::<T>::mutate_extant(lease_id, |lease| {
-                if lease.state == LeaseState::Created && lease.end > now {
-                    lease.end = now;
+                if lease.state == LeaseState::Created {
+                    lease.end = lease.end.min(now);
+                    Self::record_end(lease_id, reason);
                 }
+            });
+        }
+
+        /// The first reason stays: a lease ends once.
+        fn record_end(lease_id: LeaseId, reason: EndReason) {
+            LeaseEnds::<T>::mutate(lease_id, |end| {
+                end.get_or_insert(LeaseEnd {
+                    reason,
+                    at: frame_system::Pallet::<T>::block_number(),
+                });
             });
         }
     }
@@ -484,7 +582,7 @@ pub mod pallet {
                     frame_system::Pallet::<T>::block_number() < lease.end,
                     Error::<T>::LeaseEnded
                 );
-                Ok(LeaseState::Active)
+                Ok(Next::Active)
             })
         }
 
@@ -509,7 +607,7 @@ pub mod pallet {
                     frame_system::Pallet::<T>::block_number() >= lease.end,
                     Error::<T>::LeaseNotYetExpired
                 );
-                Ok(LeaseState::Expired)
+                Ok(Next::Ended(EndReason::TermOver))
             })
         }
 
@@ -532,7 +630,7 @@ pub mod pallet {
                     lease.state == LeaseState::Active,
                     Error::<T>::InvalidStateTransition
                 );
-                Ok(LeaseState::Disputed)
+                Ok(Next::Disputed)
             })?;
             Self::deposit_event(Event::LeaseDisputed {
                 lease_id,
@@ -554,7 +652,7 @@ pub mod pallet {
                     lease.state == LeaseState::Disputed,
                     Error::<T>::InvalidStateTransition
                 );
-                Ok(LeaseState::Completed)
+                Ok(Next::Ended(EndReason::GovernanceRuling))
             })
         }
 
@@ -607,8 +705,47 @@ pub mod pallet {
                     matches!(lease.state, LeaseState::Active | LeaseState::Disputed),
                     Error::<T>::InvalidStateTransition
                 );
-                Ok(LeaseState::Completed)
+                Ok(Next::Ended(EndReason::TenantStopped))
             })
+        }
+
+        /// ADR-045 Amendment 11: closes a lease of `create_lease` that never
+        /// started. Its consumer may at any time, anyone once it is
+        /// `UnstartedTimeout` blocks old. The lease keeps its state, as an
+        /// abandoned or cancelled scheduled lease does, so the escrow still
+        /// reads it as never started, and what the consumer reserved there
+        /// goes back at once.
+        ///
+        /// A lease of the scheduling pallet has its own two calls, which also
+        /// settle its deposit and its capacity.
+        #[pallet::call_index(7)]
+        #[pallet::weight(T::WeightInfo::close_unstarted_lease())]
+        pub fn close_unstarted_lease(origin: OriginFor<T>, lease_id: LeaseId) -> DispatchResult {
+            let caller = ensure_signed(origin)?;
+            ensure!(lease_id < RESERVED_ID_BASE, Error::<T>::LeaseIdReserved);
+            let lease = Leases::<T>::get(lease_id).ok_or(Error::<T>::LeaseNotFound)?;
+            ensure!(
+                lease.state == LeaseState::Created,
+                Error::<T>::InvalidStateTransition
+            );
+            let now = frame_system::Pallet::<T>::block_number();
+            ensure!(now < lease.end, Error::<T>::LeaseEnded);
+            ensure!(
+                lease.consumer == caller
+                    || now >= lease.start.saturating_add(T::UnstartedTimeout::get()),
+                Error::<T>::UnstartedTimeoutNotElapsed
+            );
+            Self::close_unstarted(
+                lease_id,
+                if lease.consumer == caller {
+                    EndReason::CancelledBeforeStart
+                } else {
+                    EndReason::AbandonedBeforeStart
+                },
+            );
+            T::OnLeaseTerminal::closed_unstarted(lease_id);
+            Self::deposit_event(Event::LeaseClosedUnstarted { lease_id });
+            Ok(())
         }
     }
 }

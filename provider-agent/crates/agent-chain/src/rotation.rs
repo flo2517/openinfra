@@ -55,7 +55,7 @@ pub enum RotationError {
     Encryption(String),
 }
 
-/// RA8 (#793): a rotation writes this marker before it adopts the next identity key, and removes it once the
+/// (#793): a rotation writes this marker before it adopts the next identity key, and removes it once the
 /// encryption key has been replaced. A marker left at start means a rotation was stopped in between.
 pub fn marker_path(key_path: &std::path::Path) -> std::path::PathBuf {
     let mut name = key_path.as_os_str().to_owned();
@@ -63,12 +63,12 @@ pub fn marker_path(key_path: &std::path::Path) -> std::path::PathBuf {
     name.into()
 }
 
-/// Whether a rotation was stopped part way (RA8).
+/// Whether a rotation was stopped part way.
 pub fn marker_exists(key_path: &std::path::Path) -> bool {
     marker_path(key_path).exists()
 }
 
-/// Writes the marker, durably, before the identity key is adopted (RA8).
+/// Writes the marker, durably, before the identity key is adopted.
 pub fn write_marker(key_path: &std::path::Path) -> Result<(), RotationError> {
     let path = marker_path(key_path);
     std::fs::write(&path, b"rotation in progress\n")
@@ -84,7 +84,7 @@ pub fn write_marker(key_path: &std::path::Path) -> Result<(), RotationError> {
         .map_err(|error| RotationError::Marker(error.to_string()))
 }
 
-/// Removes the marker once the encryption key is replaced (RA8). A marker already gone is not an error.
+/// Removes the marker once the encryption key is replaced. A marker already gone is not an error.
 pub fn clear_marker(key_path: &std::path::Path) -> Result<(), RotationError> {
     let path = marker_path(key_path);
     match std::fs::remove_file(&path) {
@@ -92,7 +92,7 @@ pub fn clear_marker(key_path: &std::path::Path) -> Result<(), RotationError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(RotationError::Marker(error.to_string())),
     }
-    // RA41: the removal is on disk only once the folder is, or a power cut can bring the marker back.
+    // the removal is on disk only once the folder is, or a power cut can bring the marker back.
     std::fs::File::open(agent_core::keyfile::folder_of(&path))
         .and_then(|folder| folder.sync_all())
         .map_err(|error| RotationError::Marker(error.to_string()))
@@ -101,7 +101,7 @@ pub fn clear_marker(key_path: &std::path::Path) -> Result<(), RotationError> {
 /// How often a start re-reads the chain while a rotation may still land.
 pub const FINISH_POLL: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Finishes a rotation stopped part way (RA8, RA13, RA14, #793). Returns `Ok(true)` when it finished one
+/// Finishes a rotation stopped part way (#793). Returns `Ok(true)` when it finished one
 /// (the Agent's key or encryption key was replaced), `Ok(false)` when there was nothing to finish or the
 /// rotation can no longer land and the Agent goes on with the key in force.
 ///
@@ -268,6 +268,26 @@ pub async fn present_key<V: ChainVerifier + ?Sized>(
 }
 
 /// `Keys::Rotations[account]` at the finalized head: how many times the account has rotated, 0 before the first.
+/// The key in force for `account` and its rotation counter, read at one finalized head: the head is read before
+/// and after the two reads, and the reads are kept only when the head did not move. Three tries.
+pub async fn key_in_force<V: ChainVerifier + ?Sized>(
+    verifier: &V,
+    account: &[u8; 32],
+) -> Result<([u8; 32], u64), ChainError> {
+    for _ in 0..3 {
+        let before = verifier.finalized_head().await?;
+        let present = present_key(verifier, account).await?;
+        let rotations = rotations_of(verifier, account).await?;
+        let after = verifier.finalized_head().await?;
+        if before.number == after.number && before.hash == after.hash {
+            return Ok((present, rotations));
+        }
+    }
+    Err(ChainError::Source(
+        "the finalized head kept moving while the key in force was read".to_owned(),
+    ))
+}
+
 pub async fn rotations_of<V: ChainVerifier + ?Sized>(
     verifier: &V,
     account: &[u8; 32],
@@ -547,7 +567,7 @@ mod tests {
         );
     }
 
-    /// RA8 (#793): a rotation stopped after its submission is finished by the next start, once the chain shows the
+    /// (#793): a rotation stopped after its submission is finished by the next start, once the chain shows the
     /// next key; the start then has nothing more to finish.
     #[tokio::test]
     async fn an_interrupted_rotation_is_finished_before_start_once_the_chain_shows_the_key() {
@@ -600,7 +620,7 @@ mod tests {
         .expect("nothing left"));
     }
 
-    /// #793 (RA13): a rotation that never reached the chain does not keep the Agent stopped. Once its
+    /// #793: a rotation that never reached the chain does not keep the Agent stopped. Once its
     /// deadline has passed at the finalized head, the start goes on with the key in force, and the files stay.
     #[tokio::test]
     async fn a_rotation_that_never_landed_starts_with_the_key_in_force_after_its_deadline() {
@@ -653,7 +673,7 @@ mod tests {
         );
     }
 
-    /// #793 (RA13): a next key with no deadline on disk does not keep the Agent stopped either.
+    /// #793: a next key with no deadline on disk does not keep the Agent stopped either.
     #[tokio::test]
     async fn a_rotation_without_a_deadline_on_disk_starts_with_the_key_in_force() {
         let directory = tempfile::tempdir().expect("tempdir");
@@ -689,7 +709,7 @@ mod tests {
         );
     }
 
-    /// RA8 (#793): a chain that shows neither this Agent's key nor the next one refuses the start, and
+    /// (#793): a chain that shows neither this Agent's key nor the next one refuses the start, and
     /// nothing is adopted.
     #[tokio::test]
     async fn a_start_is_refused_while_the_chain_shows_neither_key() {
@@ -739,7 +759,7 @@ mod tests {
         );
     }
 
-    /// RA13 (#793): while this Agent's key is shown and the deadline has not passed, the start waits, and
+    /// (#793): while this Agent's key is shown and the deadline has not passed, the start waits, and
     /// goes on with the new key once the chain shows it.
     #[tokio::test]
     async fn a_start_waits_for_the_key_to_land_before_the_deadline() {
@@ -788,7 +808,7 @@ mod tests {
         assert!(!marker_exists(&key_path));
     }
 
-    /// RA8 (#793): a stop between the adoption and the replacement of the encryption key leaves the marker; the next
+    /// (#793): a stop between the adoption and the replacement of the encryption key leaves the marker; the next
     /// start replaces the encryption key and removes the marker, and does not submit a new rotation.
     #[tokio::test]
     async fn a_stop_after_the_adoption_is_finished_by_the_next_start() {

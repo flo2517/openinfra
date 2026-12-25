@@ -3,6 +3,7 @@ package queuenode
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -32,6 +33,9 @@ type behindChain struct {
 	target   uint64 // the highest sequence seen in a refused append
 	attempts int
 	next     time.Time
+	// open marks a walk started at start-up with no refused append behind it (QG107): it runs until a
+	// round ends with not held, not at the tip it was started from.
+	open bool
 }
 
 // AutoRepair repairs the chains this replica is behind on, by itself (QG56). It never repeats a
@@ -86,7 +90,33 @@ func (a *AutoRepair) logf(format string, args ...any) {
 	}
 }
 
+// NoteOpen starts a repair walk for chain from this replica's tip, without a refused append (QG107). The
+// walk continues past each round's end, one round at a time, until a sequence no quorum holds ends it.
+func (a *AutoRepair) NoteOpen(queueID []byte, producer [32]byte, seq uint64) {
+	a.Note(queueID, producer, seq)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if b := a.behind[chainRef{queue: string(queueID), producer: producer}]; b != nil {
+		b.open = true
+	}
+}
+
+// NoteBehind records that a quorum holds the entry after a replica's tip. The repair then walks the chain
+// from there in rounds of RepairRoundEntries until a sequence nobody holds (QG135): one probe is enough to
+// catch up a long gap, not one entry per period.
+func (a *AutoRepair) NoteBehind(queueID []byte, producer [32]byte, tip uint64) {
+	a.NoteOpen(queueID, producer, tip+RepairRoundEntries)
+}
+
 // Pending reports how many chains are waiting for a repair.
+// Tracking says whether the chain is already being repaired or is forked, so a behind check need not probe it.
+func (a *AutoRepair) Tracking(queueID []byte, producer [32]byte) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	k := chainRef{queue: string(queueID), producer: producer}
+	return a.behind[k] != nil || a.forked[k]
+}
+
 func (a *AutoRepair) Pending() int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -136,7 +166,17 @@ func (a *AutoRepair) repairOne(ctx context.Context, b *behindChain) {
 	r, err := a.Repairer(b.queueID, b.producer)
 	if err == nil {
 		rctx, cancel := context.WithTimeout(ctx, RepairPeerTimeout*time.Duration(RepairRoundEntries))
-		_, err = r.Repair(rctx, b.queueID, b.producer, from, to)
+		// The round's top is found by a galloping search over quorum answers, then the range is
+		// repaired down to it. A top at the tip means no quorum holds tip+1: the chain is caught up here.
+		var top uint64
+		top, err = r.FindTop(rctx, b.queueID, b.producer, tip, to)
+		if err == nil && top == tip {
+			err = fmt.Errorf("%w (caught up at %d)", ErrNotHeld, tip)
+		}
+		if err == nil {
+			to = top
+			_, err = r.RepairRange(rctx, b.queueID, b.producer, from, top)
+		}
 		cancel()
 	}
 	var fork ErrRepairFork
@@ -144,6 +184,14 @@ func (a *AutoRepair) repairOne(ctx context.Context, b *behindChain) {
 	case err == nil:
 		a.logf("queue repair: %d to %d checked", from, to)
 		if a.Store.Tip(b.queueID, b.producer) >= want {
+			if b.open {
+				// QG107: a start-up walk asks for the next round past the tip, until not held ends it.
+				a.mu.Lock()
+				b.target = a.Store.Tip(b.queueID, b.producer) + RepairRoundEntries
+				b.next = a.now()
+				a.mu.Unlock()
+				return
+			}
 			a.finish(k, b, want)
 			return
 		}
@@ -159,15 +207,34 @@ func (a *AutoRepair) repairOne(ctx context.Context, b *behindChain) {
 		a.mu.Unlock()
 		a.logf("queue repair: FORK at sequence %d. Local entry %x, signature %x. Quorum entry %x, signature %x. Both kept on disk; the repair stops here and does not choose.",
 			fork.Sequence, fork.LocalHash, fork.LocalSignature, fork.QuorumHash, fork.QuorumSignature)
-	case errors.Is(err, ErrNotHeld):
-		// QG84: no quorum holds the sequence. Retrying cannot change that, so the chain is dropped and reported.
+	case errors.Is(err, ErrRepairGap):
+		// A sequence after the tip is held by no quorum while a later one is held. The gap is reported
+		// and the chain is dropped; nothing is skipped.
 		a.mu.Lock()
 		delete(a.behind, k)
 		a.mu.Unlock()
+		a.logf("queue repair: stopped at sequence %d, removed by retention at the peers while later entries remain: %v", from, err)
+	case errors.Is(err, ErrNotHeld):
+		// QG84: no quorum holds the sequence. Retrying cannot change that, so the chain is dropped and reported.
+		a.mu.Lock()
+		open := b.open
+		delete(a.behind, k)
+		a.mu.Unlock()
+		if open {
+			// A start-up walk asks past the chain's end on purpose; the first sequence nobody holds is the end.
+			a.logf("queue repair: reached the end of the chain at sequence %d (no quorum holds it yet)", from)
+			return
+		}
 		a.logf("queue repair: stopped at sequence %d, no quorum holds it (removed by retention or never stored): %v", from, err)
 	default:
 		a.mu.Lock()
-		b.attempts++
+		// QG108: an attempt is counted only when the tip did not move. A round that stored entries and then
+		// failed is progress, not a failed attempt.
+		if a.Store.Tip(b.queueID, b.producer) > tip {
+			b.attempts = 0
+		} else {
+			b.attempts++
+		}
 		if b.attempts >= RepairMaxAttempts {
 			delete(a.behind, k)
 			a.mu.Unlock()

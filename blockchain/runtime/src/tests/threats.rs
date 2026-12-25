@@ -111,7 +111,16 @@ fn submit(provider: &interface::AccountId, round: u64, scores: &[(interface::Acc
 }
 
 fn close(provider: &interface::AccountId, round: u64, caller: &interface::AccountId) {
-    start_round(round + 1);
+    close_at(provider, round, round + 1, caller);
+}
+
+fn close_at(
+    provider: &interface::AccountId,
+    round: u64,
+    current: u64,
+    caller: &interface::AccountId,
+) {
+    start_round(current);
     assert_ok!(NetworkValidator::close_round(
         signed(caller),
         provider.clone(),
@@ -138,6 +147,7 @@ fn upheld(provider: &interface::AccountId, round: u64) -> RuntimeCall {
         round,
         dimension: DIMENSION,
         uphold: true,
+        corrected_score_bps: Some(2_000),
     })
 }
 
@@ -192,7 +202,7 @@ fn sybil_validators_get_no_say_in_governance() {
 ///
 /// Must hold: the fifth can contest it, which withdraws the score at once; the
 /// colluders cannot rule on it; and if two thirds of governance agree, every
-/// colluder whose submission was counted is slashed.
+/// colluder is slashed and the fifth is not.
 ///
 /// Colluders holding most of a committee set its score (the accepted gap of
 /// ADR-018). The remedy is lost when they hold every seat and the provider is
@@ -236,29 +246,30 @@ fn a_colluding_committee_is_undone_by_one_honest_member() {
                 provider.clone(),
                 2,
                 DIMENSION,
-                false
+                false,
+                None
             ),
             frame::deps::sp_runtime::traits::BadOrigin
         );
 
         execute(propose(&members[0], &members, upheld(&provider, 2)));
         assert_eq!(score(&provider), 2_000);
-        // Three colluders were counted; the fourth was trimmed with the
-        // extremes and keeps its bond (ADR-018).
+        // Every colluder pays, and the one who reported the ruled score does
+        // not (ADR-018 Amendment 2).
         let slashed = MinValidatorStake::get() - ValidatorSlashAmount::get();
-        assert!(colluders[..3].iter().all(|v| stake(v) == slashed));
-        assert_eq!(stake(&colluders[3]), MinValidatorStake::get());
+        assert!(colluders.iter().all(|v| stake(v) == slashed));
+        assert_eq!(stake(honest), MinValidatorStake::get());
     });
 }
 
 /// Bribery. A provider pays four of a committee's five validators, and they ask
 /// to leave as soon as the round closes.
 ///
-/// Must hold: a counted validator cannot take its bond out while its round is
+/// Must hold: a submitter cannot take its bond out while its round is
 /// under dispute, even once unbonding has run, so the bribe is exposed to the
 /// slash.
 ///
-/// The hold applies to every counted validator, however many were paid. The
+/// The hold applies to every submitter, however many were paid. The
 /// slash needs two thirds of the members: with more than a third of them bought
 /// too, or silent, the dispute lapses, the score returns and the bond is
 /// released whole.
@@ -547,5 +558,42 @@ fn a_suspension_outlasts_leaving_and_returning() {
         });
         execute(propose(&members[0], &members, reinstate));
         assert_eq!(status(), ValidatorStatus::Active);
+    });
+}
+
+/// Collusion with seats missing. Two of a committee's five validators agree a
+/// score and two others are silent.
+///
+/// Must hold: the score stays where it was, or at the fifth's submission (ADR-011
+/// Amendment 3); and two silent seats do not stop the other three.
+#[test]
+fn two_seats_do_not_set_a_score_when_others_are_silent() {
+    let committee: Vec<_> = (1..=5).map(id).collect();
+    let provider = id(50);
+    let accounts = [&committee[..], core::slice::from_ref(&provider)].concat();
+    let all = |seats: &[interface::AccountId], score: u16| -> Vec<_> {
+        seats.iter().map(|v| (v.clone(), score)).collect()
+    };
+    // With seats missing, a round closes once it no longer takes evidence.
+    let close_late = |round: u64| {
+        start_round(round + 1);
+        close_at(&provider, round, round + 2, &committee[2]);
+    };
+    chain(&accounts).execute_with(|| {
+        register_provider(&provider);
+        committee.iter().for_each(register);
+        start_round(1);
+        submit(&provider, 1, &all(&committee, 4_000));
+        close(&provider, 1, &committee[4]);
+        assert_eq!(score(&provider), 4_000);
+
+        let split = [all(&committee[..2], 10_000), all(&committee[2..3], 4_000)].concat();
+        submit(&provider, 2, &split);
+        close_late(2);
+        assert_eq!(score(&provider), 4_000);
+
+        submit(&provider, 4, &all(&committee[2..], 2_000));
+        close_late(4);
+        assert_eq!(score(&provider), 2_000);
     });
 }

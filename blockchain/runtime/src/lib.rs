@@ -496,7 +496,11 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // Amendment 1), in new storage. No call changes and no migration.
     // 43 -> 44: commitments of the storage nodes, their challenge windows and the
     // validators' service addresses (ADR-080), in new storage. No migration.
-    spec_version: 44,
+    // 44 -> 45: a dispute ruling names the score (ADR-018 Amendment 2), a silent
+    // seat counts for the score held (ADR-011 Amendment 3), and an ended lease
+    // says why (ADR-045 Amendment 10), in new storage. A lease of create_lease
+    // that never started can be closed (ADR-045 Amendment 11). No migration.
+    spec_version: 45,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -667,7 +671,9 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 26 -> 27: submit_proof leaves the call space. No other call is re-encoded.
     // 27 -> 28: bucket storage's calls 2 to 10 and network-validator's
     // set_service_address.
-    transaction_version: 28,
+    // 28 -> 29: network-validator's resolve_dispute takes the corrected score,
+    // and pallet-lease's close_unstarted_lease (call 7).
+    transaction_version: 29,
     system_version: 1,
 };
 
@@ -892,11 +898,11 @@ impl frame_support::traits::Contains<RuntimeCall> for PresentKeyCalls {
 pub struct KeysWeightInfo;
 impl pallet_keys::WeightInfo for KeysWeightInfo {
     fn act_as() -> Weight {
-        measured(30_800_000, 3_722, 5, 2)
+        measured(33_500_000, 3_722, 5, 2)
     }
 
     fn rotate() -> Weight {
-        measured(348_700_000, 9_586, 23, 15)
+        measured(379_000_000, 9_586, 23, 15)
     }
 
     fn rotate_by_signature() -> Weight {
@@ -1069,8 +1075,8 @@ parameter_types! {
     pub const MinValidatorStake: u64 = 1_000;
     pub const ValidatorUnbondingPeriod: u32 = DAYS; // ~1 day
     pub const MaxValidatorSubmissionsPerRound: u32 = 32;
-    // Three submissions is the smallest number whose median no single one
-    // decides (ADR-011 Amendment 2).
+    // Two seats of five may be silent. Each then counts for the score the
+    // provider has (ADR-011 Amendment 3), so three that agree still set it.
     pub const ValidatorMinQuorum: u32 = 3;
     pub const ValidatorTargetCommitteeSize: u32 = 5;
     pub const MaxNetworkValidators: u32 = 256;
@@ -1611,7 +1617,7 @@ impl pallet_provider_registry::WeightInfo for ProviderRegistryWeightInfo {
     }
 
     fn set_status() -> Weight {
-        measured(92_700_000, 36_789, 9, 4)
+        measured(119_000_000, 36_789, 9, 4)
     }
 
     fn bond_stake() -> Weight {
@@ -1619,7 +1625,7 @@ impl pallet_provider_registry::WeightInfo for ProviderRegistryWeightInfo {
     }
 
     fn request_unbond() -> Weight {
-        measured(103_000_000, 46_496, 12, 5)
+        measured(129_000_000, 46_496, 12, 5)
     }
 
     fn withdraw_unbonded() -> Weight {
@@ -1631,7 +1637,7 @@ impl pallet_provider_registry::WeightInfo for ProviderRegistryWeightInfo {
     }
 
     fn activate() -> Weight {
-        measured(92_300_000, 36_789, 9, 4)
+        measured(120_000_000, 36_789, 9, 4)
     }
 }
 
@@ -1669,15 +1675,15 @@ impl pallet_provider_registry::Config for Runtime {
 pub struct ResourceMarketWeightInfo;
 impl pallet_resource_market::WeightInfo for ResourceMarketWeightInfo {
     fn announce_offer() -> Weight {
-        measured(89_100_000, 37_103, 8, 4)
+        measured(116_000_000, 37_103, 8, 4)
     }
 
     fn remove_offer() -> Weight {
-        measured(73_850_000, 33_299, 7, 4)
+        measured(97_400_000, 33_299, 7, 4)
     }
 
     fn declare_offer_attributes() -> Weight {
-        measured(28_800_000, 4_093, 5, 3)
+        measured(30_900_000, 4_093, 5, 3)
     }
 
     fn declare_offer_gpu() -> Weight {
@@ -1851,8 +1857,8 @@ impl pallet_scheduling::LeaseCreator<interface::AccountId, BlockNumberFor<Runtim
         // directly, this bridge is the one read.
         pallet_openinfra_lease::Leases::<Runtime>::get(lease_id).map(|lease| lease.state)
     }
-    fn close_unstarted_lease(lease_id: u64) {
-        pallet_openinfra_lease::Pallet::<Runtime>::close_unstarted(lease_id);
+    fn close_unstarted_lease(lease_id: u64, reason: pallet_openinfra_lease::EndReason) {
+        pallet_openinfra_lease::Pallet::<Runtime>::close_unstarted(lease_id, reason);
         // ADR-065 §1: the terminal hook never fires for a lease that did not
         // start, so it leaves its mesh network here.
         pallet_mesh::Pallet::<Runtime>::remove_lease(lease_id);
@@ -1965,6 +1971,12 @@ impl pallet_openinfra_lease::OnLeaseTerminal<interface::AccountId, BlockNumberFo
         // itself (an abandoned lease never reaches a terminal arm).
         pallet_scheduling::Pallet::<Runtime>::release_scheduling(lease_id);
     }
+    fn closed_unstarted(lease_id: u64) {
+        <SchedulingLeaseBridge as pallet_scheduling::LeaseCreator<
+            interface::AccountId,
+            BlockNumberFor<Runtime>,
+        >>::lease_cancelled(lease_id);
+    }
 }
 
 /// ADR-038 §3's O(N) weight for pallet-scheduling, MEASURED (issue #253):
@@ -2035,13 +2047,13 @@ impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
     fn abandon_unstarted_lease() -> Weight {
         // Measured: a lease with max-shape delivery locators that is also a
         // member of a full mesh network, so every removal has a key to remove.
-        measured(226_000_000, 5_490, 16, 13)
+        measured(240_000_000, 5_490, 17, 14)
     }
 
     /// Measured (`SchedulingBench`): a funded escrow, cancelled inside the
     /// fee window.
     fn cancel_unstarted_lease() -> Weight {
-        measured(354_958_000, 5_838, 21, 16)
+        measured(366_958_000, 5_838, 22, 17)
     }
 
     fn confirm_deployed() -> Weight {
@@ -2112,7 +2124,7 @@ impl pallet_openinfra_lease::WeightInfo for LeaseWeightInfo {
 
     fn expire_lease() -> Weight {
         // Measured with the terminal hook, on a member of a full mesh network.
-        measured(229_000_000, 5_490, 16, 13)
+        measured(242_000_000, 5_490, 17, 14)
     }
 
     fn dispute_lease() -> Weight {
@@ -2123,13 +2135,20 @@ impl pallet_openinfra_lease::WeightInfo for LeaseWeightInfo {
     fn resolve_lease_dispute() -> Weight {
         // Measured: Disputed -> Completed runs the terminal hook. Governance
         // adds its own weight on top.
-        measured(232_000_000, 5_567, 17, 14)
+        measured(290_000_000, 5_567, 18, 15)
     }
 
     fn request_completion() -> Weight {
         // Measured with the terminal hook, on a member of a full mesh network.
         // A Disputed lease takes the same arm.
-        measured(266_700_000, 5_490, 16, 13)
+        measured(278_700_000, 5_490, 17, 14)
+    }
+
+    fn close_unstarted_lease() -> Weight {
+        // Measured with a funded escrow, closed by another account than the
+        // consumer. The time is 1.5 times a local run's: the Benchmarks job
+        // has read up to 40% above it.
+        measured(140_000_000, 4_214, 12, 7)
     }
 }
 
@@ -2226,6 +2245,7 @@ impl pallet_openinfra_lease::Config for Runtime {
     // terminal transition, through the bridge above.
     type OnLeaseTerminal = LeaseTerminalBridge;
     type MaxDuration = MaxLeaseDuration;
+    type UnstartedTimeout = DeploymentTimeout;
     // Issue #253 item 2 (PR #272 review O-2): update_lease_state carries
     // the MEASURED terminal-path weight (LeaseWeightInfo above -- the
     // Active -> Completed transition through the REAL OnLeaseTerminal
@@ -2568,7 +2588,7 @@ impl pallet_network_validator::WeightInfo for NetworkValidatorWeightInfo {
     }
 
     fn close_round() -> Weight {
-        measured(720_000_000, 14_978, 78, 71)
+        measured(820_000_000, 14_978, 80, 75)
     }
 
     // One read above the measured 47, for a caller that is exiting.
@@ -2576,10 +2596,10 @@ impl pallet_network_validator::WeightInfo for NetworkValidatorWeightInfo {
         measured(525_200_000, 19_026, 49, 40)
     }
 
-    // One write per counted validator (30) above the measured 104: each may be
+    // One write per counted validator (30) above the measured 105: each may be
     // exiting and lose the last of its bond.
     fn resolve_dispute() -> Weight {
-        measured(2_114_000_000, 27_882, 110, 135)
+        measured(2_300_000_000, 29_073, 111, 135)
     }
 
     fn expire_dispute() -> Weight {
@@ -2587,7 +2607,7 @@ impl pallet_network_validator::WeightInfo for NetworkValidatorWeightInfo {
     }
 
     fn clear_round() -> Weight {
-        measured(90_000_000, 5_932, 6, 4)
+        measured(100_000_000, 5_932, 6, 5)
     }
 
     fn set_service_address() -> Weight {
@@ -3047,12 +3067,12 @@ impl pallet_escrow::WeightInfo for EscrowWeightInfo {
     }
 
     fn stream_settle() -> Weight {
-        measured(325_700_000, 10_508, 25, 11)
+        measured(363_000_000, 10_508, 25, 11)
     }
 
     fn complete_and_payout() -> Weight {
         // Also completes the lease, which leaves a full mesh network.
-        measured(605_293_000, 14_365, 36, 23)
+        measured(770_000_000, 14_365, 37, 24)
     }
 
     fn refund_escrow() -> Weight {
@@ -3068,15 +3088,15 @@ impl pallet_escrow::WeightInfo for EscrowWeightInfo {
     }
 
     fn release_payout() -> Weight {
-        measured(192_332_000, 9_358, 17, 11)
+        measured(209_000_000, 9_358, 17, 11)
     }
 
     fn release_quarantined_escrow() -> Weight {
-        measured(58_159_000, 4_354, 8, 5)
+        measured(64_900_000, 4_354, 8, 5)
     }
 
     fn set_paused() -> Weight {
-        measured(21_047_000, 3_555, 5, 4)
+        measured(23_200_000, 3_555, 5, 4)
     }
 
     fn set_fee_basis_points() -> Weight {
@@ -3224,11 +3244,11 @@ impl pallet_provider_slashing::WeightInfo for ProviderSlashingWeightInfo {
     }
 
     fn resolve_slash_appeal() -> Weight {
-        measured(134_000_000, 36_892, 11, 9)
+        measured(158_000_000, 36_892, 11, 9)
     }
 
     fn execute_slash() -> Weight {
-        measured(131_000_000, 36_892, 11, 9)
+        measured(154_000_000, 36_892, 11, 9)
     }
 }
 
@@ -4552,6 +4572,26 @@ mod tests {
                 let _ = abandon(lease);
             }
             assert_eq!(held(), 1, "the last running lease keeps its GPU");
+
+            // ADR-045 Amendment 10: abandoning an ended lease does not change why it ended.
+            use pallet_openinfra_lease::EndReason;
+            let ends: Vec<_> = leases
+                .iter()
+                .map(|lease| {
+                    pallet_openinfra_lease::LeaseEnds::<Runtime>::get(lease).map(|end| end.reason)
+                })
+                .collect();
+            assert_eq!(
+                ends,
+                [
+                    Some(EndReason::CancelledBeforeStart),
+                    Some(EndReason::TenantStopped),
+                    Some(EndReason::GovernanceRuling),
+                    Some(EndReason::TermOver),
+                    None,
+                    Some(EndReason::AbandonedBeforeStart),
+                ]
+            );
         });
     }
 
@@ -5467,6 +5507,7 @@ mod tests {
             pallet_scheduling::Call::abandon_unstarted_lease { lease_id: 1 }.into(),
             pallet_scheduling::Call::cancel_unstarted_lease { lease_id: 1 }.into(),
             pallet_openinfra_lease::Call::expire_lease { lease_id: 1 }.into(),
+            pallet_openinfra_lease::Call::close_unstarted_lease { lease_id: 1 }.into(),
             pallet_openinfra_lease::Call::request_completion { lease_id: 1 }.into(),
             pallet_mesh::Call::join_network {
                 lease_id: 1,
@@ -5677,6 +5718,7 @@ mod tests {
                 round: 1,
                 dimension,
                 uphold: true,
+                corrected_score_bps: Some(0),
             }
             .into(),
         ];
@@ -9782,4 +9824,5 @@ mod tests {
     #[cfg(not(feature = "fast-challenges"))]
     mod storage_challenges;
     mod threats;
+    mod unstarted_leases;
 }

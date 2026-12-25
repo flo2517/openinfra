@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
@@ -40,6 +41,22 @@ func DialGRPCPeer(addr string, provider [32]byte, key ed25519.PrivateKey, genesi
 		return nil, errors.New("repair peer: the caller key is missing")
 	}
 	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return nil, err
+	}
+	return &GRPCPeer{name: addr, conn: conn, client: queuev1.NewQueueServiceClient(conn), key: key, genesis: genesis, provider: provider}, nil
+}
+
+// DialGRPCPeerTLS connects to a replica at a non-loopback address over TLS 1.3 (ADR-084 Amendment 3). creds
+// is queuetls.NewCredentials: it checks the replica certificate on connecting and at an interval.
+func DialGRPCPeerTLS(addr string, provider [32]byte, key ed25519.PrivateKey, genesis [32]byte, creds credentials.TransportCredentials) (*GRPCPeer, error) {
+	if len(key) != ed25519.PrivateKeySize {
+		return nil, errors.New("repair peer: the caller key is missing")
+	}
+	if creds == nil {
+		return nil, errors.New("repair peer: transport credentials are required off loopback")
+	}
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds))
 	if err != nil {
 		return nil, err
 	}
@@ -82,7 +99,7 @@ func (p *GRPCPeer) Answer(ctx context.Context, q RepairQuery) (queuestore.Repair
 		return queuestore.RepairAnswer{}, false, err
 	}
 	if !resp.Found {
-		return queuestore.RepairAnswer{}, false, nil
+		return queuestore.RepairAnswer{Expired: resp.Expired}, false, nil
 	}
 	var a queuestore.RepairAnswer
 	copy(a.Key[:], resp.ReplicaKey)

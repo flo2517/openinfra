@@ -43,6 +43,9 @@ type ownFixture struct {
 	live       map[uint64]bool
 	leasePort  OwnLeasePort
 	overHooks  []uint64
+	pairOn     bool
+	statePath  string
+	headNum    atomic.Uint64 // the finalized head the fixture reports; 0 means 100
 }
 
 func newOwnFixture(t *testing.T) *ownFixture {
@@ -68,11 +71,17 @@ func newOwnFixture(t *testing.T) *ownFixture {
 func (f *ownFixture) intake(t *testing.T, enabled bool) *OwnIntake {
 	t.Helper()
 	cfg := OwnIntakeConfig{
-		Enabled:    enabled,
-		Gateway:    f.gateway,
-		OwnGenesis: f.genesis,
-		Leases:     f.leases,
+		Enabled:       enabled,
+		PairEnabled:   f.pairOn,
+		GroupConsumer: [32]byte{0x99},
+		StatePath:     f.statePath,
+		Gateway:       f.gateway,
+		OwnGenesis:    f.genesis,
+		Leases:        f.leases,
 		Head: func(context.Context) (string, uint64, error) {
+			if n := f.headNum.Load(); n != 0 {
+				return "0xhead", n, nil
+			}
 			return "0xhead", 100, nil
 		},
 		CNAMECheck: func(_ context.Context, name string) (bool, bool) {

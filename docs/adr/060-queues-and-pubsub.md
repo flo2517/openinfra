@@ -525,6 +525,13 @@ Status: **Proposed**. Nothing merges on it, and no code for it is written yet, u
 
 **Why there is no copy route past the deadline.** A replica that holds the entry could copy it to the others. The copy would need a proof that it was stored before the deadline. The only proof available is one replica's signed statement of the height at which it stored the entry, and a single lying replica can make that statement. Other replicas would then accept an entry past its deadline on one node's word. So this amendment does not allow a copy past the deadline. The cost is that an entry held by fewer than W replicas after its deadline stays under quorum, and its durability is the operator's problem until a separate design exists.
 
+**Exception for a freeze's carry-over (ADR-084 Amendment 4, step 2).** The rule above is lifted for one case only: a replica
+frozen for replacing a lost replica (ADR-084 Amendment 4) may copy an entry past its deadline to the survivors, so that the
+history is kept. The copy is marked as copied past its deadline, and it is delivered with the note that it expired. The copy
+confirms nothing: no node accepts a new append for it, and a confirmation under the old version is not counted after the freeze
+(ADR-084 Amendment 4, "Rules added before acceptance"). The owner abandons nothing silently; an entry left under quorum after
+its deadline is reported as before. Outside a freeze, the rule above stands unchanged.
+
 **Way out for a stuck producer.** The owner publishes a new policy version with a fresh producer key, through the setup bundle (ADR-073 Amendment 1) and an on-chain commitment update. The new key starts a new chain at sequence 1, with the zero predecessor hash, so the stuck chain never blocks the queue. The old chain stays readable up to its last entry held by a quorum of replicas, and a consumer reads it up to that point. The old producer key is not listed in the new policy, so the node refuses its appends after the admission renews. Nothing is copied and no deadline is extended.
 
 **What a consumer does with an under-quorum entry.** An entry held by fewer than W replicas may appear at some replicas and not others. The consumer treats it as not delivered: it does not open it, does not acknowledge it, and does not advance its record past the last entry that a quorum holds. A consumer that opened it before learning it was under quorum has already recorded a delivery; it must not ack that sequence, and it reports the sequence so the owner can see it. Receiving from one replica is not enough to call an entry delivered.
@@ -689,3 +696,21 @@ text says how the client uses it, and the client had no call. This amendment wri
 
 Unchanged: the node accepts a dead-letter only with the hash of the entry it stores (Amendment 5, QA3b); a repeated settle is
 idempotent; a sequence the consumer acknowledged cannot be dead-lettered (Amendment 5).
+
+## Amendment 8: the owner states the size, and a replica admits a queue only with room (Proposed, 2026-12-25)
+
+The owner's signed policy states `max_bytes`, the most the queue may hold on each replica. It is part of the canonical policy,
+so the commitment on chain covers it, and it needs no runtime change. `max_bytes` counts each entry as stored, with its signatures: about 3.6 KB for an entry of a few bytes of payload, so a queue of small messages fills much faster than its message count suggests. A queue states at least two entries more than the producers its policy lists, each of the largest size as stored, so that each producer's newest segment fits with room for two entries. A segment is a quarter of the size per producer. A bundle that states no size is refused. There is no
+default size: the 1 GiB of the store's own default never applies on a node. The bundle format changes with this field, so an
+older bundle, which states no size, is refused at admission with a clear message; no compatibility code is kept.
+
+Each node has two settings of its own: the most it accepts for one queue, and the most for all queues together, counting what it
+has promised. It admits a queue only if both hold once it is added, and it says no at admission, before the first entry is
+stored (`ResourceExhausted`, naming the limit). A lower size from a later bundle stops new entries only; it never deletes
+unacknowledged entries. A raised size needs room in the node's total. At start-up, a node that does not have room for one queue refuses that queue by name and does not serve it; it serves the
+others. A queue it already holds and is lowered below its entries stays open for reads and acknowledgements, and new entries
+to it are refused.
+
+A replica that is full does not vote in a send: a send needs its write quorum W of durable confirmations, and it never counts
+fewer copies than W. A repair on a full replica neither deletes what it holds nor loops: the refused append waits for the
+repair backoff, and the stored entries stay. Space comes back as entries are acknowledged and retention removes them.
