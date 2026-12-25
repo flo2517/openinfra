@@ -4980,7 +4980,7 @@ pub(crate) fn check_agent_privilege(effective_uid: u32) -> Result<(), ExecutorEr
     if effective_uid != 0 {
         return Err(ExecutorError::Engine(format!(
             "the VM backend is refused: the Agent runs as uid {effective_uid}, and it needs root \
-             to hand VM files to the VMM account (VH2); run the Agent as root or leave \
+             to hand VM files to the VMM account; run the Agent as root or leave \
              OPENINFRA_AGENT_VM_ENABLED off"
         )));
     }
