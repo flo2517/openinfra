@@ -197,7 +197,7 @@ func runKeysRotate(args []string, in *bufio.Reader, out io.Writer) error {
 	newPath := flags.String("new-keystore", "", "where the new keystore goes; an existing file is read back and used")
 	chain := flags.String("chain", "", "the chain's JSON-RPC URL")
 	yes := flags.Bool("yes", false, "confirm the cost without a prompt")
-	abandonPending := flags.Bool("abandon-pending", false, "rotate while a queue send is pending: the pending entry is moved to the abandoned list, not sent again (use after a theft)")
+	abandonPending := flags.Bool("abandon-pending", false, "rotate while a queue send is pending, or while a queue state file cannot be read: nothing is changed or sent for them (use after a theft)")
 	genesisOpts := genesisFlags(flags)
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -293,7 +293,7 @@ func rotateWith(ctx context.Context, chain rotationChain, opts keysRotateOptions
 		return err
 	}
 	if len(corrupt) > 0 && !opts.abandonPending {
-		return fmt.Errorf("a queue state file cannot be read (%s): not rotating. Repair or remove the damaged file, or pass --abandon-pending to rotate anyway (QG238)",
+		return fmt.Errorf("a queue state file cannot be read (%s): not rotating. Set the damaged file aside (move it, do not delete it), or pass --abandon-pending to rotate anyway (QG238)",
 			strings.Join(corrupt, ", "))
 	}
 	if len(corrupt) > 0 {
