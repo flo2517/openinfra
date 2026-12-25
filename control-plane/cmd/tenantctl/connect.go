@@ -347,16 +347,6 @@ func addressOfConnectionFile(dir string, lease uint64) (string, error) {
 	return address, nil
 }
 
-// currentAddress is the address the directory's database was last connected with: the one in the last
-// --lease or --address run, kept in a file by runConnect.
-func currentAddress(dir string) (string, error) {
-	data, err := os.ReadFile(filepath.Join(dir, currentAddressFile))
-	if err != nil {
-		return "", fmt.Errorf("the database's current address is not recorded: run database connect first: %w", err)
-	}
-	return strings.TrimSpace(string(data)), nil
-}
-
 // currentAddressFile holds the address the last database connect printed (0600).
 const currentAddressFile = "current-address.txt"
 
