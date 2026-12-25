@@ -526,7 +526,8 @@ const (
 	// addresses (ADR-080). The bridge signs none of their calls.
 	// spec_version 44 -> 45, transaction_version 28 -> 29: resolve_dispute takes the corrected score (ADR-018
 	// Amendment 2), an ended lease says why (ADR-045 Amendment 10), and close_unstarted_lease (Amendment 11).
-	supportedSpecVersion        = 45
+	// spec_version 45 -> 46: a ruling that upholds a dispute sets the provider's score (ADR-018 Amendment 3).
+	supportedSpecVersion        = 46
 	supportedTransactionVersion = 29
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2

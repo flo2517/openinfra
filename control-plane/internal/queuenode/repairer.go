@@ -60,7 +60,9 @@ type Repairer struct {
 	// Self is the behind replica's own provider: its own answers never count.
 	Self [32]byte
 	// W is the number of distinct providers that must agree (the write quorum, ADR-084).
-	W     int
+	W int
+	// Logf, when set, receives the settle round's diagnostics (QG212).
+	Logf  func(format string, args ...any)
 	Book  *queuestore.ChallengeBook
 	Peers []RepairPeer
 	// ReplicaSet is the admitted set's provider accounts, in the order the commitment was made.

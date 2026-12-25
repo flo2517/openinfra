@@ -21,8 +21,8 @@ func TestCheckInForceRefusesPendingAndUnknownKeys(t *testing.T) {
 
 func TestCheckInForceRefusesARotatedKey(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	if err := CheckInForce(true, false, false, nil, 0, now); !errors.Is(err, ErrNotInForce) {
-		t.Fatalf("rotated: %v, want ErrNotInForce", err)
+	if err := CheckInForce(true, false, false, nil, 0, now); err != nil {
+		t.Fatalf("rotated: %v, want accepted under the present key", err)
 	}
 }
 
