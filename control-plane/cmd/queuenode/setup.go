@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"flag"
@@ -22,15 +23,19 @@ import (
 // its flags and the chain; the tests fill it from files and a fake registry. Both go
 // through openNode, so a test exercises the same start-up as the program.
 type nodeSetup struct {
-	ListenAddr  string
-	StoreDir    string
-	StateDir    string // apart from StoreDir: a signing node refuses to share them (QG34)
-	ReplayDir   string
-	Genesis     [32]byte
-	Provider    [32]byte
-	NodeKeyFile string // with CertFile: the node signs its confirmations; empty: unsigned
-	CertFile    string
-	Registry    queueregistry.Chain
+	// TLS is the listener's TLS 1.3 configuration (ADR-084 Amendment 3). Required off loopback.
+	TLS *tls.Config
+	// PublicListen is the --listen-public option (QG123): off by default.
+	PublicListen bool
+	ListenAddr   string
+	StoreDir     string
+	StateDir     string // apart from StoreDir: a signing node refuses to share them (QG34)
+	ReplayDir    string
+	Genesis      [32]byte
+	Provider     [32]byte
+	NodeKeyFile  string // with CertFile: the node signs its confirmations; empty: unsigned
+	CertFile     string
+	Registry     queueregistry.Chain
 	// PresentKey reads the key that signs for the account at the finalized head (ADR-049
 	// Amendment 6). A signing node uses it to check its certificate (QG73); it never falls back to
 	// the account key when the read fails.
@@ -38,6 +43,8 @@ type nodeSetup struct {
 	Leases     queuenode.LeaseChecker
 	Admissions queuenode.AdmissionStore
 	Out        io.Writer
+	// Repair is the self-started repair, when the program sets one up (QG56).
+	Repair *queuenode.AutoRepair
 }
 
 // openNode loads the node key and certificate (both or neither), opens the store, and builds
@@ -118,9 +125,11 @@ func openNode(s nodeSetup) (*queuenode.Node, *queuestore.Store, error) {
 		return nil, nil, err
 	}
 	node, err := queuenode.New(queuenode.Config{
-		Enabled: true, ListenAddr: s.ListenAddr, Store: store, Leases: s.Leases,
+		Enabled: true, ListenAddr: s.ListenAddr, TLS: s.TLS, PublicListen: s.PublicListen, Store: store, Leases: s.Leases,
 		Genesis: s.Genesis, Provider: s.Provider, ReplayDir: filepath.Clean(s.ReplayDir),
 		Admissions: s.Admissions, Registry: s.Registry, Signer: signer, Certificate: cert,
+		PresentKey: s.PresentKey,
+		Repair:     s.Repair,
 	})
 	if err != nil {
 		store.Close()

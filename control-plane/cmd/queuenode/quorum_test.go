@@ -215,6 +215,9 @@ type fiveEnv struct {
 	tenant     ed25519.PrivateKey
 	done       []*atomic.Int32
 	prev       [32]byte
+	provKeys   []ed25519.PrivateKey
+	accounts   [][32]byte
+	callerKey  ed25519.PrivateKey
 }
 
 // newFive starts five real replicas and a producer for them. producerVersion is the version the
@@ -285,7 +288,7 @@ func newFive(t *testing.T, producerVersion uint32, far int) *fiveEnv {
 		t.Fatalf("resolve: %v", err)
 	}
 	env := &fiveEnv{nodes: nodes, producer: producerKey, queueID: qid32, genesis: genesis, owner: owner,
-		commitment: commitment, rec: rec, reader: reader, tenant: tenantPriv}
+		commitment: commitment, rec: rec, reader: reader, tenant: tenantPriv, provKeys: provKeys, accounts: accounts}
 	for i := range resolved.Replicas {
 		r := &resolved.Replicas[i]
 		n := byProvider[r.Provider]
@@ -375,6 +378,11 @@ func TestOneForkDoesNotStopTheQueue(t *testing.T) {
 	env := newFive(t, 1, -1)
 	if _, err := env.send(t, 1, "one"); err != nil {
 		t.Fatal(err)
+	}
+	// The send returns at W, while the other replicas may still be storing sequence 1. Wait for them
+	// before writing sequence 2 straight to replica 0: a replica that lacks sequence 1 refuses a gap.
+	if !env.sp.Drain(5 * time.Second) {
+		t.Fatal("the calls for sequence 1 did not finish in time")
 	}
 	// Give replica 0 a different entry at sequence 2, signed by the same producer.
 	var liarPrev [32]byte

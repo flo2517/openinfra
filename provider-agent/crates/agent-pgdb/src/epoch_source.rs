@@ -242,6 +242,20 @@ pub(crate) fn fail_after_last_attempt(
         );
     }
     records.push(database.clone());
+    // One function ends every database's retention. A database that was Starting or Running may have run,
+    // so it gets the full retention: the end is written before any phase changes.
+    let wall_now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    state
+        .end_database_retention(
+            database_id,
+            database.tenant,
+            true,
+            wall_now + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS,
+        )
+        .map_err(|error| format!("the retention is not recorded: {error}"))?;
     for mut record in records {
         if matches!(
             record.phase,
@@ -470,6 +484,15 @@ impl PgDatabaseAdmission {
                 pass.refused.push((
                     id.clone(),
                     format!("the material is gone from the mount, so nothing is started: {error}"),
+                ));
+                continue;
+            }
+            // The old end is cleared before the start. If it cannot be cleared, nothing is started: an entry
+            // with no deadline keeps the volume, the safe side.
+            if let Err(error) = self.state.clear_volume_end(&id) {
+                pass.refused.push((
+                    id.clone(),
+                    format!("the old retention end could not be cleared, so nothing is started: {error}"),
                 ));
                 continue;
             }

@@ -974,7 +974,7 @@ recorded. A provider's fault is not a reason: the chain has no such fact.
 The tenant's signature stays the proof that the tenant asked (ADR-039 Amendment 3): `TenantStopped` says which call
 ended the lease, and the K9 reader still finds that call.
 
-## Amendment 11: a lease of `create_lease` that never started can be closed (Proposed, 2026-12-24)
+## Amendment 11: a lease of `create_lease` that never started can be closed (Accepted 2026-12-25, by the repository owner: the normal fee only)
 
 Refs #1116.
 

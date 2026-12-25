@@ -110,7 +110,13 @@ func (c *Client) ConnectVerified(ctx context.Context, provider RegisteredProvide
 		connection.Close()
 		return nil, nil, errors.New("provider Agent returned an invalid public key")
 	}
-	digest := sha256.Sum256(publicKey)
+	// The provider id is the SHA-256 of the account, and the Agent must present the key in force, which may differ
+	// from the account after a rotation (ADR-045 Amendment 9 §1).
+	if len(provider.Account) != 32 {
+		connection.Close()
+		return nil, nil, errors.New("provider registration has no account")
+	}
+	digest := sha256.Sum256(provider.Account)
 	if info.NodeId != provider.ProviderID || hex.EncodeToString(digest[:]) != provider.ProviderID || !bytes.Equal(publicKey, provider.PublicKey) {
 		connection.Close()
 		return nil, nil, errors.New("provider Agent identity does not match authoritative registration")

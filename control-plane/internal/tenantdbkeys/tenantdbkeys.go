@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -157,12 +158,15 @@ func ScramVerifier(password string) (string, error) {
 
 // ConnectionString is the string the tenant uses (section 7): verify-full with the database's own root
 // certificate, and channel_binding=disable, which an Ed25519 certificate needs. It never skips verification.
-// rootCertPath is where the tenant stores the root certificate.
-func ConnectionString(role, name, database, rootCertPath string) string {
+// The name is the one the server certificate carries: the check is made against it. The address is given
+// separately, as hostaddr, so the name is never replaced by an address and the check cannot be weakened to
+// pass one. rootCertPath is where the tenant stores the root certificate.
+func ConnectionString(role, name, address, database, rootCertPath string) string {
 	q := url.Values{}
 	q.Set("sslmode", "verify-full")
 	q.Set("sslrootcert", rootCertPath)
 	q.Set("channel_binding", "disable")
+	q.Set("hostaddr", address)
 	u := url.URL{
 		Scheme:   "postgresql",
 		User:     url.User(role),
@@ -171,6 +175,62 @@ func ConnectionString(role, name, database, rootCertPath string) string {
 		RawQuery: q.Encode(),
 	}
 	return u.String()
+}
+
+// CheckConnectionString reads the settings out of the string that leaves for the customer and checks them with
+// CheckClientSettings. It refuses a root of "system": the database's own root is the only one trusted.
+func CheckConnectionString(connString string) error {
+	u, err := url.Parse(connString)
+	if err != nil {
+		return fmt.Errorf("tenantdbkeys: connection string: %w", err)
+	}
+	q := u.Query()
+	root := q.Get("sslrootcert")
+	if root == "system" {
+		return errors.New("tenantdbkeys: sslrootcert=system is refused: the database's own root is the only one trusted")
+	}
+	return CheckClientSettings(q.Get("sslmode"), q.Get("channel_binding"), root)
+}
+
+// CheckClientSettings refuses the channel-binding setting unless the client verifies the server against the
+// database's own root with the full check. Channel binding is turned off only because the server certificate is
+// Ed25519, which libpq cannot bind to; with it off, nothing but that check and the password protects the connection.
+func CheckClientSettings(sslMode, channelBinding, rootCertPath string) error {
+	if channelBinding != "disable" {
+		return nil
+	}
+	if sslMode != "verify-full" {
+		return errors.New("tenantdbkeys: channel_binding=disable needs sslmode=verify-full")
+	}
+	if rootCertPath == "" {
+		return errors.New("tenantdbkeys: channel_binding=disable needs the database's own root certificate")
+	}
+	return nil
+}
+
+// CertificateName returns the first DNS name of a PEM server certificate: the name a client checks.
+func CertificateName(certPEM []byte) (string, error) {
+	block, _ := pem.Decode(certPEM)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return "", errors.New("tenantdbkeys: the server certificate is not PEM")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return "", fmt.Errorf("tenantdbkeys: server certificate: %w", err)
+	}
+	if len(cert.DNSNames) == 0 {
+		return "", errors.New("tenantdbkeys: the server certificate names no host")
+	}
+	return cert.DNSNames[0], nil
+}
+
+// ReadPassword reads the tenant's password from dir. It is never printed by default.
+func ReadPassword(dir string) (string, error) {
+	data, err := os.ReadFile(filepath.Join(dir, PasswordFile))
+	if err != nil {
+		return "", fmt.Errorf("tenantdbkeys: %s: %w", PasswordFile, err)
+	}
+	return strings.TrimSpace(string(data)), nil
 }
 
 // WriteFiles writes the tenant's files into dir: the root certificate (0644, the tenant needs it) and the

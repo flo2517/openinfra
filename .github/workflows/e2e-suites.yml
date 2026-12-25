@@ -26,10 +26,11 @@ on:
       suites:
         description: >-
           Single mode: suite numbers to run, in order, separated by spaces.
-          Allowed: 40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 93 94 95 96 97 98 99.
+          Allowed: 40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 93 94 95 96 97 98 99 105.
           Suites 60, 70, 86, 90, 91 and 99 need the on-chain scheduling flag, which
           this workflow sets for the whole run. Suite 90 also puts the Compose
-          Agent in pull mode.
+          Agent in pull mode. Suite 105 needs a chain of its own: give it alone,
+          and run it before a runtime change to the storage pallet.
         required: true
         default: "60 70"
         type: string
@@ -49,7 +50,10 @@ on:
         description: >-
           Parallel mode: groups separated by commas; suites inside a group separated by
           spaces, run in that order on the group's stack. Same allowlist as single mode. Put "pull:" in front of a group (for example "pull:90") to run that group's stack with the Compose Agent in pull mode; other groups use agent_chain_mode.
-          A suite that is missing from tests/e2e/suites makes the run red.
+          A suite that is missing from tests/e2e/suites makes the run red. Suite 105
+          needs a group of its own: its node is built for it, and only then. It is
+          not in the default groups, as it would make a full run much longer: add
+          ",105" before a runtime change to the storage pallet.
         required: false
         default: "pull:90,84,94,60,70,pull:71,40 75 87,88,89,85,76,80,86,91,92,95,97,10,20,50,96,98,99,102,103,104"
         type: string
@@ -66,8 +70,12 @@ permissions:
   contents: read
 
 # One run at a time per branch; a queued run waits rather than sharing the stack.
+# GitHub keeps one running and one waiting run per group, and a new run replaces the
+# waiting one. The group therefore includes the requested suites: two runs on the same
+# ref with different suites run side by side, and only runs asking for the same suites
+# queue behind each other.
 concurrency:
-  group: e2e-suites-${{ github.ref }}
+  group: e2e-suites-${{ github.ref }}-${{ inputs.mode }}-${{ inputs.suites }}-${{ inputs.groups }}
   cancel-in-progress: false
 
 jobs:
@@ -92,7 +100,7 @@ jobs:
           DEFAULT_MODE: ${{ inputs.agent_chain_mode }}
         run: |
           set -euo pipefail
-          allowed="00 10 20 40 50 60 70 71 75 76 80 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 101 102 103 104"
+          allowed="00 10 20 40 50 60 70 71 75 76 80 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 101 102 103 104 105"
           lines=()
           IFS=',' read -r -a groups <<< "$GROUPS"
           [[ ${#groups[@]} -gt 0 ]] || { echo "e2e-suites: no groups given" >&2; exit 1; }
@@ -113,11 +121,40 @@ jobs:
               names+=("$token")
             done
             [[ ${#names[@]} -gt 0 ]] || { echo "e2e-suites: an empty group in '$GROUPS'" >&2; exit 1; }
+            if [[ " ${names[*]} " == *" 105 "* && ${#names[@]} -gt 1 ]]; then
+              echo "e2e-suites: suite 105 needs a chain of its own: give it a group of its own, not '${names[*]}'" >&2; exit 1
+            fi
             lines+=("$mode"$'\t'"${names[*]}")
           done
           matrix=$(printf '%s\n' "${lines[@]}" | jq -R -s -c 'split("\n") | map(select(length > 0)) | map(split("\t") | {mode: .[0], suites: .[1]}) | {include: .}')
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           echo "Parallel groups: $matrix"
+
+      # Every group pulls the same small images. With some 30 groups at once, a
+      # registry's anonymous limit refused them (run 51644727038), so they are
+      # pulled once here. Only a help: without them, each group pulls as before.
+      - name: Pull the shared images once
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          # Docker Hub images of the stack (no registry host in the name), and the Agent's probe image.
+          mapfile -t images < <(
+            grep -oE 'image: +[^ ]+@sha256:[0-9a-f]{64}' deployments/docker-compose.yml | awk '{print $2}' | grep -vE '^[^/]*\.[^/]*/'
+            grep -oE 'busybox@sha256:[0-9a-f]{64}' provider-agent/crates/agent-core/src/lib.rs | head -n 1
+          )
+          python3 tests/e2e/tools/image_store.py fetch "$RUNNER_TEMP/shared-images" "${images[@]}"
+
+      - name: Hand the shared images to the groups
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: shared-images
+          path: ${{ runner.temp }}/shared-images
+          if-no-files-found: ignore
+          retention-days: 1
+          compression-level: 0
+          overwrite: true
 
   e2e:
     name: E2E suites on one stack
@@ -158,7 +195,7 @@ jobs:
           chain_mode: ${{ inputs.agent_chain_mode }}
         run: |
           set -euo pipefail
-          allowed="00 10 20 40 50 60 70 71 75 76 80 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 101 102 103 104"
+          allowed="00 10 20 40 50 60 70 71 75 76 80 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 101 102 103 104 105"
           names=()
           for token in $REQUESTED; do
             case " $allowed " in
@@ -185,6 +222,17 @@ jobs:
             echo "chain_mode=$chain_mode"
           } >> "$GITHUB_OUTPUT"
           echo "Running in order: ${names[*]} (on-chain scheduling: $onchain, Compose Agent: $chain_mode)"
+          # Suite 105 needs a chain with 1-minute rounds and 1 day of history
+          # (the fast-challenges node), which no other suite can run on.
+          fast=false
+          for n in "${names[@]}"; do
+            case "$n" in 105-*) fast=true ;; esac
+          done
+          if [[ "$fast" == true && ${#names[@]} -gt 1 ]]; then
+            echo "e2e-suites: suite 105 needs a chain of its own: ask for it alone, or as a group of its own in parallel mode" >&2
+            exit 1
+          fi
+          echo "fast_challenges=$fast" >> "$GITHUB_OUTPUT"
 
       # Suite 99, and suite 90 which runs it for K8, use kernel WireGuard: fail
       # before the build if the runner's kernel lost the module.
@@ -194,6 +242,12 @@ jobs:
           sudo modprobe wireguard
           lsmod | grep -q "^wireguard " || { echo "::error::WireGuard did not load: suites 90 and 99 need the module"; exit 1; }
           echo "WireGuard loaded"
+
+      # Suite 105 runs its validators on the runner, which reach its Agents by
+      # the name the Agents advertise.
+      - name: Resolve host.docker.internal for suite 105
+        if: steps.plan.outputs.fast_challenges == 'true'
+        run: echo "127.0.0.1 host.docker.internal" | sudo tee -a /etc/hosts >/dev/null
 
       - name: Set up Go
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
@@ -238,6 +292,23 @@ jobs:
           key: buildx-node-v1-${{ hashFiles('blockchain/**') }}-${{ env.NODE_FEATURES }}
           restore-keys: |
             buildx-node-v1-
+
+      - name: Say whether the node cache is there
+        # A miss means the node is built from scratch, which takes about an hour more.
+        # The run summary says so before the build starts, so nobody waits blindly.
+        env:
+          WANTED_NODE_KEY: buildx-node-v1-${{ hashFiles('blockchain/**') }}-${{ env.NODE_FEATURES }}
+          FOUND_NODE_KEY: ${{ steps.restore-node.outputs.cache-matched-key }}
+          FAST_CHALLENGES: ${{ steps.plan.outputs.fast_challenges }}
+        run: |
+          if [[ "$FAST_CHALLENGES" == "true" ]]; then
+            echo "Node cache: suite 105's node (fast-challenges) has none, building it, about an hour and a half." >> "$GITHUB_STEP_SUMMARY"
+          elif [[ "$FOUND_NODE_KEY" == "$WANTED_NODE_KEY" ]]; then
+            echo "Node cache: found for this blockchain/ tree ($WANTED_NODE_KEY)." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Node cache: no node cache for this content (key $WANTED_NODE_KEY), building it, about an hour more." >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::no node cache for this content; building the node, about an hour more"
+          fi
 
       - name: Restore the other images' build cache
         id: restore-other
@@ -295,12 +366,16 @@ jobs:
           done
 
       - name: Bring up the dev stack
+        # A cold node build takes about 50 minutes; the cap only stops a real hang.
+        # Suite 105's node is never cached: that step took 82 minutes (run 51678482799).
+        timeout-minutes: ${{ steps.plan.outputs.fast_challenges == 'true' && 150 || 90 }}
         uses: ./.github/actions/dev-stack
         with:
           buildx-cache-dir: ${{ runner.temp }}/buildx-cache
           node-cache-dir: ${{ runner.temp }}/buildx-node-cache
           onchain-scheduling: ${{ steps.plan.outputs.onchain }}
           agent-chain-mode: ${{ steps.plan.outputs.chain_mode }}
+          node-variant: ${{ steps.plan.outputs.fast_challenges == 'true' && 'fast-challenges' || 'default' }}
 
       - name: Check the runtime version served by the node
         run: |
@@ -326,6 +401,8 @@ jobs:
           E2E_K9_ATTESTATION: ${{ inputs.k9_attestation && '1' || '' }}
           # Suite 90 fails if the Compose Agent does not really run in this mode.
           AGENT_CHAIN_MODE: ${{ steps.plan.outputs.chain_mode }}
+          # Keeps the restart between suites on the node the stack was built with.
+          NODE_OVERRIDE: ${{ steps.plan.outputs.fast_challenges == 'true' && 'deployments/docker-compose.fast-challenges.yml' || '' }}
           # Suite 84 waits for block 540 (about 27 min of chain time) before its
           # rows, so it needs more than the default 1800 s per suite.
           E2E_SUITE_TIMEOUT_SECONDS: "3600"
@@ -348,7 +425,7 @@ jobs:
             # blocks, about 30 minutes) before its reward row; suite 84 waits for block 540;
             # suites 88 and 89 (K6) wait for validator rounds to close.
             suite_limit=1800
-            case " $name " in *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 00-"*|*" 76-"*|*" 80-"*|*" 84-"*|*" 85-"*|*" 86-"*|*" 87-"*|*" 88-"*|*" 91-"*|*" 92-"*|*" 95-"*|*" 97-"*|*" 99-"*|*" 10-"*|*" 20-"*|*" 50-"*|*" 96-"*|*" 98-"*|*" 103-"*) suite_limit=3600 ;; esac
+            case " $name " in *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 00-"*|*" 76-"*|*" 80-"*|*" 84-"*|*" 85-"*|*" 86-"*|*" 87-"*|*" 88-"*|*" 91-"*|*" 92-"*|*" 95-"*|*" 97-"*|*" 99-"*|*" 10-"*|*" 20-"*|*" 50-"*|*" 96-"*|*" 98-"*|*" 103-"*|*" 105-"*) suite_limit=3600 ;; esac
             out="$RUNNER_TEMP/suite-output-$name.txt"
             E2E_FUNCTIONS="$fn" E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" \
               E2E_SUITE_TIMEOUT_SECONDS="$suite_limit" tests/e2e/run.sh "$name" 2>&1 | tee "$out" || rc=$?
@@ -360,6 +437,12 @@ jobs:
               echo "::error::suite $name: the attested K9 row is not PASS (SKIPPED is not a pass)"
               rc=1
             fi
+            # Suite 105 skips itself on a chain without fast-challenges, and this
+            # run built one: a skip here is a failure.
+            if [[ "$name" == 105-* ]] && grep -qF '] SKIPPED:' "$out"; then
+              echo "::error::suite $name was skipped: the node is not the fast-challenges one"
+              rc=1
+            fi
             if [[ $rc -eq 0 ]]; then
               summary+="$name: PASS"$'\n'
             else
@@ -367,7 +450,7 @@ jobs:
               failed=1
               echo "::warning::suite $name failed (exit $rc); restoring stopped services before the next suite"
             fi
-            docker compose --env-file .env -f deployments/docker-compose.yml up -d >/dev/null 2>&1 || true
+            docker compose --env-file .env -f deployments/docker-compose.yml ${NODE_OVERRIDE:+-f "$NODE_OVERRIDE"} up -d >/dev/null 2>&1 || true
           done
           echo "Suite results:"
           printf '%s' "$summary"
@@ -485,6 +568,29 @@ jobs:
           fi
           echo "node build argument matches docker-compose.yml: '$NODE_FEATURES'"
 
+      # The images pulled once by the plan job, served to this runner's Docker as
+      # a Docker Hub mirror: `docker load` would drop the digests that Compose and
+      # the Agent ask for. Docker asks Docker Hub for what the mirror lacks.
+      - name: Use the shared images
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          store="$RUNNER_TEMP/shared-images"
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name shared-images --dir "$store"
+          nohup python3 tests/e2e/tools/image_store.py serve "$store" 29501 > "$RUNNER_TEMP/image-store.log" 2>&1 &
+          curl --fail --silent --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:29501/v2/ >/dev/null
+          config=/etc/docker/daemon.json
+          [[ -s "$config" ]] || echo '{}' | sudo tee "$config" >/dev/null
+          jq '."registry-mirrors" = ["http://127.0.0.1:29501"]' "$config" > "$RUNNER_TEMP/daemon.json"
+          sudo cp "$RUNNER_TEMP/daemon.json" "$config"
+          # Not a reload: Docker 28 then loses the address of `host-gateway`, which Compose needs.
+          sudo systemctl restart docker
+          # The suites' own Agents look for the probe image on the host first.
+          docker pull -q "$(grep -oE 'busybox@sha256:[0-9a-f]{64}' provider-agent/crates/agent-core/src/lib.rs | head -n 1)"
+
       # The group's suites, in order, and whether the on-chain flag is needed.
       # Suite 90 and suite 91 run suite 70 as a child, so they need the flag too.
       - name: Resolve this group's suites
@@ -494,7 +600,7 @@ jobs:
           chain_mode: ${{ matrix.mode }}
         run: |
           set -euo pipefail
-          allowed="00 10 20 40 50 60 70 71 75 76 80 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 101 102 103 104"
+          allowed="00 10 20 40 50 60 70 71 75 76 80 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 101 102 103 104 105"
           names=()
           for token in $SUITES; do
             case " $allowed " in
@@ -520,6 +626,17 @@ jobs:
             echo "chain_mode=$chain_mode"
           } >> "$GITHUB_OUTPUT"
           echo "Group in order: ${names[*]} (on-chain scheduling: $onchain, Compose Agent: $chain_mode)"
+          # Suite 105 needs a chain with 1-minute rounds and 1 day of history
+          # (the fast-challenges node), which no other suite can run on.
+          fast=false
+          for n in "${names[@]}"; do
+            case "$n" in 105-*) fast=true ;; esac
+          done
+          if [[ "$fast" == true && ${#names[@]} -gt 1 ]]; then
+            echo "e2e-suites: suite 105 needs a chain of its own: ask for it alone, or as a group of its own in parallel mode" >&2
+            exit 1
+          fi
+          echo "fast_challenges=$fast" >> "$GITHUB_OUTPUT"
 
       - name: Load WireGuard for suites 90 and 99
         if: contains(steps.plan.outputs.names, '99-') || contains(steps.plan.outputs.names, '90-')
@@ -527,6 +644,12 @@ jobs:
           sudo modprobe wireguard
           lsmod | grep -q "^wireguard " || { echo "::error::WireGuard did not load: suites 90 and 99 need the module"; exit 1; }
           echo "WireGuard loaded"
+
+      # Suite 105 runs its validators on the runner, which reach its Agents by
+      # the name the Agents advertise.
+      - name: Resolve host.docker.internal for suite 105
+        if: steps.plan.outputs.fast_challenges == 'true'
+        run: echo "127.0.0.1 host.docker.internal" | sudo tee -a /etc/hosts >/dev/null
 
       - name: Set up Go
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
@@ -558,12 +681,30 @@ jobs:
           echo "::warning::node-image-cache is still running after 5 minutes; falling back to the latest main cache, so the node layers may be rebuilt"
 
       - name: Restore the node image cache (exact key, else the latest on main)
+        id: restore-node
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ runner.temp }}/buildx-node-cache
           key: buildx-node-v1-${{ hashFiles('blockchain/**') }}-${{ env.NODE_FEATURES }}
           restore-keys: |
             buildx-node-v1-
+
+      - name: Say whether the node cache is there
+        # A miss means the node is built from scratch, which takes about an hour more.
+        # The run summary says so before the build starts, so nobody waits blindly.
+        env:
+          WANTED_NODE_KEY: buildx-node-v1-${{ hashFiles('blockchain/**') }}-${{ env.NODE_FEATURES }}
+          FOUND_NODE_KEY: ${{ steps.restore-node.outputs.cache-matched-key }}
+          FAST_CHALLENGES: ${{ steps.plan.outputs.fast_challenges }}
+        run: |
+          if [[ "$FAST_CHALLENGES" == "true" ]]; then
+            echo "Node cache: suite 105's node (fast-challenges) has none, building it, about an hour and a half." >> "$GITHUB_STEP_SUMMARY"
+          elif [[ "$FOUND_NODE_KEY" == "$WANTED_NODE_KEY" ]]; then
+            echo "Node cache: found for this blockchain/ tree ($WANTED_NODE_KEY)." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Node cache: no node cache for this content (key $WANTED_NODE_KEY), building it, about an hour more." >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::no node cache for this content; building the node, about an hour more"
+          fi
 
       - name: Restore the other images' build cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -592,12 +733,16 @@ jobs:
           done
 
       - name: Bring up the dev stack
+        # A cold node build takes about 50 minutes; the cap only stops a real hang.
+        # Suite 105's node is never cached: that step took 82 minutes (run 51678482799).
+        timeout-minutes: ${{ steps.plan.outputs.fast_challenges == 'true' && 150 || 90 }}
         uses: ./.github/actions/dev-stack
         with:
           buildx-cache-dir: ${{ runner.temp }}/buildx-cache
           node-cache-dir: ${{ runner.temp }}/buildx-node-cache
           onchain-scheduling: ${{ steps.plan.outputs.onchain }}
           agent-chain-mode: ${{ steps.plan.outputs.chain_mode }}
+          node-variant: ${{ steps.plan.outputs.fast_challenges == 'true' && 'fast-challenges' || 'default' }}
 
       - name: Check the runtime version served by the node
         run: |
@@ -616,6 +761,8 @@ jobs:
           E2E_K9_ATTESTATION: ${{ inputs.k9_attestation && '1' || '' }}
           # Suite 90 fails if the Compose Agent does not really run in this mode.
           AGENT_CHAIN_MODE: ${{ steps.plan.outputs.chain_mode }}
+          # Keeps the restart between suites on the node the stack was built with.
+          NODE_OVERRIDE: ${{ steps.plan.outputs.fast_challenges == 'true' && 'deployments/docker-compose.fast-challenges.yml' || '' }}
         run: |
           set -uo pipefail
           failed=0
@@ -627,7 +774,7 @@ jobs:
             case " $name " in *" 98-"*) fn=1 ;; esac
             rc=0
             suite_limit=1800
-            case " $name " in *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 00-"*|*" 76-"*|*" 80-"*|*" 84-"*|*" 85-"*|*" 86-"*|*" 87-"*|*" 88-"*|*" 91-"*|*" 92-"*|*" 95-"*|*" 97-"*|*" 99-"*|*" 10-"*|*" 20-"*|*" 50-"*|*" 96-"*|*" 98-"*) suite_limit=3600 ;; esac
+            case " $name " in *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 00-"*|*" 76-"*|*" 80-"*|*" 84-"*|*" 85-"*|*" 86-"*|*" 87-"*|*" 88-"*|*" 91-"*|*" 92-"*|*" 95-"*|*" 97-"*|*" 99-"*|*" 10-"*|*" 20-"*|*" 50-"*|*" 96-"*|*" 98-"*|*" 105-"*) suite_limit=3600 ;; esac
             out="$RUNNER_TEMP/suite-output-$name.txt"
             E2E_FUNCTIONS="$fn" E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" \
               E2E_SUITE_TIMEOUT_SECONDS="$suite_limit" tests/e2e/run.sh "$name" 2>&1 | tee "$out" || rc=$?
@@ -639,6 +786,12 @@ jobs:
               echo "::error::suite $name: the attested K9 row is not PASS (SKIPPED is not a pass)"
               rc=1
             fi
+            # Suite 105 skips itself on a chain without fast-challenges, and this
+            # run built one: a skip here is a failure.
+            if [[ "$name" == 105-* ]] && grep -qF '] SKIPPED:' "$out"; then
+              echo "::error::suite $name was skipped: the node is not the fast-challenges one"
+              rc=1
+            fi
             if [[ $rc -eq 0 ]]; then
               summary+="$name: PASS"$'\n'
             else
@@ -646,7 +799,7 @@ jobs:
               failed=1
               echo "::warning::suite $name failed (exit $rc); restoring stopped services before the next suite"
             fi
-            docker compose --env-file .env -f deployments/docker-compose.yml up -d >/dev/null 2>&1 || true
+            docker compose --env-file .env -f deployments/docker-compose.yml ${NODE_OVERRIDE:+-f "$NODE_OVERRIDE"} up -d >/dev/null 2>&1 || true
           done
           echo "Group results (${NAMES}):"
           printf '%s' "$summary"

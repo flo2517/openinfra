@@ -10,17 +10,23 @@ import (
 
 // fixture is a table with a set of live leases and a record of the names cut.
 type fixture struct {
-	mu   sync.Mutex
-	live map[uint64]bool
-	cuts []string
-	t    *Table
+	mu        sync.Mutex
+	live      map[uint64]bool
+	cuts      []string
+	cutLeases []uint64 // the lease of each cut, in the same order
+	t         *Table
 }
 
 func newFixture(limitAll, limitTenant int) *fixture {
 	f := &fixture{live: map[uint64]bool{1: true, 2: true, 3: true}}
 	f.t = NewTable(limitAll, limitTenant, 4, "gateway.test",
 		func(l uint64) bool { f.mu.Lock(); defer f.mu.Unlock(); return f.live[l] },
-		func(name string) { f.mu.Lock(); defer f.mu.Unlock(); f.cuts = append(f.cuts, name) })
+		func(name string, lease uint64) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.cuts = append(f.cuts, name)
+			f.cutLeases = append(f.cutLeases, lease)
+		})
 	return f
 }
 
@@ -98,17 +104,17 @@ func TestClosingANameLeavesTheLeaseAlone(t *testing.T) {
 	}
 }
 
-func TestAMoveCutsTheOldHolderNeverHandsItOver(t *testing.T) {
+func TestANewRecordOfTheSameAccountAddsAnEntry(t *testing.T) {
 	f := newFixture(10, 10)
 	_ = f.t.Open("shop.example.com", Entry{Tenant: "a", Lease: 1, Declaration: "h1"})
 	if err := f.t.Open("shop.example.com", Entry{Tenant: "a", Lease: 2, Declaration: "h2"}); err != nil {
 		t.Fatal(err)
 	}
-	if got := f.cutNames(); !reflect.DeepEqual(got, []string{"shop.example.com"}) {
-		t.Fatalf("a move did not cut the old holder: %v", got)
+	if got := f.cutNames(); len(got) != 0 {
+		t.Fatalf("a new record of the same account cut the name: %v", got)
 	}
-	if l, _ := f.t.Serve("shop.example.com"); l != 2 {
-		t.Fatalf("the name serves lease %d, want 2", l)
+	if st := f.t.StateOf("shop.example.com"); len(st.Decls) != 2 {
+		t.Fatalf("the name holds %v, want both records", st.Decls)
 	}
 }
 
@@ -206,17 +212,21 @@ func TestTwoLeasesOfOneRecordShareTheNameWithoutCuts(t *testing.T) {
 	if n := f.t.LeaseDown(1, "ended"); n != 0 {
 		t.Fatalf("one lease ending closed %d names while another still holds the record", n)
 	}
-	if got := f.cutNames(); len(got) != 0 {
-		t.Fatalf("a lease ending cut the name: %v", got)
+	// The ending lease's own connections are cut; the name, served by lease 2, is not closed.
+	if got := f.cutNames(); len(got) != 1 || got[0] != "shop.example.com" {
+		t.Fatalf("the ending lease's connections are cut, the name stays: %v", got)
 	}
 	if l, err := f.t.Serve("shop.example.com"); err != nil || l != 2 {
 		t.Fatalf("serve after one lease ended: lease %d, err %v", l, err)
 	}
+	f.mu.Lock()
+	f.cuts, f.cutLeases = nil, nil
+	f.mu.Unlock()
 	if n := f.t.LeaseDown(2, "ended"); n != 1 {
 		t.Fatalf("the last lease ending closed %d names", n)
 	}
-	if got := f.cutNames(); !reflect.DeepEqual(got, []string{"shop.example.com"}) {
-		t.Fatalf("cut %v when the last lease ended", got)
+	if got := f.cutNames(); !reflect.DeepEqual(got, []string{"shop.example.com"}) || !reflect.DeepEqual(f.cutLeases, []uint64{2}) {
+		t.Fatalf("cut %v of leases %v when the last lease ended", got, f.cutLeases)
 	}
 }
 
@@ -253,10 +263,47 @@ func TestNonCanonicalNamesAreRefused(t *testing.T) {
 // DN25: a callback may read the table; no callback runs under the lock.
 func TestCallbacksRunOutsideTheLock(t *testing.T) {
 	var tbl *Table
-	tbl = NewTable(10, 10, 4, "gateway.test", func(uint64) bool { return tbl.Len() >= 0 }, func(string) { _ = tbl.Len() })
+	tbl = NewTable(10, 10, 4, "gateway.test", func(uint64) bool { return tbl.Len() >= 0 }, func(string, uint64) { _ = tbl.Len() })
 	_ = tbl.Open("shop.example.com", Entry{Tenant: "t", Lease: 1, Declaration: "h"})
 	if _, err := tbl.Serve("shop.example.com"); err != nil {
 		t.Fatal(err)
 	}
 	tbl.CloseName("shop.example.com")
+}
+
+func TestReplaceMovesOnlyTheExpectedHolder(t *testing.T) {
+	f := newFixture(100, 100)
+	_ = f.t.Open("shop.example.com", Entry{Tenant: "old", Lease: 1, Declaration: "h1"})
+	// Wrong expectation: nothing changes and nothing is cut.
+	if err := f.t.Replace("shop.example.com", HolderState{Held: true, Tenant: "someone", Decls: []string{"h1"}}, Entry{Tenant: "new", Lease: 2, Declaration: "h2"}); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("a replace against the wrong holder was accepted: %v", err)
+	}
+	if got := f.cutNames(); len(got) != 0 {
+		t.Fatalf("a refused replace cut %v", got)
+	}
+	if err := f.t.Replace("shop.example.com", HolderState{Held: true, Tenant: "old", Decls: []string{"h1"}}, Entry{Tenant: "new", Lease: 2, Declaration: "h2"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.cutNames(); !reflect.DeepEqual(got, []string{"shop.example.com"}) {
+		t.Fatalf("the replace cut %v", got)
+	}
+	if tenant, _, _ := f.t.Holder("shop.example.com"); tenant != "new" {
+		t.Fatal("the name did not pass to the new holder")
+	}
+}
+
+func TestReplaceRefusedByLimitChangesNothing(t *testing.T) {
+	f := newFixture(100, 1)
+	_ = f.t.Open("a.example.com", Entry{Tenant: "old", Lease: 1, Declaration: "h1"})
+	_ = f.t.Open("b.example.com", Entry{Tenant: "y", Lease: 2, Declaration: "h2"})
+	// "y" is at its per-tenant limit of one name: taking a.example.com over would exceed it.
+	if err := f.t.Replace("a.example.com", HolderState{Held: true, Tenant: "old", Decls: []string{"h1"}}, Entry{Tenant: "y", Lease: 3, Declaration: "h3"}); !errors.Is(err, ErrTableFull) {
+		t.Fatalf("a replace past the tenant limit was accepted: %v", err)
+	}
+	if got := f.cutNames(); len(got) != 0 {
+		t.Fatalf("a refused replace cut %v", got)
+	}
+	if tenant, _, _ := f.t.Holder("a.example.com"); tenant != "old" {
+		t.Fatal("a refused replace changed the holder")
+	}
 }

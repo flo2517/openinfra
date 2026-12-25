@@ -142,13 +142,7 @@ account="$(cd "$work_dir" && "$E2E_BIN_DIR/agent-cli" account)"
 # point), and an off-mode Agent bonding through join is exactly the
 # promise this row carries. Every sed is grep-verified (the
 # start_chain_mode_agent discipline): a config drift fails loudly here.
-(
-  cd "$work_dir"
-  sed -i "s/^  source: light_client$/  source: operator_node/" config.yaml
-  sed -i "s|^  operator_node_endpoint: ''$|  operator_node_endpoint: '$substrate_rpc_url'|" config.yaml
-  grep -q "^  source: operator_node$" config.yaml || { echo "config.yaml: chain source was not flipped" >&2; exit 1; }
-  grep -q "^  operator_node_endpoint: '$substrate_rpc_url'$" config.yaml || { echo "config.yaml: operator endpoint was not set" >&2; exit 1; }
-)
+set_agent_chain_source "$work_dir" operator_node || fail "could not point the suite agent at the dev node"
 
 # Fund through the REAL script against the LIVE dev chain: the chain-spec
 # guard's positive control (the script must accept openinfra-dev) and

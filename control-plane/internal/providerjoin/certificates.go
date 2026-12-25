@@ -30,6 +30,12 @@ const maxRenewalClockSkew = maxHeartbeatClockSkew
 
 var ErrRenewalReplay = errors.New("renewal nonce is not increasing")
 
+// ErrCertificateStale: the provider's counter moved on since the certificate asking for renewal was issued.
+var ErrCertificateStale = errors.New("the key has rotated since this certificate was issued")
+
+// ErrCertificateNotRecorded: the certificate asking for renewal has no record for this provider.
+var ErrCertificateNotRecorded = errors.New("the certificate is not on record for this provider")
+
 // RenewalNonceStore enforces the nonce half of ADR-027 §3's
 // timestamp+nonce replay-protection shape: nonce must strictly increase
 // per provider, mirroring HeartbeatStore.Accept's sequence check. Unlike
@@ -75,20 +81,21 @@ func (s *Service) RenewCertificate(ctx context.Context, request *controlplanev1.
 		return nil, status.Error(codes.Unauthenticated, "current_certificate_serial does not match this connection's certificate")
 	}
 
-	identity, err := s.repository.ProviderIdentity(ctx, request.ProviderId)
+	now := s.now().UTC()
+	if err := validateRenewalTimestamp(request.Timestamp, now); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	signed := renewalSigningPayload(request.NewTlsPublicKey, request.CurrentCertificateSerial, request.Timestamp, request.Nonce)
+	identity, verified, err := s.identityWithRefresh(ctx, request.ProviderId, func(publicKey []byte) bool {
+		return len(publicKey) == ed25519.PublicKeySize && ed25519.Verify(ed25519.PublicKey(publicKey), signed, request.Signature)
+	})
 	if err != nil {
 		return nil, repositoryError(err)
 	}
 	if identity.Status != sharedv1.NodeStatus_NODE_STATUS_ACTIVE {
 		return nil, status.Error(codes.FailedPrecondition, "provider is not active")
 	}
-
-	now := s.now().UTC()
-	if err := validateRenewalTimestamp(request.Timestamp, now); err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
-	}
-	signed := renewalSigningPayload(request.NewTlsPublicKey, request.CurrentCertificateSerial, request.Timestamp, request.Nonce)
-	if !ed25519.Verify(ed25519.PublicKey(identity.PublicKey), signed, request.Signature) {
+	if !verified {
 		return nil, status.Error(codes.Unauthenticated, "invalid renewal signature")
 	}
 	if err := s.renewalNonces.Accept(ctx, request.ProviderId, request.Nonce); err != nil {
@@ -101,6 +108,15 @@ func (s *Service) RenewCertificate(ctx context.Context, request *controlplanev1.
 	issued, err := s.ca.IssueLeaf(request.ProviderId, ed25519.PublicKey(request.NewTlsPublicKey), now, pki.DefaultLeafTTL)
 	if err != nil {
 		return nil, status.Error(codes.Internal, "certificate issuance failed")
+	}
+	if err := s.repository.RenewCertificateRecord(ctx, request.ProviderId, request.CurrentCertificateSerial, issued.Serial, issued.ExpiresAt); err != nil {
+		if errors.Is(err, ErrCertificateStale) {
+			return nil, pki.JoinAgainRefusalWithCode(ctx, codes.FailedPrecondition, "the key has rotated since this certificate was issued")
+		}
+		if errors.Is(err, ErrCertificateNotRecorded) {
+			return nil, pki.JoinAgainRefusal(ctx, "the certificate is not on record")
+		}
+		return nil, pki.TryLaterFault("certificate record is unavailable")
 	}
 	return &controlplanev1.RenewCertificateResponse{
 		CertificatePem:       issued.CertificatePEM,

@@ -208,6 +208,25 @@ docker network rm "$link_net" >/dev/null 2>&1 || true
 docker network create --internal --subnet 11.99.0.0/24 "$link_net" >/dev/null || fail "cannot make the link"
 register_cleanup "docker network rm $link_net >/dev/null 2>&1 || true"
 
+# Each machine's engine is new and empty. The two images it needs are fetched once,
+# from the first registry that gives them, and served to both engines on the
+# host's bridge address: `docker load` would drop the digests they are asked by.
+# Without it, a machine asks Docker Hub.
+bridge_address="$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')"
+[[ -n "$bridge_address" ]] || fail "the default bridge has no gateway address"
+image_mirror="$bridge_address:29502"
+image_store="$test_dir/images"
+# What the workflow already brought to this runner is not fetched again.
+[[ ! -d "${RUNNER_TEMP:-/nonexistent}/shared-images" ]] || cp -r "$RUNNER_TEMP/shared-images" "$image_store"
+python3 "$repo_root/tests/e2e/tools/image_store.py" fetch "$image_store" "$image" "$probe_image" \
+  || log "the machines' images could not be fetched ahead: each machine asks Docker Hub"
+mkdir -p "$image_store"
+python3 "$repo_root/tests/e2e/tools/image_store.py" serve "$image_store" 29502 "$bridge_address" \
+  >"$test_dir/image-mirror.log" 2>&1 &
+register_cleanup "kill $! >/dev/null 2>&1 || true"
+wait_until 15 1 "the machines' image mirror" curl -fsS -o /dev/null "http://$image_mirror/v2/" \
+  || log "the image mirror did not answer: each machine asks Docker Hub"
+
 start_machine() { # index
   local m="$1" dir="$test_dir/machine-$1" name="${machine[$1]}"
   mkdir -p "$dir/cap"
@@ -216,6 +235,7 @@ start_machine() { # index
   register_cleanup "docker exec $name sh -c 'rm -rf /e2e/mesh /e2e/cap/* /e2e/docker.sock' >/dev/null 2>&1 || true"
   docker run -d --privileged --name "$name" -e DOCKER_TLS_CERTDIR= -v "$dir:/e2e" "$machine_image" \
     dockerd --host=unix:///e2e/docker.sock --default-address-pool "base=172.$((28 + m)).0.0/16,size=24" \
+    --registry-mirror "http://$image_mirror" \
     >/dev/null || fail "machine $m did not start"
   wait_until 60 1 "machine $m's Docker socket" docker exec "$name" test -S /e2e/docker.sock \
     || { docker logs "$name" 2>&1 | tail -20 >&2; fail "machine $m has no Docker engine"; }
@@ -481,6 +501,11 @@ datagrams="$(dm 0 run --rm --network none -v /e2e/cap:/cap --entrypoint tcpdump 
 running="$("${compose[@]}" ps --status running --services)" || fail "row 2: cannot list the services"
 ! grep -qx control-plane <<<"$running" \
   || fail "row 2: the control plane is running"
+# IP forwarding is off in each member's container after the attach: the value the container itself reports.
+for w in a b; do
+  [[ "$(in_container "$w" cat /proc/sys/net/ipv4/ip_forward)" == "0" ]] \
+    || fail "row 2: $w's container has IP forwarding on after the attach"
+done
 log "row 2  K8: two providers, content both ways, never in clear, no Control Plane: PASS"
 
 # --- row 3 (C2, C8) ---------------------------------------------------------------
