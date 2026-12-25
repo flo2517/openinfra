@@ -112,6 +112,48 @@ pub fn check_server_pin(cert_pem: &[u8], server_key: &[u8]) -> Result<(), PgErro
     Ok(())
 }
 
+/// The customer's workload id as it goes in the database's name: a lower-case hyphenated UUID, the only form
+/// `tenantctl database create` puts in a certificate.
+pub fn database_name_id(workload_id: &str) -> Result<Uuid, PgError> {
+    Uuid::parse_str(workload_id)
+        .ok()
+        .filter(|id| id.hyphenated().to_string() == workload_id)
+        .ok_or_else(|| {
+            PgError::Refused("a database's workload id must be a lower-case UUID".into())
+        })
+}
+
+/// The database's name on its tenant network.
+pub fn database_dns_name(id: Uuid) -> String {
+    format!("{id}.{}", agent_executor::DATABASE_ALIAS_SUFFIX)
+}
+
+/// The server certificate is for exactly the name the database gets: with any other, every client that checks
+/// the name (`verify-full`, the only documented mode) would be refused.
+pub fn check_server_name(cert_pem: &[u8], id: Uuid) -> Result<(), PgError> {
+    let refused = |why: &str| {
+        PgError::Refused(format!(
+            "the server certificate does not start the database: {why}"
+        ))
+    };
+    let (_, pem) = x509_parser::pem::parse_x509_pem(cert_pem).map_err(|_| refused("not PEM"))?;
+    let (_, cert) =
+        x509_parser::parse_x509_certificate(&pem.contents).map_err(|_| refused("not X.509"))?;
+    let names = cert
+        .subject_alternative_name()
+        .map_err(|_| refused("its names are not read"))?;
+    let expected = database_dns_name(id);
+    match names
+        .as_ref()
+        .map(|names| names.value.general_names.as_slice())
+    {
+        Some([x509_parser::extensions::GeneralName::DNSName(name)]) if *name == expected => Ok(()),
+        _ => Err(refused(
+            "its name is not the database's, <workload id>.pgdb.openinfra.internal",
+        )),
+    }
+}
+
 /// revision 3.2: the private key matches the certificate. The check uses the same provider the
 /// Agent's TLS uses. "Unknown" (the key type cannot say what its public key is) is a refusal, never a match.
 pub fn check_server_key_pair(cert_pem: &[u8], key_pem: &[u8]) -> Result<(), PgError> {
@@ -349,6 +391,9 @@ pub struct PgSpec {
     pub disk_limits: agent_executor::DiskQuota,
     pub username: String,
     pub database: String,
+    /// The customer's own workload id, which names the database on its network (`workload_id` above is the Agent's
+    /// key, made from the tenant and the lease: the customer never sees it). `None`: no name.
+    pub name_id: Option<Uuid>,
 }
 
 /// Handle to a provisioned instance: the container id and the secret directory.
@@ -610,6 +655,8 @@ fn setup_container_spec(
     let mut setup = container_spec(spec, secrets_dir, network, run_as);
     setup.name = format!("openinfra-pgsetup-{}", spec.workload_id);
     setup.network = None;
+    // The setup run has no network, so it has no name either.
+    setup.network_alias = None;
     setup.isolated = true;
     setup.init_dir = Some(init_dir);
     let mut cmd = vec!["docker-enforce-initdb.sh".to_string()];
@@ -678,11 +725,18 @@ pub fn container_spec(
 ) -> ContainerSpec {
     let mut labels = HashMap::new();
     labels.insert("openinfra.kind".to_string(), "managed-postgres".to_string());
-    labels.insert(
-        "openinfra.workload".to_string(),
-        database_secret_key(spec.workload_id),
-    );
+    let workload_label = database_secret_key(spec.workload_id);
+    labels.insert("openinfra.workload".to_string(), workload_label.clone());
+    // ADR-058 (DP16): the database's name on its own tenant network is the one in the customer's certificate
+    // (tenantdbkeys): the customer's workload id and the suffix. Its label tells the create check which one.
+    if let Some(id) = spec.name_id {
+        labels.insert(
+            agent_executor::DATABASE_NAME_LABEL.to_string(),
+            id.to_string(),
+        );
+    }
     ContainerSpec {
+        network_alias: spec.name_id.map(database_dns_name),
         // The tenant's own network, from `ContainerEngine::ensure_tenant_network` (ADR-079 §6).
         network: Some(network.clone()),
         name: format!("openinfra-pg-{}", spec.workload_id),
