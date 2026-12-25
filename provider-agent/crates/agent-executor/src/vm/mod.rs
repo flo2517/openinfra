@@ -669,12 +669,9 @@ impl VmExecutor {
             cloud_hypervisor::check_cloud_hypervisor_version(&settings.cloud_hypervisor_binary)
                 .await?;
         }
-        let mut executor = Self::with_parts(
-            engine,
-            state,
-            settings,
-            Arc::new(image::HttpsImageFetcher::new()),
-        )?;
+        let image_fetcher =
+            image::HttpsImageFetcher::with_trust_root(settings.vm_image_trust_root.as_deref())?;
+        let mut executor = Self::with_parts(engine, state, settings, Arc::new(image_fetcher))?;
         executor.isolation = Some(IsolationWatch {
             runner: watch_runner,
             ids,
