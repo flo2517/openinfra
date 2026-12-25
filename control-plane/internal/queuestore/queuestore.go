@@ -135,9 +135,12 @@ type Store struct {
 	limits    map[string]int64  // queueHex -> most bytes this replica holds for the queue (the owner's policy)
 	producers map[string]int    // queueHex -> the producers the policy lists, for the segment size
 	leases    map[leaseKey]*leaseState
-	lfiles    map[string]fsFile // queueHex -> leases.log
-	trunc     []TruncationReport
-	closed    bool
+	// freedElsewhere marks entries that three providers say are gone from their replicas (ADR-084 Amendment 5,
+	// rule 4). It is kept only in memory: losing it after a restart keeps data longer, never frees it sooner.
+	freedElsewhere map[freedKey]bool
+	lfiles         map[string]fsFile // queueHex -> leases.log
+	trunc          []TruncationReport
+	closed         bool
 	// freedSegments counts segments Sweep has freed since the store opened.
 	freedSegments int64
 	// forkSuppressed counts conflicts refused without a rejection record (fork_record.go).
@@ -175,7 +178,8 @@ func Open(cfg Config) (*Store, error) {
 		cfg.Now = time.Now
 	}
 	s := &Store{cfg: cfg, chains: map[string]*chain{}, queues: map[string]int64{}, limits: map[string]int64{}, producers: map[string]int{},
-		leases: map[leaseKey]*leaseState{}, lfiles: map[string]fsFile{}, tips: map[string]tipRec{}}
+		leases: map[leaseKey]*leaseState{}, lfiles: map[string]fsFile{}, tips: map[string]tipRec{},
+		freedElsewhere: map[freedKey]bool{}}
 	// QG121: the binding is checked before anything is read or cut. A store opened beside another state
 	// folder must not repair its own files on the way to the refusal.
 	if err := s.checkBinding(); err != nil {
@@ -390,6 +394,9 @@ func (s *Store) Sweep() (int, error) {
 			for _, l := range c.locs[:seg.count] {
 				freed += l.n
 			}
+			for i := 0; i < seg.count; i++ {
+				delete(s.freedElsewhere, freedKey{queue: c.queueHex, producer: pk, seq: c.firstSeq + uint64(i)})
+			}
 			c.locs = c.locs[seg.count:]
 			c.firstSeq += uint64(seg.count)
 			c.bytes -= freed
@@ -436,6 +443,9 @@ func (s *Store) segmentAckedByAll(c *chain, producer [32]byte, consumers [][32]b
 	qh := c.queueHex
 	for i := 0; i < seg.count; i++ {
 		seq := c.firstSeq + uint64(i)
+		if s.freedElsewhere[freedKey{queue: qh, producer: producer, seq: seq}] {
+			continue
+		}
 		for _, con := range consumers {
 			st := s.leases[leaseKey{queue: qh, producer: producer, consumer: con, seq: seq}]
 			if st == nil || (!st.acked && !st.dead) {

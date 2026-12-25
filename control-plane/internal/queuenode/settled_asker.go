@@ -199,6 +199,7 @@ func (r *Repairer) SettleRound(ctx context.Context, queueID []byte, producer [32
 	keyOwner := map[[32]byte][32]byte{}
 	valid := 0
 	votes := map[[2]uint64][]settledVote{} // (sequence, consumer index) -> votes
+	gone := map[uint64]map[[32]byte]bool{} // sequence -> providers that say it is gone from their replica (rule 4)
 	for i := range peers {
 		if replies[i].err != nil {
 			continue
@@ -212,6 +213,15 @@ func (r *Repairer) SettleRound(ctx context.Context, queueID []byte, producer [32
 		}
 		keyOwner[a.Key] = provs[i]
 		valid++
+		for _, l := range a.Lines {
+			if l.Held || l.Sequence < from || l.Sequence >= from+uint64(count) || a.First <= l.Sequence {
+				continue
+			}
+			if gone[l.Sequence] == nil {
+				gone[l.Sequence] = map[[32]byte]bool{}
+			}
+			gone[l.Sequence][provs[i]] = true
+		}
 		for _, l := range a.Lines {
 			if !l.Held {
 				continue
@@ -236,6 +246,14 @@ func (r *Repairer) SettleRound(ctx context.Context, queueID []byte, producer [32
 		}
 		held, err := queueentry.EntryHash(st.Entry)
 		if err != nil {
+			continue
+		}
+		if len(gone[seq]) >= settledQuorum {
+			// Rule 4: three providers say it is gone from their replicas. It is freed here once retention
+			// has passed, and no consumer state is written for it.
+			if _, err := r.Store.MarkFreedElsewhere(queueID, producer, seq); err != nil {
+				return written, err
+			}
 			continue
 		}
 		for j, con := range consumers {
