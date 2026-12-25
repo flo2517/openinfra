@@ -66,10 +66,10 @@ const RUNNING_SINCE_TREE: &str = "running-since-v1";
 const GIVEN_UP_TREE: &str = "given-up-workloads-v1";
 const VOLUME_CONSUMER_TREE: &str = "volume_consumers";
 const LEASE_CONSUMER_TREE: &str = "lease_consumers";
-/// VH37: the key of the VM settings record in the database.
+/// the key of the VM settings record in the database.
 const VM_SETTINGS_KEY: &[u8] = b"vm_settings";
 
-/// VH37: the VM settings a VM's uid, address and folder come from.
+/// the VM settings a VM's uid, address and folder come from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmSettingsRecord {
     pub id_range: Option<String>,
@@ -546,7 +546,7 @@ impl WorkloadRecord {
     pub fn holds_slot(&self) -> bool {
         self.phase.consumes_capacity()
             || (self.phase == WorkloadPhase::Failed && self.container_id.is_some())
-            // VH34: a Lost VM still has a handle until its lease ends; its VMM may run and its
+            // a Lost VM still has a handle until its lease ends; its VMM may run and its
             // disk is still on the host, so it keeps its slot and its disk reservation.
             || (self.phase == WorkloadPhase::Lost && self.vm_handle.is_some())
     }
@@ -1762,7 +1762,7 @@ impl LocalState {
         Ok(true)
     }
 
-    /// VH37: the VM settings the VMs were started under (the uid range, the subnet and the sockets
+    /// the VM settings the VMs were started under (the uid range, the subnet and the sockets
     /// folder). A VM's uid, address and folder come from them, so a change while a VM is not
     /// stopped is refused at start.
     pub fn vm_settings(&self) -> Result<Option<VmSettingsRecord>, LocalStateError> {
@@ -1772,7 +1772,7 @@ impl LocalState {
         }
     }
 
-    /// VH37: records the VM settings this Agent starts its VMs under.
+    /// records the VM settings this Agent starts its VMs under.
     pub fn store_vm_settings(&self, record: &VmSettingsRecord) -> Result<(), LocalStateError> {
         self.database
             .insert(VM_SETTINGS_KEY, serde_json::to_vec(record)?)?;
@@ -3476,7 +3476,7 @@ mod tests {
 
     #[test]
     fn a_lost_vm_with_a_handle_keeps_its_capacity_slot() {
-        // VH34: a Lost VM whose handle is still recorded may still run, so it holds the VM
+        // a Lost VM whose handle is still recorded may still run, so it holds the VM
         // ceiling. A Lost VM with no handle holds nothing.
         let directory = tempfile::tempdir().expect("temporary directory");
         let state = LocalState::open(directory.path()).expect("open state");

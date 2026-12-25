@@ -7920,7 +7920,7 @@ impl RoutingExecutor {
     /// identical `WorkloadNotFound` from either executor), so which one
     /// answers does not change the outcome.
     /// The answer to a stop for a workload with no record. The VM executor, when bound, has already
-    /// looked for a VM under the workload's key (NS5). While it is not bound, a VM may still run
+    /// looked for a VM under the workload's key. While it is not bound, a VM may still run
     /// under that key: if its name file is there, or cannot be read, the stop fails honestly.
     /// Otherwise the Docker answer stands, as it does for an Agent without VMs.
     fn no_record_answer(
