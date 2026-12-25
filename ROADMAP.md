@@ -123,6 +123,21 @@ Limits of this proof and of what is built:
 - A peer learns the other provider's address.
 - The Control Plane's `internal/wireguard` overlay stays for one release.
 
+### Volume snapshots: what a customer can restore today (2026-12-25)
+
+- **Can.** Snapshot a directory they hold on their own machine to storage nodes with `tenantctl snapshot`, and restore it byte for byte into an empty directory on their own machine, with one of the three holders stopped. Proof: suite `tests/e2e/suites/97-snapshot-restore.sh`, CI run [51621686390](https://github.com/flo2517/openinfra/actions/runs/51621686390), group 97.
+- **Cannot.** Snapshot the volume of a workload running on a provider: the Agent's snapshot loop cannot be turned on yet, and the Agent uploads nothing (ADR-068 Amendment 4 is proposed). Restore a snapshot into a volume on any provider, the same or another one: nothing carries it there (ADR-057 Amendment 3).
+- To keep the data of a volume today, the workload itself has to copy it out before the lease ends.
+
+Restoring a volume's snapshot on another provider is not part of v4.0. It moved to v4.1.
+
+## v4.1 — Restore a volume on another provider
+
+The repository owner moved this from v4.0 on 2026-12-25. It comes first after v4.0, before any real customer. Refs #349.
+
+- **Done when.** A snapshot of a volume on one provider restores as a volume on another provider with identical bytes.
+- **Left to build.** The Agent takes and uploads the snapshot of its volume (ADR-068 Amendment 4, to be accepted first). The snapshot restores into a volume on the other provider (needs a new ADR, ADR-057 Amendment 3).
+
 ## v5.0 — Geo-Distributed Economy & Storage
 
 Geo-discovery, Proof of Resource (PoR), and decentralized S3/block storage. Stage 3 of ADR-012 §5: remove the Control Plane from discovery and make storage a first-class verified resource.
@@ -165,11 +180,11 @@ Issues: #342 (GPU, ADR-054), #344 (secrets, ADR-051), #346 (CLI, SDK and Terrafo
 
 Issues: #345 (image registry, ADR-052 and ADR-077), #343 (observability, ADR-053 and ADR-078), #349 (snapshots, ADR-057).
 
-- **Delivers.** Images pinned by digest and signed by the tenant. Tenant logs, metrics and alarms that are readable without the Control Plane. Portable snapshots of volumes that restore on another provider.
+- **Delivers.** Images pinned by digest and signed by the tenant. Tenant logs, metrics and alarms that are readable without the Control Plane. Portable snapshots of volumes. Restoring them on another provider is v4.1.
 - **Depends on.** Object storage (#58, ADR-068), in v5.0. Its client is open as #488.
 - **How we build it.** Image enforcement goes in stages: report-only first, then enforcement, which stays off by default until the report data exists. Logs and metrics are sealed and signed before they are stored. Snapshot restores are checked byte for byte against the format in ADR-057.
-- **Done when.** An image is pulled with its signature checked, under enforcement. A tenant reads its logs and metrics from storage with the Control Plane stopped. A snapshot restores on another provider with identical bytes.
-- **Today (2026-12-23, `main` 8b5e4b47).** Storage: ADR-068 and the storage node are merged (#453, #471), and so is the storage client (#488). `pallet-storage` is on main (index 23). The S3 gateway slice and the bucket pointer's use: not verified in this pass. Images: digest pinning (#464), the signature carrier (#470) and `tenantctl` signing (#477) are merged. ADR-077 is merged as a proposal (#511). Image layers are on by default where a layer source, the Docker disk probe and a disk limit are set (#1534), and they are off otherwise. Proven on `main` by CI run 51769050994 (suites 00, 70, 96, 98 and 101, all green); suite 114 (refusal, stop and refund) passes on PR #1592 (CI run 51807852814). Still open for images: signature enforcement stays off until report data exists, and it needs a security review before use. The "Done when" signed pull under enforcement is not proven. Observability: the observation buffer (#451), log capture (#468) and sealing and signing (#469) are merged. Metrics and alarms: not verified in this pass. ADR-078 is merged as a proposal (#514), and its metering epoch is owner-set. Snapshots: the format (#497) and manifest signing (#498) are merged. Restore and ADR-057 Amendment 2: not verified in this pass.
+- **Done when.** An image is pulled with its signature checked, under enforcement. A tenant reads its logs and metrics from storage with the Control Plane stopped. (A snapshot restoring on another provider with identical bytes moved to v4.1.)
+- **Today (2026-12-23, `main` 8b5e4b47).** Storage: ADR-068 and the storage node are merged (#453, #471), and so is the storage client (#488). `pallet-storage` is on main (index 23). The S3 gateway slice and the bucket pointer's use: not verified in this pass. Images: digest pinning (#464), the signature carrier (#470) and `tenantctl` signing (#477) are merged. ADR-077 is merged as a proposal (#511). Image layers are on by default where a layer source, the Docker disk probe and a disk limit are set (#1534), and they are off otherwise. Proven on `main` by CI run 51769050994 (suites 00, 70, 96, 98 and 101, all green); suite 114 (refusal, stop and refund) passes on PR #1592 (CI run 51807852814). Still open for images: signature enforcement stays off until report data exists, and it needs a security review before use. The "Done when" signed pull under enforcement is not proven. Observability: the observation buffer (#451), log capture (#468) and sealing and signing (#469) are merged. Metrics and alarms: not verified in this pass. ADR-078 is merged as a proposal (#514), and its metering epoch is owner-set. Snapshots: the format (#497) and manifest signing (#498) are merged. Restore (2026-12-25): proven only for a directory the tenant holds, see "what a customer can restore today" under v4.0.
 
 ### AWS 3 — Managed databases, queues and load balancing
 
