@@ -60,18 +60,21 @@ queuenode="$E2E_BIN_DIR/queuenode"
 
 work="$(mktemp -d)"
 replicas=5
-pids=()
+# Processes this suite started. Two arrays, so the five node pids never overwrite the five Agent pids (QG208).
+started_pids=()
+node_pids=()
 row() { log "ROW $1: $2"; }
 node_log() { echo "--- node $1 log"; cat "$work/replica-$1/node.log" 2>/dev/null || true; }
-on_exit() {
-  local status=$?
-  if [[ $status -ne 0 ]]; then
-    for i in $(seq 1 "$replicas"); do node_log "$i"; done
-  fi
-  for p in "${pids[@]:-}"; do kill "$p" 2>/dev/null || true; done
-  exit $status
+# Registered with common.sh's run_cleanups before anything starts, so it runs on every exit, pass or fail.
+# It stops only what this suite started (by pid); the shared cleanup list and its trap stay as they are.
+stop_started() {
+  local p
+  for p in "${started_pids[@]:-}" "${node_pids[@]:-}"; do
+    [[ -n "$p" ]] && kill "$p" 2>/dev/null || true
+  done
 }
-trap on_exit EXIT
+for i in $(seq 1 "$replicas"); do remember_work_log "$work/replica-$i/node.log"; done
+register_cleanup "stop_started"
 
 genesis="$(node_genesis_hash)"
 [[ "$genesis" =~ ^0x[0-9a-f]{64}$ ]] || fail "no genesis hash from $chain"
@@ -96,7 +99,7 @@ mailbox_port=$((28110 + ${OPENINFRA_PORT_OFFSET:-0}))
 mailbox_log="$work/mailbox.log"
 "$E2E_BIN_DIR/mailbox" --chain "$chain" --listen "127.0.0.1:${mailbox_port}" --max-leases 64 --sweep-secs 10 \
   >"$mailbox_log" 2>&1 &
-pids+=("$!")
+started_pids+=("$!")
 mailbox_ready=0
 for _ in $(seq 1 15); do
   if curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${mailbox_port}/envelopes/1" | grep -qE '404|400'; then
@@ -124,7 +127,7 @@ for i in $(seq 1 "$replicas"); do
   provider_ids[$i]="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_MIN_FUNDED_SECS=1 E2E_AGENT_ZONE="${zones[$i]}" E2E_AGENT_ENROLL=1 \
     start_chain_mode_agent "$dir" "$((50190 + i))" "$chain_spec_path" "$dir/agent.pid" "pull" "http://127.0.0.1:${mailbox_port}")" \
     || fail "provider $i: the Agent did not join and start (see $dir/start.log)"
-  pids+=("$(cat "$dir/agent.pid" 2>/dev/null || true)")
+  started_pids+=("$(cat "$dir/agent.pid" 2>/dev/null || true)")
   wait_until 120 2 "provider $i's encryption key publication" \
     grep -qE "encryption key published on chain|already carries this Agent's encryption key" "$dir/start.log" \
     || fail "provider $i never published its encryption key (see $dir/start.log)"
@@ -270,7 +273,7 @@ for i in $(seq 1 "$replicas"); do
     [[ $j -ne $i ]] && args+=(--repair-peer "$(cat "$work/provider-$j/account")=127.0.0.1:$((9400 + j))")
   done
   "$queuenode" "${args[@]}" >"$d/node.log" 2>&1 &
-  pids[$i]=$!
+  node_pids[$i]=$!
 done
 for i in $(seq 1 "$replicas"); do
   wait_until 60 2 "replica $i admits the queue" grep -q "admitted queue" "$work/replica-$i/node.log" \
@@ -307,7 +310,7 @@ row ack "PASS: sequence $seq acknowledged"
 
 # Row: one node down. Only a process this suite started is stopped, by its pid. The send still reaches W=3.
 down=3
-kill "${pids[$down]}" && wait "${pids[$down]}" 2>/dev/null || true
+kill "${node_pids[$down]}" && wait "${node_pids[$down]}" 2>/dev/null || true
 echo "second message from suite 110" >"$work/payload2.txt"
 out2="$("$tenantctl" queue send --wallet "$tenant_seed" --genesis-hex "$genesis_hex" --queue-id-hex "$queue_id" \
   --consumer-key-file "$consumer_key" --deadline-block 5000 --replicas-file "$work/replicas.json" \
@@ -327,7 +330,7 @@ for j in $(seq 1 "$replicas"); do
   [[ $j -ne $down ]] && args+=(--repair-peer "$(cat "$work/provider-$j/account")=127.0.0.1:$((9400 + j))")
 done
 "$queuenode" "${args[@]}" >>"$d/node.log" 2>&1 &
-pids[$down]=$!
+node_pids[$down]=$!
 caught=""
 for _ in $(seq 1 45); do
   out3="$("$tenantctl" queue send --wallet "$tenant_seed" --genesis-hex "$genesis_hex" --queue-id-hex "$queue_id" \

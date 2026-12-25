@@ -179,21 +179,16 @@ func runLogsLease(args []string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	// One time budget per node for the listing and the reads together (SG93).
-	ctx = withNodeClock(ctx)
 	copies, unanswered, err := listLeaseCopies(ctx, store, nodes, *leaseID)
 	if err != nil {
 		return err
 	}
-	// The newest heads only are downloaded (SG112); the batches are all read.
-	copies = selectHeadCopies(copies, headReadLimit)
 	contents, err := fetchCheckedContents(ctx, store, batchCopies(copies), sig.accept)
 	if err != nil {
 		return err
 	}
 	reportLeaseContents(os.Stdout, contents)
-	headGaps := headGapNodes(contents, unanswered)
-	incomplete, streamErr := sig.checkStreams(contents, headGaps)
+	incomplete, streamErr := sig.checkStreams(contents)
 	if streamErr != nil {
 		return streamErr
 	}

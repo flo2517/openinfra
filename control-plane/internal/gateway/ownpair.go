@@ -9,7 +9,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"time"
 
 	"github.com/openinfra/network/internal/ownname"
 )
@@ -124,7 +123,7 @@ func (in *OwnIntake) servePair(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), intakeReqTimeout)
 	defer cancel()
-	hash, number, err := in.sharedHead(ctx)
+	hash, number, err := in.cfg.Head(ctx)
 	if err != nil || !in.advance(number) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
@@ -137,7 +136,7 @@ func (in *OwnIntake) servePair(w http.ResponseWriter, r *http.Request) {
 	}
 	code, reason, withdrawal := in.checkV1(ctx, d1, d2, number)
 	if code != 0 {
-		in.logPairRefusal(d1.Lease, reason)
+		log.Printf("gateway: own-domain pair refused for lease %d: %s", d1.Lease, reason)
 		w.WriteHeader(code)
 		return
 	}
@@ -199,10 +198,6 @@ func (in *OwnIntake) checkV1(ctx context.Context, d1 IngressDeclaration, d2 ownn
 		// and only above its revision floor.
 		if !held {
 			return http.StatusAccepted, "withdrawal of a lease with no version 1 declaration: nothing written", false
-		}
-		if d1.Revision == cur.Revision && hex.EncodeToString(digest1[:]) == cur.Digest {
-			// The same withdrawal again (a rerun of the tool) is settled, not refused.
-			return http.StatusAccepted, "withdrawal already settled: nothing written", false
 		}
 		if d1.Revision <= cur.Revision {
 			return http.StatusConflict, "withdrawal is not above the revision floor", false
@@ -309,9 +304,6 @@ func (in *OwnIntake) withdrawV1(d IngressDeclaration, digest [32]byte) int {
 	if !held {
 		return http.StatusAccepted
 	}
-	if d.Revision == cur.Revision && hex.EncodeToString(digest[:]) == cur.Digest {
-		return http.StatusAccepted // the same withdrawal again is settled
-	}
 	if d.Revision <= cur.Revision {
 		return http.StatusConflict
 	}
@@ -347,83 +339,4 @@ func (in *OwnIntake) closeLeaseNamesLocked(lease uint64) {
 		in.cfg.Table.CloseName(name)
 	}
 	in.cfg.Table.LeaseDown(lease, "the version 1 declaration of the lease was withdrawn")
-}
-
-// pairHead is a finalized head read, and when it was read.
-type pairHead struct {
-	hash   string
-	number uint64
-	at     time.Time
-	ok     bool
-}
-
-// pairHeadTTL is how long a head read serves the pair route.
-const pairHeadTTL = 2 * time.Second
-
-// sharedHead returns the finalized head, reusing a read of the last pairHeadTTL. A failed read
-// is not cached.
-func (in *OwnIntake) sharedHead(ctx context.Context) (string, uint64, error) {
-	in.mu.Lock()
-	c := in.headCache
-	highest := in.highest
-	in.mu.Unlock()
-	// A cache below the highest head already seen is never used: it would answer for a block the
-	// intake has passed.
-	if c.ok && time.Since(c.at) < pairHeadTTL && c.number >= highest {
-		return c.hash, c.number, nil
-	}
-	hash, number, err := in.cfg.Head(ctx)
-	if err != nil {
-		return "", 0, err
-	}
-	in.mu.Lock()
-	in.headCache = pairHead{hash: hash, number: number, at: time.Now(), ok: true}
-	in.mu.Unlock()
-	return hash, number, nil
-}
-
-// The refusal log is bounded: one line per lease a minute, at most pairLogMaxLeases leases tracked,
-// and at most pairLogPerMinute lines in all. A signer can pick any lease number before anything
-// proves it is theirs, so the map and the log cannot grow with the requests.
-const (
-	pairLogMaxLeases = 1024
-	pairLogPerMinute = 60
-)
-
-// logPairRefusal writes a refusal line for a lease, within the bounds above.
-func (in *OwnIntake) logPairRefusal(lease uint64, reason string) {
-	in.mu.Lock()
-	if in.pairLogSeen == nil {
-		in.pairLogSeen = map[uint64]time.Time{}
-	}
-	now := time.Now()
-	if now.Sub(in.pairLogWindow) >= time.Minute {
-		in.pairLogWindow = now
-		in.pairLogLines = 0
-	}
-	if in.pairLogLines >= pairLogPerMinute {
-		in.mu.Unlock()
-		return
-	}
-	last, seen := in.pairLogSeen[lease]
-	if seen && now.Sub(last) < time.Minute {
-		in.mu.Unlock()
-		return
-	}
-	if !seen && len(in.pairLogSeen) >= pairLogMaxLeases {
-		// Forget the leases whose minute has passed; if none has, the line is not written.
-		for l, t := range in.pairLogSeen {
-			if now.Sub(t) >= time.Minute {
-				delete(in.pairLogSeen, l)
-			}
-		}
-		if len(in.pairLogSeen) >= pairLogMaxLeases {
-			in.mu.Unlock()
-			return
-		}
-	}
-	in.pairLogSeen[lease] = now
-	in.pairLogLines++
-	in.mu.Unlock()
-	log.Printf("gateway: own-domain pair refused for lease %d: %s", lease, reason)
 }

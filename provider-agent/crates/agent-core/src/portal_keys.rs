@@ -34,16 +34,6 @@ pub struct PortalGroup {
     /// The account as 64 hexadecimal characters.
     pub account: String,
     pub keys: Vec<String>,
-    /// This Portal's addresses among `control_plane.endpoints`. The Agent sends
-    /// an address only what concerns its account's workloads.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub endpoints: Vec<String>,
-}
-
-pub(crate) fn parse_account(value: &str) -> Option<[u8; 32]> {
-    hex::decode(value.trim())
-        .ok()
-        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
 }
 
 /// On which workloads and volumes a pinned key may act (ADR-064 Amendment 2).
@@ -141,9 +131,12 @@ impl PortalKeys {
         let mut keys = HashMap::new();
         let mut accounts = HashSet::new();
         for group in groups {
-            let account = parse_account(&group.account).ok_or(PortalKeyError::Groups(
-                "an account must be 64 hexadecimal characters",
-            ))?;
+            let account = hex::decode(group.account.trim())
+                .ok()
+                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                .ok_or(PortalKeyError::Groups(
+                    "an account must be 64 hexadecimal characters",
+                ))?;
             if !accounts.insert(account) {
                 return Err(PortalKeyError::Groups("an account is in two groups"));
             }
@@ -189,7 +182,6 @@ mod tests {
         PortalGroup {
             account: hex::encode([account; 32]),
             keys: keys.iter().map(|key| hex::encode([*key; 32])).collect(),
-            endpoints: Vec::new(),
         }
     }
 

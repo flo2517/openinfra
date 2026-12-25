@@ -181,11 +181,6 @@ func (f *fakeOwnRoutes) OwnDeclaration(string, uint64) ([32]byte, uint16, uint64
 	return [32]byte{1}, 0, e, true
 }
 
-// PreviousDigest is none: the fake keeps no renewal.
-func (f *fakeOwnRoutes) PreviousDigest(string, uint64) ([32]byte, uint64, bool) {
-	return [32]byte{}, 0, false
-}
-
 // HeadNumber is the fake chain's finalized block.
 func (f *fakeOwnRoutes) HeadNumber() uint64 {
 	if f.head == 0 {

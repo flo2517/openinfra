@@ -36,7 +36,7 @@ use agent_core::{
     endpoint_pool::EndpointPool,
     identity::{Ed25519IdentityManager, IdentityManager},
     local_state::{LeafCertificate, LocalState, WorkloadPhase},
-    AgentConfig, EndpointScope,
+    AgentConfig,
 };
 use agent_executor::DockerExecutor;
 use agent_inventory::InventoryManager;
@@ -2890,7 +2890,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     let publisher_key_path = config.security.key_path.clone();
     let publisher_state_path = config.executor.state_path.clone();
     let server = AgentGrpcServer {
-        config: config.clone(),
+        config,
         event_bus,
         identity_manager,
         inventory_manager,
@@ -2906,7 +2906,10 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         provider_events,
         // With several Portal keys pinned, a stop names its lease; with key
         // groups, a Portal acts on its account's leases only.
-        pinned_portals: authz::keys_view(dev, &portals),
+        pinned_portals: Some({
+            let portals = portals.clone();
+            Arc::new(move || portals.snapshot())
+        }),
     };
 
     // tonic's default per-message limit (4 MiB, both directions) predates
@@ -3052,9 +3055,8 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             },
         }
         // A removed or added key applies without a restart.
-        let running = config.clone();
-        authz::spawn_reload(portals.clone(), move || {
-            authz::reread_portal_keys(&running, &load_trusted_config()?)
+        authz::spawn_reload(portals.clone(), || {
+            Ok(load_trusted_config()?.control_plane.load_portal_keys()?)
         });
         info!(%addr, portal_keys = portals.len(), "gRPC server listening with mandatory mTLS (pinned Portal keys and active Network Validator keys)");
         // One gate around the whole router: every registered service sits behind
@@ -4727,24 +4729,6 @@ async fn report_heartbeat_with_state(
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     let inventory = storage::host_inventory(&InventoryManager::new(), config)?;
     let sequence = state.next_heartbeat_sequence()?;
-    // ADR-027 §3: present the persisted Control-Plane-issued leaf
-    // certificate once enrolled, instead of the static TLS_CERT_FILE
-    // identity every earlier Agent still falls back to.
-    let identity_override = control_plane_client_identity(state)?;
-    // Connected before the payload is built: what it lists depends on whose
-    // address answers (ADR-064 Amendment 2).
-    let (channel, index) = connect_control_plane_with_failover(config, |url| {
-        let identity_override = identity_override.clone();
-        async move { connect_control_plane_with_identity(&url, dev, identity_override).await }
-    })
-    .await?;
-    let url = with_pool(config, |pool| pool.url(index).map(str::to_owned)).unwrap_or_default();
-    let shown = workloads_shown_to(config, &url, state);
-    let is_shown = |id: &str| shown.as_ref().is_none_or(|ids| ids.contains(id));
-    let mut workload_bandwidth = workload_bandwidth_usage(state).await;
-    workload_bandwidth.retain(|usage| is_shown(&usage.workload_id));
-    let mut workload_status = workload_status_summary(state);
-    workload_status.retain(|summary| is_shown(&summary.workload_id));
     let observed_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
     let payload = controlplanev1::HeartbeatSigningPayload {
         request_id: Uuid::new_v4().to_string(),
@@ -4755,13 +4739,22 @@ async fn report_heartbeat_with_state(
             nanos: observed_at.subsec_nanos().try_into()?,
         }),
         capabilities: Some(resource_capability(config, &inventory)),
-        workload_bandwidth,
-        workload_status,
+        workload_bandwidth: workload_bandwidth_usage(state).await,
+        workload_status: workload_status_summary(state),
     };
     let mut signed = Vec::with_capacity(HEARTBEAT_DOMAIN.len() + payload.encoded_len());
     signed.extend_from_slice(HEARTBEAT_DOMAIN);
     payload.encode(&mut signed)?;
     let signature = identity.sign(&signed).await?;
+    // ADR-027 §3: present the persisted Control-Plane-issued leaf
+    // certificate once enrolled, instead of the static TLS_CERT_FILE
+    // identity every earlier Agent still falls back to.
+    let identity_override = control_plane_client_identity(state)?;
+    let (channel, index) = connect_control_plane_with_failover(config, |url| {
+        let identity_override = identity_override.clone();
+        async move { connect_control_plane_with_identity(&url, dev, identity_override).await }
+    })
+    .await?;
     let mut client =
         controlplanev1::control_plane_service_client::ControlPlaneServiceClient::new(channel);
     let mut request = tonic::Request::new(controlplanev1::ReportHeartbeatRequest {
@@ -5024,25 +5017,6 @@ async fn workload_bandwidth_usage(
             })
         })
         .collect()
-}
-
-/// ADR-064 Amendment 2: the workloads a heartbeat sent to `url` may list.
-/// `None`: all of them. A state that cannot be read lists none.
-fn workloads_shown_to(
-    config: &AgentConfig,
-    url: &str,
-    state: &LocalState,
-) -> Option<std::collections::HashSet<String>> {
-    match config.control_plane.endpoint_scope(url) {
-        EndpointScope::Everything => None,
-        EndpointScope::Nothing => Some(Default::default()),
-        EndpointScope::Account(account) => {
-            Some(state.workload_ids_of(account).unwrap_or_else(|error| {
-                warn!(%error, "cannot tell whose workloads are held: this heartbeat lists none");
-                Default::default()
-            }))
-        }
-    }
 }
 
 /// ADR-028 §4: this heartbeat's `workload_status` snapshot -- every
@@ -5454,11 +5428,13 @@ fn record_endpoint_failure(config: &AgentConfig, index: usize) {
     with_pool(config, |pool| pool.record_failure(index, Instant::now()));
 }
 
-/// [`connect_control_plane_with_failover`] among the endpoints of one
-/// Portal's account (ADR-064 Amendment 2), or among all of them with `None`.
-async fn connect_control_plane_of<T, F, Fut>(
+/// ADR-064 §4: tries the configured endpoints in order, at most once each per
+/// call, and returns the first connection `connect` establishes together with
+/// its index. A failed connection is recorded against its endpoint, which
+/// quarantines it after repeated failures. Callers record the outcome of the
+/// request that follows: success clears the endpoint's streak, failure counts.
+async fn connect_control_plane_with_failover<T, F, Fut>(
     config: &AgentConfig,
-    account: Option<[u8; 32]>,
     mut connect: F,
 ) -> Result<(T, usize)>
 where
@@ -5471,11 +5447,6 @@ where
         let Some(url) = with_pool(config, |pool| pool.url(index).map(str::to_owned)) else {
             continue;
         };
-        if account.is_some_and(|account| {
-            config.control_plane.endpoint_scope(&url) != EndpointScope::Account(account)
-        }) {
-            continue;
-        }
         match connect(url.clone()).await {
             Ok(connected) => return Ok((connected, index)),
             Err(error) => {
@@ -5486,22 +5457,6 @@ where
         }
     }
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no Control Plane endpoint configured")))
-}
-
-/// ADR-064 §4: tries the configured endpoints in order, at most once each per
-/// call, and returns the first connection `connect` establishes together with
-/// its index. A failed connection is recorded against its endpoint, which
-/// quarantines it after repeated failures. Callers record the outcome of the
-/// request that follows: success clears the endpoint's streak, failure counts.
-async fn connect_control_plane_with_failover<T, F, Fut>(
-    config: &AgentConfig,
-    connect: F,
-) -> Result<(T, usize)>
-where
-    F: FnMut(String) -> Fut,
-    Fut: Future<Output = Result<T>>,
-{
-    connect_control_plane_of(config, None, connect).await
 }
 
 /// Connects to the Control Plane. `identity_override`, when set to

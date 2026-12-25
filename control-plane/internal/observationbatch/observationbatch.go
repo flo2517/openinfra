@@ -157,24 +157,6 @@ func Open(recipient *hybridkem.PrivateKey, genesis [32]byte, signerPublicKey []b
 
 // VerifySignature checks one sealed batch's signature with the provider's key, before anything
 // else is read from it (SG14): an unsigned or forged file is refused, not taken as a fork.
-// CheckDigest reports whether the sealed digest is the digest of its envelope and header. The signature
-// covers the digest field, not the envelope, so a copy whose envelope was changed under an unchanged digest
-// and signature verifies by the signature alone (SG91). This check closes that.
-func CheckDigest(sealed Sealed) error {
-	if digestOf(sealed.Envelope, sealed.Header) != sealed.Digest {
-		return ErrDigestMismatch
-	}
-	return nil
-}
-
-// VerifySealed is the digest check and the signature check together: what a reader accepts.
-func VerifySealed(signerPublicKey []byte, sealed Sealed) error {
-	if err := CheckDigest(sealed); err != nil {
-		return err
-	}
-	return VerifySignature(signerPublicKey, sealed)
-}
-
 func VerifySignature(signerPublicKey []byte, sealed Sealed) error {
 	if err := compositesig.Verify(signerPublicKey, SignatureContext, signedMessage(sealed.Header, sealed.Digest), sealed.Signature); err != nil {
 		return fmt.Errorf("%w: %v", ErrSignature, err)

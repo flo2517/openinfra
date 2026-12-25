@@ -8,10 +8,8 @@ import (
 	"fmt"
 	"io"
 	"sort"
-	"strings"
 	"time"
 
-	"github.com/openinfra/network/internal/observationbatch"
 	"github.com/openinfra/network/pkg/tenantlogs"
 	"github.com/openinfra/network/pkg/tenantobjects"
 )
@@ -34,49 +32,6 @@ const (
 // one out is not asked again in this read, so one node that hangs cannot stop the others. A variable
 // so a test can shorten it.
 var nodeCallTimeout = 30 * time.Second
-
-// nodeBudget is the time one node may take over the whole read, its listing and its reads together (SG93).
-// A node that uses it up is not asked again; the others are still read. A node answering just in time cannot
-// use more than this.
-var nodeBudget = 2 * time.Minute
-
-// nodeClock is the time spent on each node in one read. It travels in the context, so the listing and the
-// reads of one run share it.
-type nodeClock struct{ spent map[string]time.Duration }
-
-type nodeClockKey struct{}
-
-// withNodeClock returns a context that carries one budget for every node of a run.
-func withNodeClock(ctx context.Context) context.Context {
-	return context.WithValue(ctx, nodeClockKey{}, &nodeClock{spent: map[string]time.Duration{}})
-}
-
-func clockFrom(ctx context.Context) *nodeClock {
-	if c, ok := ctx.Value(nodeClockKey{}).(*nodeClock); ok {
-		return c
-	}
-	return &nodeClock{spent: map[string]time.Duration{}}
-}
-
-// nodeCall starts one call to a node under its limits: the per-call limit, and what is left of the node's
-// budget. It reports false when the budget is used up. The returned func ends the call and charges its time.
-func nodeCall(ctx context.Context, node string) (context.Context, func(), bool) {
-	clock := clockFrom(ctx)
-	left := nodeBudget - clock.spent[node]
-	if left <= 0 {
-		return nil, nil, false
-	}
-	d := nodeCallTimeout
-	if left < d {
-		d = left
-	}
-	cctx, cancel := context.WithTimeout(ctx, d)
-	start := time.Now()
-	return cctx, func() {
-		cancel()
-		clock.spent[node] += time.Since(start)
-	}, true
-}
 
 // copyAccept decides whether one node's copy of a name is what its name says (SG91). A copy it refuses
 // is not a content: its node is named as rejected, and the other nodes' copies are still read.
@@ -175,12 +130,9 @@ func listOneNode(ctx context.Context, lister nodeLister, node tenantobjects.Node
 	var mine []leaseCopy
 	var after string
 	for page := 0; page < maxListPages; page++ {
-		lctx, done, ok := nodeCall(ctx, node.HostPort)
-		if !ok {
-			return nil, false
-		}
+		lctx, cancel := context.WithTimeout(ctx, nodeCallTimeout)
 		p, err := lister.ListNamed(lctx, node, prefix, after)
-		done()
+		cancel()
 		if err != nil {
 			return nil, false
 		}
@@ -223,15 +175,7 @@ func fetchCheckedContents(ctx context.Context, reader rawReader, copies []leaseC
 	}
 	// Names listed by more nodes are read first, so a name every node lists is not left to one node's
 	// large objects. The order is stable within a count, so the output does not change between runs.
-	// Batches come before heads (SG112): a run that runs out of budget loses heads, never batches.
-	sort.SliceStable(order, func(i, j int) bool {
-		hi := strings.HasSuffix(order[i], observationbatch.HeadSuffix)
-		hj := strings.HasSuffix(order[j], observationbatch.HeadSuffix)
-		if hi != hj {
-			return !hi
-		}
-		return len(byName[order[i]]) > len(byName[order[j]])
-	})
+	sort.SliceStable(order, func(i, j int) bool { return len(byName[order[i]]) > len(byName[order[j]]) })
 	var out leaseContents
 	var total uint64
 	used := map[string]uint64{}
@@ -253,16 +197,12 @@ func fetchCheckedContents(ctx context.Context, reader rawReader, copies []leaseC
 				continue
 			}
 			var buf bytes.Buffer
-			rctx, done, ok := nodeCall(ctx, c.Node)
-			if !ok {
-				named.Unserved = append(named.Unserved, c.Node)
-				continue
-			}
+			rctx, cancel := context.WithTimeout(ctx, nodeCallTimeout)
 			err := reader.ReadNamedBlob(rctx, c.Address, c.BlobID, c.Size, maxObjectBytes, &buf)
 			if err != nil && rctx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
 				timedOut[c.Node] = true
 			}
-			done()
+			cancel()
 			if err != nil {
 				named.Unserved = append(named.Unserved, c.Node)
 				continue

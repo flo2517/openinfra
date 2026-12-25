@@ -95,35 +95,22 @@ type nodeProcess struct {
 	stdout *lockedBuffer
 }
 
-// errAddrInUse is a node that exited because its listen address was taken.
-var errAddrInUse = fmt.Errorf("listen address in use")
-
 // start runs the binary and returns once it reports that it serves.
 func (n *nodeProcess) start(t *testing.T, bin string) {
 	t.Helper()
-	if err := n.tryStart(bin); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// tryStart is start without the test failure: a node that exits before it serves returns errAddrInUse when its
-// listen address was taken, and any other error otherwise.
-func (n *nodeProcess) tryStart(bin string) error {
 	n.cmd = exec.Command(bin, n.args...)
 	n.cmd.Dir = n.dir
 	pipe, err := n.cmd.StdoutPipe()
 	if err != nil {
-		return err
+		t.Fatal(err)
 	}
 	n.stdout = &lockedBuffer{}
 	n.cmd.Stderr = n.stdout
 	if err := n.cmd.Start(); err != nil {
-		return err
+		t.Fatal(err)
 	}
 	served := make(chan struct{})
-	exited := make(chan struct{})
 	go func() {
-		defer close(exited)
 		sc := bufio.NewScanner(pipe)
 		once := false
 		for sc.Scan() {
@@ -136,17 +123,10 @@ func (n *nodeProcess) tryStart(bin string) error {
 	}()
 	select {
 	case <-served:
-		return nil
-	case <-exited:
 	case <-time.After(20 * time.Second):
 		n.stop()
-		return fmt.Errorf("node did not start: %s", n.log())
+		t.Fatalf("node did not start: %s", n.log())
 	}
-	n.stop()
-	if strings.Contains(n.log(), "address already in use") {
-		return errAddrInUse
-	}
-	return fmt.Errorf("node exited before it served: %s", n.log())
 }
 
 func (n *nodeProcess) stop() {
@@ -158,16 +138,6 @@ func (n *nodeProcess) stop() {
 
 func (n *nodeProcess) log() string {
 	return n.stdout.String()
-}
-
-// freeLoopbacks returns five loopback addresses that were free a moment ago.
-func freeLoopbacks(t *testing.T) []string {
-	t.Helper()
-	out := make([]string, 5)
-	for i := range out {
-		out[i] = freeLoopback(t)
-	}
-	return out
 }
 
 // freeLoopback returns a loopback address that was free a moment ago.
@@ -258,7 +228,10 @@ func TestQueueRepairAcrossRealProcesses(t *testing.T) {
 	defer srv.Close()
 
 	// Each replica gets a node key from init-replica and a certificate that its account key signs.
-	addrs := freeLoopbacks(t)
+	addrs := make([]string, 5)
+	for i := range addrs {
+		addrs[i] = freeLoopback(t)
+	}
 	nodes := make([]*nodeProcess, 5)
 	certs := make([]map[string]any, 5)
 	for i := range nodes {
@@ -285,18 +258,6 @@ func TestQueueRepairAcrossRealProcesses(t *testing.T) {
 		if err := os.WriteFile(d+"/c.json", certJSON, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		nodes[i] = &nodeProcess{dir: d}
-	}
-	defer func() {
-		for _, n := range nodes {
-			n.stop()
-		}
-	}()
-
-	// A port can be taken by another process between its pick and the node's bind. A bind failure picks five new
-	// ports and starts all five nodes again; the assertions below do not change.
-	argsFor := func(i int) []string {
-		d := nodes[i].dir
 		args := []string{"--enable", "--chain-rpc", srv.URL, "--listen", addrs[i],
 			"--store-dir", d + "/store", "--state-dir", d + "/state", "--replay-dir", d + "/replay",
 			"--genesis-hex", h(genesis[:]), "--provider-hex", h(accounts[i][:]), "--bundle", bundle,
@@ -306,31 +267,14 @@ func TestQueueRepairAcrossRealProcesses(t *testing.T) {
 				args = append(args, "--repair-peer", h(accounts[j][:])+"="+addrs[j])
 			}
 		}
-		return args
+		nodes[i] = &nodeProcess{dir: d, args: args}
+		nodes[i].start(t, bin)
 	}
-	for attempt := 1; ; attempt++ {
-		bound := true
-		for i := range nodes {
-			nodes[i].args = argsFor(i)
-			if err := nodes[i].tryStart(bin); err != nil {
-				if err != errAddrInUse {
-					t.Fatal(err)
-				}
-				bound = false
-				break
-			}
-		}
-		if bound {
-			break
-		}
+	defer func() {
 		for _, n := range nodes {
 			n.stop()
 		}
-		if attempt == 5 {
-			t.Fatal("the nodes could not bind after five sets of ports")
-		}
-		addrs = freeLoopbacks(t)
-	}
+	}()
 
 	replicasPath := filepath.Join(dir, "replicas.json")
 	var entries []map[string]any

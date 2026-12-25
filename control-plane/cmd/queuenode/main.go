@@ -171,6 +171,14 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	var wiring *repairWiring
 	// ADR-084 Amendment 3: the node's TLS material, from its key and replica certificate. A listener off
 	// loopback is refused without it (node.New), and a peer off loopback is dialed with it.
+	// The certificate file's stamp is taken before its first read, so a replacement during the start is taken
+	// at the next round and not counted as loaded (QG206).
+	var certStart fileStamp
+	if *certFile != "" {
+		if certStart, err = certFileStamp(*certFile); err != nil {
+			return err
+		}
+	}
 	signerAll, certAll, err := loadWiringFiles(*nodeKeyFile, *certFile)
 	if err != nil {
 		return err
@@ -213,8 +221,7 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	// A queue that does not fit is not served, and the others are: it is named in the log and left out of the
 	// repair and the behind check. A queue this node already holds entries for stays open for reads and
 	// acknowledgements, and refuses new entries, when the settings were lowered.
-	for _, qhex := range startOrder(bundleByQueue, store.QueueBytes) {
-		b := bundleByQueue[qhex]
+	for qhex, b := range bundleByQueue {
 		store.SetQueueProducers(b.QueueID, len(b.Policy.Producers))
 		closed, err := node.ReserveQueueAt(b.QueueID, b.Policy.MaxBytes)
 		if err != nil {
@@ -266,9 +273,7 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 		rl := &certReloader{path: *certFile, signer: signerAll, node: node, wiring: wiring, tls: tlsSt,
 			logf:   func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) },
 			verify: verify}
-		if err := rl.markLoaded(); err != nil {
-			return err
-		}
+		rl.markLoadedAt(certStart)
 		go certReloadLoop(rl, certReloadEvery, stop)
 	}
 	<-stop

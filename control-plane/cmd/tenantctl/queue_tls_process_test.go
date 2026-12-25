@@ -41,6 +41,9 @@ func queueHostAddr(t *testing.T) string {
 			return ipn.IP.String()
 		}
 	}
+	if os.Getenv("OPENINFRA_TLS_PROCESS_PROOF") == "1" {
+		t.Fatal("no non-loopback IPv4 address: the proof run needs one, so a green job proves the TLS check")
+	}
 	t.Skip("no non-loopback IPv4 address: the TLS process test needs one")
 	return ""
 }
@@ -69,6 +72,11 @@ func freeOn(t *testing.T, host string) string {
 func TestQueueSendOverTLSAcrossRealProcesses(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds and runs five queuenode processes")
+	}
+	// Ports open on this machine's network address: only the CI job that sets the variable runs it (as the
+	// private-address proof does), so a plain go test or make test on a laptop opens none.
+	if os.Getenv("OPENINFRA_TLS_PROCESS_PROOF") != "1" {
+		t.Skip("set OPENINFRA_TLS_PROCESS_PROOF=1 to run the five-process TLS test")
 	}
 	// The sandbox sends outbound traffic through its proxy, and gRPC honours the proxy variables even for
 	// a private address. The nodes and the client talk directly here, so the variables are cleared.

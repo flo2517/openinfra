@@ -331,7 +331,7 @@ func (a *app) serve(ctx context.Context, logger *slog.Logger) error {
 	defer a.revisions.Close()
 	startOwn := func() {
 		go func() {
-			if err := a.own.Serve(ctx, a.ownLn); err != nil && !errors.Is(err, context.Canceled) {
+			if err := http.Serve(a.ownLn, a.own.Handler()); err != nil && !errors.Is(err, context.Canceled) {
 				logger.Error("gateway: own-domain intake stopped", "error", err)
 			}
 		}()
@@ -380,7 +380,3 @@ func (o ownSNISource) OwnDeclaration(name string, lease uint64) ([32]byte, uint1
 }
 
 func (o ownSNISource) HeadNumber() uint64 { return o.src.LastNumber() }
-
-func (o ownSNISource) PreviousDigest(name string, lease uint64) ([32]byte, uint64, bool) {
-	return o.intake.PreviousDigest(name, lease)
-}

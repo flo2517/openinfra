@@ -35,7 +35,7 @@ func headRustVector(t *testing.T) ([]byte, []byte) {
 	return blob, pub
 }
 
-// headFileName is the local name the writer gives a head: its object name with "/" as "_".
+// headFileName is the local name the writer gives a head: its object name with "/" as "_" (SG24).
 func headFileName(t *testing.T, blob []byte) string {
 	t.Helper()
 	h, err := observationbatch.DecodeHead(blob)
@@ -107,11 +107,11 @@ func TestReportHeadsNeverSaysComplete(t *testing.T) {
 	}
 }
 
-// a head of another chain (another genesis) is refused, even with a valid signature.
+// SG15: a head of another chain (another genesis) is refused, even with a valid signature.
 func TestReadHeadsRefusesAnotherGenesis(t *testing.T) {
 	blob, pub := headRustVector(t)
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "observation_42_stdout_x_head.head"), blob, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "head.head"), blob, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	heads, refused, err := readHeads(dir, 42, observationbatch.StreamStdout, pub, filled(0x01))
@@ -131,7 +131,7 @@ func filled(b byte) [32]byte {
 	return out
 }
 
-// two verified heads of one segment that disagree at one sequence are reported as proof.
+// SG18: two verified heads of one segment that disagree at one sequence are reported as proof.
 func TestReportHeadsShowsTwoHeadsThatDisagree(t *testing.T) {
 	seg := [16]byte{7}
 	a := observationbatch.Head{Segment: seg, Height: 100, Covered: &observationbatch.HeadCover{LastSequence: 9, Link: [32]byte{1}}}
@@ -143,7 +143,7 @@ func TestReportHeadsShowsTwoHeadsThatDisagree(t *testing.T) {
 	}
 }
 
-// junk head names with a huge height must not push out the good heads of the segment.
+// SG19: junk head names with a huge height must not push out the good heads of the segment.
 func TestReadHeadsGoesDownTheNamesPastJunk(t *testing.T) {
 	blob, pub := headRustVector(t)
 	dir := t.TempDir()
@@ -154,7 +154,7 @@ func TestReadHeadsGoesDownTheNamesPastJunk(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// The head under its own name, and two copies under other names: one head, one per height.
+	// The head under its own name, and two copies under other names: one head, one per height (SG24).
 	if err := os.WriteFile(filepath.Join(dir, headFileName(t, blob)), blob, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +180,7 @@ func (f fakeRPC) Call(method string, params ...any) (json.RawMessage, error) {
 	return json.Marshal("0x" + hex.EncodeToString(f.hash[:]))
 }
 
-// a head far above the finalized height is refused; one within the slack is set aside.
+// SG20: a head far above the finalized height is refused; one within the slack is set aside.
 func TestHeadsFarAheadAreRefusedAndNearOnesUnchecked(t *testing.T) {
 	far := observationbatch.Head{Height: 1_000 + headAheadSlack + 1}
 	near := observationbatch.Head{Height: 1_000 + 1}
@@ -193,7 +193,7 @@ func TestHeadsFarAheadAreRefusedAndNearOnesUnchecked(t *testing.T) {
 	}
 }
 
-// a read whose newest checked head is lower than one seen before raises an alert.
+// SG18: a read whose newest checked head is lower than one seen before raises an alert.
 func TestProgressAlertsWhenAHeadWasWithheld(t *testing.T) {
 	span := linkSpan{First: 0, Last: 7, Link: [32]byte{9}}
 	prev := &verifiedPoint{LastSequence: 7, LastLinkHex: hex.EncodeToString(span.Link[:]), HeadHeight: 500}
@@ -206,7 +206,7 @@ func TestProgressAlertsWhenAHeadWasWithheld(t *testing.T) {
 	}
 }
 
-// The old-heads listing: a checked head whose name matches can be listed, but never the
+// The old-heads listing (SG23, SG21): a checked head whose name matches can be listed, but never the
 // progress head, never a head that is not checked, and never a copy under another name.
 func TestOldHeadNamesOnlyListsCheckedHeadsWithMatchingNames(t *testing.T) {
 	blob, pub := headRustVector(t)
@@ -241,7 +241,7 @@ func TestOldHeadNamesOnlyListsCheckedHeadsWithMatchingNames(t *testing.T) {
 	}
 }
 
-// a copy of a head under another segment's prefix is not that head's name, and a second
+// SG24: a copy of a head under another segment's prefix is not that head's name, and a second
 // head at one height is not a second "newest" head.
 func TestHeadNameIsTheWholeNameWithItsSegment(t *testing.T) {
 	blob, pub := headRustVector(t)
@@ -270,7 +270,7 @@ func TestHeadNameIsTheWholeNameWithItsSegment(t *testing.T) {
 	}
 }
 
-// the deletion refuses when a head in the folder cannot be verified, before it asks anything,
+// SG17: the deletion refuses when a head in the folder cannot be verified, before it asks anything,
 // and never deletes the newest verified head of a segment.
 func TestDeleteRefusesAnUnverifiedHeadAndTheNewest(t *testing.T) {
 	blob, pub := headRustVector(t)
@@ -296,7 +296,7 @@ func TestDeleteRefusesAnUnverifiedHeadAndTheNewest(t *testing.T) {
 	}
 }
 
-// a large folder becomes one call per segment, each with only that segment's names, and
+// SG26: a large folder becomes one call per segment, each with only that segment's names, and
 // nothing is dropped or repeated.
 func TestGroupBySegmentOnALargeFolder(t *testing.T) {
 	var local []string
@@ -356,7 +356,7 @@ func (f *fakeFolder) delete(_ context.Context, names []string) ([]string, error)
 	return deleted, nil
 }
 
-// a large folder is emptied in one run of the command, and running it again only finds what is
+// SG26: a large folder is emptied in one run of the command, and running it again only finds what is
 // left. The test runs the whole command several times with the same list until the folder is empty.
 func TestLargeCleanupEmptiesTheFolderAcrossStops(t *testing.T) {
 	var names []string
@@ -398,7 +398,7 @@ func noWait(time.Duration) error { return nil }
 
 // sharedNode is one node for every segment of a lease: it deletes at most budget names per minute,
 // and a wait of a minute refills it. A run with the budget used up stops before any name, so it
-// deletes nothing: the state that made the cleanup stop at one place on every rerun.
+// deletes nothing: the state that made the cleanup stop at one place on every rerun (SG26b).
 type sharedNode struct {
 	held   map[string]bool
 	budget int
@@ -431,7 +431,7 @@ func (n *sharedNode) wait(time.Duration) error {
 	return nil
 }
 
-// with thirty segments, one cleanup of the node empties every segment, not only the first ones,
+// SG26b: with thirty segments, one cleanup of the node empties every segment, not only the first ones,
 // and a second run finds nothing left.
 func TestCleanupOfThirtySegmentsEmptiesThemAll(t *testing.T) {
 	bySegment := map[string][]string{}
@@ -464,7 +464,7 @@ func TestCleanupOfThirtySegmentsEmptiesThemAll(t *testing.T) {
 	}
 }
 
-// a node that is down or refuses ends the segment after a few stops; it is not waited out a
+// SG26c: a node that is down or refuses ends the segment after a few stops; it is not waited out a
 // minute each time, as the pace is.
 func TestAnotherStopEndsTheSegmentAfterFewTries(t *testing.T) {
 	down := func(context.Context, []string) ([]string, error) {
@@ -482,7 +482,7 @@ func TestAnotherStopEndsTheSegmentAfterFewTries(t *testing.T) {
 	}
 }
 
-// a stream that started and never wrote has a start head covering nothing; the report says
+// SG18: a stream that started and never wrote has a start head covering nothing; the report says
 // "started, silent", and not "no head".
 func TestReportHeadsSaysStartedSilentForAStartHead(t *testing.T) {
 	var out strings.Builder

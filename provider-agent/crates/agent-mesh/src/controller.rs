@@ -637,23 +637,6 @@ impl<C: MeshChain + 'static, R: PeerRecords, H: MeshHelper> Controller<C, R, H> 
     /// knows that is not listed is taken out of the mesh.
     pub async fn reconcile(&mut self, leases: &[LocalLease], now: Now) -> BTreeMap<u64, Report> {
         let listed: BTreeSet<u64> = leases.iter().map(|l| l.lease_id).collect();
-        // A container named by another lease of another tenant, or by one whose tenant is not known, is
-        // never attached. The same lease listed twice names the same tenant, so it is not contested.
-        let contested: BTreeSet<u64> = leases
-            .iter()
-            .filter(|lease| {
-                leases.iter().any(|other| {
-                    other.lease_id != lease.lease_id
-                        && other.container_id == lease.container_id
-                        && (lease.tenant.is_none() || other.tenant != lease.tenant)
-                }) || self.state.iter().any(|(id, record)| {
-                    *id != lease.lease_id
-                        && !listed.contains(id)
-                        && record.container_id == lease.container_id
-                })
-            })
-            .map(|lease| lease.lease_id)
-            .collect();
         let mut gone: BTreeSet<u64> = self.state.keys().copied().collect();
         gone.extend(self.keys.leases().unwrap_or_default());
         let mut reports = BTreeMap::new();
@@ -689,15 +672,7 @@ impl<C: MeshChain + 'static, R: PeerRecords, H: MeshHelper> Controller<C, R, H> 
                     ..Unread::default()
                 }))),
             };
-            let report = self
-                .one(
-                    lease,
-                    head.as_ref().ok(),
-                    view,
-                    now,
-                    contested.contains(&lease.lease_id),
-                )
-                .await;
+            let report = self.one(lease, head.as_ref().ok(), view, now).await;
             reports.insert(lease.lease_id, report.unwrap_or_else(Report::Failed));
         }
         while let Some(done) = views.join_next().await {
@@ -705,15 +680,7 @@ impl<C: MeshChain + 'static, R: PeerRecords, H: MeshHelper> Controller<C, R, H> 
             let (index, view) =
                 done.unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
             let lease = &leases[index];
-            let report = self
-                .one(
-                    lease,
-                    head.as_ref().ok(),
-                    Some(view),
-                    now,
-                    contested.contains(&lease.lease_id),
-                )
-                .await;
+            let report = self.one(lease, head.as_ref().ok(), Some(view), now).await;
             reports.insert(lease.lease_id, report.unwrap_or_else(Report::Failed));
         }
         if let Err(error) = self.save() {
@@ -741,7 +708,6 @@ impl<C: MeshChain + 'static, R: PeerRecords, H: MeshHelper> Controller<C, R, H> 
         head: Option<&Head>,
         view: Option<Result<Seen, Box<Unread>>>,
         now: Now,
-        contested: bool,
     ) -> Result<Report, String> {
         let lease_id = lease.lease_id;
         let Some(view) = view else {
@@ -761,9 +727,7 @@ impl<C: MeshChain + 'static, R: PeerRecords, H: MeshHelper> Controller<C, R, H> 
                 return Err(format!("cannot read the chain: {}", unread.error));
             }
         };
-        let report = self
-            .apply(lease, head, found.as_ref(), now, contested)
-            .await;
+        let report = self.apply(lease, head, found.as_ref(), now).await;
         match &report {
             Ok(Report::Meshed { .. }) => {
                 self.read_at.insert(lease_id, now.monotonic);
@@ -885,18 +849,12 @@ impl<C: MeshChain + 'static, R: PeerRecords, H: MeshHelper> Controller<C, R, H> 
         head: Head,
         found: Option<&(Membership, bool, Vec<Member>)>,
         now: Now,
-        contested: bool,
     ) -> Result<Report, String> {
         let lease_id = lease.lease_id;
         let Some((membership, ended, members)) = found else {
             self.leave(lease_id, false).await?;
             return Ok(Report::NotMeshed);
         };
-        // Another tenant's lease names this container, or the owner is unclear: nothing is attached to it.
-        if contested {
-            self.leave(lease_id, false).await?;
-            return Ok(Report::Refused);
-        }
         // The network is the tenant's: a workload deployed for another, or
         // kept from another chain, does not go into it.
         if lease.tenant != Some(membership.consumer) {

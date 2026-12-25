@@ -97,16 +97,22 @@ func (r *certReloader) reload() error {
 	return nil
 }
 
-// markLoaded records that the certificate at startup was loaded from the file as it is now, so the first
-// periodic check does not take the same file again: only a later change is logged as a renewal.
-func (r *certReloader) markLoaded() error {
-	info, err := os.Stat(r.path)
+// certFileStamp is the stamp of a certificate file now. The start takes it before the first read of the
+// file, so a replacement made during the start differs from the stamp and is taken at the next round (QG206).
+func certFileStamp(path string) (fileStamp, error) {
+	info, err := os.Stat(path)
 	if err != nil {
-		return fmt.Errorf("certificate file: %w", err)
+		return fileStamp{}, fmt.Errorf("certificate file: %w", err)
 	}
-	r.stamp = fileStamp{mod: info.ModTime(), size: info.Size()}
+	return fileStamp{mod: info.ModTime(), size: info.Size()}, nil
+}
+
+// markLoadedAt records that the certificate at startup was read from the file as it was at stamp: the first
+// periodic check takes the file again only when it has changed since then, and a later change is logged as a
+// renewal.
+func (r *certReloader) markLoadedAt(stamp fileStamp) {
+	r.stamp = stamp
 	r.loaded = true
-	return nil
 }
 
 // certReloadLoop runs reload every interval until stop closes.

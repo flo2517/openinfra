@@ -285,3 +285,56 @@ func TestCertReloaderTakesTheSameFileOnceTheKeyMatches(t *testing.T) {
 		t.Fatalf("logs = %q, want only the renewal line", logs)
 	}
 }
+
+// QG206: a certificate replaced between the start's stamp and its first read is taken at the next round. The
+// stamp is taken before the read, so the replacement differs from it.
+func TestCertReloaderTakesAFileReplacedDuringTheStart(t *testing.T) {
+	dir := t.TempDir()
+	signer, err := queuereplica.InitNodeKey(filepath.Join(dir, "node.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, provKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var provider, genesis [32]byte
+	copy(provider[:], provKey.Public().(ed25519.PublicKey))
+	genesis[0] = 7
+	now := time.Now()
+	oldRaw := signedCert(t, genesis, provider, provKey, signer.PublicKey(), now.Add(time.Hour))
+	oldRC, err := queuereplica.ParseCertificate(oldRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldLeaf, err := queuetls.Leaf(signer.PrivateKey(), oldRC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := &tlsState{}
+	st.leaf.Store(&oldLeaf)
+	certPath := filepath.Join(dir, "node.cert")
+	writeFile(t, certPath, oldRaw, now.Add(-time.Hour))
+
+	// The start stamps the file, then reads it (the old certificate), and in between the file is replaced.
+	stamp, err := certFileStamp(certPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.ReadFile(certPath); err != nil {
+		t.Fatal(err)
+	}
+	newRaw := signedCert(t, genesis, provider, provKey, signer.PublicKey(), now.Add(48*time.Hour))
+	writeFile(t, certPath, newRaw, now.Add(time.Second))
+
+	renewer := &fakeRenewer{provider: provider}
+	r := &certReloader{path: certPath, signer: signer, node: renewer, wiring: &repairWiring{certRaw: oldRaw}, tls: st,
+		logf: func(string, ...any) {}, verify: func(queuereplica.Certificate) error { return nil }}
+	r.markLoadedAt(stamp)
+	if err := r.reload(); err != nil {
+		t.Fatalf("the replacement made during the start was not taken: %v", err)
+	}
+	if st.leaf.Load() == &oldLeaf {
+		t.Fatal("the node still presents the certificate that ends; the replacement was never taken")
+	}
+}
