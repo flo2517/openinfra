@@ -778,7 +778,7 @@ type successfulDispatcher struct{}
 func (successfulDispatcher) DeployAndConfirm(context.Context, agentmanager.RegisteredProvider, *agentv1.DeployRequest) (string, error) {
 	return "container", nil
 }
-func (successfulDispatcher) StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string) error {
+func (successfulDispatcher) StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string, string) error {
 	return nil
 }
 
@@ -790,7 +790,7 @@ func (d *capturingDispatcher) DeployAndConfirm(_ context.Context, _ agentmanager
 	d.request = req
 	return "container", nil
 }
-func (d *capturingDispatcher) StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string) error {
+func (d *capturingDispatcher) StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string, string) error {
 	return nil
 }
 
@@ -804,7 +804,7 @@ func (d *reconcilingDispatcher) DeployAndConfirm(context.Context, agentmanager.R
 	d.calls = append(d.calls, "deploy")
 	return "persisted-container", nil
 }
-func (d *reconcilingDispatcher) StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string) error {
+func (d *reconcilingDispatcher) StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string, string) error {
 	return nil
 }
 

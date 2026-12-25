@@ -115,7 +115,7 @@ type OnChainScheduler interface {
 
 type AgentDispatcher interface {
 	DeployAndConfirm(context.Context, agentmanager.RegisteredProvider, *agentv1.DeployRequest) (string, error)
-	StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string) error
+	StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string, string) error
 }
 
 // DeploymentReconciler queries authoritative Agent state before replaying a
@@ -586,7 +586,7 @@ func (w *Worker) processItem(ctx context.Context, item workloadapi.Workload) err
 		}
 		stopCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 		defer cancel()
-		if err := w.dispatcher.StopAndConfirm(stopCtx, provider.RegisteredProvider, item.WorkloadID); err != nil {
+		if err := w.dispatcher.StopAndConfirm(stopCtx, provider.RegisteredProvider, item.WorkloadID, item.LeaseID); err != nil {
 			return w.retry(ctx, item, "AGENT_STOP_FAILED", err)
 		}
 		if w.overlay != nil {

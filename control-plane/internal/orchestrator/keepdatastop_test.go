@@ -45,7 +45,7 @@ type keepDataClient struct {
 	wait    func(workloadID string)
 }
 
-func (c *keepDataClient) StopKeepingData(_ context.Context, _ agentmanager.RegisteredProvider, workloadID string) error {
+func (c *keepDataClient) StopKeepingData(_ context.Context, _ agentmanager.RegisteredProvider, workloadID, _ string) error {
 	if c.wait != nil {
 		c.wait(workloadID)
 	}
@@ -55,7 +55,7 @@ func (c *keepDataClient) StopKeepingData(_ context.Context, _ agentmanager.Regis
 	return c.errs[workloadID]
 }
 
-func (c *keepDataClient) StopAndDelete(_ context.Context, _ agentmanager.RegisteredProvider, workloadID string) error {
+func (c *keepDataClient) StopAndDelete(_ context.Context, _ agentmanager.RegisteredProvider, workloadID, _ string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.deleted = append(c.deleted, workloadID)

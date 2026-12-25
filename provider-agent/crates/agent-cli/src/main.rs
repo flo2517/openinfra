@@ -2884,6 +2884,11 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         confirmations: confirmation_submitter.clone(),
         local_state: Arc::clone(&local_state),
         provider_events,
+        // With several Portal keys pinned, a stop names its lease.
+        pinned_portals: Some({
+            let portals = portals.clone();
+            Arc::new(move || portals.len())
+        }),
     };
 
     // tonic's default per-message limit (4 MiB, both directions) predates
