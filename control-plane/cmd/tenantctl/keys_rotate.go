@@ -311,6 +311,16 @@ func rotateWith(ctx context.Context, chain rotationChain, opts keysRotateOptions
 		fmt.Fprintf(out, "this key sends to %d queue(s): %s. After the rotation this key cannot send to them; the new key cannot send to them either until the queue's policy lists it (a new policy version, not built yet).\n",
 			len(queues), strings.Join(queues, ", "))
 	}
+	// A reader keeps its own record per queue. After the rotation the new key has no record, so it cannot continue
+	// the read, and entries still waiting are not readable with it. Read and acknowledge them with this key first.
+	readers, err := queueFiles(opts.walletPath, ".consumer")
+	if err != nil {
+		return err
+	}
+	if len(readers) > 0 {
+		fmt.Fprintf(out, "this key reads %d queue(s): %s. Read and acknowledge everything waiting in them with this key BEFORE rotating: after the rotation the new key starts a new read record and cannot read what is still waiting there.\n",
+			len(readers), strings.Join(readers, ", "))
+	}
 	fmt.Fprintln(out, "finish any interrupted command first: rerunning it after the rotation would pay twice.")
 	if len(pending) > 0 && opts.abandonPending {
 		fmt.Fprintf(out, "a pending queue send (sequence %s) is left as it is; it was not sent again, and it will not be sent by this command.\n", pending.sequences())
@@ -485,6 +495,12 @@ func pendingQueueSends(walletPath string) (pendingSends, []string, error) {
 
 // queueStates lists the queues this wallet has send state for.
 func queueStates(walletPath string) ([]string, error) {
+	return queueFiles(walletPath, ".state")
+}
+
+// queueFiles lists the queues that have a file with this suffix beside the wallet (".state" for a sender,
+// ".consumer" for a reader).
+func queueFiles(walletPath, suffix string) ([]string, error) {
 	dir := filepath.Dir(walletPath)
 	base := filepath.Base(walletPath)
 	entries, err := os.ReadDir(dir)
@@ -494,10 +510,10 @@ func queueStates(walletPath string) ([]string, error) {
 	var out []string
 	for _, e := range entries {
 		name := e.Name()
-		if e.IsDir() || !strings.HasPrefix(name, base+".queue-") || !strings.HasSuffix(name, ".state") {
+		if e.IsDir() || !strings.HasPrefix(name, base+".queue-") || !strings.HasSuffix(name, suffix) {
 			continue
 		}
-		out = append(out, strings.TrimSuffix(strings.TrimPrefix(name, base+".queue-"), ".state"))
+		out = append(out, strings.TrimSuffix(strings.TrimPrefix(name, base+".queue-"), suffix))
 	}
 	return out, nil
 }
