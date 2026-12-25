@@ -354,10 +354,11 @@ rows_failed=""
 report() { # report <ok|fail> <row> <text>
   if [[ "$1" == ok ]]; then row "$2" "PASS: $3"; else row "$2" "FAIL: $3"; rows_failed="$rows_failed $2"; fi
 }
-runc() { # runc <tag> <command...>: runs it and keeps its exit code, stdout and stderr
-  local tag="$1"; shift
-  "$@" >"$work/$tag.out" 2>"$work/$tag.err"
-  echo $? >"$work/$tag.rc"
+runc() { # runc <tag> <command...>: runs it and keeps its exit code, stdout and stderr. A failing command does not stop
+  # the suite here (set -e would end it with no ROW line): the row reads the exit code and reports it.
+  local tag="$1" rc=0; shift
+  "$@" >"$work/$tag.out" 2>"$work/$tag.err" || rc=$?
+  echo "$rc" >"$work/$tag.rc"
 }
 shown() { # shown <tag>: the exit code, stdout and stderr of a runc
   printf 'exit=%s stdout=[%s] stderr=[%s]' "$(cat "$work/$1.rc")" "$(cat "$work/$1.out")" "$(cat "$work/$1.err")"
