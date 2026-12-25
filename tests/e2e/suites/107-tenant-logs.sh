@@ -12,7 +12,9 @@
 #   row 2  reading its logs: `tenantctl logs --lease N` reads the lease's logs and exits 0. Needs row 1.
 #   row 3  one storage node down: the strict read names it and exits 6. Needs row 1.
 #   row 4  Agent restart while a container writes: no line lost or repeated, and new lines keep coming. Needs row 2.
-#   row 5  provider rotates its key while the tenant has logs (last): lines under both keys are read. Needs row 4.
+#   row 5  provider rotates its key while the tenant has logs: lines under both keys are read. Needs row 4.
+#   row 6  the tenant reads its logs with the Control Plane stopped (last). Needs row 2. The Control Plane is started
+#          again whatever the read returns.
 #          key only with the statement kept from before the rotation, and keeps row 4's lines.
 #
 # The development switch OPENINFRA_TENANT_LOGS_ENABLED=true is set for row 1's submit command only.
@@ -304,11 +306,31 @@ row5_key_rotation() {
     || { cat "$test_dir/row5.out" >&2; log "row 5: no batch under the new key was read"; return 1; }
 }
 
+# row 6: the tenant reads its logs with the Control Plane stopped. The read uses the chain, the lease record and the
+# storage nodes only (ADR-053: "readable without the Control Plane"). The Control Plane is started again whatever happens.
+row6_read_with_control_plane_stopped() {
+  # Needs row 2 and row 5's lines for the prefix check: rows 2, 4 and 5 read the same log, so the lines read before
+  # must still be whole here.
+  local cp_id read_rc=0
+  cp_id="$(service_container_id control-plane)"
+  [[ -n "$cp_id" ]] || { log "row 6: no Control Plane container to stop"; return 1; }
+  register_cleanup "docker start '$cp_id' >/dev/null 2>&1 || true"
+  docker stop "$cp_id" >/dev/null || { log "row 6: could not stop the Control Plane"; return 1; }
+  read_until_lines "$test_dir/row6.out" 3 || read_rc=1
+  docker start "$cp_id" >/dev/null || { log "row 6: could not start the Control Plane again"; return 1; }
+  wait_service_healthy control-plane 120 || { log "row 6: the Control Plane did not come back"; return 1; }
+  (( read_rc == 0 )) || { cat "$test_dir/row6.out" >&2; log "row 6: the read with the Control Plane stopped failed"; return 1; }
+  grep -q "stdout" "$test_dir/row6.out" || { cat "$test_dir/row6.out" >&2; log "row 6: no stdout with the Control Plane stopped"; return 1; }
+  check_sequence "$test_dir/row6.out" 3 || { log "row 6: the lines read with the Control Plane stopped are not complete"; return 1; }
+  check_prefix "$test_dir/row5.out" "$test_dir/row6.out" || { log "row 6: the read lost or repeated lines read before"; return 1; }
+}
+
 row "row 1" row1_submit_with_logs
 row "row 2" row2_read_logs
 row "row 3" row3_storage_node_down
 row "row 4" row4_agent_restart
 row "row 5" row5_key_rotation
+row "row 6" row6_read_with_control_plane_stopped
 
 log "passed: ${passed[*]:-none}"
 log "not run: ${skipped[*]:-none}"
