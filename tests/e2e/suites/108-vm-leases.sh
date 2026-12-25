@@ -70,6 +70,12 @@ dump_isolation() {
   nft list table inet openinfra_isolation 2>&1 | sed 's/^/  /' || true
 }
 
+# --- row 4: with VMs off and no VMM running, a start removes this host's VM tables -------------
+# A function, so it also runs after a row 2 failure: it needs no VM to have started.
+row4_vms_off() {
+sudo -n pkill -f "agent-cl[i] start" || true
+no_agent_running() { ! sudo pgrep -f "agent-cl[i] start" >/dev/null 2>&1; }
+
 # --- row 0: the prerequisites of a VM host ------------------------------------------------------
 sudo -n test -w /dev/kvm || fail "row 0: /dev/kvm is not usable by root"
 [[ -x /usr/local/bin/cloud-hypervisor ]] || fail "row 0: cloud-hypervisor is not installed"
@@ -148,8 +154,13 @@ set -e
 if [[ "$submit_rc" != "0" ]]; then
   dump_isolation "at the row 2 failure"
   cat "$submit_out" >&2; tail -60 "$agent_dir/start.log" >&2 || true
-  log "rows 3 and later: not run, row 2 failed"
-  fail "row 2: tenantctl submit failed (rc=$submit_rc)"
+  log "rows 3 to 3b and 4 need the VM: row 4 runs alone after the failure"
+  set +e
+  row4_vms_off
+  row4_rc=$?
+  set -e
+  [[ "$row4_rc" == "0" ]] && log "row 4 passed after the row 2 failure"
+  fail "row 2: tenantctl submit failed (rc=$submit_rc); row 4 rc=$row4_rc"
 fi
 lease="$(sed -n 's/^lease: *//p' "$submit_out" | head -1)"
 [[ "$lease" =~ ^[0-9]+$ ]] || fail "row 2: tenantctl did not report a lease id (see $submit_out)"
@@ -317,9 +328,6 @@ set -e
 [[ "$stop3b_rc" == "0" ]] || { cat "$test_dir/tenant-stop-3b.out" >&2; fail "row 3b: the stop of lease $lease2 did not complete"; }
 wait_until 300 10 "no VMM is left after lease $lease2" vmm_gone || fail "row 3b: a VMM is still running after the stop"
 
-# --- row 4: with VMs off and no VMM running, a start removes this host's VM tables -------------
-sudo -n pkill -f "agent-cl[i] start" || true
-no_agent_running() { ! sudo pgrep -f "agent-cl[i] start" >/dev/null 2>&1; }
 wait_until 30 2 "the VM host's Agent has stopped" no_agent_running \
   || fail "row 4: the VM host's Agent did not stop"
 off_dir="$test_dir/off-agent"
@@ -331,4 +339,6 @@ if sudo -n nft list tables | grep -q '^table inet openinfra_vm_'; then
   fail "row 4: a VM table is still loaded after a start with VMs off"
 fi
 log "row 4: the VM-off Agent ($off_provider) started and no VM table is left"
+}
 
+row4_vms_off
