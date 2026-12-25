@@ -166,13 +166,14 @@ where
         senders: Vec::new(),
         ended: false,
     };
+    let metrics_slots = slots.for_metrics();
     for stream_writer in writers {
         let stream = stream_writer.stream;
         // Metrics come last and may fail alone: the log streams are never ended for them.
-        let height = if stream == Stream::Metrics {
-            Arc::clone(&metrics_height)
+        let (height, stream_slots) = if stream == Stream::Metrics {
+            (Arc::clone(&metrics_height), &metrics_slots)
         } else {
-            Arc::clone(&log_height)
+            (Arc::clone(&log_height), slots)
         };
         match spawn_with_heads(
             stream_writer.writer,
@@ -180,7 +181,7 @@ where
             spec.lease_id,
             stream,
             spec.config,
-            slots,
+            stream_slots,
             height,
         ) {
             Ok(running) => {
@@ -204,13 +205,22 @@ where
     }
     // The reservations of this run are written once the pipelines are running: from here each
     // stream's numbers below the marker's reservation are the only ones this run may issue (SG52).
-    for (index, path) in &session.markers {
-        let start = session.numbers[*index].load(Ordering::SeqCst);
-        if let Err(error) = reserve_marker(path, start) {
+    for (index, path) in session.markers.clone() {
+        let start = session.numbers[index].load(Ordering::SeqCst);
+        if let Err(error) = reserve_marker(&path, start) {
+            if Some(index) == stream_index(Stream::Metrics) {
+                // Metrics may fail alone here too: no number and no sample goes out, and the
+                // metrics heads stay held for this session, so the silence is visible.
+                tracing::warn!(%error, "tenant metrics: the first numbers were not reserved; the logs go on");
+                session.note_metrics_unreadable();
+                session.markers.retain(|(i, _)| *i != index);
+                session.senders.retain(|(s, _)| *s != Stream::Metrics);
+                continue;
+            }
             session.stop();
             return Err(SessionError::Writer(error));
         }
-        session.reserved.lock().unwrap_or_else(|p| p.into_inner())[*index] = start;
+        session.reserved.lock().unwrap_or_else(|p| p.into_inner())[index] = start;
     }
     Ok(Some(session))
 }
@@ -1201,10 +1211,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (recipient, _secret) = generate_keypair().unwrap();
         let signer = Arc::new(CompositeKeyPair::generate(ParamSet::Composite65).unwrap());
-        let all = [Stream::Stdout, Stream::Stderr, Stream::Metrics];
+        let all = [Stream::Stdout, Stream::Metrics];
         prepare_streams(dir.path(), &all);
-        // Two slots: the log streams take both, so the metrics pipeline cannot start.
-        let slots = PipelineSlots::new(2);
+        // One slot for the logs, and half of it, none, for metrics: the metrics pipeline cannot start.
+        let slots = PipelineSlots::new(1);
         let session = start_session(spec(true, true, Accepts), &slots, |store| {
             all.iter()
                 .map(|&stream| {
@@ -1236,6 +1246,67 @@ mod tests {
             session.offer_line(Stream::Stdout, 1_000, None, b"a".to_vec()),
             Some(0),
             "the log line is still numbered"
+        );
+        session.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leases_metrics_never_take_the_slot_of_another_leases_logs() {
+        let (recipient, _secret) = generate_keypair().unwrap();
+        let signer = Arc::new(CompositeKeyPair::generate(ParamSet::Composite65).unwrap());
+        let all = [Stream::Stdout, Stream::Stderr, Stream::Metrics];
+        // Four slots: the log streams of two leases.
+        let slots = PipelineSlots::new(4);
+        let mut sessions = Vec::new();
+        for lease in ["first", "second"] {
+            let dir = tempfile::tempdir().unwrap();
+            prepare_streams(dir.path(), &all);
+            let session = start_session(spec(true, true, Accepts), &slots, |store| {
+                all.iter()
+                    .map(|&stream| {
+                        Ok(StreamWriter {
+                            stream,
+                            writer: BatchWriter::open(
+                                Arc::clone(&store),
+                                dir.path().join(stream.as_str()),
+                                true,
+                                recipient.clone(),
+                                GENESIS,
+                                Arc::clone(&signer),
+                            )?,
+                            marker: dir.path().join(format!("marker-{}", stream.as_str())),
+                        })
+                    })
+                    .collect()
+            });
+            let session = match session {
+                Ok(Some(session)) => session,
+                Ok(None) => panic!("logs are on"),
+                Err(error) => panic!("the {lease} lease lost its logs: {error:?}"),
+            };
+            sessions.push((session, dir));
+        }
+        for (session, _dir) in sessions {
+            session.stop();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_metrics_marker_that_cannot_be_written_leaves_the_logs_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let (recipient, _secret) = generate_keypair().unwrap();
+        let signer = Arc::new(CompositeKeyPair::generate(ParamSet::Composite65).unwrap());
+        let all = [Stream::Stdout, Stream::Stderr, Stream::Metrics];
+        prepare_streams(dir.path(), &all);
+        // A folder where the metrics marker goes: it can be neither read nor replaced.
+        std::fs::create_dir(dir.path().join("marker-metrics")).unwrap();
+        let session = open_streams(dir.path(), &all, &recipient, &signer);
+        assert!(!session.metrics_open(), "no sampler feeds this session");
+        assert!(session.metrics_heads_held(), "the silence is visible");
+        assert!(!session.heads_held(), "the log heads go on");
+        assert_eq!(
+            session.offer_line(Stream::Stdout, 1_000, None, b"a".to_vec()),
+            Some(0)
         );
         session.stop();
     }

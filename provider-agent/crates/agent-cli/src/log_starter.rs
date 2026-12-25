@@ -210,7 +210,8 @@ impl SessionStarter for LogStarter {
 
         let base = self.config.base_dir.join(lease_id.to_string());
         let signer = Arc::clone(&self.config.signer);
-        let metrics_on = self.config.metrics;
+        // Without an engine no sampler can run, and a stream nobody feeds would still have live heads.
+        let metrics_on = self.config.metrics && self.engine.is_some();
         let open_writers = move |store: Arc<agent_chain::granted_store::GrantedStore>| {
             let mut writers = Vec::with_capacity(3);
             // The logs first: metrics come last, and a metrics failure never ends the logs.
@@ -242,7 +243,12 @@ impl SessionStarter for LogStarter {
                             tracing::warn!(%error, "tenant metrics: the metrics folder was not made; the logs go on");
                             continue;
                         }
-                        std::fs::write(base.join(METRICS_CREATED_MARKER), b"")?;
+                        if let Err(error) = std::fs::write(base.join(METRICS_CREATED_MARKER), b"") {
+                            tracing::warn!(%error, "tenant metrics: the metrics folder was not recorded; the logs go on");
+                            // Without its record, a later loss of the folder would not be noticed.
+                            let _ = std::fs::remove_dir_all(&dir);
+                            continue;
+                        }
                     } else {
                         create_stream(&dir, lease_id, stream)?;
                     }
@@ -307,6 +313,7 @@ impl SessionStarter for LogStarter {
             self.docker.clone(),
             container_id.to_string(),
             self.engine.clone(),
+            self.runtime.clone(),
         ))))
     }
 }
@@ -382,6 +389,7 @@ impl PumpedSession {
         docker: Docker,
         container: String,
         engine: Option<Arc<dyn agent_executor::ContainerEngine>>,
+        runtime: tokio::runtime::Handle,
     ) -> Self {
         let session = Arc::new(session);
         let (stop_tx, stop_rx) = oneshot::channel();
@@ -398,6 +406,7 @@ impl PumpedSession {
                 Arc::new(metrics_sampler::EngineReads(engine));
             let handle = thread::spawn(move || {
                 metrics_sampler::run_sampler(
+                    &runtime,
                     reads,
                     container,
                     sink,
@@ -425,11 +434,12 @@ impl LogSink for PumpedSession {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
-        if let Some(pump) = self.pump.take() {
-            let _ = pump.join();
-        }
+        // Told together with the pump, so a slow last sample does not delay the logs' drain.
         if let Some(stop) = self.sampler_stop.take() {
             let _ = stop.send(());
+        }
+        if let Some(pump) = self.pump.take() {
+            let _ = pump.join();
         }
         if let Some(sampler) = self.sampler.take() {
             let _ = sampler.join();

@@ -32,7 +32,7 @@ pub struct Reading {
 
 /// Where the samples go. The session implements it; a test records them.
 pub trait SampleSink: Send + Sync {
-    /// Queues one encoded record on the metrics stream. False when it was not queued.
+    /// Numbers one encoded record and queues it on the metrics stream. False when it got no number.
     fn offer(&self, payload: Vec<u8>, at_ms: u64) -> bool;
     /// The sampler cannot read its container: the metrics heads are held.
     fn unreadable(&self);
@@ -102,9 +102,13 @@ pub async fn read_counters(
 }
 
 /// Runs the sampler for one container until `stop` is signalled or its sender is dropped. The first
-/// sample comes one interval after the start. Each failed read is reported once, and the first good
+/// sample comes one interval after the start. The reads run on `runtime`, the Agent's own: the engine's
+/// Docker client is shared with the executor, and over TCP it keeps its connections in a pool. A
+/// connection opened on a runtime of the sampler's own would sleep between two samples, and the billing
+/// read or the stop that is handed it would wait for the next one. Each failed read is reported once, and the first good
 /// read after it reports the sampler readable again, so the counts balance when the sampler ends.
 pub fn run_sampler(
+    runtime: &tokio::runtime::Handle,
     reads: Arc<dyn CounterReads>,
     container: String,
     sink: Arc<dyn SampleSink>,
@@ -112,18 +116,6 @@ pub fn run_sampler(
     interval: Duration,
     clock: fn() -> u64,
 ) {
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            tracing::warn!(container_id = container.as_str(), %error, "tenant metrics: no runtime for the sampler");
-            // It never ran: the metrics heads of this lease are held, as the log pumps' are.
-            sink.unreadable();
-            return;
-        }
-    };
     let mut unreadable = false;
     loop {
         match stop.recv_timeout(interval) {
@@ -135,14 +127,23 @@ pub fn run_sampler(
         });
         match read {
             Ok(Ok(reading)) => {
-                if unreadable {
+                let at_ms = clock();
+                // A record the queue does not take is a hole the pipeline declares. One that gets no number
+                // leaves no hole: the metrics heads are held, as for a sample that cannot be read.
+                let mut numbered = true;
+                for payload in encode_samples(at_ms, &reading) {
+                    numbered &= sink.offer(payload, at_ms);
+                }
+                if numbered && unreadable {
                     sink.readable();
                     unreadable = false;
-                }
-                let at_ms = clock();
-                for payload in encode_samples(at_ms, &reading) {
-                    // A record the queue does not take is a hole the pipeline declares; the next sample goes on.
-                    let _ = sink.offer(payload, at_ms);
+                } else if !numbered && !unreadable {
+                    tracing::warn!(
+                        container_id = container.as_str(),
+                        "tenant metrics: a sample could not be numbered; the logs go on"
+                    );
+                    sink.unreadable();
+                    unreadable = true;
                 }
             }
             Ok(Err(error)) => {
@@ -227,6 +228,136 @@ mod tests {
         42
     }
 
+    fn tests_runtime() -> &'static tokio::runtime::Handle {
+        static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+        RUNTIME
+            .get_or_init(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .expect("a runtime")
+            })
+            .handle()
+    }
+
+    /// Reads through a real Docker client, as the engine's does, that the executor shares.
+    struct SharedClient {
+        docker: bollard::Docker,
+        read: std::sync::mpsc::Sender<()>,
+    }
+
+    #[async_trait::async_trait]
+    impl CounterReads for SharedClient {
+        async fn usage(&self, _container: &str) -> Result<Option<ContainerUsage>, ExecutorError> {
+            let answer = self.docker.ping().await;
+            answer.map_err(|error| ExecutorError::Engine(error.to_string()))?;
+            Ok(None)
+        }
+
+        async fn egress(&self, _container: &str) -> Result<u64, ExecutorError> {
+            let _ = self.read.send(());
+            Ok(300)
+        }
+    }
+
+    /// Between two samples, a call the executor makes on the same Docker client is answered at once:
+    /// over TCP the client's connections are pooled, so a sample must not leave one asleep in it.
+    #[test]
+    fn a_sample_never_delays_the_executors_own_docker_calls() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let runtime = tests_runtime();
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .expect("a port");
+        let address = format!("http://{}", listener.local_addr().expect("an address"));
+        runtime.spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut request = [0u8; 4096];
+                    while matches!(stream.read(&mut request).await, Ok(n) if n > 0) {
+                        let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nOK";
+                        if stream.write_all(answer).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let docker = bollard::Docker::connect_with_http(&address, 30, bollard::API_DEFAULT_VERSION)
+            .expect("a client");
+        let (read_tx, read_rx) = std::sync::mpsc::channel();
+        let reads: Arc<dyn CounterReads> = Arc::new(SharedClient {
+            docker: docker.clone(),
+            read: read_tx,
+        });
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let sampler = std::thread::spawn(move || {
+            run_sampler(
+                tests_runtime(),
+                reads,
+                "c1".to_string(),
+                Arc::new(Recorder::default()),
+                stop_rx,
+                Duration::from_secs(3),
+                clock,
+            )
+        });
+        read_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a sample");
+        std::thread::sleep(Duration::from_millis(100));
+        let answered = runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(1), docker.ping()).await });
+        let _ = stop_tx.send(());
+        sampler.join().expect("the sampler ends");
+        assert!(
+            matches!(answered, Ok(Ok(_))),
+            "the executor's call waited for the sampler: {answered:?}"
+        );
+    }
+
+    /// A sink that gives no number, as when the marker's reservation cannot be written.
+    #[derive(Default)]
+    struct NoNumber(Recorder);
+
+    impl SampleSink for NoNumber {
+        fn offer(&self, _payload: Vec<u8>, _at_ms: u64) -> bool {
+            false
+        }
+        fn unreadable(&self) {
+            self.0.unreadable();
+        }
+        fn readable(&self) {
+            self.0.readable();
+        }
+    }
+
+    #[test]
+    fn a_sample_that_gets_no_number_holds_the_metrics_heads() {
+        let sink = Arc::new(NoNumber::default());
+        let for_thread: Arc<dyn SampleSink> = sink.clone();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let sampler = std::thread::spawn(move || {
+            run_sampler(
+                tests_runtime(),
+                Arc::new(Script {
+                    reads: AtomicU64::new(0),
+                    fail_first: 0,
+                }),
+                "c1".to_string(),
+                for_thread,
+                stop_rx,
+                Duration::from_millis(5),
+                clock,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(*sink.0.events.lock().unwrap(), vec!["unreadable"]);
+        stop_tx.send(()).unwrap();
+        sampler.join().unwrap();
+    }
+
     fn decode_all(payloads: &[Vec<u8>]) -> Vec<(String, i64)> {
         payloads
             .iter()
@@ -300,6 +431,7 @@ mod tests {
         let sink_for_thread: Arc<dyn SampleSink> = sink.clone();
         let handle = std::thread::spawn(move || {
             run_sampler(
+                tests_runtime(),
                 reads,
                 "c1".to_string(),
                 sink_for_thread,
@@ -336,6 +468,7 @@ mod tests {
         let sink_for_thread: Arc<dyn SampleSink> = sink.clone();
         let handle = std::thread::spawn(move || {
             run_sampler(
+                tests_runtime(),
                 reads,
                 "c1".to_string(),
                 sink_for_thread,
