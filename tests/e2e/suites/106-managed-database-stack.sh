@@ -116,7 +116,21 @@ if docker exec "$other_container" getent hosts "$db_wid.pgdb.openinfra.internal"
   fail "another tenant's container resolves the database's name"
 fi
 
-log "5. the lease ends: the database container stops, and its volume is kept"
+log "5. the switch is turned off while the database lease runs: the database keeps serving, a new one is refused"
+# Turned off for the Agent only, through the Compose environment. To confirm on the runner before the first run:
+# that deployments/docker-compose.yml passes this variable to provider-agent.
+OPENINFRA_AGENT_MANAGED_DATABASES=0 "${compose[@]}" up -d --no-deps --force-recreate provider-agent >/dev/null 2>&1 \
+  || fail "could not restart the Agent with the switch off"
+wait_until 180 "docker exec $customer sh -c 'psql \"\$(cat /run/secrets/db-connection)\" -Atc \"select v from t\"' | grep -qx 42" \
+  || fail "the database does not serve the row with the switch off"
+new_dir="$work/db-new"
+third_wid="$(workload_id)"
+if "$tenantctl" database create --dir "$new_dir" --workload-id "$third_wid" --chain "$chain" \
+  --wallet "$work/owner.key" --image "$MDB_PG18_IMAGE" >"$work/off-create.txt" 2>&1; then
+  fail "a new database was accepted with the switch off"
+fi
+
+log "6. the lease ends: the database container stops, and its volume is kept"
 "$tenantctl" stop --wallet "$work/owner.key" --chain "$chain" --lease-id "$db_lease" >"$work/stop.txt" 2>&1 \
   || fail "the stop was refused (see $work/stop.txt)"
 wait_until 180 "! docker ps -q --filter label=openinfra.kind=managed-postgres | grep -q ." \
@@ -124,7 +138,7 @@ wait_until 180 "! docker ps -q --filter label=openinfra.kind=managed-postgres | 
 volume="$(docker volume ls -q | grep '^openinfra-pgdata-' | head -1)"
 [[ -n "$volume" ]] || fail "the kept volume is gone before its 7 days"
 
-log "6. the kept volume still holds the data"
+log "7. the kept volume still holds the data"
 docker run --rm -v "$volume:/data:ro" --entrypoint sh "$MDB_PG18_IMAGE" -c 'test -d /data' \
   || fail "the kept volume has no data"
 
