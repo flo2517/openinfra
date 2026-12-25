@@ -387,7 +387,12 @@ probe_send() { # bundle payload-file [--first-send]: a message to a key no reade
 }
 roll_nodes() { # bundle: restart each node in turn; the queue must confirm a send at 3 of 5 or more during each restart
   local b="$1" j n out ok firstflag="--first-send"
-  # The first send at a new version takes its pins only with the explicit --first-send (QG58); later sends need none.
+  # Right after the list change, a send without --first-send is refused by name: the new version takes its pins only with
+  # the explicit --first-send. Nothing is sent by that refusal.
+  out="$(probe_send "$b" "$work/probe.txt" || true)"
+  grep -q -- "--first-send" <<<"$out" || fail "a send right after the list change without --first-send was not refused by name: $out"
+  if grep -Eq "confirmed by" <<<"$out"; then fail "a send without --first-send was confirmed after the list change: $out"; fi
+  # The send with --first-send takes the pins; later sends need none.
   for j in $(seq 1 "$replicas"); do
     restart_node "$j" "$b"
     ok=""
@@ -398,6 +403,9 @@ roll_nodes() { # bundle: restart each node in turn; the queue must confirm a sen
     done
     [[ -n "$ok" ]] || fail "during the restart of node $j no send was confirmed at 3 of 5: $out"
   done
+  # After the roll a normal send, with no flag, is confirmed.
+  out="$(probe_send "$b" "$work/probe.txt" || true)"
+  grep -Eq "confirmed by [3-5] of 5" <<<"$out" || fail "a normal send after the roll was not confirmed: $out"
 }
 drain_as() { # label wallet private-file expected-text: read until the expected text opens, skipping entries not sealed to this reader
   local label="$1" wallet="$2" priv="$3" want="$4" i out text seq hash
