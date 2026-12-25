@@ -276,6 +276,7 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	for _, qhex := range startOrder(bundleByQueue, store.QueueBytes) {
 		b := bundleByQueue[qhex]
 		store.SetQueueProducers(b.QueueID, len(b.Policy.Producers))
+		store.SetQueueRetentionDays(b.QueueID, b.Policy.RetentionDays)
 		closed, err := node.ReserveQueueAt(b.QueueID, b.Policy.MaxBytes)
 		if err != nil {
 			fmt.Fprintf(out, "queue %s is not served by this node: %v\n", qhex, err)
