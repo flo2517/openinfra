@@ -166,31 +166,46 @@ func runLogsLease(args []string) error {
 		nodes = append(nodes, address)
 	}
 
+	sig, err := openLeaseSignatures(context.Background(), leaseKeyInputs{
+		chainRPC: *chainRPC, statementPath: *statementPath, pinPath: *pinPath, oldStatements: *oldStatements,
+		keystorePath: *keystorePath, trustRPC: *trustRPC, acceptChangedKey: *acceptChangedKey, raw: *raw, strict: *strict,
+	}, rec, *leaseID)
+	if err != nil {
+		return err
+	}
 	store, err := openLeaseStore(*chainRPC, *indexPath, *rootPath, *keyPath, *trustRPC)
 	if err != nil {
 		return err
 	}
-	lister := store
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	copies, unanswered, err := listLeaseCopies(ctx, lister, nodes, *leaseID)
+	// One time budget per node for the listing and the reads together (SG93).
+	ctx = withNodeClock(ctx)
+	copies, unanswered, err := listLeaseCopies(ctx, store, nodes, *leaseID)
 	if err != nil {
 		return err
 	}
-	contents, err := fetchLeaseContents(ctx, store, copies)
+	// The newest heads only are downloaded (SG112); the batches are all read.
+	copies = selectHeadCopies(copies, headReadLimit)
+	contents, err := fetchCheckedContents(ctx, store, batchCopies(copies), sig.accept)
 	if err != nil {
 		return err
 	}
 	reportLeaseContents(os.Stdout, contents)
-	signErr := checkLeaseLogs(ctx, contents, *leaseID, rec, leaseKeyInputs{
-		chainRPC: *chainRPC, statementPath: *statementPath, pinPath: *pinPath, oldStatements: *oldStatements,
-		keystorePath: *keystorePath, trustRPC: *trustRPC, acceptChangedKey: *acceptChangedKey, raw: *raw, strict: *strict,
-	}, time.Now())
-	listErr := reportLeaseListing(os.Stdout, *leaseID, len(nodes), tenantlogs.Merge(listingsFromCopies(nodes, copies, unanswered)), *strict)
-	if signErr != nil {
-		return signErr
+	headGaps := headGapNodes(contents, unanswered)
+	incomplete, streamErr := sig.checkStreams(contents, headGaps)
+	if streamErr != nil {
+		return streamErr
 	}
-	return listErr
+	union := tenantlogs.Merge(listingsFromCopies(nodes, copies, unanswered))
+	if err := reportLeaseListing(os.Stdout, *leaseID, len(nodes), union, *strict); err != nil {
+		return err
+	}
+	reasons := append(append([]string(nil), contents.incompleteReasons()...), incomplete...)
+	if union.Incomplete {
+		reasons = append([]string{"a node did not answer"}, reasons...)
+	}
+	return leaseExit(os.Stdout, *strict, reasons)
 }
 
 // openLeaseStore builds the object store the listing reads through, with the same settings as the

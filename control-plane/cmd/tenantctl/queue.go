@@ -460,7 +460,12 @@ func runQueueDeadLetters(args []string, out io.Writer) error {
 		queueBytes = b
 		f.queueID = *queueIDHex
 	}
-	if err := f.check(); err != nil {
+	if src.replicasPath != "" {
+		// the file names each replica's address, provider and lease, so the Agent flags are not asked for.
+		if err := f.checkQuorum(); err != nil {
+			return err
+		}
+	} else if err := f.check(); err != nil {
 		return err
 	}
 	if *consumerPrivate == "" || *producerPub == "" {
@@ -500,9 +505,7 @@ func readDeadLetters(out io.Writer, f *queueFlags, queueBytes []byte, producer [
 		fr := *f
 		fr.agent = r.addr
 		fr.providerHex = r.providerHex
-		if r.lease != 0 {
-			fr.leaseID = r.lease
-		}
+		fr.leaseID = replicaLease(r, f.leaseID)
 		targets = append(targets, target{fr})
 	}
 	seen := map[uint64]bool{}
