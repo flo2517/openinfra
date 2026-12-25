@@ -502,6 +502,7 @@ pub fn gate_allows_writes(memory: &GateMemory, workload_id: &str, now_ms: u64) -
 /// database the gate stopped is started again. One failing database does not end the pass.
 pub async fn recheck_write_gate(
     engine: &dyn ContainerEngine,
+    store: &agent_executor::SecretStore,
     path: &DatabasePath<'_>,
     now_ms: u64,
     memory: &mut GateMemory,
@@ -650,13 +651,25 @@ pub async fn recheck_write_gate(
                     continue;
                 }
                 let volume = database_volume_name(&record.workload_id);
-                if let Err(error) = engine
-                    .start(
-                        &container,
-                        agent_core::gate::StartMounts::Volumes(&[volume.as_str()]),
-                    )
-                    .await
+                let started = match crate::prepare_start(
+                    engine,
+                    store,
+                    &record.workload_id,
+                    &container,
+                )
+                .await
                 {
+                    Ok(proof) => {
+                        crate::start_checked(
+                            engine,
+                            proof,
+                            agent_core::gate::StartMounts::Volumes(&[volume.as_str()]),
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = started {
                     state.restart_attempts += 1;
                     let delay_ms = (1000u64 << state.restart_attempts.min(6)).min(60_000);
                     state.next_restart_ms = now_ms + delay_ms;

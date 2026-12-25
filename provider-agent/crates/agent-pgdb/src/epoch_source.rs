@@ -497,13 +497,24 @@ impl PgDatabaseAdmission {
                 continue;
             }
             let volume = crate::caller::database_volume_name(&id);
-            let outcome = self
-                .engine
-                .start(
-                    &container,
-                    agent_core::gate::StartMounts::Volumes(&[volume.as_str()]),
-                )
-                .await;
+            let outcome = match crate::prepare_start(
+                self.engine.as_ref(),
+                &self.store,
+                &id,
+                &container,
+            )
+            .await
+            {
+                Ok(proof) => {
+                    crate::start_checked(
+                        self.engine.as_ref(),
+                        proof,
+                        agent_core::gate::StartMounts::Volumes(&[volume.as_str()]),
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
             // DP51: every start is an attempt, and the next one waits longer.
             let attempts = attempts + 1;
             let delay_ms = (1000u64 << attempts.min(6)).min(60_000);
@@ -543,7 +554,8 @@ impl PgDatabaseAdmission {
     ) -> Result<crate::caller::GatePass, crate::PgError> {
         let unused = EpochSnapshot::new();
         let path = self.path(&unused);
-        crate::caller::recheck_write_gate(self.engine.as_ref(), &path, now_ms, memory).await
+        crate::caller::recheck_write_gate(self.engine.as_ref(), &self.store, &path, now_ms, memory)
+            .await
     }
 
     fn path<'a>(&'a self, epochs: &'a EpochSnapshot) -> crate::caller::DatabasePath<'a> {

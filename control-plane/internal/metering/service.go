@@ -259,6 +259,9 @@ type Service struct {
 	// epoch gates billing (ADR-078): the zero value is unset, so an
 	// unconfigured service records evidence but charges nothing.
 	epoch Epoch
+	// epochStore, when set, is read for each statement, so that a date accepted
+	// by another replica counts here too.
+	epochStore EpochStore
 	// genesisHash names the chain whose statements are accepted.
 	genesisHash [32]byte
 }
@@ -272,6 +275,30 @@ func NewService(repository Repository) *Service {
 func (s *Service) WithEpoch(epoch Epoch) *Service {
 	s.epoch = epoch
 	return s
+}
+
+// WithEpochStore makes the service read the accepted epoch for each statement:
+// a replica that started before any date was accepted then prices from the date
+// another one stored.
+func (s *Service) WithEpochStore(store EpochStore) *Service {
+	s.epochStore = store
+	return s
+}
+
+// epochInForce is the accepted epoch when there is one, else the service's own.
+func (s *Service) epochInForce(ctx context.Context) (Epoch, error) {
+	epoch := s.epoch
+	if s.epochStore == nil {
+		return epoch, nil
+	}
+	stored, found, err := s.epochStore.StoredEpoch(ctx)
+	if err != nil {
+		return Epoch{}, fmt.Errorf("read the metering epoch: %w", err)
+	}
+	if found {
+		epoch.Set, epoch.Start = true, stored
+	}
+	return epoch, nil
 }
 
 // WithGenesis sets the genesis block hash of the chain the leases are on: only
@@ -387,6 +414,11 @@ func (s *Service) recordUsage(ctx context.Context, providerID string, response *
 			fmt.Sprintf("current price version %d has no schedule", CurrentPriceVersion))
 	}
 	periodStart := time.Unix(int64(summary.PeriodStart), 0).UTC()
+	// Unread, the date is not taken for unset: the statement is read again later.
+	epoch, err := s.epochInForce(ctx)
+	if err != nil {
+		return Result{}, err
+	}
 	price := func(added Usage, baseline Baseline) (Charge, error) {
 		// ADR-078 §4 (MU5): the counters a statement adds start at the previous
 		// accepted statement, or at the workload's creation for the first one.
@@ -394,14 +426,14 @@ func (s *Service) recordUsage(ctx context.Context, providerID string, response *
 		// before the epoch is never billed, even when the first accepted
 		// statement comes after the epoch. The start is the server's own time
 		// (MU7), never the provider's period_start.
-		if !s.epoch.BaselineInEpoch(baseline) {
+		if !epoch.BaselineInEpoch(baseline) {
 			return Charge{}, nil
 		}
 		start := baseline.WorkloadCreatedAt
 		if baseline.PreviousAcceptedAt != nil {
 			start = *baseline.PreviousAcceptedAt
 		}
-		return ChargeForPeriod(s.epoch, start, schedule, added.CPUCoreSeconds, added.RAMMBSeconds, added.StorageGBSeconds, added.NetworkEgressMB, added.NetworkIngressMB)
+		return ChargeForPeriod(epoch, start, schedule, added.CPUCoreSeconds, added.RAMMBSeconds, added.StorageGBSeconds, added.NetworkEgressMB, added.NetworkIngressMB)
 	}
 
 	hash := evidenceHash(signedBytes(s.genesisHash, summary))

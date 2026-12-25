@@ -57,6 +57,9 @@
 #          x 3 s ~ 3.4 h) -- outside every suite's budget (run.sh's
 #          per-suite timeout is 30 min) and outside any CI job's; the
 #          mechanism is pinned where it can run, not mocked here.
+#   row V1 a volume is mounted only by the account it was made for: another
+#          tenant's lease naming it gets no container, the owner's next lease
+#          reads what the first one left.
 #
 # PREREQUISITES (the suite fails loudly, by name, when they are not met --
 # never a silent skip, never a mock):
@@ -231,7 +234,11 @@ if [[ "$k9_attested" == "1" ]]; then
 fi
 # Memory has a price in row 1 (below), and the escrow must cover the Agent's
 # minimum at the workload's limits: one second keeps that within the tenant's funds.
-provider_id="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_MIN_FUNDED_SECS=1 E2E_AGENT_ZONE="$zone_70" E2E_AGENT_NO_JOIN="$rotate_key" \
+# Row R1 reads the Agent's own certificate on record, which only an enrolled
+# join gets (ADR-027). The rotation run has no join; the other runs enroll.
+enroll_70=""
+if [[ -z "$rotate_key" ]]; then enroll_70=1; fi
+provider_id="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_MIN_FUNDED_SECS=1 E2E_AGENT_ZONE="$zone_70" E2E_AGENT_NO_JOIN="$rotate_key" E2E_AGENT_ENROLL="$enroll_70" \
   E2E_AGENT_QUICK_STATEMENTS="$rotate_key" \
   start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "http://127.0.0.1:${mailbox_port}")" \
   || fail "pull agent failed to join/start"
@@ -969,9 +976,172 @@ fi
 log "row 3: the withheld lease is tracked (awaiting, abandon_at named in the Agent's log), nothing deployed, nothing confirmed, capacity untouched"
 echo "row 3  withheld spec fails closed: PASS within budget (awaiting tracked; no deploy; no early release). RESIDUAL (named, not mocked): the timeout -> abandon_unstarted_lease -> capacity-released half is proven by agent-chain's pull.rs integration test (\"a withheld spec is awaited and the timeout still abandons\": real chain double, real codec, real abandonment submission) + the pallet's own tests; the full 4096-block (~3.4 h) E2E wait is outside every suite/CI budget."
 
+# --- row V1: a volume is mounted only by the account it was made for ----------
+# A tenant's workload creates a volume and a marker is put in it. Another
+# tenant's lease naming the same volume is refused and gets no container. The
+# owner's next lease mounts it and finds the marker. `docker cp` reads and
+# writes through the mount, so the pause image is enough.
+v1_volume="$(uuidgen)"
+v1_other_seed="$test_dir/tenant-v1-other.key"
+(umask 077 && head -c 32 /dev/urandom >"$v1_other_seed")
+v1_other_account="$("$E2E_BIN_DIR/tenantctl" account --wallet "$v1_other_seed")" \
+  || fail "row V1: tenantctl account failed"
+SUBSTRATE_RPC_URL="$chain_rpc" "$repo_root/deployments/scripts/fund-dev-providers.sh" \
+  "$v1_other_account:suite70-tenant-v1" >/dev/null \
+  || fail "row V1: could not fund the other tenant"
+
+# v1_submit <seed> <workload>: schedules a lease naming the volume on this Agent,
+# funds its escrow and sets v1_lease.
+v1_submit() {
+  local seed="$1" workload="$2" out="$test_dir/tenant-v1-$2.out"
+  "$E2E_BIN_DIR/tenantctl" submit --wallet "$seed" --chain "$chain_rpc" \
+    --mailboxes "http://127.0.0.1:${mailbox_port}" \
+    --image "$row1_image" --volume "$v1_volume:/data" \
+    --workload-id "$workload" --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
+    --zone "$zone_70" --duration-blocks 20000 --wait-secs 120 >"$out" 2>&1 \
+    || { cat "$out" >&2; fail "row V1: the submission failed"; }
+  v1_lease="$(sed -n 's/^lease: *//p' "$out" | head -1)"
+  [[ "$v1_lease" =~ ^[0-9]+$ ]] && grep -q "delivery:.*HTTP 200" "$out" \
+    && grep -qE "^provider: *$pull_account\$" "$out" \
+    || { cat "$out" >&2; fail "row V1: no lease on this Agent with its spec delivered"; }
+  "$E2E_BIN_DIR/tenantctl" escrow fund --wallet "$seed" --chain "$chain_rpc" \
+    --lease "$v1_lease" --provider "$pull_account" --max-charge 200 \
+    --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 --schema 1 \
+    --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --network-mb-per-second 0 \
+    --yes >"$out.escrow" 2>&1 \
+    || { cat "$out.escrow" >&2; fail "row V1: tenantctl escrow fund failed"; }
+}
+v1_deployed() {
+  wait_until 180 3 "row V1: the Agent to deploy workload $1" deployed_from_spec "$1" \
+    || { tail -n 80 "$agent_dir/start.log" >&2 || true; fail "row V1: workload $1 was not deployed"; }
+}
+
+v1_first="$(uuidgen)"
+v1_submit "$tenant_seed" "$v1_first"
+v1_deployed "$v1_first"
+printf 'suite70-v1-%s\n' "$v1_volume" >"$test_dir/v1-marker"
+docker cp "$test_dir/v1-marker" "openinfra-${v1_first}:/data/marker" \
+  || fail "row V1: could not put the marker in the volume"
+
+v1_refused_workload="$(uuidgen)"
+v1_submit "$v1_other_seed" "$v1_refused_workload"
+v1_refused() {
+  sed 's/\x1b\[[0-9;]*m//g' "$agent_dir/start.log" \
+    | grep -E "lease_id=$v1_lease([^0-9]|$)" \
+    | grep -qF "does not belong to the account of this lease"
+}
+wait_until 180 3 "row V1: the Agent to refuse the other tenant's lease" v1_refused \
+  || { tail -n 80 "$agent_dir/start.log" >&2 || true; fail "row V1: the other tenant's lease was not refused"; }
+[[ -z "$(docker ps -a --filter "name=openinfra-${v1_refused_workload}" --format '{{.ID}}')" ]] \
+  || fail "row V1: the other tenant's workload has a container"
+
+v1_next="$(uuidgen)"
+v1_submit "$tenant_seed" "$v1_next"
+v1_deployed "$v1_next"
+docker cp "openinfra-${v1_next}:/data/marker" "$test_dir/v1-marker-read" \
+  || fail "row V1: the owner's next workload has no marker"
+cmp -s "$test_dir/v1-marker" "$test_dir/v1-marker-read" \
+  || fail "row V1: the marker differs in the owner's next workload"
+echo "row V1  a volume is mounted only by its own account: PASS (another tenant refused with no container; the owner's next lease read the marker)"
+
+# --- row R1: a certificate not on record joins again by itself ---------------
+# The state a certificate issued before the migration has: its record is not
+# on the Control Plane. The Control Plane refuses it with the join-again trailer,
+# the Agent joins again by itself, and its running container keeps its id and
+# start time. Without the automatic join the heartbeats never come back, so this
+# row fails on its wait.
+# Suite 71 runs this suite with a rotated key; the join still refuses a rotated
+# key (lifted in a later change), so R1 is skipped there with that reason.
+if [[ "${E2E_SUITE70_ROTATE_KEY:-}" == "1" ]]; then
+  echo "row R1  join again on a certificate not on record: SKIPPED (the join still refuses a rotated key)"
+else
+  # The Control Plane is stopped for this suite's submission rows, and the refusal R1 waits for is one
+  # the Control Plane sends. Start it again, and wait until it is healthy, before R1 begins. The cleanup
+  # restores it in any case.
+  "${compose[@]}" start control-plane >/dev/null \
+    || fail "row R1: could not start the Control Plane for the refusal"
+  r1_cp_healthy() {
+    [[ "$(docker inspect --format '{{.State.Health.Status}}' "$("${compose[@]}" ps -q control-plane)" 2>/dev/null)" == "healthy" ]]
+  }
+  wait_until 180 3 "row R1: the Control Plane to be healthy" r1_cp_healthy \
+    || fail "row R1: the Control Plane did not become healthy"
+  r1_seed="$test_dir/tenant-r1.key"
+  (umask 077 && head -c 32 /dev/urandom >"$r1_seed")
+  r1_account="$("$E2E_BIN_DIR/tenantctl" account --wallet "$r1_seed")" \
+    || fail "row R1: tenantctl account failed"
+  SUBSTRATE_RPC_URL="$chain_rpc" "$repo_root/deployments/scripts/fund-dev-providers.sh" \
+    "$r1_account:suite70-tenant-r1" >/dev/null \
+    || fail "row R1: could not fund the tenant"
+  r1_workload="$(uuidgen)"
+  r1_out="$test_dir/tenant-r1.out"
+  "$E2E_BIN_DIR/tenantctl" submit --wallet "$r1_seed" --chain "$chain_rpc" \
+    --mailboxes "http://127.0.0.1:${mailbox_port}" \
+    --image "$(docker inspect --format='{{index .RepoDigests 0}}' registry.k8s.io/pause:3.9)" \
+    --workload-id "$r1_workload" --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
+    --zone "$zone_70" --duration-blocks 20000 --wait-secs 120 >"$r1_out" 2>&1 \
+    || { cat "$r1_out" >&2; fail "row R1: the submission failed"; }
+  r1_lease="$(sed -n 's/^lease: *//p' "$r1_out" | head -1)"
+  [[ "$r1_lease" =~ ^[0-9]+$ ]] || fail "row R1: no lease id (see $r1_out)"
+  grep -qE "^provider: *$agent_chain_account\$" "$r1_out" && grep -q "delivery:.*HTTP 200" "$r1_out" \
+    || { cat "$r1_out" >&2; fail "row R1: the lease is not on this Agent, or its spec was not delivered"; }
+  "$E2E_BIN_DIR/tenantctl" escrow fund --wallet "$r1_seed" --chain "$chain_rpc" \
+    --lease "$r1_lease" --provider "$agent_chain_account" --max-charge 600 \
+    --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 --schema 1 \
+    --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --network-mb-per-second 0 \
+    --yes >"$r1_out.escrow" 2>&1 \
+    || { cat "$r1_out.escrow" >&2; fail "row R1: the tenant could not fund its escrow"; }
+
+  r1_container() { docker ps --filter "name=openinfra-${r1_workload}" --format '{{.ID}}'; }
+  r1_running() { [[ "$(r1_container | wc -l)" == "1" ]]; }
+  wait_until 180 3 "row R1: the Agent to run the container" r1_running \
+    || fail "row R1: no running container for lease $r1_lease"
+  r1_id_before="$(r1_container)"
+  r1_started_before="$(docker inspect --format '{{.State.StartedAt}}' "$r1_id_before")"
+
+  # The Agent's certificate is on record before the change.
+  r1_recorded() {
+    psql_exec "SELECT count(*) FROM provider_certificates WHERE provider_id='$provider_id';" | tr -d '[:space:]'
+  }
+  [[ "$(r1_recorded)" -ge 1 ]] || fail "row R1: no certificate on record for the Agent before the change"
+
+  # The state of a certificate from before the migration: its record is gone.
+  psql_exec "DELETE FROM provider_certificates WHERE provider_id='$provider_id';" >/dev/null \
+    || fail "row R1: could not remove the Agent's certificate record"
+  r1_log_mark="$(wc -l <"$agent_dir/start.log")"
+  r1_since_mark() { tail -n +"$((r1_log_mark + 1))" "$agent_dir/start.log" | sed 's/\x1b\[[0-9;]*m//g'; }
+
+  r1_refused() { r1_since_mark | grep -q "is not on record for its provider"; }
+  wait_until 120 3 "row R1: the Agent to be refused" r1_refused \
+    || { tail -n 80 "$agent_dir/start.log" >&2 || true; fail "row R1: the Agent was not refused for the missing record (see $agent_dir/start.log)"; }
+  # The refusal is in the log. Drop the heartbeat entry the Agent wrote before it,
+  # so a live entry read after the join can only come from a heartbeat accepted
+  # after the join.
+  redis_exec DEL "openinfra:heartbeat:$provider_id" >/dev/null \
+    || fail "row R1: could not remove the Agent's heartbeat entry"
+  [[ "$(redis_exec EXISTS "openinfra:heartbeat:$provider_id" | tr -d '\r[:space:]')" == "0" ]] \
+    || fail "row R1: the Agent's heartbeat entry is still there after its removal"
+
+  r1_joined() { r1_since_mark | grep -q "joined again: the new certificate is stored"; }
+  wait_until 300 5 "row R1: the Agent to join again by itself" r1_joined \
+    || { tail -n 120 "$agent_dir/start.log" >&2 || true; fail "row R1: the Agent did not join again (see $agent_dir/start.log)"; }
+
+  r1_recorded_again() { [[ "$(r1_recorded)" -ge 1 ]]; }
+  wait_until 120 3 "row R1: the new certificate on record" r1_recorded_again \
+    || fail "row R1: the new certificate was not recorded"
+  wait_until 120 3 "row R1: heartbeats accepted again" heartbeat_ttl_positive "$provider_id" \
+    || fail "row R1: heartbeats were not accepted again after the join"
+
+  r1_id_after="$(r1_container)"
+  r1_started_after="$(docker inspect --format '{{.State.StartedAt}}' "$r1_id_after" 2>/dev/null || true)"
+  [[ "$r1_id_after" == "$r1_id_before" && "$r1_started_after" == "$r1_started_before" ]] \
+    || fail "row R1: the running container changed (id $r1_id_before -> '$r1_id_after', started $r1_started_before -> '$r1_started_after')"
+  echo "row R1  certificate not on record: refused, joined again by itself, heartbeats accepted again, container unchanged (lease $r1_lease): PASS"
+fi
+
 # --- the row summary (ADR-043 §2's discipline) --------------------------------
 echo
 echo "suite 70 summary (issue #229 slice 2, ADR-045 §3-§4):"
 echo "  row 1  submission with no Control Plane running: PASS"
 echo "  row 2  mismatched spec refused:                  PASS"
 echo "  row 3  withheld spec fails closed:               PASS (timeout half: integration-proven, E2E residual named above)"
+echo "  row V1 a volume is mounted only by its account:  PASS"

@@ -237,6 +237,8 @@ services:
       # ADR-078: usage collection, off by default, and the event log keys used before the present one.
       OPENINFRA_METERING_COLLECTOR_ENABLED: "${OPENINFRA_METERING_COLLECTOR_ENABLED:-false}"
       OPENINFRA_EVENT_LOG_EARLIER_SIGNERS: "${OPENINFRA_EVENT_LOG_EARLIER_SIGNERS:-}"
+      # ADR-078: empty bills nothing. A date set here is stored and cannot be changed.
+      OPENINFRA_METERING_EPOCH: "${OPENINFRA_METERING_EPOCH:-}"
       CONTROL_PLANE_GRPC_ADDR: 0.0.0.0:50051
       CONTROL_PLANE_HTTP_ADDR: 0.0.0.0:8080
       # ADR-037 §2/§5: the release-signing trust anchor for GET
@@ -389,6 +391,11 @@ services:
       DOCKER_HOST: tcp://docker-socket-proxy:2375
       OPENINFRA_AGENT_ADVERTISED_ENDPOINT: https://provider-agent:50052
       OPENINFRA_AGENT_DOCKER_DISK_PROBE: /var/lib/openinfra-docker-probe
+      # ADR-077: off by default, as for a real provider (deployments/provider-agent.md). The E2E workflow sets
+      # OPENINFRA_TEST_IMAGE_LAYERS=true for its runs, so the suites run with the layers on.
+      OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR: "${OPENINFRA_TEST_IMAGE_LAYERS:-false}"
+      OPENINFRA_AGENT_IMAGE_LAYERS_STORAGE: "${OPENINFRA_TEST_IMAGE_LAYERS:-false}"
+      OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES: "2147483648"
       # IL45: the development floor is the minimum (2 GiB), so a small dev disk still runs; a real provider keeps its own floor.
       OPENINFRA_AGENT_DISK_FLOOR: "2147483648"
       # ADR-044 Amendment 2: the image default is pull and needs a chain spec; the dev stack
@@ -511,6 +518,11 @@ services:
       DOCKER_HOST: tcp://docker-socket-proxy:2375
       OPENINFRA_AGENT_ADVERTISED_ENDPOINT: https://provider-agent-2:50052
       OPENINFRA_AGENT_DOCKER_DISK_PROBE: /var/lib/openinfra-docker-probe
+      # ADR-077: off by default, as for a real provider (deployments/provider-agent.md). The E2E workflow sets
+      # OPENINFRA_TEST_IMAGE_LAYERS=true for its runs, so the suites run with the layers on.
+      OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR: "${OPENINFRA_TEST_IMAGE_LAYERS:-false}"
+      OPENINFRA_AGENT_IMAGE_LAYERS_STORAGE: "${OPENINFRA_TEST_IMAGE_LAYERS:-false}"
+      OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES: "2147483648"
       # IL45: the development floor is the minimum (2 GiB), so a small dev disk still runs; a real provider keeps its own floor.
       OPENINFRA_AGENT_DISK_FLOOR: "2147483648"
       # ADR-044 Amendment 2: the image default is pull and needs a chain spec; the dev stack
@@ -588,6 +600,11 @@ services:
       DOCKER_HOST: tcp://docker-socket-proxy:2375
       OPENINFRA_AGENT_ADVERTISED_ENDPOINT: https://provider-agent-3:50052
       OPENINFRA_AGENT_DOCKER_DISK_PROBE: /var/lib/openinfra-docker-probe
+      # ADR-077: off by default, as for a real provider (deployments/provider-agent.md). The E2E workflow sets
+      # OPENINFRA_TEST_IMAGE_LAYERS=true for its runs, so the suites run with the layers on.
+      OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR: "${OPENINFRA_TEST_IMAGE_LAYERS:-false}"
+      OPENINFRA_AGENT_IMAGE_LAYERS_STORAGE: "${OPENINFRA_TEST_IMAGE_LAYERS:-false}"
+      OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES: "2147483648"
       # IL45: the development floor is the minimum (2 GiB), so a small dev disk still runs; a real provider keeps its own floor.
       OPENINFRA_AGENT_DISK_FLOOR: "2147483648"
       # ADR-044 Amendment 2: the image default is pull and needs a chain spec; the dev stack

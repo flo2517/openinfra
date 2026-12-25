@@ -29,6 +29,7 @@ type testPeer struct {
 	down    bool
 	lieBody bool
 	replay  *queuestore.RepairAnswer // when set, answers with this earlier answer instead
+	height  uint64                   // the block it signs as read at (0 means 1000)
 }
 
 func (p *testPeer) Name() string { return p.name }
@@ -43,6 +44,9 @@ func (p *testPeer) Answer(_ context.Context, q RepairQuery) (queuestore.RepairAn
 		return *p.replay, true, nil
 	}
 	st, err := p.store.Get(q.QueueID, q.Producer, q.Sequence)
+	if errors.Is(err, queuestore.ErrExpired) {
+		return queuestore.RepairAnswer{Expired: true}, false, nil
+	}
 	if errors.Is(err, queuestore.ErrNotFound) {
 		return queuestore.RepairAnswer{}, false, nil
 	}
@@ -50,7 +54,10 @@ func (p *testPeer) Answer(_ context.Context, q RepairQuery) (queuestore.RepairAn
 		return queuestore.RepairAnswer{}, false, err
 	}
 	h, _ := queueentry.EntryHash(st.Entry)
-	const height = 1000
+	height := uint64(1000)
+	if p.height != 0 {
+		height = p.height
+	}
 	sig := ed25519.Sign(p.signKey, queuestore.RepairAnswerMessage(repairGenesis, p.prov, q.QueueID, q.Challenge, h, q.Sequence, height))
 	return queuestore.RepairAnswer{Key: p.nodeKey, Provider: p.prov, EntryHash: h, Height: height, Signature: sig, Certificate: p.cert}, true, nil
 }
@@ -62,7 +69,7 @@ func (p *testPeer) Read(_ context.Context, q RepairQuery) ([]RepairBody, error) 
 	var out []RepairBody
 	for seq := q.Sequence; len(out) < int(q.MaxEntries); seq++ {
 		st, err := p.store.Get(q.QueueID, q.Producer, seq)
-		if errors.Is(err, queuestore.ErrNotFound) {
+		if errors.Is(err, queuestore.ErrNotFound) || errors.Is(err, queuestore.ErrExpired) {
 			break
 		}
 		if err != nil {

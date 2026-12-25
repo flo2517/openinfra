@@ -246,11 +246,17 @@ func ParseMailbox(raw string, allowHTTP bool) (Mailbox, error) {
 type cachedRecord struct {
 	record endpointrecord.Record
 	wire   []byte
+	// counter is the key counter the record was read under.
+	counter uint64
 }
 
 // RecordReader resolves an account to its endpoint from the mailboxes.
 type RecordReader struct {
-	keys      map[[32]byte][32]byte
+	keys map[[32]byte][32]byte
+	// counters is each account's key counter, read with its key at one finalized head.
+	counters map[[32]byte]uint64
+	// head is the finalized head the held signing keys were read at: an older list is not taken.
+	head      uint64
 	mailboxes []Mailbox
 	// parties is the party of each mailbox, by index, on the whole list: a silent
 	// mailbox still ties the two it links (RR17).
@@ -352,14 +358,23 @@ func (m *Mailbox) trust(certificates []*x509.Certificate) {
 // SetSigningKeys takes the key each live provider signs with, from one
 // finalized read. A record is fetched under that key and must be signed by it:
 // after a rotation the old key's record is no longer used (ADR-049 Amendment 6).
-func (r *RecordReader) SetSigningKeys(live map[[32]byte]blockchainbridge.LiveProvider) {
-	keys := make(map[[32]byte][32]byte, len(live))
-	for account, provider := range live {
+// A list at an older head than the one held is not taken: the keys stay as they
+// were, so no record is fetched under a key that has been replaced.
+func (r *RecordReader) SetSigningKeys(list blockchainbridge.LiveList) {
+	keys := make(map[[32]byte][32]byte, len(list.Live))
+	counters := make(map[[32]byte]uint64, len(list.Live))
+	for account, provider := range list.Live {
 		keys[account] = provider.Key
+		counters[account] = provider.Rotations
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if list.Head < r.head {
+		return
+	}
 	r.keys = keys
+	r.counters = counters
+	r.head = list.Head
 }
 
 // signingKey is the key account signs with: the account when none was read.
@@ -369,6 +384,11 @@ func (r *RecordReader) signingKey(account [32]byte) [32]byte {
 		return key
 	}
 	return account
+}
+
+// keyCounter is the key counter account has in force: zero when none was read. The caller holds r.mu.
+func (r *RecordReader) keyCounter(account [32]byte) uint64 {
+	return r.counters[account]
 }
 
 // Endpoint returns the provider's endpoint. registered reports whether the chain
@@ -397,8 +417,10 @@ func (r *RecordReader) lookup(ctx context.Context, account [32]byte, registered 
 	r.mu.Unlock()
 	r.mu.Lock()
 	key := r.signingKey(account)
+	counter := r.keyCounter(account)
 	held, have := r.cache[account]
-	if have && held.record.ProviderPublicKey != key {
+	// A held record is used only while its key and counter are the ones in force.
+	if have && (held.record.ProviderPublicKey != key || held.counter != counter) {
 		delete(r.cache, account)
 		delete(r.readAt, account)
 		have = false
@@ -436,7 +458,7 @@ func (r *RecordReader) lookup(ctx context.Context, account [32]byte, registered 
 				outcomes[i] = outcomeRefused
 				return
 			}
-			r.keep(account, rec, wire)
+			r.keep(account, rec, counter, wire)
 			outcomes[i] = outcomeRecord
 		}(i, mailbox)
 	}
@@ -582,15 +604,18 @@ func mbps(kbps uint64) int32 {
 }
 
 // keep stores rec if it is newer than the one held for the account, and marks the
-// account's last successful read (RR5b).
-func (r *RecordReader) keep(account [32]byte, rec endpointrecord.Record, wire []byte) {
+// account's last successful read . Newest is the greatest by (counter, signed_at)
+// : a record under an older counter never replaces one under a newer.
+func (r *RecordReader) keep(account [32]byte, rec endpointrecord.Record, counter uint64, wire []byte) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.readAt[account] = r.now()
-	if held, ok := r.cache[account]; ok && rec.SignedAt <= held.record.SignedAt {
-		return
+	if held, ok := r.cache[account]; ok {
+		if held.counter > counter || (held.counter == counter && rec.SignedAt <= held.record.SignedAt) {
+			return
+		}
 	}
-	r.cache[account] = cachedRecord{record: rec, wire: append([]byte(nil), wire...)}
+	r.cache[account] = cachedRecord{record: rec, wire: append([]byte(nil), wire...), counter: counter}
 }
 
 // Get reads path, under the mailbox's base URL, with the mailbox's own transport

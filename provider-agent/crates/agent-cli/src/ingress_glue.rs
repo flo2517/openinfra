@@ -425,7 +425,7 @@ pub fn spawn(
                         continue;
                     }
                 }
-                // RA10 (#793): a declaration sealed before a rotation still opens with a replaced key.
+                // (#793): a declaration sealed before a rotation still opens with a replaced key.
                 let replaced = previous.current();
                 let input = PassInput {
                     lease,

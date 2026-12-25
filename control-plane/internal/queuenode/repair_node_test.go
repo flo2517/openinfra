@@ -50,7 +50,7 @@ func repairFixture(t *testing.T) (*fixture, [][]byte, []queueentry.Entry) {
 	}
 	f.admissions = fakeAdmissions{string(f.queueID): &queueregistry.Admitted{
 		QueueID: f.queueID, AdmittedAt: 1000, ReplicaSet: commit,
-		Policy: tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 14, MaxReceives: 3,
+		Policy: tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 14, MaxReceives: 3, MaxBytes: 2 << 20,
 			Owner: [32]byte{1}, Producers: [][]byte{f.producer.PublicKey()}, Consumers: [][32]byte{f.account}},
 	}}
 	f.start(t)

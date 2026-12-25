@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
@@ -44,6 +45,11 @@ type queueFlags struct {
 	producerHex   string
 	ttl           time.Duration
 	acceptGenesis bool
+	// perReplicaLease is set with --replicas-file: each replica is asked with its own lease, so --lease-id is not needed.
+	perReplicaLease bool
+	// dial, when set by a quorum read or ack, gives the transport for a replica: TLS checked as send checks it, or
+	// plaintext on loopback.
+	dial replicaDial
 }
 
 func registerQueueFlags(fs *flag.FlagSet, f *queueFlags) {
@@ -58,8 +64,29 @@ func registerQueueFlags(fs *flag.FlagSet, f *queueFlags) {
 	fs.BoolVar(&f.acceptGenesis, "accept-genesis", false, "re-pin this wallet to --genesis-hex (only when you mean to use that network)")
 }
 
+// checkFor is the flag check for receive and ack: with --replicas-file the file names each replica's address,
+// provider and lease, so checkQuorum is used; otherwise the single-Agent check.
+func (f *queueFlags) checkFor() error {
+	if f.perReplicaLease {
+		return f.checkQuorum()
+	}
+	return f.check()
+}
+
+// checkQuorum is the flag check for the replicas-file path. The Agent endpoint, the provider and the lease are
+// not asked for: the file names each of them, so a flag given for them is refused rather than trusted.
+func (f *queueFlags) checkQuorum() error {
+	if f.wallet == "" || f.genesisHex == "" || f.queueID == "" || f.producerHex == "" {
+		return errors.New("--wallet, --genesis-hex, --queue-id and --producer-hex are required")
+	}
+	if f.agent != "" || f.providerHex != "" || f.leaseID != 0 {
+		return errors.New("--agent, --provider-hex and --lease-id cannot be combined with --replicas-file: the file names each replica's address, provider and lease")
+	}
+	return nil
+}
+
 func (f *queueFlags) check() error {
-	if f.wallet == "" || f.agent == "" || f.genesisHex == "" || f.providerHex == "" || f.leaseID == 0 || f.queueID == "" || f.producerHex == "" {
+	if f.wallet == "" || f.agent == "" || f.genesisHex == "" || f.providerHex == "" || (f.leaseID == 0 && !f.perReplicaLease) || f.queueID == "" || f.producerHex == "" {
 		return errors.New("--wallet, --agent, --genesis-hex, --provider-hex, --lease-id, --queue-id and --producer-hex are required")
 	}
 	host, _, err := net.SplitHostPort(f.agent)
@@ -85,7 +112,8 @@ func queueHex32(name, s string) ([32]byte, error) {
 
 func runQueue(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: tenantctl queue create|setup|consumer-key|genesis|version|send|receive|ack|dead-letters|recover [flags]")
+		return errors.New("usage: tenantctl queue create|setup|consumer-key|genesis|version|send|receive|ack|dead-letters|recover [flags]\n" +
+			"replicas are reached over TLS and checked against the provider's key; HTTPS_PROXY is honoured, and a proxy that cuts the TLS handshake is named in the error")
 	}
 	switch args[0] {
 	case "receive":
@@ -129,6 +157,7 @@ func runQueueReceive(args []string, out io.Writer) error {
 	fs.StringVar(&src.pallet, "pallet", queueregistry.DefaultPallet, "the queue-registry pallet's name in the runtime")
 	fs.DurationVar(&src.timeout, "replica-timeout", defaultReplicaTimeout, "how long to wait for each replica in a quorum read")
 	fs.Var(&src.addresses, "replica", "the address of a replica of the policy: provider-hex@host:port (quorum read; one per replica)")
+	fs.StringVar(&src.replicasPath, "replicas-file", "", "the queue's replicas, as for send: each replica is asked with its own lease (instead of --lease-id and --replica)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -141,7 +170,10 @@ func runQueueReceive(args []string, out io.Writer) error {
 		queueBytes = b
 		f.queueID = *queueIDHex
 	}
-	if err := f.check(); err != nil {
+	if err := src.useReplicasFile(&f); err != nil {
+		return err
+	}
+	if err := f.checkFor(); err != nil {
 		return err
 	}
 	open := *consumerPrivate != "" || *producerPub != ""
@@ -249,6 +281,7 @@ func runQueueAck(args []string, out io.Writer) error {
 	fs.StringVar(&src.pallet, "pallet", queueregistry.DefaultPallet, "the queue-registry pallet's name in the runtime")
 	fs.DurationVar(&src.timeout, "replica-timeout", defaultReplicaTimeout, "how long to wait for each replica")
 	fs.Var(&src.addresses, "replica", "the address of a replica of the policy: provider-hex@host:port (quorum ack; one per replica)")
+	fs.StringVar(&src.replicasPath, "replicas-file", "", "the queue's replicas, as for send: each replica is acked with its own lease (instead of --lease-id and --replica)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -261,11 +294,17 @@ func runQueueAck(args []string, out io.Writer) error {
 		queueBytes = b
 		f.queueID = *queueIDHex
 	}
-	if err := f.check(); err != nil {
+	if err := src.useReplicasFile(&f); err != nil {
+		return err
+	}
+	if err := f.checkFor(); err != nil {
 		return err
 	}
 	if *sequence == 0 {
 		return errors.New("--sequence is required")
+	}
+	if *deadLetter && src.replicasPath != "" {
+		return errors.New("--dead-letter cannot be used with --replicas-file: the quorum ack would acknowledge the message, which cannot be undone; settle a dead letter on one node without --replicas-file")
 	}
 	if err := checkDeadLetterAckFlags(*deadLetter, src.bundlePath, len(src.addresses)); err != nil {
 		return err
@@ -370,7 +409,18 @@ func callQueue(f *queueFlags, method string, msg proto.Message, resp proto.Messa
 		pairs = append(pairs, k, v)
 	}
 	md := metadata.Pairs(pairs...)
-	conn, err := grpc.NewClient(f.agent, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	var creds credentials.TransportCredentials = insecure.NewCredentials()
+	if f.dial != nil {
+		provider, err := queueHex32("--provider-hex", f.providerHex)
+		if err != nil {
+			return err
+		}
+		creds, err = f.dial(f.agent, provider)
+		if err != nil {
+			return fmt.Errorf("replica %s: %w", f.agent, err)
+		}
+	}
+	conn, err := grpc.NewClient(f.agent, grpc.WithTransportCredentials(creds))
 	if err != nil {
 		return err
 	}

@@ -89,6 +89,10 @@ type SpecInputs struct {
 	// qcow2 image's https URL and SHA-256, and no OCI image. The same request, signed, is what a
 	// provider runs as a VM; a container spec can never carry it, and the reverse.
 	VM *VMInputs
+	// Volumes are mounted in the workload (ADR-034). The Agent creates a volume
+	// for the lease's consumer, and mounts it only for that account's leases.
+	// A VM, function or database spec takes none.
+	Volumes []*agentv1.VolumeAttachment
 	// Secrets are the deploy-time secrets of ADR-051 §3: named values the
 	// Agent writes into the workload's secret mount. They ride in the sealed
 	// spec only (the same envelope and the same salted commitment as every
@@ -274,6 +278,11 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 	if inputs.Database != nil && inputs.ImageLayersDigest != "" {
 		return nil, fmt.Errorf("tenantclient: a database spec takes no image layers")
 	}
+	// Volumes are mounted in a container only: with any of these blocks they would be signed and
+	// then not mounted, so the data the tenant meant to keep would be lost.
+	if len(inputs.Volumes) > 0 && (inputs.VM != nil || inputs.Function != nil || inputs.Database != nil) {
+		return nil, fmt.Errorf("tenantclient: a VM, a function or a database spec takes no volumes")
+	}
 	if inputs.VM != nil {
 		// A VM spec is a VM and nothing else: no OCI image, no block, no layers, no secrets.
 		if inputs.Image != "" || inputs.Database != nil || inputs.Function != nil || inputs.ImageLayersDigest != "" {
@@ -352,6 +361,7 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 		},
 		Runtime:         inputs.Runtime,
 		ImageSignatures: inputs.ImageSignatures,
+		Volumes:         inputs.Volumes,
 		// lease_id / lease_end / scheduling_block_hash: deliberately empty
 		// -- the Agent overwrites them from the finalized chain (the module
 		// doc's chain-fills-the-lease-sourced-fields rule).

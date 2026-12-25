@@ -323,8 +323,8 @@ pub fn init_script_mounted(mode: StartMode) -> bool {
 /// its database owned by that role. The role is not a superuser and cannot create roles or databases.
 /// The identifiers are validated plain names, quoted; the verifier is validated and contains no quote.
 pub fn init_sql(database: &str, role: &str, verifier: &str) -> Result<String, PgError> {
-    // Reuses the identifier rule of hba_conf, so one check covers both.
-    hba_conf(database, role)?;
+    // Reuses the identifier rule of the access file, so one check covers both.
+    check_names(database, role)?;
     // The tenant's role is never the superuser, never a built-in pg_ role, never the Agent's own.
     if role == "postgres" || role.starts_with("pg_") || role == ADMIN_USER {
         return Err(PgError::Refused(
@@ -342,9 +342,8 @@ pub fn init_sql(database: &str, role: &str, verifier: &str) -> Result<String, Pg
     ))
 }
 
-/// The access file (DP16 revision 3): the Agent's superuser reaches the local socket only, with its password; the tenant's role reaches its own
-/// database over TLS with SCRAM and nothing else; every other connection is rejected.
-pub fn hba_conf(database: &str, role: &str) -> Result<String, PgError> {
+/// The names of the tenant's database and role, as the access file and the init script need them.
+fn check_names(database: &str, role: &str) -> Result<(), PgError> {
     // Plain lower-case identifiers only (DR1): quoted in the file, so no keyword in the access file
     // ("all", "replication", "sameuser", "samerole") can change its meaning.
     let identifier = |name: &str| {
@@ -387,11 +386,113 @@ pub fn hba_conf(database: &str, role: &str) -> Result<String, PgError> {
     }
     // DP16 section 4: the client range is samenet, every network the container is attached to (DL17 keeps
     // the container on its tenant network only), never 0.0.0.0/0 or ::/0.
+    Ok(())
+}
+
+/// The subnet the backup line names: one IPv4 network, with a prefix length from 1 to 32. Anything else is refused.
+pub fn check_subnet(subnet: &str) -> Result<(), PgError> {
+    let valid = subnet
+        .split_once('/')
+        .and_then(|(address, bits)| {
+            Some((
+                address.parse::<std::net::Ipv4Addr>().ok()?,
+                bits.parse::<u8>().ok()?,
+            ))
+        })
+        .is_some_and(|(_, bits)| (1..=32).contains(&bits));
+    if valid {
+        Ok(())
+    } else {
+        Err(PgError::Refused(
+            "the tenant network's subnet is not one IPv4 network: nothing is created or started"
+                .into(),
+        ))
+    }
+}
+
+/// The mesh's address range (ADR-058 Amendment 6, point 6). A tenant network whose subnet overlaps it is refused
+/// for an attach.
+pub const MESH_RANGE: &str = "10.254.0.0/27";
+
+/// Whether `subnet` (IPv4 CIDR) shares an address with `range` (IPv4 CIDR). A subnet that does not parse is an error.
+pub fn subnets_overlap(subnet: &str, range: &str) -> Result<bool, PgError> {
+    fn span(cidr: &str) -> Option<(u32, u32)> {
+        let (address, bits) = cidr.split_once('/')?;
+        let address: std::net::Ipv4Addr = address.parse().ok()?;
+        let bits: u32 = bits.parse().ok().filter(|b| (0..=32).contains(b))?;
+        let mask = if bits == 0 {
+            0
+        } else {
+            u32::MAX << (32 - bits)
+        };
+        let first = u32::from(address) & mask;
+        Some((first, first | !mask))
+    }
+    match (span(subnet), span(range)) {
+        (Some((a, b)), Some((c, d))) => Ok(a <= d && c <= b),
+        _ => Err(PgError::Refused(
+            "the tenant network's subnet is not one IPv4 network: nothing is attached".into(),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod overlap_tests {
+    use super::*;
+
+    #[test]
+    fn a_subnet_that_shares_an_address_with_the_mesh_range_overlaps_it() {
+        assert!(subnets_overlap("10.254.0.0/16", MESH_RANGE).unwrap());
+        assert!(subnets_overlap("10.254.0.16/28", MESH_RANGE).unwrap());
+        assert!(subnets_overlap("10.0.0.0/8", MESH_RANGE).unwrap());
+        assert!(!subnets_overlap("10.254.0.32/27", MESH_RANGE).unwrap());
+        assert!(!subnets_overlap("10.210.0.0/16", MESH_RANGE).unwrap());
+    }
+
+    #[test]
+    fn a_subnet_that_does_not_parse_is_refused_not_passed() {
+        assert!(subnets_overlap("samenet", MESH_RANGE).is_err());
+        assert!(subnets_overlap("10.1.0.0/33", MESH_RANGE).is_err());
+    }
+}
+
+/// The access file with its backup line naming `subnet`, and nothing else changed. A file without that line
+/// is refused: the start never writes a line it did not make.
+pub fn with_backup_subnet(conf: &str, subnet: &str) -> Result<String, PgError> {
+    check_subnet(subnet)?;
+    let prefix = format!("hostssl replication \"{BACKUP_ROLE}\" ");
+    let mut found = 0;
+    let mut out = String::new();
+    for line in conf.lines() {
+        if line.starts_with(&prefix) {
+            found += 1;
+            out.push_str(&format!(
+                "hostssl replication \"{BACKUP_ROLE}\" {subnet} cert clientcert=verify-full\n"
+            ));
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if found != 1 {
+        return Err(PgError::Refused(
+            "the access file has no single backup line to name the subnet on".into(),
+        ));
+    }
+    Ok(out)
+}
+
+/// The access file (DP16 revision 3): the Agent's superuser reaches the local socket only, with its password; the tenant's role reaches its own
+/// database over TLS with SCRAM and nothing else; every other connection is rejected. The backup role's line names the
+/// tenant network's IPv4 subnet, as Docker gave it (DP103); `subnet` is refused unless it is one IPv4 network.
+pub fn hba_conf(database: &str, role: &str, subnet: &str) -> Result<String, PgError> {
+    check_names(database, role)?;
+    check_subnet(subnet)?;
     Ok(format!(
         "# Written by the Agent (DP16 revision 4, section 4). Applied with -c hba_file=.\n\
          local all {ADMIN_USER} scram-sha-256\n\
          hostssl \"{database}\" \"{role}\" samenet scram-sha-256\n\
-         hostssl replication \"{BACKUP_ROLE}\" samenet cert clientcert=verify-full\n\
+         hostssl replication \"{BACKUP_ROLE}\" {subnet} cert clientcert=verify-full\n\
          host all all all reject\n\
          local all all reject\n"
     ))
@@ -453,7 +554,7 @@ mod access_tests {
 
     #[test]
     fn the_access_file_lets_only_the_tenant_role_in_over_tls() {
-        let conf = hba_conf("tenantdb", "tenant_app").expect("hba");
+        let conf = hba_conf("tenantdb", "tenant_app", "10.210.0.0/16").expect("hba");
         // The Agent's superuser on the local socket, with its password (peer would refuse it, DP16 3.2).
         assert!(conf.contains("local all openinfra_admin scram-sha-256"));
         assert!(!conf.contains("peer"));
@@ -468,6 +569,46 @@ mod access_tests {
     }
 
     #[test]
+    fn a_new_subnet_rewrites_only_the_backup_line() {
+        let before = hba_conf("tenantdb", "tenant_app", "10.210.0.0/16").expect("hba");
+        let after = with_backup_subnet(&before, "10.240.0.0/16").expect("rewritten");
+        assert!(after.contains("hostssl replication \"openinfra_backup\" 10.240.0.0/16 cert"));
+        assert!(!after.contains("10.210.0.0/16"));
+        assert!(after.contains("hostssl \"tenantdb\" \"tenant_app\" samenet scram-sha-256"));
+        assert_eq!(
+            with_backup_subnet(&after, "10.240.0.0/16").expect("same"),
+            after
+        );
+        assert!(with_backup_subnet("local all all reject\n", "10.240.0.0/16").is_err());
+        for bad in ["samenet", "10.240.0.0", "fd00::/64"] {
+            assert!(
+                with_backup_subnet(&before, bad).is_err(),
+                "{bad} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn the_backup_line_names_the_tenant_network_subnet_and_nothing_else() {
+        let conf = hba_conf("tenantdb", "tenant_app", "10.210.0.0/16").expect("hba");
+        assert!(conf.contains("hostssl replication \"openinfra_backup\" 10.210.0.0/16 cert"));
+        assert!(!conf.contains("replication \"openinfra_backup\" samenet"));
+        for subnet in [
+            "samenet",
+            "",
+            "10.210.0.0",
+            "10.210.0.0/0",
+            "fd00::/64",
+            "10.210.0.0/16 all",
+        ] {
+            assert!(
+                hba_conf("tenantdb", "tenant_app", subnet).is_err(),
+                "the subnet {subnet:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
     fn reserved_and_upper_case_names_are_refused_in_the_access_file() {
         for db in [
             "all",
@@ -479,7 +620,7 @@ mod access_tests {
             "Tenant",
         ] {
             assert!(
-                hba_conf(db, "tenant_app").is_err(),
+                hba_conf(db, "tenant_app", "10.210.0.0/16").is_err(),
                 "database {db} must be refused"
             );
         }
@@ -491,7 +632,7 @@ mod access_tests {
             "Tenant",
         ] {
             assert!(
-                hba_conf("tenantdb", role).is_err(),
+                hba_conf("tenantdb", role, "10.210.0.0/16").is_err(),
                 "role {role} must be refused"
             );
         }
@@ -532,10 +673,10 @@ mod access_tests {
 
     #[test]
     fn a_name_that_is_not_a_plain_identifier_is_refused() {
-        assert!(hba_conf("db;drop", "role").is_err());
-        assert!(hba_conf("db", "postgres x").is_err());
-        assert!(hba_conf("", "role").is_err());
-        assert!(hba_conf("1db", "role").is_err());
+        assert!(hba_conf("db;drop", "role", "10.210.0.0/16").is_err());
+        assert!(hba_conf("db", "postgres x", "10.210.0.0/16").is_err());
+        assert!(hba_conf("", "role", "10.210.0.0/16").is_err());
+        assert!(hba_conf("1db", "role", "10.210.0.0/16").is_err());
     }
 
     #[test]
@@ -889,11 +1030,11 @@ mod backup_role_tests {
                 "role {name} must be refused at init"
             );
             assert!(
-                hba_conf("tenantdb", name).is_err(),
+                hba_conf("tenantdb", name, "10.210.0.0/16").is_err(),
                 "role {name} must be refused in the access file"
             );
             assert!(
-                hba_conf(name, "tenant_app").is_err(),
+                hba_conf(name, "tenant_app", "10.210.0.0/16").is_err(),
                 "database {name} must be refused in the access file"
             );
         }
@@ -901,12 +1042,12 @@ mod backup_role_tests {
 
     #[test]
     fn the_backup_line_follows_the_tenant_line_and_precedes_the_rejects() {
-        let conf = hba_conf("tenantdb", "tenant_app").expect("hba");
+        let conf = hba_conf("tenantdb", "tenant_app", "10.210.0.0/16").expect("hba");
         let tenant = conf
             .find("hostssl \"tenantdb\" \"tenant_app\" samenet")
             .expect("tenant line");
         let backup = conf
-            .find("hostssl replication \"openinfra_backup\" samenet cert clientcert=verify-full")
+            .find("hostssl replication \"openinfra_backup\" 10.210.0.0/16 cert clientcert=verify-full")
             .expect("backup line");
         let reject = conf.find("host all all all reject").expect("reject");
         assert!(tenant < backup && backup < reject, "order: {conf}");

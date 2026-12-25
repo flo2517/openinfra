@@ -211,6 +211,8 @@ func run(args []string) error {
 	connectAddress := flags.String("database-connect-address", "", "the database's private address, for --database-connect-dir")
 	var secretFlags repeatedFlag
 	flags.Var(&secretFlags, "secret", "a deploy-time secret NAME=FILE (repeatable, ADR-051): the file's bytes are written to the workload's read-only secret mount; at most 16, 64 KiB each, and the sealed spec must fit one 256 KiB envelope")
+	var volumeFlags repeatedFlag
+	flags.Var(&volumeFlags, "volume", "a volume to mount, <volume-uuid>:<mount-path> (repeatable): the provider's Agent creates it for your account, and only your leases there can mount it (a container only, not a VM, function or database)")
 	flags.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: tenantctl submit --wallet <seed-file> --chain <json-rpc> --mailboxes <url[,url]> --image <ref> --cpu-millicores <n> --ram-mb <n> --storage-gb <n> --duration-blocks <n> [flags]")
 		flags.PrintDefaults()
@@ -272,6 +274,12 @@ func run(args []string) error {
 		vm = &tenantclient.VMInputs{ImageURL: *vmImageURL, ImageSHA256: *vmImageSHA}
 		if err := tenantclient.ValidateVM(*vm); err != nil {
 			return fmt.Errorf("--vm-image-url / --vm-image-sha256: %w", err)
+		}
+	}
+	if vm != nil {
+		// VH51: the Agent's VM runs whole vCPUs and no GPU; refused here, before anything is signed.
+		if err := vmResources(uint64(*cpuMillicores), *gpuCount); err != nil {
+			return err
 		}
 	}
 	if *cpuMillicores == 0 {
@@ -357,6 +365,10 @@ func run(args []string) error {
 			return err
 		}
 		imageSignatures = append(imageSignatures, signature)
+	}
+	volumes, err := parseVolumeFlags(volumeFlags)
+	if err != nil {
+		return err
 	}
 	secrets, err := readSecretFlags(secretFlags)
 	if err != nil {
@@ -502,6 +514,7 @@ func run(args []string) error {
 		Spec: tenantclient.SpecInputs{
 			WorkloadID:        workload,
 			Image:             *image,
+			Volumes:           volumes,
 			VM:                vm,
 			ImageLayersDigest: *imageLayers,
 			Function:          function,
@@ -762,6 +775,21 @@ func splitLocators(raw string) []string {
 	return locators
 }
 
+var volumeSpec = regexp.MustCompile(`^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(/[^:]+)$`)
+
+// parseVolumeFlags reads --volume <volume-uuid>:<mount-path>.
+func parseVolumeFlags(values []string) ([]*agentv1.VolumeAttachment, error) {
+	var volumes []*agentv1.VolumeAttachment
+	for _, value := range values {
+		parts := volumeSpec.FindStringSubmatch(value)
+		if parts == nil {
+			return nil, fmt.Errorf("--volume %q: want <volume-uuid>:</mount/path>, the uuid in lower case", value)
+		}
+		volumes = append(volumes, &agentv1.VolumeAttachment{VolumeId: parts[1], MountPath: parts[2]})
+	}
+	return volumes, nil
+}
+
 // newWorkloadID mints a uuid-v4-shaped workload id (no uuid dependency:
 // the id only needs to be unique per tenant workload and human-quotable).
 func newWorkloadID() string {
@@ -782,4 +810,15 @@ func runtimeOf(vm *tenantclient.VMInputs) agentv1.Runtime {
 		return agentv1.Runtime_RUNTIME_VM
 	}
 	return agentv1.Runtime_RUNTIME_CONTAINER
+}
+
+// vmResources is VH51: a VM gets whole vCPUs (a multiple of 1000 millicores) and no GPU.
+func vmResources(cpuMillicores uint64, gpus int) error {
+	if gpus != 0 {
+		return fmt.Errorf("a VM workload takes no GPU (--gpu-count must be 0 with --vm-image-url)")
+	}
+	if cpuMillicores != 0 && cpuMillicores%1000 != 0 {
+		return fmt.Errorf("a VM workload takes whole vCPUs: --cpu-millicores must be a multiple of 1000, got %d", cpuMillicores)
+	}
+	return nil
 }

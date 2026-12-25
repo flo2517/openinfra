@@ -143,14 +143,14 @@ func runRepair(args []string, out io.Writer) error {
 		return err
 	}
 	defer store.Close()
-	_, tlsLeaf, tlsSet, err := nodeTLS(signer, certRaw, genesis, byQueue, presentKey)
+	_, tlsSt, err := nodeTLS(signer, certRaw, genesis, byQueue)
 	if err != nil {
 		return err
 	}
 	wiring := &repairWiring{genesis: genesis, provider: provider, signer: signer, certRaw: certRaw,
 		bundles: byQueue, peerAddrs: peerAddrs, presentKey: presentKey,
 		head: reader.FinalizedHeight, clients: map[[32]byte]*queuenode.GRPCPeer{},
-		tlsLeaf: tlsLeaf, tlsSet: tlsSet}
+		tls: tlsSt}
 	r, err := wiring.repairer(store, queueID, producer)
 	if err != nil {
 		return err
