@@ -373,6 +373,23 @@ pub trait ContainerEngine: Send + Sync {
             "this engine has no per-tenant networks".to_string(),
         ))
     }
+    /// The one IPv4 subnet Docker gave `network`, read back from the network itself. Refused unless
+    /// there is exactly one: nothing is guessed.
+    async fn tenant_network_subnet(
+        &self,
+        _network: &TenantNetwork,
+    ) -> Result<String, ExecutorError> {
+        Err(ExecutorError::Engine(
+            "this engine cannot read a tenant network's subnet".to_string(),
+        ))
+    }
+    /// The one IPv4 subnet of the network `container_id` is on, read back from Docker at the moment of the call.
+    /// Refused unless the container is on exactly one network with exactly one IPv4 subnet.
+    async fn container_tenant_subnet(&self, _container_id: &str) -> Result<String, ExecutorError> {
+        Err(ExecutorError::Engine(
+            "this engine cannot read a container's subnet".to_string(),
+        ))
+    }
     /// Removes `tenant`'s network. Absent already is success.
     async fn remove_tenant_network(&self, _tenant: TenantAccount) -> Result<(), ExecutorError> {
         Ok(())
@@ -1937,6 +1954,34 @@ fn check_new_container(
     }
 }
 
+/// The one IPv4 subnet of the named network, read back from Docker; refused unless there is exactly one.
+async fn network_ipv4_subnet(docker: &Docker, name: &str) -> Result<String, ExecutorError> {
+    let inspected = docker
+        .inspect_network::<String>(name, None)
+        .await
+        .map_err(|error| {
+            ExecutorError::Engine(format!("cannot read the tenant's network: {error}"))
+        })?;
+    let subnets: Vec<String> = inspected
+        .ipam
+        .and_then(|ipam| ipam.config)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|config| config.subnet)
+        .filter(|subnet| !subnet.contains(':'))
+        .collect();
+    match subnets.as_slice() {
+        [only] => Ok(only.clone()),
+        [] => Err(ExecutorError::Engine(
+            "the tenant's network has no IPv4 subnet to write the access file with".to_string(),
+        )),
+        _ => Err(ExecutorError::Engine(
+            "the tenant's network has more than one IPv4 subnet: the access file cannot name one"
+                .to_string(),
+        )),
+    }
+}
+
 /// Refuses a network that carries a tenant's name without being the one the
 /// Agent would have created for them.
 fn check_tenant_network(
@@ -2361,6 +2406,36 @@ impl ContainerEngine for BollardEngine {
     async fn verify_isolation(&self) -> Result<(), ExecutorError> {
         Self::ensure_workload_network(&self.docker).await?;
         self.probe_network(WORKLOAD_NETWORK_NAME).await
+    }
+
+    async fn tenant_network_subnet(
+        &self,
+        network: &TenantNetwork,
+    ) -> Result<String, ExecutorError> {
+        network_ipv4_subnet(&self.docker, network.name()).await
+    }
+
+    async fn container_tenant_subnet(&self, container_id: &str) -> Result<String, ExecutorError> {
+        let inspected = self
+            .docker
+            .inspect_container(container_id, None)
+            .await
+            .map_err(|error| {
+                ExecutorError::Engine(format!("cannot read the container: {error}"))
+            })?;
+        let networks: Vec<String> = inspected
+            .network_settings
+            .and_then(|settings| settings.networks)
+            .unwrap_or_default()
+            .into_keys()
+            .collect();
+        match networks.as_slice() {
+            [only] => network_ipv4_subnet(&self.docker, only).await,
+            _ => Err(ExecutorError::Engine(
+                "the database's container is not on exactly one network: no subnet is read"
+                    .to_string(),
+            )),
+        }
     }
 
     async fn ensure_tenant_network(
@@ -21057,5 +21132,69 @@ mod docker_room_guide_tests {
             docker_room_needed(2 << 30, 1 << 30),
             (2 << 30) + 4 * one_pull + (1 << 30)
         );
+    }
+}
+
+#[cfg(test)]
+mod subnet_docker_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "needs a Docker daemon: it makes a network and a container, then removes them"]
+    async fn a_containers_subnet_is_read_back_from_docker() {
+        let engine = BollardEngine::connect().expect("the Docker daemon");
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let network = format!("oi-subnet-{tag}");
+        let container = format!("oi-subnet-{tag}-c");
+        engine
+            .docker
+            .create_network(CreateNetworkOptions {
+                name: network.clone(),
+                driver: "bridge".to_string(),
+                ipam: bollard::models::Ipam {
+                    config: Some(vec![bollard::models::IpamConfig {
+                        subnet: Some("10.250.7.0/24".to_string()),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .expect("the test network");
+        let made = engine
+            .docker
+            .create_container(
+                Some(bollard::container::CreateContainerOptions {
+                    name: container.clone(),
+                    ..Default::default()
+                }),
+                bollard::container::Config {
+                    image: Some("alpine:3.20".to_string()),
+                    cmd: Some(vec!["sleep".to_string(), "60".to_string()]),
+                    host_config: Some(bollard::models::HostConfig {
+                        network_mode: Some(network.clone()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await;
+        let subnet = match made {
+            Ok(_) => engine.container_tenant_subnet(&container).await,
+            Err(error) => Err(ExecutorError::Engine(error.to_string())),
+        };
+        let _ = engine
+            .docker
+            .remove_container(
+                &container,
+                Some(bollard::container::RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await;
+        let _ = engine.docker.remove_network(&network).await;
+        assert_eq!(subnet.expect("the subnet"), "10.250.7.0/24");
     }
 }
