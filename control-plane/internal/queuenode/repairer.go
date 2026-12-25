@@ -8,6 +8,9 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/queueentry"
 	"github.com/openinfra/network/internal/queuereplica"
@@ -201,7 +204,8 @@ func (r *Repairer) fetch(ctx context.Context, queueID []byte, producer [32]byte,
 	wg.Wait()
 	for i, p := range r.Peers {
 		rp := replies[i]
-		if errors.Is(rp.err, context.DeadlineExceeded) {
+		// QG108: a peer that timed out is skipped for the round. gRPC reports its own deadline, not context's.
+		if errors.Is(rp.err, context.DeadlineExceeded) || status.Code(rp.err) == codes.DeadlineExceeded {
 			if r.slow == nil {
 				r.slow = map[string]bool{}
 			}
@@ -234,13 +238,41 @@ func (r *Repairer) fetch(ctx context.Context, queueID []byte, producer [32]byte,
 	if err != nil {
 		return queuestore.AcceptedRepair{}, fmt.Errorf("repair: finalized height: %w", err)
 	}
+	// QG86: an answer may name a block this replica's own node has not read yet. Wait for the own head to reach
+	// the highest answer, for at most RepairHeadWait; the checker then accepts answers up to two blocks ahead.
+	var top uint64
+	for _, a := range answers {
+		if a.Height > top {
+			top = a.Height
+		}
+	}
+	for deadline := time.Now().Add(RepairHeadWait); head+queuestore.RepairAheadBlocks < top && time.Now().Before(deadline); {
+		select {
+		case <-ctx.Done():
+			return queuestore.AcceptedRepair{}, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+		if head, err = r.Head(); err != nil {
+			return queuestore.AcceptedRepair{}, fmt.Errorf("repair: finalized height: %w", err)
+		}
+	}
 	var lastErr error
 	for _, p := range bodyPeers {
+		if r.slow[p.Name()] {
+			continue
+		}
 		bq := q
 		bq.MaxEntries = 1
 		bctx, bcancel := context.WithTimeout(ctx, RepairPeerTimeout)
 		bs, err := p.Read(bctx, bq)
 		bcancel()
+		// QG108: a peer that answered and then hangs on the body is skipped for the rest of the round too.
+		if err != nil && (errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded) {
+			if r.slow == nil {
+				r.slow = map[string]bool{}
+			}
+			r.slow[p.Name()] = true
+		}
 		if err != nil || len(bs) == 0 || bs[0].Entry.Sequence != seq {
 			lastErr = fmt.Errorf("peer %s gave no body for sequence %d: %v", p.Name(), seq, err)
 			continue
@@ -279,6 +311,9 @@ func (r *Repairer) verifyBody(e queueentry.Entry, signature, _ []byte) error {
 	}
 	return errors.New("no listed producer key matches this entry")
 }
+
+// RepairHeadWait bounds the wait for the own head to reach the highest answer (QG86).
+const RepairHeadWait = 6 * time.Second
 
 // errSkipped marks a peer that the round no longer asks (QG108).
 var errSkipped = errors.New("peer skipped in this round after a timeout")
