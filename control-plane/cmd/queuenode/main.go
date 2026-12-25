@@ -75,6 +75,7 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	fs := flag.NewFlagSet("queuenode", flag.ContinueOnError)
 	enable := fs.Bool("enable", false, "start the node (off by default)")
 	listen := fs.String("listen", "127.0.0.1:0", "loopback address to serve on")
+	listenPublic := fs.Bool("listen-public", false, "allow --listen beyond loopback, over TLS only (off by default; its limits and load test come first, ADR-084 Amendment 3)")
 	chainRPC := fs.String("chain-rpc", "", "the chain's JSON-RPC URL (required)")
 	pallet := fs.String("pallet", queueregistry.DefaultPallet, "the queue-registry pallet's name in the runtime")
 	sweepEvery := fs.Duration("sweep-every", time.Minute, "how often to free acked segments past retention; 0 turns the sweep off")
@@ -164,28 +165,36 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	// The self-started repair (QG56): it needs the node key, the certificate and at least one peer.
 	var auto *queuenode.AutoRepair
 	var wiring *repairWiring
+	// ADR-084 Amendment 3: the node's TLS material, from its key and replica certificate. A listener off
+	// loopback is refused without it (node.New), and a peer off loopback is dialed with it.
+	signerAll, certAll, err := loadWiringFiles(*nodeKeyFile, *certFile)
+	if err != nil {
+		return err
+	}
+	tlsServer, tlsLeaf, tlsSet, err := nodeTLS(signerAll, certAll, genesis, bundleByQueue, presentKey)
+	if err != nil {
+		return err
+	}
 	if len(peers) > 0 {
 		peerAddrs, err := parsePeers(peers)
 		if err != nil {
 			return err
 		}
-		signer, certRaw, err := loadWiringFiles(*nodeKeyFile, *certFile)
-		if err != nil {
-			return err
-		}
+		signer, certRaw := signerAll, certAll
 		if signer == nil {
 			return errors.New("--repair-peer needs --node-key-file and --certificate-file: the repair is signed by the node key")
 		}
 		wiring = &repairWiring{genesis: genesis, provider: provider, signer: signer, certRaw: certRaw,
 			bundles: bundleByQueue, peerAddrs: peerAddrs, presentKey: presentKey,
-			head: reader.FinalizedHeight, clients: map[[32]byte]*queuenode.GRPCPeer{}}
+			head: reader.FinalizedHeight, clients: map[[32]byte]*queuenode.GRPCPeer{},
+			tlsLeaf: tlsLeaf, tlsSet: tlsSet}
 		auto = &queuenode.AutoRepair{Log: func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) }}
 		auto.Repairer = func(queueID []byte, producer [32]byte) (*queuenode.Repairer, error) {
 			return wiring.repairer(auto.Store, queueID, producer)
 		}
 	}
 	node, store, err := openNode(nodeSetup{
-		PresentKey: presentKey,
+		PresentKey: presentKey, TLS: tlsServer, PublicListen: *listenPublic,
 		ListenAddr: *listen, StoreDir: *storeDir, StateDir: *stateDir, ReplayDir: *replayDir,
 		Genesis: genesis, Provider: provider, NodeKeyFile: *nodeKeyFile, CertFile: *certFile,
 		Registry: reader, Leases: leases, Admissions: admissions, Out: out, Repair: auto,
