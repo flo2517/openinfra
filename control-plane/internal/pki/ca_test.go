@@ -276,3 +276,22 @@ type erroringRevocation struct{}
 func (erroringRevocation) IsRevoked(context.Context, string) (bool, error) {
 	return false, errors.New("redis unavailable")
 }
+
+func TestParseLeafTTLOnlyShortensAndStaysAboveTheRenewalWindow(t *testing.T) {
+	for value, want := range map[string]time.Duration{
+		"":         DefaultLeafTTL,
+		"12h":      12 * time.Hour,
+		"12h0m30s": 12*time.Hour + 30*time.Second,
+		"24h":      DefaultLeafTTL,
+	} {
+		got, err := ParseLeafTTL(value)
+		if err != nil || got != want {
+			t.Errorf("ParseLeafTTL(%q) = %s, %v; want %s", value, got, err, want)
+		}
+	}
+	for _, value := range []string{"11h59m59s", "24h0m1s", "48h", "-24h", "0", "12", "soon"} {
+		if got, err := ParseLeafTTL(value); err == nil {
+			t.Errorf("ParseLeafTTL(%q) = %s, want an error", value, got)
+		}
+	}
+}

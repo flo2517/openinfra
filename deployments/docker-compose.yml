@@ -275,6 +275,8 @@ services:
       # back to the pre-ADR-027 static client.crt/agent-server.crt path
       # unaffected, per the ADR §6 migration sequencing note.
       CA_KEY_FILE: /run/openinfra-tls/ca.key
+      # A shorter certificate lifetime (12h to 24h), for a suite that has to see a renewal. Empty: 24h.
+      OPENINFRA_LEAF_CERTIFICATE_TTL: "${OPENINFRA_LEAF_CERTIFICATE_TTL:-}"
       AGENT_CLIENT_TLS_CERT_FILE: /run/openinfra-tls/client.crt
       AGENT_CLIENT_TLS_KEY_FILE: /run/openinfra-tls/client.key
       AGENT_CLIENT_TLS_CA_FILE: /run/openinfra-tls/ca.crt
