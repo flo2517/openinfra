@@ -125,6 +125,25 @@ func checkNotStale(b *queueregistry.Bundle, rec queueregistry.Record) error {
 	return nil
 }
 
+// blockSeconds is the chain's block time (BLOCK_TIME_MS in the runtime: 3 seconds).
+const blockSeconds = 3
+
+// readerChangeWarnings are printed before any change is signed. A replica keeps serving the old
+// policy with no chain read for RenewEvery blocks after its last check, and keeps it up to LapseAfter
+// blocks when the chain cannot be read (registry.go). A replica restarted with the old bundle does not
+// serve the queue after that, so every provider of the queue must restart with the new bundle.
+func readerChangeWarnings() []string {
+	minutes := func(blocks int) int { return blocks * blockSeconds / 60 }
+	return []string{
+		fmt.Sprintf("a removed reader can still read from a node that has not re-checked the chain, for %d blocks (about %d minutes) after this change is final;",
+			queueregistry.RenewEvery, minutes(queueregistry.RenewEvery)),
+		fmt.Sprintf("%d blocks (about %d minutes) if that node cannot read the chain.",
+			queueregistry.LapseAfter, minutes(queueregistry.LapseAfter)),
+		"every provider of this queue must restart its node with the new bundle (--bundle <the new --out file>).",
+		"a node still on the old bundle stops serving this queue after that delay, and a restart with the old bundle is refused.",
+	}
+}
+
 // waitCommitmentFinal polls the finalized chain until it shows the new version and commitment, for waitSecs.
 func waitCommitmentFinal(out io.Writer, chainURL string, trust bool, owner [32]byte, queueID []byte,
 	want queueregistry.Record, waitSecs int, extrinsic string) error {
@@ -221,7 +240,9 @@ func runQueueReaders(args []string, out io.Writer) error {
 		fmt.Fprintln(out, line)
 	}
 	fmt.Fprintf(out, "readers after the change: %d; writers, owner, limits and replica set unchanged\n", len(plan.policy.Consumers))
-	fmt.Fprintln(out, "a removed reader stops being a reader on the nodes that take the new bundle; its unacknowledged entries count against the queue no longer")
+	for _, w := range readerChangeWarnings() {
+		fmt.Fprintln(out, "warning: "+w)
+	}
 	if !*yes {
 		fmt.Fprintln(out, "not signed: run again with --yes --out <file> to submit this change")
 		return nil

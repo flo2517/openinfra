@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 
 	"github.com/openinfra/network/internal/queueregistry"
@@ -135,4 +136,16 @@ func equalReaders(a, b [][32]byte) bool {
 		}
 	}
 	return true
+}
+
+// Before anything is signed, the change says how long a removed reader can still
+// read, and that every node must restart with the new bundle.
+func TestTheChangeStatesTheDelayBeforeItIsSigned(t *testing.T) {
+	lines := readerChangeWarnings()
+	text := strings.Join(lines, "\n")
+	for _, want := range []string{"100 blocks", "about 5 minutes", "300 blocks", "about 15 minutes", "restart", "--bundle"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("the warning must contain %q, got:\n%s", want, text)
+		}
+	}
 }
