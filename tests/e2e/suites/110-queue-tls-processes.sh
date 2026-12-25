@@ -85,7 +85,9 @@ tenant_seed="$work/tenant.key"
 (umask 077 && head -c 32 /dev/urandom >"$tenant_seed")
 owner="$("$tenantctl" account --wallet "$tenant_seed")" || fail "tenantctl account failed"
 [[ "$owner" =~ ^[0-9a-f]{64}$ ]] || fail "tenantctl account did not print 64 hex: '$owner'"
-producer_pub_hex="$("$tenantctl" account public-key --wallet "$tenant_seed" | sed -n 's/^composite_public_key: //p')"
+producer_info="$("$tenantctl" account public-key --wallet "$tenant_seed")"
+producer_pub_hex="$(sed -n 's/^composite_public_key: //p' <<<"$producer_info")"
+producer_short="$(sed -n 's/^producer_id: //p' <<<"$producer_info")"
 [[ "$producer_pub_hex" =~ ^[0-9a-f]+$ ]] || fail "the producer's composite public key was not printed by account public-key"
 fund_out="$(SUBSTRATE_RPC_URL="$chain" "$repo_root/deployments/scripts/fund-dev-providers.sh" "$owner:tenant-110" 2>&1)" \
   || fail "the tenant account could not be funded: $fund_out"
@@ -160,7 +162,8 @@ grep -q "confirmed by 5 of 5" <<<"$send_out" || fail "send was not confirmed by 
 row send "PASS: one send confirmed by 5 of 5"
 
 # Row: receive and ack, from this machine only (loopback replicas).
-recv_out="$("$tenantctl" queue receive --bundle "$work/bundle.json" --chain-rpc "$chain" --replicas-file "$work/replicas.json" \
+recv_out="$("$tenantctl" queue receive --wallet "$tenant_seed" --genesis-hex "$genesis_hex" --producer-hex "$producer_short" \
+  --bundle "$work/bundle.json" --chain-rpc "$chain" --replicas-file "$work/replicas.json" \
   --queue-id-hex "$queue_id" --consumer-private-file "$consumer_private" --producer-pub-file "$producer_pub" 2>&1)" \
   || fail "receive failed: $recv_out"
 seq="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read())["sequence"])' <<<"$recv_out")" \
@@ -169,7 +172,8 @@ text="$(python3 -c 'import json,sys,base64; print(base64.b64decode(json.loads(sy
   || fail "receive did not print the payload: $recv_out"
 [[ "$text" == "hello from suite 110" ]] || fail "receive returned '$text', not the sent payload"
 row receive "PASS: sequence $seq came back opened with the sent payload"
-ack_out="$("$tenantctl" queue ack --bundle "$work/bundle.json" --chain-rpc "$chain" --replicas-file "$work/replicas.json" \
+ack_out="$("$tenantctl" queue ack --wallet "$tenant_seed" --genesis-hex "$genesis_hex" --producer-hex "$producer_short" \
+  --bundle "$work/bundle.json" --chain-rpc "$chain" --replicas-file "$work/replicas.json" \
   --queue-id-hex "$queue_id" --consumer-private-file "$consumer_private" --producer-pub-file "$producer_pub" --sequence "$seq" 2>&1)" \
   || fail "ack failed: $ack_out"
 grep -q "acknowledged sequence $seq" <<<"$ack_out" || fail "ack did not confirm sequence $seq: $ack_out"

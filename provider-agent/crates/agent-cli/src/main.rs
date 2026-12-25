@@ -2340,11 +2340,14 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         Vec::new(),
     ));
     let docker_for_resume = Arc::clone(&docker_executor);
-    let executor: Arc<dyn Executor> = Arc::new(agent_executor::RoutingExecutor::new(
-        docker_executor,
-        vm_executor,
-        Arc::clone(&local_state),
-    ));
+    let executor: Arc<dyn Executor> = Arc::new(
+        agent_executor::RoutingExecutor::new(
+            docker_executor,
+            vm_executor,
+            Arc::clone(&local_state),
+        )
+        .with_vm_folder(config.executor.vm_sockets_dir.clone()),
+    );
     // ADR-029 Amendment 1: the Agent collects its own held escrow charges once
     // their hold ends (release_payout), within the configured daily fee budget,
     // and closes the escrow of a finished workload that nobody else closed.
@@ -2881,6 +2884,11 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         confirmations: confirmation_submitter.clone(),
         local_state: Arc::clone(&local_state),
         provider_events,
+        // With several Portal keys pinned, a stop names its lease.
+        pinned_portals: Some({
+            let portals = portals.clone();
+            Arc::new(move || portals.len())
+        }),
     };
 
     // tonic's default per-message limit (4 MiB, both directions) predates

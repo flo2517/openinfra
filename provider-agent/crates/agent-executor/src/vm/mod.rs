@@ -220,6 +220,17 @@ pub struct VmDeployRequest {
 }
 
 /// VH12: the handle a VM of this workload has, from the workload id alone: the VM key of its name.
+/// For tests of the router: the name file a VM under this workload's key would leave in `root`.
+#[cfg(test)]
+pub(crate) fn write_name_file_for_tests(root: &std::path::Path, workload_id: &str) {
+    std::fs::create_dir_all(root).expect("the VM folder");
+    std::fs::write(
+        cloud_hypervisor::name_file(root, &handle_for_workload(workload_id)),
+        format!("openinfra-{workload_id}"),
+    )
+    .expect("name file");
+}
+
 /// Whether the name file of this workload's VM is there under the VM folder. A file that cannot be
 /// read is an error: a VMM may run under that key. Used where no VM executor is bound.
 pub(crate) fn name_file_of_workload_present(
@@ -256,6 +267,18 @@ fn handle_for_workload(workload_id: &str) -> String {
     cloud_hypervisor::vm_key(&format!("openinfra-{workload_id}"))
 }
 
+/// The disk promised to one download under way; released when dropped.
+struct DownloadPromise {
+    promised: Arc<std::sync::Mutex<u64>>,
+    bytes: u64,
+}
+
+impl Drop for DownloadPromise {
+    fn drop(&mut self) {
+        *self.promised.lock().expect("promised bytes") -= self.bytes;
+    }
+}
+
 pub struct VmExecutor {
     engine: Arc<dyn VmEngine>,
     state: Arc<LocalState>,
@@ -264,6 +287,11 @@ pub struct VmExecutor {
     /// One lock per LocalState, shared by every VM executor on it (VH57): a full start that
     /// replaces the stop-only executor cannot run beside it.
     operation_lock: Arc<Mutex<()>>,
+    /// Bytes promised to the downloads under way, each one the VM disk limit.
+    promised_bytes: Arc<std::sync::Mutex<u64>>,
+    /// Tests only: a download's promise in place of the real one, so the tests run on a small disk.
+    #[cfg(test)]
+    test_reservation: Option<u64>,
     /// VH43: false when the VM option is off and VMs are left: the executor stops them and ends
     /// their leases, and refuses every new VM.
     accepts_new: bool,
@@ -407,31 +435,41 @@ impl VmExecutor {
         let held = vms_holding_capacity(&self.state, root).map_err(|error| error.to_string())?;
         let mut failed = Vec::new();
         for workload_id in held {
-            // The operation lock is taken for this one VM, and its record is read under it.
-            let _guard = self.operation_lock.lock().await;
-            if let Err(reason) = self.reload_guard_of(watch, root, &workload_id) {
-                failed.push((workload_id, reason));
+            // The guard is looked at without the lock, so a VM's long operation (an image download)
+            // does not hold up the watch. Only a missing guard is loaded, under the lock, with
+            // the record read again there.
+            match self.reload_guard_of(watch, root, &workload_id, false) {
+                Ok(false) => {}
+                Ok(true) => {
+                    let _guard = self.operation_lock.lock().await;
+                    if let Err(reason) = self.reload_guard_of(watch, root, &workload_id, true) {
+                        failed.push((workload_id, reason));
+                    }
+                }
+                Err(reason) => failed.push((workload_id, reason)),
             }
         }
         Ok(failed)
     }
 
-    /// The guard of one VM: its tap is its key, and its guest address comes from its slot.
+    /// The guard of one VM: its tap is its key, and its guest address comes from its slot. Without
+    /// `load`, only tells whether the guard is missing (true); with `load`, loads it and returns true.
     fn reload_guard_of(
         &self,
         watch: &IsolationWatch,
         root: &std::path::Path,
         workload_id: &str,
-    ) -> Result<(), String> {
+        load: bool,
+    ) -> Result<bool, String> {
         {
             let record = match self.state.workload(workload_id) {
                 Ok(record) => record,
                 // Stopped or given up since the list was read: there is no guard to put back.
-                Err(LocalStateError::WorkloadNotFound(_)) => return Ok(()),
+                Err(LocalStateError::WorkloadNotFound(_)) => return Ok(false),
                 Err(error) => return Err(error.to_string()),
             };
             let Some(key) = record.vm_handle.clone() else {
-                return Ok(());
+                return Ok(false);
             };
             let text = std::fs::read_to_string(network::slot_file(root, &key))
                 .map_err(|error| format!("the slot record of {key} cannot be read: {error}"))?;
@@ -453,7 +491,10 @@ impl VmExecutor {
                 )
                 .map_err(|error| error.to_string())?;
             if listed.status.success() {
-                return Ok(());
+                return Ok(false);
+            }
+            if !load {
+                return Ok(true);
             }
             let addresses = watch
                 .subnet
@@ -466,8 +507,8 @@ impl VmExecutor {
                 &script,
             )
             .map_err(|error| error.to_string())?;
+            Ok(true)
         }
-        Ok(())
     }
 
     /// Shuts down every VM that holds capacity, with its disk kept, until its lease ends.
@@ -660,6 +701,9 @@ impl VmExecutor {
             settings,
             image_fetcher,
             operation_lock,
+            promised_bytes: Arc::new(std::sync::Mutex::new(0)),
+            #[cfg(test)]
+            test_reservation: None,
             accepts_new: true,
             isolation: None,
         })
@@ -813,6 +857,27 @@ impl VmExecutor {
     /// at the operator's limit, do not fit the free space. The reservation counts every VM
     /// that holds capacity, including the one being deployed (it is already recorded as
     /// starting), so several VMs cannot together fill the disk.
+    /// The disk a download under way is promised: the larger of the VM disk limit and the image
+    /// maximum, since a download may hold the latter whatever the limit is.
+    fn download_reservation(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(bytes) = self.test_reservation {
+            return bytes;
+        }
+        self.settings
+            .vm_disk_limit_bytes
+            .max(image::MAX_IMAGE_BYTES)
+    }
+
+    /// Counts `bytes` as promised to a download until the guard is dropped.
+    fn promise_download(&self, bytes: u64) -> DownloadPromise {
+        *self.promised_bytes.lock().expect("promised bytes") += bytes;
+        DownloadPromise {
+            promised: Arc::clone(&self.promised_bytes),
+            bytes,
+        }
+    }
+
     fn check_disk_reservation(&self) -> Result<(), ExecutorError> {
         let dir = self.settings.vm_sockets_dir.as_path();
         std::fs::create_dir_all(dir)
@@ -820,7 +885,9 @@ impl VmExecutor {
         // The same count as the room (see vms_holding_capacity).
         let active = vms_holding_capacity(&self.state, dir)?.len() as u64;
         let limit = self.settings.vm_disk_limit_bytes;
-        let needed = active.saturating_mul(limit);
+        // The downloads under way are promised their disk too.
+        let promised = *self.promised_bytes.lock().expect("promised bytes");
+        let needed = active.saturating_mul(limit).saturating_add(promised);
         let free = image::free_bytes(dir)
             .map_err(|error| ExecutorError::Engine(format!("checking free disk: {error}")))?;
         if free < needed {
@@ -845,7 +912,7 @@ impl VmExecutor {
         if !self.accepts_new {
             return Err(ExecutorError::VmDisabled);
         }
-        let _guard = self.operation_lock.lock().await;
+        let guard = self.operation_lock.lock().await;
         let candidate = self.validate(&request)?;
         let reservation = self
             .state
@@ -902,6 +969,8 @@ impl VmExecutor {
             }
         }
 
+        // The download's own disk is promised before the space is checked, so the check counts it.
+        let promise = self.promise_download(self.download_reservation());
         // VH4: the disk every VM may grow to is reserved against the free
         // space before any image is downloaded. Checked for a fresh VM only.
         if record.vm_handle.is_none() {
@@ -918,14 +987,37 @@ impl VmExecutor {
         // gate itself (Docker's own registry already enforces content
         // addressing by digest; a qcow2 blob over plain HTTPS has no
         // such built-in guarantee).
-        let image_path = match image::fetch_and_verify_image(
+        // The download (up to its timeout, and the URL is the customer's) runs without the
+        // operation lock, so the other VMs' stops and guard checks do not wait for it.
+        drop(guard);
+        let fetched = image::fetch_and_verify_image(
             self.image_fetcher.as_ref(),
             &self.settings.vm_image_cache_dir,
             &request.vm_image_url,
             &request.vm_image_sha256,
         )
-        .await
+        .await;
+        drop(promise);
+        let _guard = self.operation_lock.lock().await;
+        // A stop, or a change of the record, that came meanwhile is not written over: the download is
+        // then refused (its image stays in the cache).
+        let current = self.state.workload(&record.workload_id)?;
+        if current.phase != record.phase || current.vm_handle != record.vm_handle {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "workload {} changed while its image was fetched",
+                record.workload_id
+            )));
+        }
+        // A workload stopped for good meanwhile (given up or retired) is not started.
+        if self.state.is_given_up(&record.workload_id)?
+            || self.state.is_retired(&record.workload_id)?
         {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "workload {} was stopped for good while its image was fetched",
+                record.workload_id
+            )));
+        }
+        let image_path = match fetched {
             Ok(image_path) => image_path,
             Err(error) => {
                 if record.vm_handle.is_none() {
@@ -1423,6 +1515,24 @@ impl VmExecutor {
         Ok(())
     }
 
+    /// Writes a record that recovery has read, under the operation lock, so that a stop which ran
+    /// meanwhile is not written over: a record stopped since it was read is left as it is.
+    async fn store_recovered(
+        &self,
+        record: &WorkloadRecord,
+        read_phase: WorkloadPhase,
+    ) -> Result<(), ExecutorError> {
+        let _guard = self.operation_lock.lock().await;
+        match self.state.workload(&record.workload_id) {
+            // Written only when the record still has the phase recovery read: a stop, a failure or
+            // a shutdown that came meanwhile is not written over.
+            Ok(current) if current.phase != read_phase => Ok(()),
+            Ok(_) => Ok(self.state.store_workload(record)?),
+            Err(LocalStateError::WorkloadNotFound(_)) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     async fn recover(&self) -> Result<(), ExecutorError> {
         self.free_orphan_slots()?;
         self.report_unrecorded_vms()?;
@@ -1430,11 +1540,12 @@ impl VmExecutor {
             if record.runtime != WorkloadRuntime::Vm || record.phase == WorkloadPhase::Stopped {
                 continue;
             }
+            let read_phase = record.phase;
             // VH39: a workload the Agent has closed (retired, or given up) is stopped, whatever its
             // phase: its lease is over. The lease pass completes the stop, as for a Stopping record.
             if self.state.is_retired(&record.workload_id)? {
                 record.phase = WorkloadPhase::Stopping;
-                self.state.store_workload(&record)?;
+                self.store_recovered(&record, read_phase).await?;
                 continue;
             }
             // VH28: a stop the Agent did not finish stays a stop. The lease pass completes it (as for
@@ -1452,7 +1563,7 @@ impl VmExecutor {
                     WorkloadPhase::Running | WorkloadPhase::Starting
                 ) {
                     record.phase = WorkloadPhase::Lost;
-                    self.state.store_workload(&record)?;
+                    self.store_recovered(&record, read_phase).await?;
                 }
                 continue;
             }
@@ -1473,7 +1584,7 @@ impl VmExecutor {
                 }
                 if record.phase.consumes_capacity() {
                     record.phase = WorkloadPhase::Failed;
-                    self.state.store_workload(&record)?;
+                    self.store_recovered(&record, read_phase).await?;
                 }
                 continue;
             };
@@ -1486,7 +1597,7 @@ impl VmExecutor {
                     warn!(workload_id = %record.workload_id, %error, "a given-up VM could not be stopped at restart; it is kept and retried");
                     if record.phase.consumes_capacity() || record.phase == WorkloadPhase::Lost {
                         record.phase = WorkloadPhase::Lost;
-                        self.state.store_workload(&record)?;
+                        self.store_recovered(&record, read_phase).await?;
                     }
                 }
                 continue;
@@ -1519,7 +1630,7 @@ impl VmExecutor {
                     }
                 }
             }
-            self.state.store_workload(&record)?;
+            self.store_recovered(&record, read_phase).await?;
         }
         Ok(())
     }
@@ -2131,7 +2242,7 @@ mod tests {
             vm_disk_limit_bytes: 1 << 30,
             ..Default::default()
         };
-        VmExecutor::with_engine(
+        let mut vm_executor = VmExecutor::with_engine(
             engine,
             // #283: the bounded-wait open lives with the Docker-path test
             // helpers in the crate root's test module; both restart-shaped
@@ -2140,7 +2251,9 @@ mod tests {
             settings,
             Arc::new(FakeImageFetcher { bytes: image_bytes }),
         )
-        .expect("executor")
+        .expect("executor");
+        vm_executor.test_reservation = Some(0);
+        vm_executor
     }
 
     #[tokio::test]
@@ -3788,6 +3901,366 @@ mod tests {
             !Arc::ptr_eq(&a, &lock_for_state(&other)),
             "another state has its own lock"
         );
+    }
+
+    /// A VM's long operation holds the lock; the isolation watch does not wait for it while
+    /// every guard is in place.
+    #[tokio::test]
+    async fn the_watch_does_not_wait_for_a_vm_operation_when_every_guard_is_in_place() {
+        let directory = tempfile::tempdir().expect("dir");
+        let cache = directory.path().join("cache");
+        let (bytes, digest) = image_fixture();
+        let engine = Arc::new(FakeVmEngine::default());
+        let mut vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
+        let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        vm_executor.deploy(request.clone()).await.expect("deploy");
+        let key = vm_executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record")
+            .vm_handle
+            .expect("the VM's handle");
+        std::fs::write(
+            network::slot_file(&vm_executor.settings.vm_sockets_dir, &key),
+            "0",
+        )
+        .expect("slot record");
+        vm_executor.isolation = Some(test_watch(
+            (0..8).map(|_| table_listing_with_rule()).collect(),
+            &vm_executor,
+            directory.path(),
+        ));
+        // A deploy in progress, its download included, holds the operation lock.
+        let operation = vm_executor.operation_lock.clone();
+        let _held = operation.lock().await;
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            vm_executor.watch_isolation(),
+        )
+        .await
+        .expect("the watch is not held up by the operation")
+        .expect("the pass");
+    }
+
+    /// A record that recovery read before a stop is not written back over that stop.
+    #[tokio::test]
+    async fn recovery_does_not_write_a_record_back_over_a_stop() {
+        let directory = tempfile::tempdir().expect("dir");
+        let cache = directory.path().join("cache");
+        let (bytes, digest) = image_fixture();
+        let engine = Arc::new(FakeVmEngine::default());
+        let vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
+        let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        vm_executor.deploy(request.clone()).await.expect("deploy");
+        let read_before_the_stop = vm_executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        vm_executor.stop(&request.workload_id).await.expect("stop");
+
+        vm_executor
+            .store_recovered(&read_before_the_stop, WorkloadPhase::Running)
+            .await
+            .expect("the write of the recovery");
+        assert_eq!(
+            vm_executor
+                .state
+                .workload(&request.workload_id)
+                .expect("record")
+                .phase,
+            WorkloadPhase::Stopped,
+            "a stopped record is not written back as it was read"
+        );
+    }
+
+    /// A record that recovery read as Running is not written back as Running after a shutdown that
+    /// kept its disk left it Failed.
+    #[tokio::test]
+    async fn recovery_does_not_revive_a_vm_that_was_shut_down_meanwhile() {
+        let directory = tempfile::tempdir().expect("dir");
+        let cache = directory.path().join("cache");
+        let (bytes, digest) = image_fixture();
+        let engine = Arc::new(FakeVmEngine::default());
+        let vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
+        let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        vm_executor.deploy(request.clone()).await.expect("deploy");
+        let read = vm_executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        let mut shut_down = read.clone();
+        shut_down.phase = WorkloadPhase::Failed;
+        vm_executor
+            .state
+            .store_workload(&shut_down)
+            .expect("the shutdown");
+
+        vm_executor
+            .store_recovered(&read, WorkloadPhase::Running)
+            .await
+            .expect("the write of the recovery");
+        assert_eq!(
+            vm_executor
+                .state
+                .workload(&request.workload_id)
+                .expect("record")
+                .phase,
+            WorkloadPhase::Failed,
+            "a VM shut down meanwhile is not written back as Running"
+        );
+    }
+
+    /// A download that does not answer for a while, after the first one.
+    struct GatedFetcher {
+        first: Vec<u8>,
+        second: Vec<u8>,
+        calls: std::sync::atomic::AtomicUsize,
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl ImageFetcher for GatedFetcher {
+        async fn fetch_to_file(
+            &self,
+            _url: &str,
+            dest: &std::path::Path,
+        ) -> Result<String, ExecutorError> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let bytes = if call == 0 {
+                &self.first
+            } else {
+                self.started.notify_one();
+                self.release.notified().await;
+                &self.second
+            };
+            std::fs::write(dest, bytes)
+                .map_err(|error| ExecutorError::Engine(format!("fake write: {error}")))?;
+            Ok(hex::encode(<[u8; 32]>::from(sha2::Sha256::digest(bytes))))
+        }
+    }
+
+    /// A download of one VM does not hold up the stop of another.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_download_does_not_hold_up_another_vms_stop() {
+        let directory = tempfile::tempdir().expect("dir");
+        let cache = directory.path().join("cache");
+        let (bytes, digest) = image_fixture();
+        let engine = Arc::new(FakeVmEngine::default());
+        let mut vm_executor = executor(engine.clone(), directory.path(), bytes.clone(), 4, cache);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        // The second VM's image has its own digest, so it is downloaded and not taken from the cache.
+        let second_bytes = b"a second image, not a qcow2 file".to_vec();
+        let second_digest = hex::encode(<[u8; 32]>::from(sha2::Sha256::digest(&second_bytes)));
+        vm_executor.image_fetcher = Arc::new(GatedFetcher {
+            first: bytes,
+            second: second_bytes,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            started: started.clone(),
+            release: release.clone(),
+        });
+        let vm_executor = Arc::new(vm_executor);
+        let first = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        vm_executor
+            .deploy(first.clone())
+            .await
+            .expect("the first VM");
+
+        let second = request(Uuid::new_v4(), Uuid::new_v4(), &second_digest);
+        let deploying = {
+            let vm_executor = vm_executor.clone();
+            let second = second.clone();
+            tokio::spawn(async move { vm_executor.deploy(second).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), started.notified())
+            .await
+            .expect("the second VM's download starts");
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            vm_executor.stop(&first.workload_id),
+        )
+        .await
+        .expect("the stop is not held up by the download")
+        .expect("the stop");
+        release.notify_one();
+        let _ = deploying.await;
+    }
+
+    /// A workload given up while its download runs is not started when the download ends.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_workload_given_up_during_its_download_is_not_started() {
+        let directory = tempfile::tempdir().expect("dir");
+        let cache = directory.path().join("cache");
+        let (bytes, digest) = image_fixture();
+        let engine = Arc::new(FakeVmEngine::default());
+        let mut vm_executor = executor(engine.clone(), directory.path(), bytes.clone(), 4, cache);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let second_bytes = b"a second image, given up during its download".to_vec();
+        let second_digest = hex::encode(<[u8; 32]>::from(sha2::Sha256::digest(&second_bytes)));
+        vm_executor.image_fetcher = Arc::new(GatedFetcher {
+            first: bytes,
+            second: second_bytes,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            started: started.clone(),
+            release: release.clone(),
+        });
+        let vm_executor = Arc::new(vm_executor);
+        let first = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        vm_executor.deploy(first).await.expect("the first VM");
+        let created_before = engine.created.lock().expect("created").len();
+
+        let second = request(Uuid::new_v4(), Uuid::new_v4(), &second_digest);
+        let deploying = {
+            let vm_executor = vm_executor.clone();
+            let second = second.clone();
+            tokio::spawn(async move { vm_executor.deploy(second).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), started.notified())
+            .await
+            .expect("the second VM's download starts");
+        vm_executor
+            .state
+            .give_up_workload(&second.workload_id)
+            .expect("give up the second workload");
+        release.notify_one();
+
+        let outcome = deploying.await.expect("the deploy task");
+        assert!(
+            outcome.is_err(),
+            "a workload given up meanwhile is not deployed"
+        );
+        assert_eq!(
+            engine.created.lock().expect("created").len(),
+            created_before,
+            "no VM is created for it"
+        );
+    }
+
+    /// A failed VM kept with its handle, deployed again, is not started when a stop during its download
+    /// has given it up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_vm_given_up_during_its_redeploy_download_is_not_started() {
+        let directory = tempfile::tempdir().expect("dir");
+        let cache = directory.path().join("cache");
+        let (bytes, digest) = image_fixture();
+        let engine = Arc::new(FakeVmEngine::default());
+        let mut vm_executor = executor(engine.clone(), directory.path(), bytes.clone(), 4, cache);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        vm_executor.image_fetcher = Arc::new(GatedFetcher {
+            first: bytes.clone(),
+            second: bytes,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            started: started.clone(),
+            release: release.clone(),
+        });
+        let vm_executor = Arc::new(vm_executor);
+        let first = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        vm_executor
+            .deploy(first.clone())
+            .await
+            .expect("the first VM");
+
+        // The VM fails: its record keeps its handle, and the VMM is not running.
+        let mut failed = vm_executor
+            .state
+            .workload(&first.workload_id)
+            .expect("record");
+        let handle = failed.vm_handle.clone().expect("the handle");
+        failed.phase = WorkloadPhase::Failed;
+        vm_executor
+            .state
+            .store_workload(&failed)
+            .expect("the failure");
+        engine.observations.lock().expect("observations").insert(
+            handle.clone(),
+            VmObservation {
+                running: false,
+                status: "stopped".to_string(),
+            },
+        );
+        let starts_before = engine.started.lock().expect("started").len();
+
+        // The cached copy goes, so the redeploy downloads the image again.
+        std::fs::remove_file(
+            directory
+                .path()
+                .join("cache")
+                .join(format!("{digest}.qcow2")),
+        )
+        .expect("the cached image");
+
+        let redeploying = {
+            let vm_executor = vm_executor.clone();
+            let first = first.clone();
+            tokio::spawn(async move { vm_executor.deploy(first).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), started.notified())
+            .await
+            .expect("the redeploy's download starts");
+        vm_executor
+            .state
+            .give_up_workload(&first.workload_id)
+            .expect("give up the workload");
+        release.notify_one();
+
+        let outcome = redeploying.await.expect("the redeploy task");
+        assert!(outcome.is_err(), "a VM given up meanwhile is not started");
+        assert_eq!(
+            engine.started.lock().expect("started").len(),
+            starts_before,
+            "no VMM is started for it"
+        );
+        let after = vm_executor
+            .state
+            .workload(&first.workload_id)
+            .expect("record");
+        assert_eq!(after.phase, WorkloadPhase::Failed, "it stays failed");
+        assert_eq!(
+            after.vm_handle.as_deref(),
+            Some(handle.as_str()),
+            "its handle is kept"
+        );
+    }
+
+    /// The download's promise is the larger of the VM disk limit and the image maximum.
+    #[tokio::test]
+    async fn a_download_is_promised_the_image_maximum_whatever_the_disk_limit() {
+        let directory = tempfile::tempdir().expect("dir");
+        let cache = directory.path().join("cache");
+        let (bytes, _digest) = image_fixture();
+        let engine = Arc::new(FakeVmEngine::default());
+        let mut vm_executor = executor(engine, directory.path(), bytes, 4, cache);
+        vm_executor.test_reservation = None;
+        vm_executor.settings.vm_disk_limit_bytes = 1 << 30;
+        assert_eq!(
+            vm_executor.download_reservation(),
+            image::MAX_IMAGE_BYTES,
+            "a limit below the image maximum does not shrink the promise"
+        );
+    }
+
+    /// A download under way counts against the disk reservation of a new VM.
+    #[tokio::test]
+    async fn a_download_under_way_counts_against_the_disk_reservation() {
+        let directory = tempfile::tempdir().expect("dir");
+        let cache = directory.path().join("cache");
+        let (bytes, _digest) = image_fixture();
+        let engine = Arc::new(FakeVmEngine::default());
+        let vm_executor = executor(engine, directory.path(), bytes, 4, cache);
+        assert!(vm_executor.check_disk_reservation().is_ok());
+
+        let promise = vm_executor.promise_download(1 << 50);
+        assert!(
+            vm_executor.check_disk_reservation().is_err(),
+            "a promised download larger than the free disk refuses the reservation"
+        );
+        drop(promise);
+        assert!(vm_executor.check_disk_reservation().is_ok());
     }
 
     /// The name file under a workload's own key decides a stop with no record while no VM backend is
