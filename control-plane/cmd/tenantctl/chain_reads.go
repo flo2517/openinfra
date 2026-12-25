@@ -134,6 +134,16 @@ func runAccountBalance(args []string, stdout io.Writer) error {
 		free.Lsh(free, 64)
 		free.Add(free, new(big.Int).SetUint64(lo))
 	}
+	reserved := big.NewInt(0)
+	if found && len(raw) >= 48 {
+		// The reserved balance: the u128 at offset 32 of the same record (deposits and escrows held).
+		rlo := binary.LittleEndian.Uint64(raw[32:40])
+		rhi := binary.LittleEndian.Uint64(raw[40:48])
+		reserved.SetUint64(rhi)
+		reserved.Lsh(reserved, 64)
+		reserved.Add(reserved, new(big.Int).SetUint64(rlo))
+	}
 	fmt.Fprintf(stdout, "free: %s\n", free.String())
+	fmt.Fprintf(stdout, "reserved: %s\n", reserved.String())
 	return nil
 }

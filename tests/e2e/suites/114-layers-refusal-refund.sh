@@ -1,16 +1,21 @@
 #!/usr/bin/env bash
-# Suite 113: a lease the Agent refuses (image layers off) stays pending, and the customer gets it
-# back by the stop that status printed (ADR-077; step (c) of the layers customer path).
+# Suite 114: a lease the Agent refuses (image layers off) stays pending, and the customer gets its
+# deposit and escrow back by the stop that status printed (ADR-077; the layers customer path).
 #
 # One pull Agent starts with the image layers explicitly off, so it refuses a workload that names a
 # layer. The tenant submits that workload and funds its escrow. Then:
-#   1. the lease is not deployed (no "pull-path deploy succeeded" in the Agent's log) and its state is Created;
+#   1. the lease is not deployed and its state is Created;
 #   2. `tenantctl status` prints the advice: the stop command and the block it is free from;
 #   3. the finalized head reaches that block;
 #   4. the stop command, copied exactly from status, runs and cancels the lease;
-#   5. the tenant's free balance is back above the funded balance by the escrow, less fees.
+#   5. the accounts balance exactly: the reserved balance held for the deposit and the escrow is
+#      back to what it was before the submit, the escrow record says Refunded, and the only
+#      difference in the free balance is the stop's own fee.
 #
-# Fee budget: the balance check allows FEE_BUDGET_UNITS for the submit, fund and stop calls.
+# The amounts are measured, not assumed: the deposit is the reserved increase at the submit, the
+# escrow is the reserved increase at the fund (it must equal the max charge), and the stop must
+# release exactly their sum. The stop's fee is the rest of the free-balance change, which must be
+# no more than FEE_BUDGET_UNITS.
 # Needs the Compose stack (`make dev-up`) and the native replay recipe; not in CI.
 set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -55,16 +60,18 @@ finalized_block() {
   printf '%d\n' "0x$number"
 }
 
-# The free balance, from `tenantctl account balance`.
-free_balance() {
-  "$tenantctl" account balance --wallet "$tenant_seed" --chain "$chain_rpc" | sed -n 's/^free: //p'
+# The tenant's balances from `tenantctl account balance`: free and reserved, one per line.
+balances() {
+  "$tenantctl" account balance --wallet "$tenant_seed" --chain "$chain_rpc"
 }
+free_of() { balances | sed -n 's/^free: //p'; }
+reserved_of() { balances | sed -n 's/^reserved: //p'; }
 
 # --- the mailbox and the chain spec -------------------------------------------------------------
 peer_id="$(blockchain_node_peer_id)" || fail "cannot discover blockchain-node's p2p peer id"
 chain_spec_path="$test_dir/chain-spec-dev.json"
 export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/30333/p2p/$peer_id" || fail "chain spec export failed"
-mailbox_port=28113
+mailbox_port=28114
 "$E2E_BIN_DIR/mailbox" --chain "$chain_rpc" --listen "127.0.0.1:${mailbox_port}" --max-leases 64 --sweep-secs 10 --image-layers \
   >"$test_dir/mailbox.log" 2>&1 &
 mailbox_pid=$!
@@ -85,18 +92,18 @@ head -c 32 /dev/urandom >"$tenant_seed"
 chmod 600 "$tenant_seed"
 tenant_account="$("$tenantctl" account --wallet "$tenant_seed")" || fail "tenantctl account failed"
 [[ "$tenant_account" =~ ^[0-9a-f]{64}$ ]] || fail "no tenant account"
-SUBSTRATE_RPC_URL="$chain_rpc" "$repo_root/deployments/scripts/fund-dev-providers.sh" "$tenant_account:suite113-tenant" >/dev/null 2>&1 \
+SUBSTRATE_RPC_URL="$chain_rpc" "$repo_root/deployments/scripts/fund-dev-providers.sh" "$tenant_account:suite114-tenant" >/dev/null 2>&1 \
   || fail "fund-dev-providers.sh failed for the tenant"
-before_balance="$(free_balance)"
-[[ "$before_balance" =~ ^[0-9]+$ ]] || fail "no free balance for the tenant"
+reserved_before="$(reserved_of)"
+[[ "$reserved_before" =~ ^[0-9]+$ ]] || fail "no reserved balance for the tenant"
 
 # --- the pull Agent, with the image layers explicitly off ---------------------------------------
 agent_dir="$(mktemp -d)"
 register_cleanup "rm -rf \"$agent_dir\""
-agent_port=50300
-zone_113="e2e-113-$(date +%s)-$RANDOM"
+agent_port=50310
+zone_114="e2e-114-$(date +%s)-$RANDOM"
 export OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR=false
-provider_id="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_MIN_FUNDED_SECS=1 E2E_AGENT_ZONE="$zone_113" E2E_AGENT_ALLOW_NON_PUBLIC_LOCATORS=1 \
+provider_id="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_MIN_FUNDED_SECS=1 E2E_AGENT_ZONE="$zone_114" E2E_AGENT_ALLOW_NON_PUBLIC_LOCATORS=1 \
   start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" \
   "http://127.0.0.1:${mailbox_port}")" || fail "pull agent failed to join/start"
 wait_until 120 2 "the pull Agent's encryption key" \
@@ -108,25 +115,32 @@ wait_until 180 5 "the pull Agent's on-chain resource offer" \
 log "the pull Agent is up as $provider_id with the layers off"
 
 # --- 1. the workload names a layer; the Agent refuses it, so the lease stays pending ------------
-manifest_digest="sha256:$(printf 'suite113 dummy manifest' | sha256sum | cut -d' ' -f1)"
+manifest_digest="sha256:$(printf 'suite114 dummy manifest' | sha256sum | cut -d' ' -f1)"
 submit_out="$test_dir/submit.out"
 set +e
 "$tenantctl" submit --wallet "$tenant_seed" --chain "$chain_rpc" --mailboxes "http://127.0.0.1:${mailbox_port}" \
-  --image "registry.example/suite113/app@$manifest_digest" --image-layers "$manifest_digest" \
+  --image "registry.example/suite114/app@$manifest_digest" --image-layers "$manifest_digest" \
   --workload-id "$(uuidgen)" --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
-  --zone "$zone_113" --duration-blocks 20000 >"$submit_out" 2>&1
+  --zone "$zone_114" --duration-blocks 20000 >"$submit_out" 2>&1
 set -e
 lease="$(sed -n 's/^lease: *//p' "$submit_out" | head -1)"
 [[ "$lease" =~ ^[0-9]+$ ]] || { cat "$submit_out" >&2; fail "submit reported no lease"; }
 provider_on_lease="$(sed -n 's/^provider: *//p' "$submit_out" | head -1)"
 [[ "$provider_on_lease" =~ ^[0-9a-f]{64}$ ]] || fail "submit reported no provider"
+reserved_after_submit="$(reserved_of)"
+deposit=$(( reserved_after_submit - reserved_before ))
+(( deposit > 0 )) || fail "the submit reserved no deposit (reserved $reserved_before -> $reserved_after_submit)"
 
 "$tenantctl" escrow fund --wallet "$tenant_seed" --chain "$chain_rpc" --lease "$lease" \
   --provider "$provider_on_lease" --max-charge "$MAX_CHARGE" \
   --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 --schema 1 \
   --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --network-mb-per-second 0 --yes \
   >"$test_dir/escrow.out" 2>&1 || { cat "$test_dir/escrow.out" >&2; fail "escrow fund failed"; }
-funded_balance="$(free_balance)"
+reserved_after_fund="$(reserved_of)"
+escrow_held=$(( reserved_after_fund - reserved_after_submit ))
+(( escrow_held == MAX_CHARGE )) || fail "the escrow holds $escrow_held, not the max charge $MAX_CHARGE"
+log "the deposit is $deposit and the escrow holds $escrow_held"
+
 sleep 30
 if grep -q "pull-path deploy succeeded" "$agent_dir/start.log"; then
   fail "the Agent deployed lease $lease although its image layers are off"
@@ -148,19 +162,27 @@ wait_until 900 15 "the finalized head to reach block $free_block" \
   bash -c "[[ \$(finalized_block) -ge $free_block ]]" || fail "the chain did not reach block $free_block"
 
 # --- 4. run the stop exactly as status printed it -------------------------------------------------
+free_before_stop="$(free_of)"
+reserved_before_stop="$(reserved_of)"
 read -r -a stop_words <<< "${stop_cmd//<seed>/$tenant_seed}"
 stop_out="$test_dir/stop.out"
 "$tenantctl" stop "${stop_words[@]}" >"$stop_out" 2>&1 || { cat "$stop_out" >&2; fail "the advised stop failed"; }
 grep -q "cancelled before it started" "$stop_out" || { cat "$stop_out" >&2; fail "the stop did not cancel lease $lease"; }
 log "3. the advised stop cancelled lease $lease"
 
-# --- 5. the balance: the escrow is back, and only fees are gone ----------------------------------
-after_balance="$(free_balance)"
-if (( after_balance + FEE_BUDGET_UNITS < before_balance )); then
-  fail "the tenant lost more than the fee budget: before $before_balance, after $after_balance"
-fi
-if (( after_balance < funded_balance + MAX_CHARGE - FEE_BUDGET_UNITS )); then
-  fail "the escrow did not come back: funded $funded_balance, after $after_balance"
-fi
-log "4. balance before $before_balance, funded $funded_balance, after the stop $after_balance (fees within $FEE_BUDGET_UNITS)"
-log "suite 113 passed"
+# --- 5. the accounts balance exactly ----------------------------------------------------------------
+free_after_stop="$(free_of)"
+reserved_after_stop="$(reserved_of)"
+released=$(( reserved_before_stop - reserved_after_stop ))
+(( released == deposit + escrow_held )) \
+  || fail "the stop released $released, not the deposit $deposit plus the escrow $escrow_held"
+(( reserved_after_stop == reserved_before )) \
+  || fail "the reserved balance is $reserved_after_stop, not back to $reserved_before"
+stop_fee=$(( deposit + escrow_held - (free_after_stop - free_before_stop) ))
+(( stop_fee >= 0 && stop_fee <= FEE_BUDGET_UNITS )) \
+  || fail "the stop's fee is $stop_fee, outside 0..$FEE_BUDGET_UNITS (free $free_before_stop -> $free_after_stop)"
+escrow_state="$("$tenantctl" escrow status --chain "$chain_rpc" --lease "$lease")"
+printf '%s\n' "$escrow_state" | grep -q 'escrow Refunded' \
+  || { printf '%s\n' "$escrow_state" >&2; fail "the escrow of lease $lease is not Refunded"; }
+log "4. reserved back to $reserved_before; released $released = deposit $deposit + escrow $escrow_held; the stop's fee $stop_fee; the escrow is Refunded"
+log "suite 114 passed"
