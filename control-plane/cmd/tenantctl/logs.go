@@ -435,8 +435,9 @@ func spansCounters(batches []signedBatch) bool {
 }
 
 // olderSigner loads a key statement the provider signed under an earlier key counter, kept at submit, and returns
-// the key pinned for that counter. It is checked against that pin, not against the chain, which no longer has
-// the old counter. A counter that was never pinned on this machine while it was in force cannot be checked here.
+// the key pinned for that counter. The chain keeps only the key in force, and the post-quantum half of an older
+// key is not on chain, so the pin on this machine is the record the statement is checked against. A counter that
+// was never pinned here while it was in force cannot be checked here.
 func olderSigner(path string, genesis [32]byte, account [32]byte, pinPath string, current uint64) (keyedSigner, error) {
 	blob, err := os.ReadFile(path)
 	if err != nil {
