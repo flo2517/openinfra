@@ -136,11 +136,20 @@ SUBSTRATE_RPC_URL="$chain_rpc" "$repo_root/deployments/scripts/fund-dev-provider
   || fail "could not fund the own-domain gateway"
 "$stack_dir/gwtool" register "$chain_rpc" "$gw9_dir/gw-key.pem" "$gw9_dir/transport-public.bin" "127.0.0.1:$own_intake_port" \
   || fail "the own-domain gateway did not register"
+# --- the operator's wallet: its own replica group is not reached through the pair route (row 7) ---
+op_seed="$stack_dir/operator.key"
+head -c 32 /dev/urandom >"$op_seed"
+chmod 600 "$op_seed"
+op_account="$("$stack_dir/tenantctl" account --wallet "$op_seed")"
+[[ "$op_account" =~ ^[0-9a-f]{64}$ ]] || fail "tenantctl account did not print 64 hex for the operator"
+SUBSTRATE_RPC_URL="$chain_rpc" "$repo_root/deployments/scripts/fund-dev-providers.sh" "$op_account:suite109-operator" >/dev/null 2>&1 \
+  || fail "could not fund the operator"
 gw9_log="$stack_dir/gateway9.log"
 gw9_start() {
   "$stack_dir/gateway" --enable --chain "$chain_rpc" --account "$gw9_account" --transport-key "$gw9_dir/transport.seed" \
     --consumer "$tenant_account" --commitment "$commitment" --mailbox "$mailbox_url" \
     --own-domain --own-addr "127.0.0.1:$own_intake_port" --own-suffix "$zone" \
+    --own-pair --own-group-consumer "$op_account" \
     --own-dot "127.0.0.1:8530@${own_server_names[0]}" --own-dot "127.0.0.2:8531@${own_server_names[1]}" --own-dot "127.0.0.3:8532@${own_server_names[2]}" \
     --own-operator "127.0.0.1=op-alpha" --own-operator "127.0.0.2=op-beta" --own-operator "127.0.0.3=op-gamma" \
     --own-check-good "good.$zone" --own-check-bad "bad.$zone" --own-state "$stack_dir/own-gateway-state.json" \
@@ -378,6 +387,38 @@ if [[ "$wd_rc" == 0 ]] && wait_until 150 5 "the page of $own_tls_name to be gone
   fi
 else
   row_result 6 withdrawal "FAIL: withdraw-lease rc=$wd_rc: $(head -c 1500 <<<"$wd_out"); the page body is '$tls_body'"
+fi
+# --- row 7 (last): the operator's own group is refused on the pair route. The operator schedules a replica
+# group of its own, and a declaration of a name on that lease through the pair must be answered 409.
+op_out="$stack_dir/op-group.out"
+op_workload="$(uuidgen)"
+set +e
+"$stack_dir/tenantctl" schedule-group \
+  --wallet "$op_seed" --chain "$chain_rpc" --mailboxes "$mailbox_url" \
+  --image "$tls_image" --replicas 1 --workload-ids "$op_workload" \
+  --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
+  --zone "$agent_zone" --duration-blocks 20000 --wait-secs 120 >"$op_out" 2>&1
+op_rc=$?
+set -e
+op_lease="$(sed -n 's/^lease: *replica 0 -> \([0-9]*\).*/\1/p' "$op_out" | head -1)"
+if [[ "$op_rc" != 0 || ! "$op_lease" =~ ^[0-9]+$ ]]; then
+  row_result 7 "operator group" "FAIL: the operator's group was not scheduled (rc=$op_rc): $(head -c 1500 "$op_out")"
+elif ! "$stack_dir/tenantctl" escrow fund --wallet "$op_seed" --chain "$chain_rpc" --lease "$op_lease" \
+    --provider "$agent_account" --max-charge 300 --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 \
+    --schema 1 --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --network-mb-per-second 0 --yes >"$stack_dir/escrow-op.out" 2>&1; then
+  row_result 7 "operator group" "FAIL: the operator could not fund the escrow of lease $op_lease (see escrow-op.out)"
+elif ! wait_until 300 5 "operator lease $op_lease to be Active" lease_is_active "$op_lease"; then
+  row_result 7 "operator group" "FAIL: operator lease $op_lease never became Active"
+else
+  op_declare_out="$("$stack_dir/tenantctl" own-domain declare --wallet "$op_seed" --chain "$chain_rpc" \
+    --mailbox "$mailbox_url" --ingress-state "$stack_dir/own-ingress-op.json" --intake "$own_intake9" --lease "$op_lease" \
+    --name "$name" --gateway "$gw9_account" --genesis "$genesis9" --port 8443 --expiry "$expiry9" \
+    --dns 127.0.0.1:5300 --allow-unrestricted-caa --state-dir "$stack_dir/own-op-state" 2>&1)" && op_decl_rc=0 || op_decl_rc=$?
+  if [[ "$op_decl_rc" != 0 ]] && grep -q 'did not accept the declaration (409)' <<<"$op_declare_out"; then
+    row_result 7 "operator group" "PASS: a pair for the operator's own lease $op_lease is refused with 409"
+  else
+    row_result 7 "operator group" "FAIL: a pair for the operator's lease $op_lease was not refused with 409 (rc=$op_decl_rc): $(head -c 1500 <<<"$op_declare_out")"
+  fi
 fi
 if [[ "${suite_rows_failed:-0}" == 1 ]]; then
   fail "one or more rows failed (see the ROW lines above)"
