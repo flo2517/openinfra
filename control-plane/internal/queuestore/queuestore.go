@@ -64,6 +64,13 @@ type Config struct {
 	// segment is freed only after retention has passed AND every entry in it is
 	// acked by every one of them (Amendment 5, "Space"). Nil or empty frees nothing.
 	Consumers func(queueID []byte) [][32]byte
+	// Policy reads the queue's consumers and its producers (ShortID of each composite key) in one call, so
+	// both come from the same state. A producer the policy no longer lists takes no entries, so its newest
+	// segment is freed too once acked and past retention. An empty producer list, or none, means
+	// every chain counts as listed: an unknown policy never frees a segment for that reason.
+	// When Policy is nil, Consumers and Producers are read separately.
+	Policy    func(queueID []byte) (consumers, producers [][32]byte)
+	Producers func(queueID []byte) [][32]byte
 	// BlockHeight returns the finalized block height. Leases are measured in
 	// blocks (ADR-060 §2), never in wall time. Lease calls fail without it.
 	BlockHeight func() uint64
@@ -332,6 +339,18 @@ func (s *Store) Tip(queueID []byte, producer [32]byte) uint64 {
 	return 0
 }
 
+// FirstHeld returns the lowest sequence still stored for a chain (0 if none). Sequences below it were erased by
+// retention or by the sweep.
+func (s *Store) FirstHeld(queueID []byte, producer [32]byte) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, key := chainKey(queueID, producer)
+	if c := s.chains[key]; c != nil && c.tipSeq > 0 {
+		return c.firstSeq
+	}
+	return 0
+}
+
 // Sweep deletes whole sealed segments whose newest record is older than the
 // retention window. The newest segment of each chain is never deleted, so the
 // chain keeps its tip hash and stays appendable. It returns the number of
@@ -344,16 +363,17 @@ func (s *Store) Sweep() (int, error) {
 	for key, c := range s.chains {
 		qid, perr := hex.DecodeString(c.queueHex)
 		producer, herr := hex.DecodeString(c.producerHex)
-		if perr != nil || herr != nil || len(producer) != 32 || s.cfg.Consumers == nil {
+		if perr != nil || herr != nil || len(producer) != 32 {
 			continue
 		}
 		var pk [32]byte
 		copy(pk[:], producer)
-		consumers := s.cfg.Consumers(qid)
+		consumers, producers := s.policy(qid)
 		if len(consumers) == 0 {
 			continue
 		}
-		for len(c.segs) > 1 && c.segs[0].newest < cutoff && s.segmentAckedByAll(c, pk, consumers) {
+		unlisted := len(producers) > 0 && !containsKey(producers, pk)
+		for len(c.segs) > 0 && (len(c.segs) > 1 || unlisted) && c.segs[0].newest < cutoff && s.segmentAckedByAll(c, pk, consumers) {
 			seg := c.segs[0]
 			// QG40: the first retained sequence is durable before the file goes, so a
 			// missing oldest file is seen at open as expiry, never as a lost chain.
@@ -382,6 +402,30 @@ func (s *Store) Sweep() (int, error) {
 	}
 	removed += s.sweepForkRecords(cutoff)
 	return removed, nil
+}
+
+// policy reads a queue's consumers and producers. See Config.Policy.
+func (s *Store) policy(qid []byte) (consumers, producers [][32]byte) {
+	if s.cfg.Policy != nil {
+		return s.cfg.Policy(qid)
+	}
+	if s.cfg.Consumers != nil {
+		consumers = s.cfg.Consumers(qid)
+	}
+	if s.cfg.Producers != nil {
+		producers = s.cfg.Producers(qid)
+	}
+	return consumers, producers
+}
+
+// containsKey reports whether key is in keys.
+func containsKey(keys [][32]byte, key [32]byte) bool {
+	for _, k := range keys {
+		if k == key {
+			return true
+		}
+	}
+	return false
 }
 
 // segmentAckedByAll reports whether every entry in the oldest segment of c is

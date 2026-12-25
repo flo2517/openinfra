@@ -143,8 +143,13 @@ func settleWalk(store *queuestore.Store, wiring *repairWiring, queueID []byte, p
 	if tip == 0 {
 		return
 	}
-	if *cursor == 0 || *cursor > tip {
-		*cursor = 1
+	first := store.FirstHeld(queueID, producer)
+	if first == 0 {
+		return
+	}
+	// QG211: the walk starts at the first sequence still held, not at 1, so erased sequences cost no probes.
+	if *cursor < first || *cursor > tip {
+		*cursor = first
 	}
 	from := *cursor
 	count := uint64(settleWalkWindow)
@@ -156,6 +161,7 @@ func settleWalk(store *queuestore.Store, wiring *repairWiring, queueID []byte, p
 	if err != nil {
 		return
 	}
+	r.Logf = func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) }
 	ctx, cancel := context.WithTimeout(context.Background(), queuenode.RepairPeerTimeout*2)
 	defer cancel()
 	written, err := r.SettleRound(ctx, queueID, producer, from, int(count), consumers)

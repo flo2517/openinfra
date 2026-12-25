@@ -164,7 +164,7 @@ func (r *Repairer) SettleRound(ctx context.Context, queueID []byte, producer [32
 	}
 	consumers = queuestore.SortConsumers(consumers)
 	q := SettledQuery{QueueID: queueID, Producer: producer, From: from, Count: count, Challenge: challenge,
-		ReplicaSet: r.ReplicaSet}
+		ReplicaSet: r.ReplicaSet, Certificate: r.CallerCert}
 
 	type reply struct {
 		a   SettledAnswer
@@ -197,6 +197,7 @@ func (r *Repairer) SettleRound(ctx context.Context, queueID []byte, producer [32
 
 	// Every peer's own key counts once: a node key that two providers show is kept under the first one.
 	keyOwner := map[[32]byte][32]byte{}
+	valid := 0
 	votes := map[[2]uint64][]settledVote{} // (sequence, consumer index) -> votes
 	for i := range peers {
 		if replies[i].err != nil {
@@ -210,6 +211,7 @@ func (r *Repairer) SettleRound(ctx context.Context, queueID []byte, producer [32
 			continue
 		}
 		keyOwner[a.Key] = provs[i]
+		valid++
 		for _, l := range a.Lines {
 			if !l.Held {
 				continue
@@ -221,6 +223,11 @@ func (r *Repairer) SettleRound(ctx context.Context, queueID []byte, producer [32
 		}
 	}
 
+	if valid < settledQuorum && r.Logf != nil {
+		// QG212: a round with fewer than three valid answers settles nothing, and says so.
+		r.Logf("queue settle: %d of %d peer answers valid for sequences %d..%d; fewer than %d, nothing settled",
+			valid, len(peers), from, from+uint64(count)-1, settledQuorum)
+	}
 	written := 0
 	for seq := from; seq < from+uint64(count); seq++ {
 		st, err := r.Store.Get(queueID, producer, seq)
