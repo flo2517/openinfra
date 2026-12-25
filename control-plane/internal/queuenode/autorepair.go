@@ -32,6 +32,9 @@ type behindChain struct {
 	target   uint64 // the highest sequence seen in a refused append
 	attempts int
 	next     time.Time
+	// open marks a walk started at start-up with no refused append behind it (QG107): it runs until a
+	// round ends with not held, not at the tip it was started from.
+	open bool
 }
 
 // AutoRepair repairs the chains this replica is behind on, by itself (QG56). It never repeats a
@@ -83,6 +86,17 @@ func (a *AutoRepair) now() time.Time {
 func (a *AutoRepair) logf(format string, args ...any) {
 	if a.Log != nil {
 		a.Log(format, args...)
+	}
+}
+
+// NoteOpen starts a repair walk for chain from this replica's tip, without a refused append (QG107). The
+// walk continues past each round's end, one round at a time, until a sequence no quorum holds ends it.
+func (a *AutoRepair) NoteOpen(queueID []byte, producer [32]byte, seq uint64) {
+	a.Note(queueID, producer, seq)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if b := a.behind[chainRef{queue: string(queueID), producer: producer}]; b != nil {
+		b.open = true
 	}
 }
 
@@ -144,6 +158,14 @@ func (a *AutoRepair) repairOne(ctx context.Context, b *behindChain) {
 	case err == nil:
 		a.logf("queue repair: %d to %d checked", from, to)
 		if a.Store.Tip(b.queueID, b.producer) >= want {
+			if b.open {
+				// QG107: a start-up walk asks for the next round past the tip, until not held ends it.
+				a.mu.Lock()
+				b.target = a.Store.Tip(b.queueID, b.producer) + RepairRoundEntries
+				b.next = a.now()
+				a.mu.Unlock()
+				return
+			}
 			a.finish(k, b, want)
 			return
 		}
@@ -167,7 +189,13 @@ func (a *AutoRepair) repairOne(ctx context.Context, b *behindChain) {
 		a.logf("queue repair: stopped at sequence %d, no quorum holds it (removed by retention or never stored): %v", from, err)
 	default:
 		a.mu.Lock()
-		b.attempts++
+		// QG108: an attempt is counted only when the tip did not move. A round that stored entries and then
+		// failed is progress, not a failed attempt.
+		if a.Store.Tip(b.queueID, b.producer) > tip {
+			b.attempts = 0
+		} else {
+			b.attempts++
+		}
 		if b.attempts >= RepairMaxAttempts {
 			delete(a.behind, k)
 			a.mu.Unlock()

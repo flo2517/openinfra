@@ -172,9 +172,12 @@ Decisions:
 
 - **TLS 1.3 on both sides** (QG92). Both the node and its client require TLS 1.3. The TLS session ends in the node itself. The
   node key is never given to a proxy or a sidecar.
-- **The replica certificate travels inside the TLS handshake** (QG93). The node's certificate chain carries the replica certificate
-  (provider-signed, naming the node key, purpose and expiry). The client checks everything before it sends a request: the chain
-  names the provider it expects, not just any member of the replica set. There is no fallback to a plain connection.
+- **The replica certificate travels inside the TLS handshake** (QG93). The node presents the certificate described below. The
+  client checks it before it sends a request: it names the provider the client dialed, not just any member of the replica set.
+  There is no fallback to a plain connection off loopback.
+- **No client certificate** (QG124). The handshake asks for none and checks none. A caller without a replica certificate (a
+  tenant or a producer) connects the same way. A replica that calls another node carries its own certificate inside each signed
+  message, and the node checks it there, per call.
 - **No rotation counter.** The replica certificate is signed by the provider's present key. A retired key can never sign again, so a
   certificate under it can never become valid again, and the format does not change.
 - **Renewal by the Agent** (QG94). The certificate ends after seven days at most. The Agent renews it itself, only for the node key the
@@ -182,11 +185,20 @@ Decisions:
 - **Check after connecting** (QG95). The client checks the certificate again once the connection is up, so a connection does not
   outlive a rotation. If the chain cannot be read at that point, the client refuses.
 - **Check at an interval** (QG103). The client also checks the certificate again at a regular interval while the connection is
-  open, not only on connecting. The interval is set by the design before the first real network; a certificate that fails the
-  check closes the connection.
-- **Public listening** (QG96) is a separate option, off by default, with per-caller and per-node limits and a load test before it
-  is switched on. Opening a port is the owner's decision.
+  open, not only on connecting. The interval is one minute (`RecheckInterval`). A certificate that fails the check closes the
+  connection. If the chain cannot be read at that moment, the client refuses it as well: the check is not skipped.
+- **Public listening** (QG96, QG123) is a separate option, off by default: the node refuses any listen address beyond loopback
+  unless `--listen-public` is given and TLS is set. The flag's help says that per-caller and per-node limits and a load test
+  come first. Opening a port is the owner's decision.
 - **Curves** follow the project's list: hybrid post-quantum key exchange first, not X25519 alone (ADR-048).
+
+Encoding of the node's certificate (QG93, provisional):
+
+The node presents one X.509 certificate, self-signed by its Ed25519 node key, valid as long as the replica certificate. The
+replica certificate, in its own encoding, is the DER OCTET STRING of the extension 1.3.6.1.4.1.99999.1.1, not critical. A
+client checks the replica certificate and the handshake's proof of the key; it doesn't check the self-signature, names or a
+certificate chain. The client then refuses any bytes after the extension's value. The extension number is provisional and
+changes, on all nodes together, before the first real network.
 
 Repair answers carry the certificate (QG99, amendment 3):
 
@@ -220,3 +232,113 @@ Open until accepted: the exact certificate fields and their encoding, and the re
   branch, and it is not needed for the repair PRs.
 - TLS on each replica and the matching client setting (amendment 3, QG92 to QG96 and QG103).
 - The five-process proof of repair, run with real programs and real keys (QG99), before the repair path merges.
+
+## Amendment 4: replacing one replica of a queue (design, proposed, no code)
+
+A replica that is lost is replaced by a new one, with the queue's entries carried over. Nothing here is built yet. Quorum numbers
+as in this ADR: R = 5 replicas, W = 3 confirmations. The log is one hash chain per (queue_id, producer_key) (ADR-060), so tips,
+P and every proof below are kept per producer key. A confirmation signed under this queue must name the queue version it counts
+under (the signed confirmation gains a version field; the format is open, see below).
+
+Steps, in order:
+
+1. **Freeze.** The owner signs a freeze for queue Q at version v, with an attempt number and an end block. The end block does not
+   thaw a replica (see "Replays and the end block" below). Each survivor writes the
+   freeze to disk, refuses appends under v, and answers with statement 1: its tip per producer key (sequence and entry hash). A
+   survivor keeps its attempt number on disk and refuses any freeze, statement or unfreeze with a lower number (replay). The owner
+   asks all four survivors. Three answers are the minimum, and they go on only when the owner accepts the risk stated in step 4.
+   A freeze statement is not a confirmation and counts for no vote.
+2. **Carry over.** Each answering survivor takes from any answering peer every body up to the highest tip it has seen, and keeps
+   each one that verifies (producer signature, chain link, the answering node's certificate). Two valid bodies at one sequence
+   are a fork: both are kept and reported with their signatures. Carry-over does not give a vote back to a replica that lost its
+   disk (see the replica that lost its disk in Amendment 2).
+3. **Statement 2.** After carry-over, each answering survivor signs statement 2: "I hold every body up to P(k), for every k", and
+   names the set of answering survivors it has the bodies from. A tip counts for P only once its bodies have reached two other
+   answering survivors within a set time. A survivor that names a tip and does not deliver is left out. Statement 2 counts only
+   from a replica that holds its caught-up marker (step 5 below); a replica that lost its disk may give bodies, but its statement
+   counts for nothing.
+4. **Fix P and commit.** P(k) is the highest sequence, per producer key, that counts under step 3. The owner signs version v+1 with
+   the new replica list, P(k) for each k, the hashes of the statements, and the fork report. Before it signs, the owner asks the
+   producer for its last proof of confirmation (three signed confirmations under v) per chain. A P(k) below that proof is refused,
+   and the owner aborts. This is the floor that stops a confirmed entry from being dropped. It also covers the case with three
+   answers: if the one missing survivor holds the only honest copy of an entry and an answering survivor hides it, the floor refuses
+   the commit. The chain stores a 32-byte commitment and the version. It does not check the statements. The replicas, the newcomer
+   and the producer refuse a v+1 bundle without three valid statements 2.
+5. **Newcomer.** The newcomer writes a per-queue state "joining at v+1" before it answers anything. It is not caught up for the
+   node as a whole, so a node that serves other queues cannot vote for Q through it. It stores what it receives, and it casts
+   no counted statement until it holds every entry up to P(k) from the start point that step 6 names. Then it writes the
+   caught-up marker for Q. A replica that lost its disk never gets its marker back for Q. It is refused in every later set of the
+   queue.
+6. **Retention.** A replica may have removed old files, so "every entry from the beginning" may be impossible. Each producer's start
+   point is the lowest sequence that the newcomer receives from any answering survivor in an unbroken chain of entry hashes up
+   to P(k), each entry naming the hash of the one before it. Nothing is trusted for this: a start that a survivor states but does
+   not deliver counts for nothing. Receipts and acks come along when the bodies do. Where they do not, a message may be delivered
+   again; the consumer's record is the reference, not the producer's.
+7. **After the commit.** The survivors act on v+1 only, once the finalized chain shows it. A node frozen at v that sees v+1 moves on,
+   and never returns to v.
+
+Why four answers (and why three is a risk the owner takes). With four survivors and one liar, a confirmed entry that was held by
+its confirmers still reaches P: the honest holder's tip names it, and two others get the bodies in carry-over. With three
+answers the honest holder can be the one that did not answer; then step 4's floor is the only thing that protects the entry, and
+the commit is refused if the owner's proof is above P.
+
+Why confirmations under v do not collide (corrected). After three of four answer, up to two survivors are unfrozen: the one that
+did not answer, and the lost replica if it comes back. Confirmations under v can therefore still gather votes, so the claim that
+only one old node can confirm is withdrawn. Two things stop a collision instead: the producer counts only confirmations under v
+at the finalized head (the version is in the signed confirmation), and a confirmation under v that is not in P(k) is caught by
+the floor in step 4. No unfreeze may follow a commit that was signed, until the finalized chain shows that it can no longer land
+(era over or nonce used). Otherwise an entry can be confirmed under v beyond P.
+
+Stopping halfway:
+- Before the commit is signed: the owner signs an unfreeze with a higher attempt number, and survivors resume appends. Nothing is
+  lost; the owner retries.
+- After the commit is signed: no unfreeze. The survivors carry on at v+1 once it is finalized; they need three of them caught up to P.
+- Never neither: before the commit the old set is the only one that can confirm, and after it the new set is.
+
+Cases the design must answer:
+- **A producer signs two bodies and blocks the change.** The change does not wait for the producer. Two bodies at one sequence are a
+  fork at or below P(k): both are kept and reported. The body with three valid confirmations wins. Without a proof, P(k) for that
+  producer is the last common sequence, both bodies are kept, and neither is served. The producer's own chain stops (ADR-060 fork
+  rule); the queue does not.
+- **A survivor raises P without end.** A survivor cannot invent a body, since a body needs the producer's signature. One signed tip
+  counts for P only after its bodies reach two other survivors. A survivor that holds real bodies and keeps them to itself
+  therefore cannot raise P, and three statements 2 are needed to commit.
+- **A replica that lost its disk speaks.** Its statements count for nothing. It may give bodies.
+- **Replays and the end block.** Freeze, statement and unfreeze carry an attempt number that only rises, stored on the replica's disk,
+  and an end block. The end block never thaws a replica by itself. After it, a replica that did not have the freeze no longer accepts that freeze order; a replica already frozen stays frozen until a newer unfreeze (higher attempt number) or v+1 is finalized. An old
+  unfreeze or statement cannot wake a replica in the middle of a later attempt. This replaces any reading of step 1 that lets a
+  freeze lapse at its end block.
+
+The producer sees "this queue is being replaced, try again" while frozen. It never sees an acknowledgement for an entry that is not
+confirmed under v.
+
+Open: the freeze, unfreeze, statement and confirmation formats (signed core, domain strings, the version field in the confirmation);
+the producer's status code; the owner's resume command; the set time in step 3; the retention rule in step 6 in full.
+
+### Rules added before acceptance (Amendment 4)
+
+These sentences are normative. They take precedence over any looser wording above.
+
+- **The end block never thaws a survivor by itself.** After a freeze's end block, a replica that did not have the freeze no longer accepts that freeze order. A replica already frozen stays frozen until a newer unfreeze (higher attempt number) or v+1 is
+  finalized. The owner's tool writes "commit signed" to its disk before it signs, so a restarted tool never signs an unfreeze
+  after a commit.
+- **The newcomer's start point needs no trust.** Each entry names the hash of the entry before it. The newcomer asks every
+  answering survivor, and starts at the lowest sequence delivered in an unbroken chain of hashes up to P(k). A start that a
+  survivor states but does not deliver counts for nothing.
+- **A freeze may copy an entry past its deadline.** ADR-060 Amendment 4 forbids copying an entry past its deadline. For a freeze's
+  carry-over only, that rule is lifted, so the history is kept. Such an entry is marked as copied past its deadline, and it is
+  delivered with the note that it expired. Both texts carry this exception: this one and ADR-060 Amendment 4.
+- **Once the producer has given its last proof, it counts no confirmation under the old version** until v+1 is finalized or the
+  attempt is given up. The producer writes this state (the attempt number) to its disk before it answers the owner.
+- **The producer keeps its last proof.** Its state today holds only the last sequence and hash. It will also hold the three
+  signatures of its last confirmed entry. If the proof is missing (an entry sent before this change, or a lost producer state),
+  the owner is told that there is no floor, and must accept that before the commit is signed.
+
+Further precision:
+- Statement 2 carries the hash at P(k), not only its number. Three survivors on two branches could otherwise state the same P.
+- A survivor does not know P when it signs statement 2. It states the highest sequence and hash it holds without a hole, and P(k)
+  is computed from three of those statements.
+- Two bodies that both have three confirmations: both are reported, and none is served.
+- A replica refuses any request that names another queue version than its own.
+- For messages delivered again, the reference is the consumer's record, not the producer's.
+- Between "the two sets are both stopped" and the commit, neither set can confirm. That is the aim of the freeze.

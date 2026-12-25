@@ -25,10 +25,10 @@ const (
 	// (MU2). Its workloads not read by then wait for the next sweep. The other
 	// providers are not held by it.
 	collectorProviderShare = 2 * time.Minute
-	// collectorReadSpacing is how often a RUNNING workload is read (MU4). The
-	// counters are cumulative, so a longer spacing loses no usage. One hour is a
-	// proposal, set here so it can be changed in one place.
-	collectorReadSpacing = time.Hour
+	// collectorReadSpacing is how often a RUNNING workload is read (MU4). It
+	// is shorter than the longest period a statement may cover, so that a
+	// regular read leaves no backlog on the Agent.
+	collectorReadSpacing = 50 * time.Minute
 	// collectorPendingLimit bounds the in-memory set of workloads that a round
 	// could not reach. Past it, the oldest are not retried until the cursor
 	// comes back to them.
@@ -95,6 +95,10 @@ type Collector struct {
 	mu sync.Mutex
 	// lastRead is when each RUNNING workload was last read successfully.
 	lastRead map[string]time.Time
+	// catchingUp holds the workloads whose Agent still has a backlog of
+	// periods, with the time of the last read, so that one catch-up is one
+	// rejection row.
+	catchingUp map[string]time.Time
 	// pending holds workloads a round did not reach: the provider's share ran
 	// out or it timed out. The next sweep reads them first.
 	pending map[string]RunningWorkload
@@ -114,6 +118,7 @@ func NewCollector(lister CollectableWorkloadLister, fetch UsageFetcher, service 
 		now:           time.Now,
 		lastRead:      make(map[string]time.Time),
 		pending:       make(map[string]RunningWorkload),
+		catchingUp:    make(map[string]time.Time),
 	}
 }
 
@@ -220,6 +225,11 @@ func (c *Collector) takeWork(stopped, running, found []RunningWorkload) []Runnin
 			delete(c.lastRead, id)
 		}
 	}
+	for id, at := range c.catchingUp {
+		if now.Sub(at) >= c.readSpacing {
+			delete(c.catchingUp, id)
+		}
+	}
 	seen := make(map[string]bool)
 	var work []RunningWorkload
 	add := func(workload RunningWorkload) {
@@ -272,8 +282,12 @@ func (c *Collector) readProvider(ctx context.Context, items []RunningWorkload, s
 			slog.Warn("metering provider over its share before its reads started; the rest wait for the next round", "provider_id", workload.ProviderID)
 			return
 		}
-		read := c.collectOne(ctx, shareCtx, workload)
+		read := c.readCatchingUp(ctx, shareCtx, workload)
 		<-slots
+		if read.behind {
+			// Still late after its reads for this round: first in the next.
+			c.deferWorkloads(items[i : i+1])
+		}
 		if !read.timedOut && shareCtx.Err() == nil {
 			// An ordinary error on one workload does not hold the rest of the
 			// provider back: that workload comes round again on its own.
@@ -308,9 +322,26 @@ func (c *Collector) deferWorkloads(items []RunningWorkload) {
 
 // readOutcome says how one read ended. done means the summary was fetched and
 // handed to RecordUsage. timedOut means the Agent read hit the per-read limit.
+// behind means the statement was too old and the Agent has later periods to
+// hand over.
 type readOutcome struct {
 	done     bool
 	timedOut bool
+	behind   bool
+}
+
+// maxCatchUpReads bounds the reads of one workload in one round while its
+// Agent has a backlog. Each read takes the Agent's next period.
+const maxCatchUpReads = 24
+
+// readCatchingUp reads one workload, and reads it again at once while its
+// Agent has a backlog, up to maxCatchUpReads and within the provider's share.
+func (c *Collector) readCatchingUp(ctx, shareCtx context.Context, workload RunningWorkload) readOutcome {
+	read := c.collectOne(ctx, shareCtx, workload)
+	for reads := 1; read.behind && reads < maxCatchUpReads && shareCtx.Err() == nil; reads++ {
+		read = c.collectOne(ctx, shareCtx, workload)
+	}
+	return read
 }
 
 // collectOne reads and records one workload. Recording uses the parent context,
@@ -324,20 +355,31 @@ func (c *Collector) collectOne(ctx, shareCtx context.Context, workload RunningWo
 		slog.Warn("metering summary fetch failed; will retry on a later sweep", "workload_id", workload.WorkloadID, "provider_id", workload.ProviderID, "error", err)
 		return readOutcome{timedOut: timedOut}
 	}
-	result, err := c.service.RecordUsage(ctx, workload.ProviderID, response)
+	c.mu.Lock()
+	_, continuing := c.catchingUp[workload.WorkloadID]
+	c.mu.Unlock()
+	result, err := c.service.recordUsage(ctx, workload.ProviderID, response, continuing)
 	if err != nil {
 		slog.Error("metering summary could not be recorded", "workload_id", workload.WorkloadID, "provider_id", workload.ProviderID, "error", err)
 		return readOutcome{done: true}
 	}
 	// Only a recorded read starts the spacing clock, so a failed write is
-	// retried on the next sweep rather than an hour later.
+	// retried on the next sweep rather than an hour later. Neither does a
+	// late statement with more behind it: the workload stays due.
 	c.mu.Lock()
-	c.lastRead[workload.WorkloadID] = c.now()
+	if result.Behind {
+		c.catchingUp[workload.WorkloadID] = c.now()
+	} else {
+		delete(c.catchingUp, workload.WorkloadID)
+		c.lastRead[workload.WorkloadID] = c.now()
+	}
 	c.mu.Unlock()
 	switch result.Outcome {
 	case OutcomeAccepted, OutcomeDuplicate, OutcomeUnchanged:
 	default:
-		slog.Warn("metering summary refused", "workload_id", workload.WorkloadID, "provider_id", workload.ProviderID, "outcome", result.Outcome.String())
+		if !result.Behind || !continuing {
+			slog.Warn("metering summary refused", "workload_id", workload.WorkloadID, "provider_id", workload.ProviderID, "outcome", result.Outcome.String())
+		}
 	}
-	return readOutcome{done: true}
+	return readOutcome{done: true, behind: result.Behind}
 }

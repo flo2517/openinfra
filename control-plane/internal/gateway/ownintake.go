@@ -52,9 +52,11 @@ const MaxOwnDeclarationLifetime = 28800
 // Bounds on what the intake holds (DN31). A new entry past a bound is refused with 503;
 // entries already held are never dropped.
 const (
-	maxOwnRevisions       = 4096
-	maxOwnDecls           = 4096
-	maxOwnDeclsPerAccount = 64
+	maxOwnRevisions = 4096
+	// maxOwnDecls and maxOwnDeclsPerAccount bound the leases the own-domain gateway serves:
+	// one refresh serves at most maxOwnDecls leases, so the gateway never accepts more than it can read.
+	maxOwnDecls           = 256
+	maxOwnDeclsPerAccount = 16
 	// maxOwnDeclsPerName bounds the leases that may declare one name at once (DN31: bounds of
 	// the declarations kept per name and per lease, which the status read shows).
 	maxOwnDeclsPerName = 4
@@ -81,12 +83,15 @@ type OwnPresentKey func(ctx context.Context, account [32]byte) ([32]byte, error)
 // OwnIntakeConfig is everything the own-domain intake needs. Enabled is the switch;
 // it is off by default, so a zero config serves nothing.
 type OwnIntakeConfig struct {
-	Enabled     bool
-	Gateway     [32]byte // this gateway's account (field 8)
-	OwnGenesis  [32]byte // this chain's genesis hash (field 6)
-	Leases      LeaseReader
-	Head        HeadReader
-	PresentKey  OwnPresentKey  // nil: nothing is accepted (fail closed)
+	Enabled    bool
+	Gateway    [32]byte // this gateway's account (field 8)
+	OwnGenesis [32]byte // this chain's genesis hash (field 6)
+	Leases     LeaseReader
+	Head       HeadReader
+	PresentKey OwnPresentKey // nil: nothing is accepted (fail closed)
+	// Served says whether the gateway routes a lease now (the own-domain gateway's live set).
+	// Nil means the status does not know, and an open name is reported as open.
+	Served      func(lease uint64) bool
 	RecordCheck OwnRecordCheck // nil: nothing is opened
 	CNAMECheck  OwnCNAMECheck  // nil: nothing is opened
 	Table       *ownname.Table
@@ -113,6 +118,10 @@ type OwnIntake struct {
 	cfg     OwnIntakeConfig
 	handler http.Handler
 
+	// verified holds the names checked in this run: a name restored from the saved state
+	// is not served until a check in this run has agreed on it.
+	verified map[string]bool
+
 	mu       sync.Mutex
 	lookups  map[string][]time.Time // DN31: lookup starts per account, the last minute
 	inflight chan struct{}          // DN31: lookups running now
@@ -135,6 +144,7 @@ type ownRev struct {
 	Lease    uint64 `json:"lease"`   // the lease the pair belongs to (DN32: cleared when it ends)
 	Record   string `json:"record"`  // the record hash h, kept across a restart (DN32)
 	Account  string `json:"account"` // the account the pair belongs to (the per-account bound)
+	Port     uint16 `json:"port"`    // the declared container port; an own route opens only on it
 }
 
 // maxOwnPairsPerAccount bounds the pairs one account may hold in the floor.
@@ -476,6 +486,9 @@ func (in *OwnIntake) serve(w http.ResponseWriter, r *http.Request) {
 	default:
 		err = in.cfg.Table.Replace(d.FullName, ownname.HolderState{}, entry)
 	}
+	if err == nil {
+		in.markVerified(d.FullName, d.Lease)
+	}
 	if err == nil && otherHolder {
 		// DN44, DN45: a move drops every entry of the old account for this name, so none of its
 		// records is checked, saved or restored after this point.
@@ -593,7 +606,32 @@ func (in *OwnIntake) revisionCheck(d ownname.Declaration, digest, account string
 	return 0
 }
 
+// sameOwnDecl says whether two recorded declarations of one lease are the same one: the record
+// hash and the expiry (a renewal keeps the hash of its record, so the hash alone is not enough).
+func sameOwnDecl(a, b ownDecl) bool {
+	return a.H == b.H && a.Expiry == b.Expiry
+}
+
+// markVerified records that a check in this run agreed on the name on a lease.
+func (in *OwnIntake) markVerified(name string, lease uint64) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if in.verified == nil {
+		in.verified = map[string]bool{}
+	}
+	in.verified[dkey(name, lease)] = true
+}
+
+// Verified reports whether a check in this run agreed on the name on the lease.
+func (in *OwnIntake) Verified(name string, lease uint64) bool {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	return in.verified[dkey(name, lease)]
+}
+
 // boundsCheck refuses a new declaration past the pending bounds (DN31): in total and per account.
+// A refusal is 429 with the bound named in the log: the caller is told the limit is reached, not
+// that the service is down, so a customer over its share can see why.
 func (in *OwnIntake) boundsCheck(d ownname.Declaration, account [32]byte) int {
 	in.mu.Lock()
 	defer in.mu.Unlock()
@@ -601,7 +639,8 @@ func (in *OwnIntake) boundsCheck(d ownname.Declaration, account [32]byte) int {
 		return 0
 	}
 	if len(in.decls) >= maxOwnDecls {
-		return http.StatusServiceUnavailable
+		log.Printf("gateway: own-domain declaration refused: the gateway holds its maximum of %d names", maxOwnDecls)
+		return http.StatusTooManyRequests
 	}
 	mine := 0
 	acc := hex.EncodeToString(account[:])
@@ -611,7 +650,8 @@ func (in *OwnIntake) boundsCheck(d ownname.Declaration, account [32]byte) int {
 		}
 	}
 	if mine >= maxOwnDeclsPerAccount {
-		return http.StatusServiceUnavailable
+		log.Printf("gateway: own-domain declaration refused: this account holds its share of %d names", maxOwnDeclsPerAccount)
+		return http.StatusTooManyRequests
 	}
 	// DN31: at most maxOwnDeclsPerName leases per name and ownname.MaxNamesPerLease names per lease.
 	// The name bound counts this account's own entries only; another account's closed or
@@ -626,7 +666,8 @@ func (in *OwnIntake) boundsCheck(d ownname.Declaration, account [32]byte) int {
 		}
 	}
 	if perName >= maxOwnDeclsPerName || perLease >= ownname.MaxNamesPerLease {
-		return http.StatusServiceUnavailable
+		log.Printf("gateway: own-domain declaration refused on lease %d: its name or lease bound is reached", d.Lease)
+		return http.StatusTooManyRequests
 	}
 	return 0
 }
@@ -663,7 +704,7 @@ func (in *OwnIntake) withdraw(d ownname.Declaration, account [32]byte, h [32]byt
 func (in *OwnIntake) record(d ownname.Declaration, account [32]byte, h [32]byte, digest string, now time.Time) {
 	in.mu.Lock()
 	defer in.mu.Unlock()
-	in.revisions[revKey(d.Lease, d.FullName)] = ownRev{Revision: d.Revision, Digest: digest, Lease: d.Lease, Record: hex.EncodeToString(h[:]), Account: hex.EncodeToString(account[:])}
+	in.revisions[revKey(d.Lease, d.FullName)] = ownRev{Revision: d.Revision, Digest: digest, Lease: d.Lease, Record: hex.EncodeToString(h[:]), Account: hex.EncodeToString(account[:]), Port: d.Port}
 	next := ownname.DecideName(ownname.NameState{}, now, []ownname.Decl{{ID: hex.EncodeToString(h[:]), Outcome: ownname.AgreedPresent}})
 	in.decls[dkey(d.FullName, d.Lease)] = ownDecl{
 		Name:    d.FullName,
@@ -757,7 +798,7 @@ func (in *OwnIntake) sweepOne(ctx context.Context, key string, number uint64) {
 		defer in.decideMu.Unlock()
 		in.mu.Lock()
 		cur, ok := in.decls[key]
-		if !ok || cur.H != d.H {
+		if !ok || !sameOwnDecl(cur, d) {
 			in.mu.Unlock()
 			return
 		}
@@ -839,7 +880,7 @@ func (in *OwnIntake) sweepOne(ctx context.Context, key string, number uint64) {
 	if !still {
 		return // the lease ended while the lookup ran: nothing is opened (DN29)
 	}
-	if cur.H != d.H {
+	if !sameOwnDecl(cur, d) {
 		return // DN37: a newer declaration of this lease replaced the one looked up; its own sweep decides
 	}
 	next := ownname.DecideName(cur.State, in.now(), []ownname.Decl{{ID: d.H, Outcome: outs[0]}})
@@ -848,6 +889,11 @@ func (in *OwnIntake) sweepOne(ctx context.Context, key string, number uint64) {
 		in.cfg.Table.RemoveEntry(name, d.H, d.Lease) // this record alone (DN41)
 	case d.H:
 		_ = in.cfg.Table.Open(name, ownname.Entry{Tenant: d.Account, Lease: d.Lease, Declaration: d.H})
+		// Only an agreed record verifies the name; an unknown or absent check keeps it
+		// routed through the grace alone, and it is not verified by this run.
+		if outs[0] == ownname.AgreedPresent {
+			in.markVerified(name, d.Lease)
+		}
 	}
 	in.mu.Lock()
 	if cur, ok := in.decls[key]; ok && cur.H == d.H {
@@ -964,4 +1010,30 @@ func (in *OwnIntake) load() {
 			in.decls[k] = d
 		}
 	}
+}
+
+// OwnDeclaration returns the declaration digest and the declared container port of an open
+// name on a lease. The own-domain route opens with these: the opening names the digest of the
+// declaration the tenant signed, and the port must be the lease record's container port.
+// The expiry is the block at which the declaration ends: the route is closed from that block.
+func (in *OwnIntake) OwnDeclaration(name string, lease uint64) (digest [32]byte, port uint16, expiry uint64, ok bool) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	dc, ok := in.decls[dkey(name, lease)]
+	if !ok {
+		return [32]byte{}, 0, 0, false
+	}
+	if !in.verified[dkey(name, lease)] {
+		return [32]byte{}, 0, 0, false // restored from the saved state, not checked in this run
+	}
+	r, ok := in.revisions[revKey(lease, name)]
+	if !ok {
+		return [32]byte{}, 0, 0, false
+	}
+	raw, err := hex.DecodeString(r.Digest)
+	if err != nil || len(raw) != 32 {
+		return [32]byte{}, 0, 0, false
+	}
+	copy(digest[:], raw)
+	return digest, r.Port, dc.Expiry, true
 }

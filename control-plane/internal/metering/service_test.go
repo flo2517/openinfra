@@ -23,6 +23,9 @@ type testFixture struct {
 	now        time.Time
 }
 
+// amplReservation is large enough that the usage of these tests is within it.
+var amplReservation = Reservation{CPUMillicores: 64_000, RAMMB: 1 << 20, StorageGB: 1 << 20}
+
 func newTestFixture(t *testing.T) *testFixture {
 	t.Helper()
 	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
@@ -33,7 +36,7 @@ func newTestFixture(t *testing.T) *testFixture {
 	providerID := "provider-1"
 	workloadID := "11111111-1111-1111-1111-111111111111"
 	repository.publicKeys[providerID] = publicKey
-	repository.workloads[workloadID] = WorkloadRef{ProviderID: providerID, LeaseID: 42, CreatedAt: time.Unix(1_700_000_000, 0).UTC().Add(-30 * time.Minute)}
+	repository.workloads[workloadID] = WorkloadRef{ProviderID: providerID, LeaseID: 42, CreatedAt: time.Unix(1_700_000_000, 0).UTC().Add(-30 * time.Minute), Reservation: amplReservation}
 
 	service := NewService(repository)
 	now := time.Unix(1_700_000_000, 0).UTC()
@@ -297,9 +300,13 @@ func TestRecordUsageQuarantinesChargeOverflow(t *testing.T) {
 	// Overflow is only reachable when the period is priced, so cover it.
 	f.service.WithEpoch(Epoch{Set: true, Start: f.now.Add(-time.Hour)})
 	response := f.signedResponse(1, uint64(f.now.Unix()))
-	// price schedule v1's rate is 1 per unit, so a near-max cpu counter
-	// plus a nonzero ram counter overflows the addition step.
-	response.Summary.CpuCoreSeconds = ^uint64(0)
+	// price schedule v1's rate is 1 per unit, so a near-max counter
+	// plus a nonzero ram counter overflows the addition step. Only a
+	// reservation as large lets such a counter through.
+	workload := f.repository.workloads[f.workloadID]
+	workload.Reservation.StorageGB = ^uint64(0)
+	f.repository.workloads[f.workloadID] = workload
+	response.Summary.StorageGbSeconds = ^uint64(0)
 	response.Summary.RamMbSeconds = 1
 	response.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, response.Summary))
 
@@ -440,7 +447,7 @@ func TestRaiseDisputeRejectsAnInvalidParty(t *testing.T) {
 // end inside the epoch and is priced.
 func TestRecordUsageDoesNotBillPreEpochCountersOfAnOlderWorkload(t *testing.T) {
 	f := newTestFixture(t)
-	f.repository.workloads[f.workloadID] = WorkloadRef{ProviderID: f.providerID, LeaseID: 42, CreatedAt: f.now.Add(-2 * time.Hour)}
+	f.repository.workloads[f.workloadID] = WorkloadRef{ProviderID: f.providerID, LeaseID: 42, CreatedAt: f.now.Add(-2 * time.Hour), Reservation: amplReservation}
 	f.service.WithEpoch(Epoch{Set: true, Start: f.now.Add(-time.Hour)})
 
 	first, err := f.service.RecordUsage(context.Background(), f.providerID, f.signedResponse(1, uint64(f.now.Unix())))
