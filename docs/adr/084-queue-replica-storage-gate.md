@@ -369,9 +369,11 @@ rotation makes an old ack unverifiable. A replica that removed an entry answers 
    its hash, and each consumer's state (open, acked, dead-lettered). A node that is not caught up, cannot read the
    admission or has no signer answers an error, never "open".
 3. **Settled.** An entry is settled for a consumer when three distinct providers, each with its own node key, state the
-   same settled value for the same hash, which must be the hash this replica holds. If acked and dead-lettered disagree,
-   the value with three wins; if neither has three, the entry is dead-lettered, so it stays readable here.
-   A state this replica already holds is never changed by an answer.
+   same settled value for the same hash, which must be the hash this replica holds. If acked and dead-lettered each
+   have three, the answer is not settled and nothing is written. If neither has three but at least three providers
+   say acked or dead for this hash, the entry is dead-lettered, so it stays readable here; otherwise it stays open.
+   This replica's own state is not counted in these three, and a state it already holds is never changed by an answer.
+   An answer is kept only if it passes the same height window and signature checks as a repair answer.
 4. **Freed elsewhere.** Three providers whose first retained sequence is above a sequence say that it is gone there.
    The entry then counts as settled for the free only, and only past this replica's own retention. No state is written
    for it.
