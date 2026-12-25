@@ -100,6 +100,29 @@ fn served_by_relay(spec: &mut LeaseSpec, endpoint: Option<(String, u16)>) {
     spec.container_port = container_port;
 }
 
+/// Gives each lease its endpoint for this pass: the relay's when the relay serves it, else the
+/// Agent's advertised endpoint. A lease with no relay endpoint whose advertised endpoint is not a
+/// literal address:port (a host name, say) cannot be signed: it is left out of this pass and
+/// returned with the endpoint it would have named, so the provider can see why. Other leases are
+/// unaffected.
+pub fn apply_relay_endpoints(
+    specs: &mut Vec<LeaseSpec>,
+    endpoint_of: impl Fn(u64) -> Option<(String, u16)>,
+) -> Vec<(u64, String)> {
+    let mut skipped = Vec::new();
+    specs.retain_mut(|spec| {
+        let endpoint = endpoint_of(spec.lease_id);
+        let relayed = endpoint.is_some();
+        served_by_relay(spec, endpoint);
+        if !relayed && spec.host_port.parse::<std::net::SocketAddr>().is_err() {
+            skipped.push((spec.lease_id, spec.host_port.clone()));
+            return false;
+        }
+        true
+    });
+    skipped
+}
+
 /// The port of a record endpoint (`host:port` or `[v6]:port`). The record's port must be the
 /// endpoint's port, so it is read from the same string that is signed.
 pub fn port_of(host_port: &str) -> Result<u16> {
@@ -217,11 +240,15 @@ async fn run(
             )
         });
         let leases = leases.map(|mut specs| {
-            for spec in &mut specs {
-                let endpoint = RELAY_ENDPOINTS
-                    .get()
-                    .and_then(|source| source(spec.lease_id));
-                served_by_relay(spec, endpoint);
+            let skipped = apply_relay_endpoints(&mut specs, |lease| {
+                RELAY_ENDPOINTS.get().and_then(|source| source(lease))
+            });
+            for (lease, endpoint) in skipped {
+                warn!(
+                    lease,
+                    endpoint = %endpoint,
+                    "lease record: skipped this pass: the lease has no relay endpoint and the advertised endpoint is not a literal address:port, so no record can name it; the record is not renewed"
+                );
             }
             specs
         });
@@ -411,6 +438,36 @@ mod tests {
         );
         let served = step(Some(("203.0.113.9:20443".to_string(), 8080)));
         assert!(matches!(served[0].1, Ok(Sent::Signed(_))), "{served:?}");
+    }
+
+    #[test]
+    fn a_lease_without_a_relay_endpoint_is_skipped_when_the_advertised_name_is_a_host_name() {
+        let spec = |lease_id: u64, host: &str| LeaseSpec {
+            container_port: 0,
+            lease_id,
+            provider: [1; 32],
+            genesis: [2; 32],
+            port: 8443,
+            key_fingerprint: [3; 32],
+            lifetime: LIFETIME_SECS,
+            host_port: host.to_string(),
+        };
+        let mut specs = vec![
+            spec(1, "host.docker.internal:8443"),
+            spec(2, "host.docker.internal:8443"),
+            spec(3, "203.0.113.5:8443"),
+        ];
+        let skipped = apply_relay_endpoints(&mut specs, |lease| {
+            (lease == 1).then(|| ("127.0.0.1:8443".to_string(), 8080))
+        });
+        let kept: Vec<u64> = specs.iter().map(|s| s.lease_id).collect();
+        assert_eq!(
+            kept,
+            vec![1, 3],
+            "lease 2 has no literal endpoint and must not be signed"
+        );
+        assert_eq!(specs[0].host_port, "127.0.0.1:8443");
+        assert_eq!(skipped, vec![(2, "host.docker.internal:8443".to_string())]);
     }
 
     #[test]
