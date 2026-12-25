@@ -79,9 +79,20 @@ func ResolveReplicas(ctx context.Context, genesis [32]byte, queueID []byte, poli
 	sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Provider[:], entries[j].Provider[:]) < 0 })
 	out := make([]SignedReplica, 0, len(entries))
 	usable := 0
+	// one node key counts once. Entries are sorted by provider, so the first provider that names a key
+	// counts and a later provider naming the same key is unavailable.
+	keyOwner := map[[32]byte][32]byte{}
 	for _, e := range entries {
 		r := SignedReplica{Name: fmt.Sprintf("%x", e.Provider[:]), Key: e.Key, Provider: e.Provider, Cert: e.Cert}
-		if err := checkEntry(genesis, e, snap.Keys, now); err != nil {
+		err := checkEntry(genesis, e, snap.Keys, now)
+		if err == nil {
+			if owner, dup := keyOwner[e.Key]; dup {
+				err = fmt.Errorf("its node key is already the node key of provider %x: one node key counts once", owner[:4])
+			} else {
+				keyOwner[e.Key] = e.Provider
+			}
+		}
+		if err != nil {
 			r.Unavailable = fmt.Errorf("provider %x: %w", e.Provider[:4], err)
 		} else {
 			usable++

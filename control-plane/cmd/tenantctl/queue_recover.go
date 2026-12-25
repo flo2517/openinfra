@@ -147,6 +147,15 @@ func chainRecoverPolicy(bundlePath, chainURL, pallet string, queueID []byte) (re
 // bindReplicas gives each replica of the policy its address from the flags.
 // The policy's list must have no duplicates, every policy replica needs exactly
 // one address, and no address may name a provider outside the policy.
+// replicaLease is the lease a replica is asked with: its own lease from --replicas-file, else the
+// lease the flags name.
+func replicaLease(r replicaRef, flagged uint64) uint64 {
+	if r.lease != 0 {
+		return r.lease
+	}
+	return flagged
+}
+
 func bindReplicas(policy [][32]byte, flagged replicaList) ([]replicaRef, error) {
 	inPolicy := map[[32]byte]bool{}
 	for _, id := range policy {
@@ -368,10 +377,7 @@ func runQueueRecover(args []string, out io.Writer) error {
 		case queuerecovery.Resend:
 			for _, name := range d.Nothing {
 				r := byName[name]
-				lease := *leaseID
-				if r.lease != 0 {
-					lease = r.lease
-				}
+				lease := replicaLease(r, *leaseID)
 				f := &queueFlags{wallet: *walletPath, agent: r.addr, genesisHex: *genesisHex, acceptGenesis: *acceptGenesis, providerHex: r.providerHex,
 					leaseID: lease, queueID: *queueIDHex, producerHex: hex.EncodeToString(producer[:]), ttl: *ttl, dial: dial}
 				var resp queuev1.AppendResponse

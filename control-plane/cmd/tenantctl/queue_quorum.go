@@ -524,13 +524,18 @@ func newReplicaDial(chainURL string, genesis [32]byte, replicaSet [][32]byte) (r
 		}
 		return reader.R.PresentKeyAt(ctx, head, p)
 	}
+	keys := newNodeKeys()
 	return func(addr string, provider [32]byte) (credentials.TransportCredentials, error) {
 		p := provider
-		return replicaCredentials(addr, queuetls.Expect{
+		creds, err := replicaCredentials(addr, queuetls.Expect{
 			Genesis: genesis, ReplicaSet: replicaSet, Provider: &p,
 			PresentKey: func(x [32]byte) ([32]byte, error) { return presentKeyAt(context.Background(), x) },
 			Now:        time.Now,
 		})
+		if err != nil {
+			return nil, err
+		}
+		return countedCredentials{TransportCredentials: creds, keys: keys, provider: provider}, nil
 	}, nil
 }
 
