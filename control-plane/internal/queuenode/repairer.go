@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/openinfra/network/internal/compositesig"
@@ -68,8 +69,12 @@ type Repairer struct {
 	// Producers are the producer's composite public keys from the policy. The body's signature
 	// is checked against the one whose short id is the producer.
 	Producers [][]byte
-	// Head returns the checker's finalized height.
+	// Head returns the checker's finalized height. It is read after the answers arrive (QG86): a peer
+	// one block ahead of this replica is then judged by the height the replica reads at that point.
 	Head func() (uint64, error)
+	// slow holds the peers that timed out in this round. A round asks them no more (QG108); the round
+	// is per Repairer, since AutoRepair builds one for each round.
+	slow map[string]bool
 }
 
 // RepairReport says how far the repair got.
@@ -161,10 +166,6 @@ func (r *Repairer) fetch(ctx context.Context, queueID []byte, producer [32]byte,
 	if err != nil {
 		return queuestore.AcceptedRepair{}, err
 	}
-	head, err := r.Head()
-	if err != nil {
-		return queuestore.AcceptedRepair{}, fmt.Errorf("repair: finalized height: %w", err)
-	}
 	// QG99: the members of the set are the node keys that the answers prove. An answer is signed by a
 	// node key, and that key is named by the replica certificate the provider's present key signed.
 	// A provider whose answer has no such certificate counts for nothing (QG88 and QG99).
@@ -174,16 +175,45 @@ func (r *Repairer) fetch(ctx context.Context, queueID []byte, producer [32]byte,
 	notHeld := 0 // peers that answered, and said they hold no such entry
 	var bodies []RepairBody
 	var bodyPeers []RepairPeer
-	for _, p := range r.Peers {
-		pctx, pcancel := context.WithTimeout(ctx, RepairPeerTimeout) // QG90: a slow peer costs its own timeout only
-		a, found, err := p.Answer(pctx, q)
-		pcancel()
-		if err == nil && !found {
-			notHeld++
-		}
-		if err != nil || !found {
+	// QG108: all peers are asked at once, so one that hangs costs one timeout for the sequence, not one
+	// after another. A peer that timed out is skipped for the rest of the round.
+	type reply struct {
+		a     queuestore.RepairAnswer
+		found bool
+		err   error
+	}
+	replies := make([]reply, len(r.Peers))
+	var wg sync.WaitGroup
+	for i, p := range r.Peers {
+		if r.slow[p.Name()] {
+			replies[i] = reply{err: errSkipped}
 			continue
 		}
+		wg.Add(1)
+		go func(i int, p RepairPeer) {
+			defer wg.Done()
+			pctx, pcancel := context.WithTimeout(ctx, RepairPeerTimeout) // QG90: a slow peer costs its own timeout only
+			defer pcancel()
+			a, found, err := p.Answer(pctx, q)
+			replies[i] = reply{a: a, found: found, err: err}
+		}(i, p)
+	}
+	wg.Wait()
+	for i, p := range r.Peers {
+		rp := replies[i]
+		if errors.Is(rp.err, context.DeadlineExceeded) {
+			if r.slow == nil {
+				r.slow = map[string]bool{}
+			}
+			r.slow[p.Name()] = true
+		}
+		if rp.err == nil && !rp.found {
+			notHeld++
+		}
+		if rp.err != nil || !rp.found {
+			continue
+		}
+		a := rp.a
 		member, err := r.verifyAnswer(a, p.Provider())
 		if err != nil {
 			continue
@@ -197,6 +227,12 @@ func (r *Repairer) fetch(ctx context.Context, queueID []byte, producer [32]byte,
 			return queuestore.AcceptedRepair{}, fmt.Errorf("%w (sequence %d)", ErrNotHeld, seq)
 		}
 		return queuestore.AcceptedRepair{}, fmt.Errorf("repair: %d answers for sequence %d, need %d", len(answers), seq, r.W)
+	}
+	// QG86: the head is read now, after the answers, so the checker's height is never behind an answer
+	// that a peer gave at a later block.
+	head, err := r.Head()
+	if err != nil {
+		return queuestore.AcceptedRepair{}, fmt.Errorf("repair: finalized height: %w", err)
 	}
 	var lastErr error
 	for _, p := range bodyPeers {
@@ -243,6 +279,9 @@ func (r *Repairer) verifyBody(e queueentry.Entry, signature, _ []byte) error {
 	}
 	return errors.New("no listed producer key matches this entry")
 }
+
+// errSkipped marks a peer that the round no longer asks (QG108).
+var errSkipped = errors.New("peer skipped in this round after a timeout")
 
 // maxRepairCertBytes bounds an answer's certificate before it is parsed (QG99).
 const maxRepairCertBytes = 4096

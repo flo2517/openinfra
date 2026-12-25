@@ -7,7 +7,7 @@ import (
 	"syscall"
 )
 
-// lockStateDir takes an exclusive lock on the state directory for the life of the returned file (QG102).
+// lockStateDir takes an exclusive lock on a node directory (the state folder, or the store folder too; QG102) for the life of the returned file (QG102).
 // A running node holds it, so the repair command refuses to open the same store beside it: a repair
 // that opens a store in the middle of its writes can mark a healthy replica lost, and a lost replica
 // does not vote again. Close the file to release the lock.
