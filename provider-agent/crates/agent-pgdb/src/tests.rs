@@ -4622,6 +4622,7 @@ async fn place(
 }
 
 /// `place` with the real files (a certificate and key the server can load), for the real-daemon tests.
+#[allow(clippy::too_many_arguments)]
 async fn place_real(
     engine: &dyn ContainerEngine,
     store: &SecretStore,
