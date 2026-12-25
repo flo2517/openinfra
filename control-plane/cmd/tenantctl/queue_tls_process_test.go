@@ -496,9 +496,3 @@ func dumpStores(t *testing.T, dirs []string, queueID []byte, producer [32]byte) 
 
 // TestMain clears the proxy variables before any test runs. Go reads them once, on the first dial in the package, so
 // clearing them inside one test is too late when an earlier test has already dialled.
-func TestMain(m *testing.M) {
-	for _, k := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"} {
-		os.Unsetenv(k)
-	}
-	os.Exit(m.Run())
-}
