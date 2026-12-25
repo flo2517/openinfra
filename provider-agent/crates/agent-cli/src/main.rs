@@ -1932,6 +1932,12 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // process and one Arc<LocalState> handle -- this needs no new
     // cross-task coordination primitive beyond another Arc-backed clone.
     let disconnect_state = DisconnectState::new();
+    // The stored leaf is used only by an Agent that enrols: a --dev Agent or one with TLS_CERT_FILE never stores a new
+    // leaf, so an old one is not a reason to join again. Say so in the log when TLS_CERT_FILE is set.
+    let stored_leaf_used = stored_leaf_is_used(dev, env::var("TLS_CERT_FILE").is_ok());
+    if env::var("TLS_CERT_FILE").is_ok() {
+        info!("TLS_CERT_FILE is set: the stored leaf is not used, so its expiry is not checked");
+    }
     let heartbeat_config = config.clone();
     let heartbeat_state = Arc::clone(&local_state);
     let heartbeat_allowlist = validator_allowlist.clone();
@@ -1942,7 +1948,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         let mut rejoin_attempts: u32 = 0;
         loop {
             // An expired leaf is not sent to the Control Plane, whose answer would never come back.
-            let outcome = if leaf_expired_on_this_clock(&heartbeat_state) {
+            let outcome = if stored_leaf_used && leaf_expired_on_this_clock(&heartbeat_state) {
                 Err(anyhow::Error::new(LeafExpired))
             } else {
                 report_heartbeat_with_state(
@@ -4163,6 +4169,11 @@ fn leaf_expired_on_this_clock(state: &LocalState) -> bool {
         return false;
     };
     pki::leaf_expired(&leaf.certificate_pem, now.as_secs() as i64).unwrap_or(false)
+}
+
+/// Whether the stored leaf is used at all: not by a --dev Agent, and not by one that has TLS_CERT_FILE set.
+fn stored_leaf_is_used(dev: bool, tls_cert_file_set: bool) -> bool {
+    !dev && !tls_cert_file_set
 }
 
 /// Whether a failed heartbeat asks this Agent to join again by itself: a refusal the Control Plane marked with its
@@ -7598,6 +7609,15 @@ mod join_probe_order {
                 "{step}"
             );
         }
+    }
+
+    // The stored leaf is checked only where it is used: never by --dev, never with TLS_CERT_FILE set.
+    #[test]
+    fn the_stored_leaf_is_used_only_by_an_enrolling_agent() {
+        assert!(crate::stored_leaf_is_used(false, false));
+        assert!(!crate::stored_leaf_is_used(true, false));
+        assert!(!crate::stored_leaf_is_used(false, true));
+        assert!(!crate::stored_leaf_is_used(true, true));
     }
 
     // An expired leaf asks for a join again too, though no trailer can come back for it.
