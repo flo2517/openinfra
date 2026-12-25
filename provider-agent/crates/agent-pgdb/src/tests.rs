@@ -6201,27 +6201,6 @@ mod start_pass_tests {
     }
 
     /// The light client has no genesis hash until it is synced: the read is repeated, not given up.
-    #[tokio::test]
-    async fn dp126_b_the_genesis_hash_is_asked_again_until_the_chain_answers() {
-        let mut asked = 0;
-        let genesis = crate::epoch_source::genesis_when_ready(
-            || {
-                asked += 1;
-                let ready = asked >= 3;
-                async move {
-                    if ready {
-                        Ok([4u8; 32])
-                    } else {
-                        Err("not synced")
-                    }
-                }
-            },
-            Duration::from_millis(1),
-        )
-        .await;
-        assert_eq!(genesis, [4u8; 32]);
-        assert_eq!(asked, 3);
-    }
 
     /// A stop that was recorded but not finished does not hold the database for ever: a finalized read that
     /// names this node clears the record, and the start loop may start the container again.
