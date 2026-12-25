@@ -23697,8 +23697,6 @@ mod tenant_network_conflict_tests {
                     "-c",
                     "echo customer > /data/file",
                 ]);
-                let root = docker(&["volume", "inspect", "-f", "{{.Mountpoint}}", &volume]);
-                let file = Path::new(&root).join("file");
                 let command = match state {
                     "restarting" | "exited" => "exit 1",
                     _ => "sleep 300",
@@ -23761,11 +23759,19 @@ mod tenant_network_conflict_tests {
                     outcome.is_err(),
                     "{state}, database {database}: the volume was erased"
                 );
-                assert_eq!(
-                    std::fs::read(&file).expect("read"),
-                    b"customer\n",
-                    "{state}, database {database}"
-                );
+                // Read through a container: the volume's host directory belongs to root.
+                let kept = docker(&[
+                    "run",
+                    "--rm",
+                    "--network",
+                    "none",
+                    "-v",
+                    &mount,
+                    "busybox:1.36",
+                    "cat",
+                    "/data/file",
+                ]);
+                assert_eq!(kept, "customer", "{state}, database {database}");
                 docker(&["rm", "-f", &id]);
                 docker(&["volume", "rm", &volume]);
             }

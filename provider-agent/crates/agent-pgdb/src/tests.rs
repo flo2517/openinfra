@@ -8093,7 +8093,7 @@ async fn real_path_name_reaches_the_database_only_from_its_own_tenant() {
     .await
     .unwrap();
     start_database_and_wait(&engine, &st, &inst).await;
-    let name = format!("{}.pgdb.openinfra.internal", s.workload_id);
+    let name = format!("{}.pgdb.openinfra.internal", s.name_id.unwrap());
     let own_net = {
         let out = std::process::Command::new("docker")
             .args([
