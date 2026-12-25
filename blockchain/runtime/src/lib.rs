@@ -2034,10 +2034,11 @@ impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
         // Measured over the full candidate mirror with two locators per
         // replica and a GPU in each request. A candidate is read from the
         // database once however many replicas scan it. The reads assume the
-        // candidate bound the suite runs at.
+        // candidate bound the suite runs at. The time per replica is 10% above
+        // the slowest Benchmarks job seen, at eight replicas (364 ms).
         let n = u64::from(n);
         measured(45_389_477_000, 3_439_529, 6_154 + 2 * n, 6 + 8 * n)
-            .saturating_add(Weight::from_parts(38_056_294_016, 2_475).saturating_mul(n))
+            .saturating_add(Weight::from_parts(44_500_000_000, 2_475).saturating_mul(n))
     }
     fn schedule_workload() -> Weight {
         // Measured on the heaviest path (a version 2 spec, two locators, a
