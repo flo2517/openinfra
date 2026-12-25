@@ -134,6 +134,9 @@ fn local_leases(records: Vec<WorkloadRecord>) -> Vec<LocalLease> {
                 // Set only by the deploy of a spec verified against the
                 // finalized lease's consumer.
                 tenant: r.tenant,
+                // Database containers are not yet told apart here: the executor's
+                // role for them is wired in a later change, so this is Workload only.
+                role: Default::default(),
             })
         })
         .collect()

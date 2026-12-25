@@ -268,6 +268,7 @@ fn local(lease_id: u64) -> LocalLease {
         lease_id,
         container_id: format!("{lease_id:012x}"),
         tenant: Some(CONSUMER),
+        role: MeshRole::Workload,
     }
 }
 
@@ -1219,4 +1220,55 @@ async fn a_head_during_a_slow_pass_still_removes_within_ten_seconds() {
         let taken = removal_after_a_head(Some(Duration::from_millis(running))).await;
         assert!(taken <= Duration::from_secs(10), "{running}: {taken:?}");
     }
+}
+
+fn database_lease(role: MeshRole) -> LocalLease {
+    LocalLease { role, ..local(OWN) }
+}
+
+#[tokio::test]
+async fn a_database_helper_is_never_attached() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    let reports = controller
+        .reconcile(&[database_lease(MeshRole::DatabaseHelper)], world.at(0))
+        .await;
+    assert_eq!(reports[&OWN], Report::Refused);
+    assert!(!world
+        .fake
+        .requests()
+        .iter()
+        .any(|r| matches!(r, Request::Attach { .. })));
+}
+
+#[tokio::test]
+async fn a_database_server_is_not_attached_before_its_first_start_is_complete() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    let reports = controller
+        .reconcile(
+            &[database_lease(MeshRole::DatabaseServer { ready: false })],
+            world.at(0),
+        )
+        .await;
+    assert_eq!(reports[&OWN], Report::Refused);
+    assert!(!world
+        .fake
+        .requests()
+        .iter()
+        .any(|r| matches!(r, Request::Attach { .. })));
+}
+
+#[tokio::test]
+async fn a_ready_database_server_is_attached() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    let lease = database_lease(MeshRole::DatabaseServer { ready: true });
+    let reports = controller.reconcile(&[lease], world.at(0)).await;
+    assert!(!matches!(reports[&OWN], Report::Refused));
+    assert!(world
+        .fake
+        .requests()
+        .iter()
+        .any(|r| matches!(r, Request::Attach { .. })));
 }
