@@ -121,7 +121,7 @@ func (s *OwnRouteSource) FinalizedView(ctx context.Context, _, _ [32]byte) (gate
 	for i := 0; i < k; i++ {
 		planned = append(planned, order[(start+i)%n])
 	}
-	// Two pools share the window (DN76). The common pool pulls the next lease from its queue, so
+	// Two pools share the window . The common pool pulls the next lease from its queue, so
 	// one silent lease holds one worker for a second and no other lease waits for it. The slow
 	// lane reads the leases whose last read ran out of time, and only it.
 	var common, slow []uint64
