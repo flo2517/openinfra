@@ -68,6 +68,11 @@ const WORKLOAD_NETWORK_NAME: &str = "openinfra-isolated";
 const TENANT_LABEL: &str = "openinfra.tenant";
 /// On a workload's containers and on the volumes made to limit their disk.
 const WORKLOAD_ID_LABEL: &str = "openinfra.workload_id";
+
+/// The name of a workload's container, by which one is found when no record names it.
+fn workload_container_name(workload_id: &str) -> String {
+    format!("openinfra-{workload_id}")
+}
 /// Docker's bridge-driver option for traffic between a bridge's containers.
 const ICC_OPTION: &str = "com.docker.network.bridge.enable_icc";
 /// Docker's bridge-driver option naming the host interface.
@@ -3766,6 +3771,37 @@ impl DockerExecutor {
         }
     }
 
+    /// The stop of a workload this Agent has no record of. A lost or rebuilt state does not mean that
+    /// nothing runs, so Docker is asked for a container of the workload's name, and one that runs is
+    /// stopped. It is not removed: without a record the Agent cannot say what its data is worth. An error
+    /// means the workload may still run.
+    async fn stop_unrecorded(&self, workload_id: &str) -> Result<()> {
+        // Docker names use these characters only, so no other id can have a container.
+        if !workload_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Ok(());
+        }
+        let name = workload_container_name(workload_id);
+        match self.engine.inspect(&name).await {
+            Err(ExecutorError::NotFound(_)) => return Ok(()),
+            Ok(seen) if !seen.running => return Ok(()),
+            Ok(_) => {}
+            Err(error) => return Err(error.into()),
+        }
+        warn!(
+            workload_id,
+            container = %name,
+            "stopping a container this Agent has no record of; it is kept, and the provider removes it"
+        );
+        self.engine.stop(&name).await?;
+        if self.engine.inspect(&name).await?.running {
+            return Err(ExecutorError::Engine(format!("container {name} still runs")).into());
+        }
+        Ok(())
+    }
+
     /// Stop with the operation lock already held. `stop` adds the ADR-077 lease-end hook.
     async fn stop_locked(&self, workload_id: &str) -> Result<()> {
         // ADR-028 §4: Stop is idempotent for a workload_id already
@@ -3776,7 +3812,9 @@ impl DockerExecutor {
         // rather than a surfaced error.
         let mut record = match self.state.workload(workload_id) {
             Ok(record) => record,
-            Err(LocalStateError::WorkloadNotFound(_)) => return Ok(()),
+            Err(LocalStateError::WorkloadNotFound(_)) => {
+                return self.stop_unrecorded(workload_id).await;
+            }
             Err(error) => return Err(error.into()),
         };
         if record.runtime != WorkloadRuntime::Container {
@@ -5050,7 +5088,7 @@ impl DockerExecutor {
                 gpu_devices: Vec::new(),
             },
             ContainerSpec {
-                name: format!("openinfra-{}", request.workload_id),
+                name: workload_container_name(&request.workload_id),
                 image: request.image.clone(),
                 labels,
                 memory_bytes,
@@ -16719,6 +16757,69 @@ mod tests {
             .stop("00000000-0000-0000-0000-000000000000")
             .await
             .expect("stop of an unknown workload_id must succeed, not error");
+    }
+
+    fn observed(engine: &FakeEngine, container: &str, running: bool) {
+        engine.observations.lock().expect("observations").insert(
+            container.to_string(),
+            ContainerObservation {
+                running,
+                status: if running { "running" } else { "exited" }.to_string(),
+            },
+        );
+    }
+
+    /// A Stop answered with success means that nothing of the workload runs, also
+    /// when the Agent has lost or never had its record.
+    #[tokio::test]
+    async fn stop_of_an_unrecorded_workload_stops_its_running_container_and_keeps_it() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let workload_id = Uuid::new_v4().to_string();
+        let name = format!("openinfra-{workload_id}");
+        observed(&engine, &name, true);
+
+        executor.stop(&workload_id).await.expect("stop");
+
+        assert_eq!(*engine.stopped.lock().expect("stopped"), vec![name]);
+        assert!(engine.removed.lock().expect("removed").is_empty());
+    }
+
+    #[tokio::test]
+    async fn stop_of_an_unrecorded_workload_leaves_a_stopped_container_alone() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let workload_id = Uuid::new_v4().to_string();
+        observed(&engine, &format!("openinfra-{workload_id}"), false);
+
+        executor.stop(&workload_id).await.expect("stop");
+
+        assert!(engine.stopped.lock().expect("stopped").is_empty());
+        assert!(engine.removed.lock().expect("removed").is_empty());
+    }
+
+    #[tokio::test]
+    async fn stop_of_an_unrecorded_workload_fails_when_docker_cannot_say_or_stop() {
+        for fail in ["inspect", "stop"] {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            let executor = executor(engine.clone(), directory.path(), 1);
+            let workload_id = Uuid::new_v4().to_string();
+            observed(&engine, &format!("openinfra-{workload_id}"), true);
+            let flag = if fail == "inspect" {
+                &engine.fail_inspect
+            } else {
+                &engine.fail_stop
+            };
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+
+            assert!(
+                executor.stop(&workload_id).await.is_err(),
+                "a failed {fail} must not answer success"
+            );
+        }
     }
 
     /// ADR-028 §4 "duplicate command" acceptance test, Failed case: a

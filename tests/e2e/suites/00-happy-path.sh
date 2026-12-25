@@ -12,6 +12,8 @@ export E2E_REPO_ROOT="$repo_root"
 . "$repo_root/tests/e2e/lib/common.sh"
 
 ensure_shared_binaries
+# The shared build leaves the mailbox out.
+go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/mailbox" ./cmd/mailbox || fail "the mailbox does not build"
 require_stack_up postgres redis blockchain-node control-plane docker-socket-proxy provider-agent
 
 test_dir="$(mktemp -d)"
