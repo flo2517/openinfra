@@ -453,7 +453,7 @@ func run() error {
 			// An Agent's statement names the chain its lease is on (ADR-029 Amendment 3).
 			meteringService := metering.NewService(meteringRepository).WithGenesis(genesisHash)
 			go metering.NewCollector(meteringRepository, fetchUsage, meteringService, collectorInterval).Run(ctx)
-			slog.Info("metering usage collector enabled (evidence is recorded; the metering epoch decides pricing)", "interval", collectorInterval)
+			slog.Info("metering usage collector enabled (evidence is recorded; the metering epoch decides pricing)", "interval", collectorInterval, "earlier_event_log_keys", len(earlierSigners))
 		}
 	}
 	controlplanev1.RegisterControlPlaneServiceServer(server, service)
