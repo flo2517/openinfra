@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -38,6 +39,12 @@ func (f *ownFixture) pairV1Bytes(t *testing.T, revision, expiry uint64) []byte {
 // pairSend sends a pair: the held version 1 bytes, and a version 2 at the given revision.
 func (f *ownFixture) pairSend(t *testing.T, f1 []byte, name string, rev, expiry uint64) int {
 	t.Helper()
+	return f.pairAnswer(t, f1, name, rev, expiry).Code
+}
+
+// pairAnswer is pairSend with the whole answer.
+func (f *ownFixture) pairAnswer(t *testing.T, f1 []byte, name string, rev, expiry uint64) *httptest.ResponseRecorder {
+	t.Helper()
 	d2 := ownname.Declaration{
 		FullName: name, Lease: 7, Port: 443, Genesis: f.genesis, Key: f.tenant.PublicKey(),
 		Gateway: f.gwAcct, Revision: rev, Expiry: expiry,
@@ -63,7 +70,7 @@ func (f *ownFixture) pairSend(t *testing.T, f1 []byte, name string, rev, expiry 
 	rec := httptest.NewRecorder()
 	f.app.own.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v2/pair", bytes.NewReader(body)))
 	t.Logf("pair v2 revision %d answered %d %q", rev, rec.Code, rec.Body.String())
-	return rec.Code
+	return rec
 }
 
 // The suite's sequence on one held version 1: a 202 (the record is not seen), the record is published,
@@ -172,5 +179,16 @@ func TestASecondLeaseOfTheSameNameIsAcceptedOnceTheRecordIsSeen(t *testing.T) {
 	}
 	if code := f.pairSendOn(t, 8, name, 1, 1500); code != http.StatusNoContent {
 		t.Fatalf("lease 8 answered %d, want 204", code)
+	}
+}
+
+// The pair route answers with the reason of the wait, as the single route does.
+func TestAPairThatWaitsSaysWhatItWaitsFor(t *testing.T) {
+	unseen := &atomic.Bool{}
+	unseen.Store(true)
+	f := newOwnFixtureOpts(t, "127.0.0.1:443", false, ownOpts{pair: true, unseen: unseen})
+	rec := f.pairAnswer(t, f.pairV1Bytes(t, 1, 1500), "shop.example.com", 1, 1500)
+	if rec.Code != http.StatusAccepted || !strings.Contains(rec.Body.String(), "record is not on the resolvers yet") {
+		t.Fatalf("answered %d %q, want 202 with the reason", rec.Code, rec.Body.String())
 	}
 }

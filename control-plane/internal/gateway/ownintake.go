@@ -138,7 +138,7 @@ type OwnIntake struct {
 	// headCache is the finalized head read last, reused for a short time by the pair route, so a
 	// flood of signed pairs does not make one chain read each.
 	headCache     pairHead
-	pairLogSeen   map[uint64]time.Time // one refusal line per lease a minute, bounded
+	pairLogSeen   map[logKey]time.Time // one line per lease and verb a minute, bounded
 	pairLogWindow time.Time            // start of the current minute of refusal lines
 	pairLogLines  int                  // refusal lines written in that minute
 	// saveOff is set when the state file could not be read: a later save would overwrite the
