@@ -8331,3 +8331,26 @@ mod join_probe_order {
 /// set once the VM backend has started. An offer or a capability says VM-capable only with
 /// the option on AND this set, so a provider whose backend has not come up says so.
 pub static VM_BACKEND_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+mod database_hold_tests {
+    use super::database_records_held;
+    use agent_core::local_state::LocalState;
+
+    /// ADR-058: a database whose lease has ended, with only its kept volume left, still counts as held,
+    /// so its maintenance (and with it the erase clock) keeps running with the switch off.
+    #[test]
+    fn dp_a_kept_volume_after_the_lease_end_still_counts_as_held() {
+        let dir = tempfile::tempdir().expect("dir");
+        let state = LocalState::open(dir.path().join("state")).expect("state");
+        assert!(
+            !database_records_held(&state),
+            "nothing held on a fresh Agent"
+        );
+        let id = "pgdb-00000000-0000-0000-0000-000000000001";
+        state
+            .end_database_retention(id, Some([7; 32]), true, 1_000_000)
+            .expect("the retention is recorded");
+        assert!(database_records_held(&state));
+    }
+}
