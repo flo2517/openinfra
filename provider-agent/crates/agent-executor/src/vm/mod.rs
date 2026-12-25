@@ -312,9 +312,36 @@ pub struct VmExecutor {
     /// The VMM start time last read for each workload: a different start time is a new process,
     /// so its CPU counter starts again and its meter starts a new baseline.
     vmm_starts: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    /// The configured disk's byte-seconds per VM, billed in whole GB-seconds (ADR-078 Amendment 1).
+    vm_disks: std::sync::Mutex<std::collections::HashMap<String, VmDiskMeter>>,
     /// One sample at a time per workload, as the container path: two readings applied out of order
     /// would count the same time twice.
     sampling: std::sync::Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>,
+}
+
+/// Running disk integral of one VM: its last sample, the byte-seconds so far and what was billed.
+#[derive(Debug, Clone, Copy, Default)]
+struct VmDiskMeter {
+    sampled_at: u64,
+    byte_seconds: u128,
+    billed_gb_seconds: u128,
+}
+
+/// The configured memory and disk written beside a VM when it is created. A missing or
+/// unreadable file bills neither: the loss is bounded and never billed upward.
+fn read_vm_resources(root: &std::path::Path, handle: &str) -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string(root.join(format!("{handle}.resources"))).ok()?;
+    let mut fields = text.split_whitespace();
+    let memory_mb: u64 = fields.next()?.parse().ok()?;
+    let disk_bytes: u64 = fields.next()?.parse().ok()?;
+    Some((memory_mb, disk_bytes))
+}
+
+fn write_vm_resources(root: &std::path::Path, handle: &str, memory_mb: i64, disk_bytes: u64) {
+    let path = root.join(format!("{handle}.resources"));
+    if let Err(error) = std::fs::write(&path, format!("{memory_mb} {disk_bytes}\n")) {
+        warn!(%handle, %error, "could not record the VM's configured memory and disk; they are not billed");
+    }
 }
 
 /// What a lease pass needs to look at the isolation table again, and how many passes in a row it has
@@ -730,6 +757,7 @@ impl VmExecutor {
             usage_meters: Default::default(),
             network_meters: Default::default(),
             vmm_starts: Default::default(),
+            vm_disks: Default::default(),
             sampling: Default::default(),
         })
     }
@@ -1090,6 +1118,12 @@ impl VmExecutor {
                     }
                 };
                 record.vm_handle = Some(handle.clone());
+                write_vm_resources(
+                    &self.settings.vm_sockets_dir,
+                    &handle,
+                    request.memory_mb,
+                    self.settings.vm_disk_limit_bytes,
+                );
                 // a new VM has no limit yet, whatever the dropped one had.
                 record.rate_limited = false;
                 record.phase = WorkloadPhase::Starting;
@@ -2069,6 +2103,10 @@ impl Executor for VmExecutor {
             None => (None, None),
         };
         let hz = usage::clock_ticks_per_second();
+        let resources = match (record.vm_handle.as_deref(), reading) {
+            (Some(handle), Some(_)) => read_vm_resources(&self.settings.vm_sockets_dir, handle),
+            _ => None,
+        };
         let totals = {
             let mut meters = self
                 .usage_meters
@@ -2082,29 +2120,57 @@ impl Executor for VmExecutor {
                 .vmm_starts
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // A different start time is a new VMM process after a restart: its counter starts
-            // again, so the meter starts a new baseline and bills nothing for the gap.
-            if let Some(reading) = reading {
-                if starts
+            let mut disks = self
+                .vm_disks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // A span counts only when the VMM is found at both readings (ADR-078 Amendment 1):
+            // a reading with no VMM drops the meters, so the next reading starts a new baseline.
+            // A different start time is a new VMM process after a restart, which does the same.
+            let restarted = match reading {
+                Some(reading) => starts
                     .get(workload_id)
-                    .is_some_and(|previous| *previous != reading.start_ticks)
-                {
-                    meters.remove(workload_id);
-                }
+                    .is_some_and(|previous| *previous != reading.start_ticks),
+                None => true,
+            };
+            if restarted {
+                meters.remove(workload_id);
+                disks.remove(workload_id);
             }
             let observed = match (reading, hz) {
                 (Some(reading), Some(hz)) => {
                     let cpu_ns = u64::try_from(usage::ticks_to_nanos(reading.cpu_ticks, hz))
                         .unwrap_or(u64::MAX);
-                    // Memory is not billed for a VM yet: the owner's answer on RAM is pending.
+                    // Configured memory is billed for every span the VMM is seen in, idle or not.
+                    let memory_bytes = resources.map(|(memory_mb, _)| memory_mb * 1024 * 1024);
                     Some(usage_meter::observe(
                         meters.get(workload_id).copied(),
                         now,
                         cpu_ns,
-                        None,
+                        memory_bytes,
                     ))
                 }
                 _ => None,
+            };
+            // Configured disk: byte-seconds over the span, billed as whole GB-seconds.
+            let disk_gb_seconds = match (reading, resources) {
+                (Some(_), Some((_, disk_bytes))) => {
+                    let mut meter = disks.get(workload_id).copied().unwrap_or(VmDiskMeter {
+                        sampled_at: now,
+                        ..VmDiskMeter::default()
+                    });
+                    let span = u128::from(now.saturating_sub(meter.sampled_at));
+                    meter.sampled_at = now.max(meter.sampled_at);
+                    meter.byte_seconds = meter
+                        .byte_seconds
+                        .saturating_add(u128::from(disk_bytes).saturating_mul(span));
+                    let floor = meter.byte_seconds / u128::from(1u64 << 30);
+                    let billed = floor - meter.billed_gb_seconds;
+                    meter.billed_gb_seconds = floor;
+                    disks.insert(workload_id.to_string(), meter);
+                    u64::try_from(billed).unwrap_or(u64::MAX)
+                }
+                _ => 0,
             };
             let egress = egress_bytes.map(|bytes| {
                 usage_meter::observe_egress(network_meters.get(workload_id).copied(), bytes)
@@ -2116,12 +2182,19 @@ impl Executor for VmExecutor {
                 &record.lease_id,
                 agent_core::local_state::UsageTotals {
                     cpu_core_seconds: usage.cpu_core_seconds,
+                    ram_mb_seconds: usage.ram_mb_seconds,
+                    storage_gb_seconds: disk_gb_seconds,
                     network_egress_mb: egress.map_or(0, |(_, mb)| mb),
                     ..Default::default()
                 },
             )?;
-            if let Some((meter, _)) = observed {
-                meters.insert(workload_id.to_string(), meter);
+            match observed {
+                Some((meter, _)) => {
+                    meters.insert(workload_id.to_string(), meter);
+                }
+                None => {
+                    meters.remove(workload_id);
+                }
             }
             if let Some((meter, _)) = egress {
                 network_meters.insert(workload_id.to_string(), meter);
@@ -2216,8 +2289,8 @@ mod tests {
             assert_eq!(samples[0].cpu_core_seconds, 0);
             assert_eq!(samples[1].cpu_core_seconds, 3);
             assert_eq!(samples[1].network_egress_mb, 5);
-            // Memory and storage are not billed for a VM yet, and nothing else is claimed.
-            assert_eq!(samples[1].ram_mb_seconds, 0);
+            // The configured memory is billed for the 60 s span: 1024 MB * 60 s (ADR-078 Amendment 3).
+            assert_eq!(samples[1].ram_mb_seconds, 1024 * 60);
         }
 
         #[tokio::test]
@@ -2229,8 +2302,41 @@ mod tests {
             )
             .await;
             assert_eq!(samples[1].cpu_core_seconds, 0, "no reading, nothing billed");
-            // Seconds 2 to 4 are billed once when the VM is seen again; the gap is not counted twice.
-            assert_eq!(samples[2].cpu_core_seconds, 2);
+            // A span counts only when the VMM is seen at both readings (ADR-078 Amendment 1): the gap
+            // is not billed, and the next reading is a new baseline. Nothing is counted twice.
+            assert_eq!(samples[2].cpu_core_seconds, 0);
+        }
+
+        #[tokio::test]
+        async fn a_running_vm_bills_its_configured_memory_and_disk_per_span() {
+            let hz = usage::clock_ticks_per_second().expect("clock ticks");
+            // The test VM is deployed with 1024 MB of memory and a 1 GiB disk; samples are 60 s apart.
+            let samples =
+                usage_samples(vec![reading(hz, 10, 2), reading(hz, 10, 2)], vec![0, 0]).await;
+            assert_eq!(
+                samples[0].ram_mb_seconds, 0,
+                "the first sample only sets the baseline"
+            );
+            assert_eq!(samples[0].storage_gb_seconds, 0);
+            assert_eq!(samples[1].ram_mb_seconds, 1024 * 60);
+            assert_eq!(samples[1].storage_gb_seconds, 60);
+            // An idle VM still bills its memory: its CPU did not move, but its VMM was there.
+            assert_eq!(samples[1].cpu_core_seconds, 0);
+        }
+
+        #[tokio::test]
+        async fn a_vm_not_running_bills_no_memory_or_disk() {
+            let hz = usage::clock_ticks_per_second().expect("clock ticks");
+            let samples = usage_samples(
+                vec![reading(hz, 10, 2), None, reading(hz, 10, 2)],
+                vec![0, 0, 0],
+            )
+            .await;
+            assert_eq!(samples[1].ram_mb_seconds, 0);
+            assert_eq!(samples[1].storage_gb_seconds, 0);
+            // The span from the missing reading to the next one is not billed at all.
+            assert_eq!(samples[2].ram_mb_seconds, 0);
+            assert_eq!(samples[2].storage_gb_seconds, 0);
         }
 
         #[tokio::test]
