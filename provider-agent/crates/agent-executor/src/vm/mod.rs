@@ -4069,7 +4069,7 @@ mod tests {
         let _ = deploying.await;
     }
 
-    /// VH72: a workload given up while its download runs is not started when the download ends.
+    /// A workload given up while its download runs is not started when the download ends.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_workload_given_up_during_its_download_is_not_started() {
         let directory = tempfile::tempdir().expect("dir");
@@ -4120,7 +4120,7 @@ mod tests {
         );
     }
 
-    /// VH73: a download under way counts against the disk reservation of a new VM.
+    /// A download under way counts against the disk reservation of a new VM.
     #[tokio::test]
     async fn a_download_under_way_counts_against_the_disk_reservation() {
         let directory = tempfile::tempdir().expect("dir");
