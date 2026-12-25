@@ -101,19 +101,19 @@ func TestPinIsSetOnFirstUseAndRefusesAChange(t *testing.T) {
 	genesis := [32]byte{1}
 	provider := []byte{2, 2, 2}
 
-	if err := CheckPin(path, genesis, provider, first, false); err != nil {
+	if err := CheckPin(path, genesis, provider, 0, first, false); err != nil {
 		t.Fatalf("first use: %v", err)
 	}
-	if err := CheckPin(path, genesis, provider, first, false); err != nil {
+	if err := CheckPin(path, genesis, provider, 0, first, false); err != nil {
 		t.Fatalf("same key: %v", err)
 	}
-	if err := CheckPin(path, genesis, provider, second, false); !errors.Is(err, ErrPinChanged) {
+	if err := CheckPin(path, genesis, provider, 0, second, false); !errors.Is(err, ErrPinChanged) {
 		t.Fatalf("changed key err = %v, want ErrPinChanged", err)
 	}
-	if err := CheckPin(path, genesis, provider, second, true); err != nil {
+	if err := CheckPin(path, genesis, provider, 0, second, true); err != nil {
 		t.Fatalf("accepted change: %v", err)
 	}
-	if err := CheckPin(path, genesis, provider, second, false); err != nil {
+	if err := CheckPin(path, genesis, provider, 0, second, false); err != nil {
 		t.Fatalf("after accepting, the new key is pinned: %v", err)
 	}
 }
@@ -125,16 +125,16 @@ func TestPinIsKeyedByGenesisAndProvider(t *testing.T) {
 	a := newKey(t).PublicKey()
 	b := newKey(t).PublicKey()
 	genesis := [32]byte{1}
-	if err := CheckPin(path, genesis, []byte{1}, a, false); err != nil {
+	if err := CheckPin(path, genesis, []byte{1}, 0, a, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := CheckPin(path, genesis, []byte{9}, b, false); err != nil {
+	if err := CheckPin(path, genesis, []byte{9}, 0, b, false); err != nil {
 		t.Fatalf("another provider is pinned separately, not refused: %v", err)
 	}
-	if err := CheckPin(path, [32]byte{7}, []byte{1}, b, false); err != nil {
+	if err := CheckPin(path, [32]byte{7}, []byte{1}, 0, b, false); err != nil {
 		t.Fatalf("the same provider on another chain is pinned separately: %v", err)
 	}
-	if err := CheckPin(path, genesis, []byte{1}, a, false); err != nil {
+	if err := CheckPin(path, genesis, []byte{1}, 0, a, false); err != nil {
 		t.Fatalf("the first provider's pin is still there: %v", err)
 	}
 }
@@ -151,14 +151,14 @@ func TestOldSingleKeyPinIsMigratedOnlyForItsKey(t *testing.T) {
 	}
 	genesis := [32]byte{1}
 	other := newKey(t).PublicKey()
-	err := CheckPin(path, genesis, []byte{1}, other, false)
+	err := CheckPin(path, genesis, []byte{1}, 0, other, false)
 	if !errors.Is(err, ErrOldPinFormat) {
 		t.Fatalf("a different key must be refused with the old-format message, got %v", err)
 	}
-	if err := CheckPin(path, genesis, []byte{1}, old, false); err != nil {
+	if err := CheckPin(path, genesis, []byte{1}, 0, old, false); err != nil {
 		t.Fatalf("the verified key migrates: %v", err)
 	}
-	if err := CheckPin(path, genesis, []byte{1}, old, false); err != nil {
+	if err := CheckPin(path, genesis, []byte{1}, 0, old, false); err != nil {
 		t.Fatalf("after migration the pin holds: %v", err)
 	}
 }
@@ -171,7 +171,47 @@ func TestPinVersionOneIsRefused(t *testing.T) {
 	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := CheckPin(path, [32]byte{}, []byte{0}, []byte{1}, false); err == nil || !strings.Contains(err.Error(), "version 1") {
+	if err := CheckPin(path, [32]byte{}, []byte{0}, 0, []byte{1}, false); err == nil || !strings.Contains(err.Error(), "version 1") {
 		t.Fatalf("a version 1 pin must be refused with the version message: %v", err)
+	}
+}
+
+// A rotation is a new counter with its own pin. The pin of the counter before it stays, so logs written
+// under that key can still be checked under it, and a different key under an old counter is still refused.
+func TestEachCounterHasItsOwnPin(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "provider.pin")
+	genesis := [32]byte{1}
+	provider := []byte{5}
+	before := newKey(t).PublicKey()
+	after := newKey(t).PublicKey()
+	if err := CheckPin(path, genesis, provider, 0, before, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckPin(path, genesis, provider, 1, after, false); err != nil {
+		t.Fatalf("a new counter is pinned on its first sight without the accept flag: %v", err)
+	}
+	if got, ok, err := PinnedKey(path, genesis, provider, 0); err != nil || !ok || !bytes.Equal(got, before) {
+		t.Fatalf("the counter before the rotation keeps its pin: ok=%v err=%v", ok, err)
+	}
+	if got, ok, err := PinnedKey(path, genesis, provider, 1); err != nil || !ok || !bytes.Equal(got, after) {
+		t.Fatalf("the counter after the rotation has its own pin: ok=%v err=%v", ok, err)
+	}
+	if err := CheckPin(path, genesis, provider, 0, after, false); !errors.Is(err, ErrPinChanged) {
+		t.Fatalf("a different key under an old counter must still be refused, got %v", err)
+	}
+	if _, ok, err := PinnedKey(path, genesis, provider, 2); err != nil || ok {
+		t.Fatalf("a counter never seen has no pin: ok=%v err=%v", ok, err)
+	}
+}
+
+// A version 2 pin file has no counter, so it is refused with what to do, not read.
+func TestPinVersionTwoIsRefusedWithItsCounterMessage(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "provider.pin")
+	v2 := `{"version":2,"pins":[{"genesis_hex":"00","provider_account_hex":"00","composite_public_key_hex":"00"}]}`
+	if err := os.WriteFile(path, []byte(v2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckPin(path, [32]byte{}, []byte{0}, 0, []byte{1}, false); err == nil || !strings.Contains(err.Error(), "per counter") {
+		t.Fatalf("a version 2 pin must be refused with the counter message: %v", err)
 	}
 }

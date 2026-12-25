@@ -48,7 +48,8 @@ func runLogs(args []string) error {
 	pinPath := flags.String("pin", "", "the file that pins each provider's composite key per chain, on first use")
 	keystorePath := flags.String("observation-keystore", "", "the tenant's observation keystore (tenantctl keystore observation)")
 	streamName := flags.String("stream", "stdout", "stdout or stderr")
-	acceptChangedKey := flags.Bool("accept-changed-key", false, "accept a provider key that differs from the pinned one (only after a rotation you expect)")
+	acceptChangedKey := flags.Bool("accept-changed-key", false, "accept a provider key that differs from the one pinned for its counter (only if you expect it)")
+	oldStatements := flags.String("old-statement", "", "key statements the provider signed under earlier key counters, comma-separated (kept at submit); each is checked against the key pinned for its counter on this machine")
 	fromStorage := flags.Bool("from-storage", false, "read the batches from the tenant's decentralized object store instead of --batches")
 	index := flags.String("index", "", "the tenant's object index (with --from-storage)")
 	root := flags.String("root", "", "the tenant's secrets root file (with --from-storage)")
@@ -125,17 +126,29 @@ func runLogs(args []string) error {
 	}
 	composite, err := providerkey.VerifyV2(statement, inForce, genesis, lease.Provider)
 	if err != nil {
-		return fmt.Errorf("key statement: %w", staleStatementError(err))
+		return fmt.Errorf("key statement: %w", staleStatementError(err, statement.Rotations, inForce))
 	}
-	if err := providerkey.CheckPin(*pinPath, genesis, lease.Provider[:], composite, *acceptChangedKey); err != nil {
+	if err := providerkey.CheckPin(*pinPath, genesis, lease.Provider[:], statement.Rotations, composite, *acceptChangedKey); err != nil {
 		if errors.Is(err, providerkey.ErrPinChanged) {
-			pinned, _, perr := providerkey.PinnedKey(*pinPath, genesis, lease.Provider[:])
+			pinned, _, perr := providerkey.PinnedKey(*pinPath, genesis, lease.Provider[:], statement.Rotations)
 			if perr != nil {
 				return perr
 			}
 			return pinChangedError(pinned, inForce)
 		}
 		return err
+	}
+	// The batches each key counter signed are checked under that counter's pin.
+	signers := []keyedSigner{{composite: composite, counter: statement.Rotations}}
+	for _, text := range strings.Split(*oldStatements, ",") {
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		older, err := olderSigner(strings.TrimSpace(text), genesis, lease.Provider, *pinPath, statement.Rotations)
+		if err != nil {
+			return err
+		}
+		signers = append(signers, older)
 	}
 
 	observationKey, err := loadObservationKey(*keystorePath)
@@ -162,7 +175,7 @@ func runLogs(args []string) error {
 		}
 		consents = append(consents, c)
 	}
-	batches, forks, err := readSealedBatchesConsent(dir, *leaseID, stream, composite, consents)
+	batches, forks, err := readSealedBatchesConsent(dir, *leaseID, stream, signers, consents)
 	if err != nil {
 		return err
 	}
@@ -170,7 +183,7 @@ func runLogs(args []string) error {
 		reportForks(os.Stderr, forks)
 		return errors.New("the stream forks, and the records of a forked stream are not printed yet: nothing is shown as complete")
 	}
-	report, err := reportVerifiedLogs(os.Stdout, os.Stderr, observationKey, genesis, composite, batches, time.Now(), *raw)
+	report, err := reportSignedLogs(os.Stdout, os.Stderr, observationKey, genesis, batches, time.Now(), *raw)
 	if err != nil {
 		return err
 	}
@@ -276,13 +289,48 @@ func printVerifiedLogs(out io.Writer, key *hybridkem.PrivateKey, genesis [32]byt
 // CLI, so a payload's own text cannot pose as a report line). Payload control bytes are
 // escaped unless raw is set. It returns what it found about the stream: its declared gaps
 // and whether it has a closing record.
+// keyedSigner is a provider key that signs batches, with the key counter it was in force under.
+type keyedSigner struct {
+	composite []byte
+	counter   uint64
+}
+
+// signedBatch is a sealed batch with the key that verified its signature.
+type signedBatch struct {
+	sealed observationbatch.Sealed
+	signer keyedSigner
+}
+
+// reportVerifiedLogs is reportSignedLogs for batches that one key signed.
 func reportVerifiedLogs(out, report io.Writer, key *hybridkem.PrivateKey, genesis [32]byte, signer []byte, batches []observationbatch.Sealed, now time.Time, raw bool) (logReport, error) {
+	signed := make([]signedBatch, len(batches))
+	for i, sealed := range batches {
+		signed[i] = signedBatch{sealed: sealed, signer: keyedSigner{composite: signer}}
+	}
+	return reportSignedLogs(out, report, key, genesis, signed, now, raw)
+}
+
+// reportSignedLogs verifies and prints the batches, each under the key that signed it. A batch under an
+// older key counter may not come after one under a newer counter: an older key signs nothing after a rotation.
+// When the batches span more than one counter, the report says which counter each run of batches was signed under.
+func reportSignedLogs(out, report io.Writer, key *hybridkem.PrivateKey, genesis [32]byte, batches []signedBatch, now time.Time, raw bool) (logReport, error) {
 	var chain observationbatch.Chain
 	var breakErr error
 	var found logReport
 	var timeline []timedRecord
 	var unknownGaps []observationbatch.Gap
-	for _, sealed := range batches {
+	multi := spansCounters(batches)
+	var lastCounter uint64
+	for i, batch := range batches {
+		sealed, signer := batch.sealed, batch.signer.composite
+		if i > 0 && batch.signer.counter < lastCounter {
+			breakErr = fmt.Errorf("batch starting at sequence %d is signed under key counter %d, after a batch under counter %d: an older key signs nothing after a rotation", sealed.Header.FirstSequence, batch.signer.counter, lastCounter)
+			break
+		}
+		if multi && (i == 0 || batch.signer.counter != lastCounter) {
+			fmt.Fprintf(report, "batches from sequence %d are signed under key counter %d\n", sealed.Header.FirstSequence, batch.signer.counter)
+		}
+		lastCounter = batch.signer.counter
 		// Advance a copy, and keep it only when the batch also covers its range exactly.
 		trial := chain
 		opened, err := trial.Accept(key, genesis, signer, sealed)
@@ -336,6 +384,51 @@ func reportVerifiedLogs(out, report io.Writer, key *hybridkem.PrivateKey, genesi
 		fmt.Fprintln(report, "no closing record: the stream ends without one, so it is not shown as complete")
 	}
 	return found, breakErr
+}
+
+// spansCounters reports whether the batches were signed under more than one key counter.
+func spansCounters(batches []signedBatch) bool {
+	for _, b := range batches {
+		if b.signer.counter != batches[0].signer.counter {
+			return true
+		}
+	}
+	return false
+}
+
+// olderSigner loads a key statement the provider signed under an earlier key counter, kept at submit, and returns
+// the key pinned for that counter. It is checked against that pin, not against the chain, which no longer has
+// the old counter. A counter that was never pinned on this machine while it was in force cannot be checked here.
+func olderSigner(path string, genesis [32]byte, account [32]byte, pinPath string, current uint64) (keyedSigner, error) {
+	blob, err := os.ReadFile(path)
+	if err != nil {
+		return keyedSigner{}, fmt.Errorf("read the older key statement: %w", err)
+	}
+	statement, err := providerkey.DecodeV2(blob)
+	if err != nil {
+		return keyedSigner{}, fmt.Errorf("%s: %w", path, err)
+	}
+	counter := statement.Rotations
+	if counter >= current {
+		return keyedSigner{}, fmt.Errorf("%s is from key counter %d, not earlier than the key in force (counter %d); give the current statement with --statement", path, counter, current)
+	}
+	pinned, found, err := providerkey.PinnedKey(pinPath, genesis, account[:], counter)
+	if err != nil {
+		return keyedSigner{}, err
+	}
+	if !found || len(pinned) < 32 {
+		return keyedSigner{}, fmt.Errorf("key counter %d was not pinned on this machine while it was in force, so the logs written under it cannot be read here", counter)
+	}
+	var ed [32]byte
+	copy(ed[:], pinned[:32])
+	composite, err := providerkey.VerifyV2(statement, providerkey.ChainKey{Present: ed, Rotations: counter}, genesis, account)
+	if err != nil {
+		return keyedSigner{}, fmt.Errorf("%s: %w", path, err)
+	}
+	if !bytes.Equal(composite, pinned) {
+		return keyedSigner{}, fmt.Errorf("%s does not match the key pinned for its counter %d", path, counter)
+	}
+	return keyedSigner{composite: composite, counter: counter}, nil
 }
 
 // payloadText returns the payload with control characters escaped (raw leaves it as is):
@@ -838,21 +931,36 @@ func readSealedBatches(dir string, leaseID uint64, stream observationbatch.Strea
 // readSealedBatchesConsent lists a lease's batches, verifies each signature with the provider's key
 // before anything else (SG14), and then looks for forks (SG13, SG6). An unsigned or forged file is an
 // error that names the file, never a fork.
-func readSealedBatchesConsent(dir string, leaseID uint64, stream observationbatch.Stream, signer []byte, consents []ForkConsent) ([]observationbatch.Sealed, []fork, error) {
+func readSealedBatchesConsent(dir string, leaseID uint64, stream observationbatch.Stream, signers []keyedSigner, consents []ForkConsent) ([]signedBatch, []fork, error) {
 	batches, err := listSealedBatches(dir, leaseID, stream)
 	if err != nil {
 		return nil, nil, err
 	}
+	// Each batch must verify under one of the keys, and the key that verifies it is kept with it.
+	signed := make([]signedBatch, 0, len(batches))
 	for _, sealed := range batches {
-		if err := observationbatch.VerifySignature(signer, sealed); err != nil {
-			return nil, nil, fmt.Errorf("batch starting at sequence %d: %w; the listing is refused before any fork check", sealed.Header.FirstSequence, err)
+		var by *keyedSigner
+		var firstErr error
+		for i := range signers {
+			err := observationbatch.VerifySignature(signers[i].composite, sealed)
+			if err == nil {
+				by = &signers[i]
+				break
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
+		if by == nil {
+			return nil, nil, fmt.Errorf("batch starting at sequence %d: %w; the listing is refused before any fork check", sealed.Header.FirstSequence, firstErr)
+		}
+		signed = append(signed, signedBatch{sealed: sealed, signer: *by})
 	}
 	forks, err := findForks(batches, consents)
 	if err != nil {
 		return nil, nil, err
 	}
-	return batches, forks, nil
+	return signed, forks, nil
 }
 
 // listSealedBatches reads the lease's .sealed files from dir, sorted by first sequence. The order is
@@ -1235,28 +1343,30 @@ func (e *pinChangeError) Error() string { return e.why }
 
 func (e *pinChangeError) Unwrap() error { return providerkey.ErrPinChanged }
 
-// pinChangedError says why the pinned key differs from the statement's. A changed Ed25519 half is a rotation,
-// and the counter says so. A changed post-quantum half under the same Ed25519 key is no rotation: it is not a normal
-// change, and the accept flag is not suggested for it.
+// pinChangedError says why the pinned key for the statement's counter differs from the key in force. A changed
+// Ed25519 half is not a rotation (a rotation is a new counter with its own pin); a changed post-quantum
+// half under the same Ed25519 key is not a normal change either, and the accept flag is not suggested for it.
 func pinChangedError(pinned []byte, inForce providerkey.ChainKey) error {
 	if len(pinned) < 32 {
 		return providerkey.ErrPinChanged
 	}
 	if !bytes.Equal(pinned[:32], inForce.Present[:]) {
-		if inForce.Rotations > 0 {
-			return &pinChangeError{why: fmt.Sprintf("the provider rotated its key, counter %d; pass the accept-changed-key flag only if you accept it", inForce.Rotations)}
-		}
-		return &pinChangeError{why: "the provider's Ed25519 key differs from the pinned one, and the chain shows no rotation; do not accept it without checking with the provider"}
+		// A rotation is a new counter with its own pin, so the pin of this counter never differs from a rotation.
+		return &pinChangeError{why: fmt.Sprintf("the key pinned for counter %d differs from the key the chain has in force at that counter; do not accept it without checking with the provider", inForce.Rotations)}
 	}
 	return &pinChangeError{why: "the post-quantum half of the provider's key changed, but its Ed25519 key did not and the chain shows no rotation; this is not a normal change, so do not accept it without checking with the provider"}
 }
 
-// staleStatementError says what a refused key statement means for the tenant. A statement that names a key or a
-// counter the provider no longer has in force is a statement from before a rotation. This tool cannot read logs
-// written before a rotation yet, so it says so, rather than reporting a bad signature.
-func staleStatementError(err error) error {
-	if errors.Is(err, providerkey.ErrCounter) || errors.Is(err, providerkey.ErrNotChainKey) {
-		return fmt.Errorf("the provider rotated its key after these logs were written; this tool cannot read logs written before a rotation yet, so these logs cannot be verified here: %w", err)
+// staleStatementError says what a refused key statement means for the tenant. A statement under a counter below the
+// one in force predates a rotation, and is named as such (a rotation is named only when the chain is past the
+// statement's counter). Its logs are read with --old-statement and the key pinned for its counter.
+func staleStatementError(err error, statementCounter uint64, inForce providerkey.ChainKey) error {
+	if !errors.Is(err, providerkey.ErrCounter) && !errors.Is(err, providerkey.ErrNotChainKey) {
+		return err
 	}
-	return err
+	// A rotation is named only when the chain is past the statement's counter.
+	if inForce.Rotations > statementCounter {
+		return fmt.Errorf("the provider rotated its key after this statement was made (its counter %d, the key in force %d); give the current statement with --statement and this one with --old-statement: %w", statementCounter, inForce.Rotations, err)
+	}
+	return fmt.Errorf("this statement is not from this provider's key on this chain (its counter %d, the chain's %d): %w", statementCounter, inForce.Rotations, err)
 }
