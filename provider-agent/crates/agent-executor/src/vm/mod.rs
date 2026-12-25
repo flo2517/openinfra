@@ -220,6 +220,20 @@ pub struct VmDeployRequest {
 }
 
 /// VH12: the handle a VM of this workload has, from the workload id alone: the VM key of its name.
+/// Whether the name file of this workload's VM is there under the VM folder. A file that cannot be
+/// read is an error: a VMM may run under that key. Used where no VM executor is bound.
+pub(crate) fn name_file_of_workload_present(
+    root: &std::path::Path,
+    workload_id: &str,
+) -> std::io::Result<bool> {
+    let key = handle_for_workload(workload_id);
+    match std::fs::metadata(cloud_hypervisor::name_file(root, &key)) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn handle_for_workload(workload_id: &str) -> String {
     cloud_hypervisor::vm_key(&format!("openinfra-{workload_id}"))
 }
@@ -3732,6 +3746,26 @@ mod tests {
                 .missing_passes
                 .load(std::sync::atomic::Ordering::SeqCst),
             0
+        );
+    }
+
+    /// The name file under a workload's own key decides a stop with no record while no VM backend is
+    /// bound: present or unreadable is the error, absent is no VM.
+    #[test]
+    fn a_name_file_under_the_workloads_key_is_what_a_stop_with_no_record_looks_for() {
+        let directory = tempfile::tempdir().expect("dir");
+        let workload_id = Uuid::new_v4().to_string();
+        assert!(!name_file_of_workload_present(directory.path(), &workload_id).expect("read"));
+        let key = handle_for_workload(&workload_id);
+        std::fs::write(
+            cloud_hypervisor::name_file(directory.path(), &key),
+            format!("openinfra-{workload_id}"),
+        )
+        .expect("name file");
+        assert!(name_file_of_workload_present(directory.path(), &workload_id).expect("read"));
+        assert!(
+            !name_file_of_workload_present(directory.path(), &Uuid::new_v4().to_string())
+                .expect("read")
         );
     }
 

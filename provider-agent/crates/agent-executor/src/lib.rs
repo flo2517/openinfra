@@ -7689,10 +7689,16 @@ impl RoutingExecutor {
     /// idempotent no-op for one; `get_status`/`usage_summary` surface the
     /// identical `WorkloadNotFound` from either executor), so which one
     /// answers does not change the outcome.
-    /// The answer to a stop for a workload with no record. The VM side answers `VmDisabled` while
-    /// the VM option is off or its backend has not started: that is no VM here, so the Docker answer
-    /// stands. Any other VM error is passed on, and so is `VmDisabled` while the records show VMs.
-    fn no_record_answer(&self, docker: Result<()>, vm: Result<()>) -> Result<()> {
+    /// The answer to a stop for a workload with no record. The VM executor, when bound, has already
+    /// looked for a VM under the workload's key (NS5). While it is not bound, a VM may still run
+    /// under that key: if its name file is there, or cannot be read, the stop fails honestly.
+    /// Otherwise the Docker answer stands, as it does for an Agent without VMs.
+    fn no_record_answer(
+        &self,
+        workload_id: &str,
+        docker: Result<()>,
+        vm: Result<()>,
+    ) -> Result<()> {
         docker?;
         match vm {
             Ok(()) => Ok(()),
@@ -7700,21 +7706,21 @@ impl RoutingExecutor {
                 if matches!(
                     error.downcast_ref::<ExecutorError>(),
                     Some(ExecutorError::VmDisabled)
-                ) && !self.vm_records_exist() =>
+                ) =>
             {
-                Ok(())
+                let root = match self.state.vm_settings() {
+                    Ok(Some(recorded)) => std::path::PathBuf::from(recorded.sockets_dir),
+                    Ok(None) => ExecutorSettings::default().vm_sockets_dir,
+                    Err(error) => return Err(error.into()),
+                };
+                match crate::vm::name_file_of_workload_present(&root, workload_id) {
+                    Ok(false) => Ok(()),
+                    Ok(true) => Err(ExecutorError::VmDisabled.into()),
+                    Err(error) => Err(error.into()),
+                }
             }
             Err(error) => Err(error),
         }
-    }
-
-    /// Whether this Agent's records hold a VM workload. A records file that cannot be read counts
-    /// as yes: a VM may then be left behind.
-    fn vm_records_exist(&self) -> bool {
-        self.state
-            .workloads()
-            .map(|records| records.iter().any(|r| r.runtime == WorkloadRuntime::Vm))
-            .unwrap_or(true)
     }
 
     fn executor_for(&self, runtime: Option<WorkloadRuntime>) -> Result<&Arc<dyn Executor>> {
@@ -7816,7 +7822,7 @@ impl Executor for RoutingExecutor {
                     Some(vm) => vm.stop(workload_id).await,
                     None => Ok(()),
                 };
-                self.no_record_answer(docker, vm)
+                self.no_record_answer(workload_id, docker, vm)
             }
         }
     }
@@ -7834,7 +7840,7 @@ impl Executor for RoutingExecutor {
                     Some(vm) => vm.stop_at_term(workload_id).await,
                     None => Ok(()),
                 };
-                self.no_record_answer(docker, vm)
+                self.no_record_answer(workload_id, docker, vm)
             }
         }
     }
@@ -20440,9 +20446,10 @@ mod routing_tests {
         assert_eq!(docker.stopped.lock().expect("lock").len(), 2);
     }
 
-    /// A VM backend that failed to start, while records still hold a VM, is an honest error.
+    /// A VM that ran once and is stopped leaves a record, but no VM under its key: the stop with no
+    /// record of another workload still answers as Docker does.
     #[tokio::test]
-    async fn a_stop_with_no_record_is_an_error_while_a_vm_record_is_left() {
+    async fn a_stopped_vm_record_does_not_fail_a_stop_with_no_record() {
         let directory = tempfile::tempdir().expect("dir");
         let state = Arc::new(LocalState::open(directory.path()).expect("state"));
         let docker = Arc::new(FakeExecutor::default());
@@ -20461,7 +20468,7 @@ mod routing_tests {
             container_id: None,
             vm_handle: Some("oinfra00000001".to_string()),
             runtime: agent_core::local_state::WorkloadRuntime::Vm,
-            phase: agent_core::local_state::WorkloadPhase::Running,
+            phase: agent_core::local_state::WorkloadPhase::Stopped,
             egress_mbps: 0,
             rate_limited: false,
             lease_end: None,
@@ -20474,10 +20481,10 @@ mod routing_tests {
         };
         state.reserve_workload(&vm_record, 1).expect("record");
 
-        assert!(
-            router.stop("never-heard-of-this-workload").await.is_err(),
-            "a VM record is left, and no VM backend answers for it"
-        );
+        router
+            .stop("never-heard-of-this-workload")
+            .await
+            .expect("a stopped VM record is no VM under another key");
     }
 }
 
