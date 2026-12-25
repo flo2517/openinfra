@@ -2,9 +2,9 @@
 //! exactly what it was. With it on, every setting the log path needs must be present at start, or the
 //! Agent refuses to start with the list of what is missing. A log fault never stops or delays a container.
 
-use std::sync::{Arc, OnceLock};
-
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_chain::granted_store::Backoff;
@@ -21,36 +21,82 @@ pub const SWITCH_VAR: &str = "OPENINFRA_TENANT_LOGS_ENABLED";
 
 /// An observer the executor is given before the log sources exist. The executor takes its observer at
 /// construction, but the sources need the delivery, which is built later in the start. Until `set` is
-/// called, every call is a no-op, so a switch that is off changes nothing (ADR-053 OW1b).
+/// called, the calls are remembered (SG78): a container running at the start, or saved before the
+/// sources exist, is told to the real observer when it is set. A switch that is off gives none of this.
 #[derive(Default)]
 pub struct LateObserver {
-    inner: OnceLock<Arc<dyn WorkloadObserver>>,
+    inner: Mutex<LateState>,
+}
+
+#[derive(Default)]
+struct LateState {
+    observer: Option<Arc<dyn WorkloadObserver>>,
+    /// workload -> (lease, container) of each container told before `set` and not yet ended.
+    running: BTreeMap<String, (u64, String)>,
 }
 
 impl LateObserver {
-    /// Installs the real observer. Called once, when the log sources are built.
+    /// Installs the real observer and tells it what was remembered. Called once. Under the same lock
+    /// as the calls, so no call falls between the replay and the install.
     pub fn set(&self, observer: Arc<dyn WorkloadObserver>) -> bool {
-        self.inner.set(observer).is_ok()
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.observer.is_some() {
+            return false;
+        }
+        for (workload, (lease, container)) in std::mem::take(&mut state.running) {
+            observer.running(&workload, lease, &container);
+        }
+        state.observer = Some(observer);
+        true
     }
 
     /// Whether the real observer is installed.
     pub fn is_set(&self) -> bool {
-        self.inner.get().is_some()
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .observer
+            .is_some()
     }
 }
 
 impl WorkloadObserver for LateObserver {
     fn running(&self, workload_id: &str, lease_id: u64, container_id: &str) {
-        if let Some(inner) = self.inner.get() {
-            inner.running(workload_id, lease_id, container_id);
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match state.observer.as_ref() {
+            Some(observer) => observer.running(workload_id, lease_id, container_id),
+            None => {
+                state.running.insert(
+                    workload_id.to_string(),
+                    (lease_id, container_id.to_string()),
+                );
+            }
         }
     }
 
     fn ended(&self, workload_id: &str) {
-        if let Some(inner) = self.inner.get() {
-            inner.ended(workload_id);
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match state.observer.as_ref() {
+            Some(observer) => observer.ended(workload_id),
+            None => {
+                state.running.remove(workload_id);
+            }
         }
     }
+}
+
+/// Whether the switch variable is on in this process's environment.
+pub fn enabled_from_env() -> bool {
+    switch_on(std::env::var(SWITCH_VAR).ok().as_deref())
 }
 
 /// The observer that starts a lease's log session for each container, over the given sources. The
@@ -98,11 +144,6 @@ pub fn ensure_observer(enabled: bool, installed: bool) -> Result<(), String> {
     }
 }
 
-/// Whether the switch variable is on in this process's environment.
-pub fn enabled_from_env() -> bool {
-    switch_on(std::env::var(SWITCH_VAR).ok().as_deref())
-}
-
 /// What the log path needs from this Agent's start, as the start path finds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogInputs {
@@ -116,6 +157,10 @@ pub struct LogInputs {
     pub base_dir: Option<std::path::PathBuf>,
     /// The encryption key of the delivery exists: without it no grant can be opened.
     pub encryption_key: bool,
+    /// The Agent runs in pull mode: the log path reads its grants through the pull delivery (SG79).
+    pub pull: bool,
+    /// The Agent has an account on the chain: its batches are signed by its present identity (SG79).
+    pub chain_account: bool,
 }
 
 /// Reads the switch. Only "1", "true", "yes" and "on" (any case) turn it on; anything else, or no value,
@@ -135,6 +180,7 @@ pub fn check_for_start(
     enabled: bool,
     chain_source: bool,
     encryption_key: bool,
+    chain_account: bool,
 ) -> Result<(), String> {
     check_at_start(&LogInputs {
         enabled,
@@ -146,6 +192,8 @@ pub fn check_for_start(
             .parent()
             .map(|dir| dir.to_path_buf()),
         encryption_key,
+        pull: config.chain.chain_mode == agent_core::ChainMode::Pull,
+        chain_account,
     })
 }
 
@@ -167,6 +215,12 @@ pub fn check_at_start(inputs: &LogInputs) -> Result<(), String> {
     }
     if !inputs.encryption_key {
         missing.push("an encryption key for the delivery (chain.encryption_key_path)");
+    }
+    if !inputs.pull {
+        missing.push("chain.chain_mode set to pull (verify mode does not start the log path)");
+    }
+    if !inputs.chain_account {
+        missing.push("an account on the chain for this Agent (its identity must be registered)");
     }
     if missing.is_empty() {
         Ok(())
@@ -208,6 +262,28 @@ mod tests {
     }
 
     #[test]
+    fn a_container_running_before_the_install_is_told_once_when_it_is_installed() {
+        let late = LateObserver::default();
+        // A container saved as running before the sources exist, and then saved again on resume.
+        late.running("w1", 1, "c1");
+        late.running("w1", 1, "c1");
+        // One that ended before the install is not told at all.
+        late.running("w2", 2, "c2");
+        late.ended("w2");
+        let real = Arc::new(Counting::default());
+        assert!(late.set(Arc::clone(&real) as Arc<dyn WorkloadObserver>));
+        assert_eq!(
+            real.0.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "w1 once, w2 not at all"
+        );
+        assert!(
+            !late.set(Arc::clone(&real) as Arc<dyn WorkloadObserver>),
+            "a second install is refused"
+        );
+    }
+
+    #[test]
     fn a_late_observer_does_nothing_until_its_sources_are_set() {
         let late = LateObserver::default();
         late.running("w", 1, "c");
@@ -229,6 +305,8 @@ mod tests {
             storage_mailboxes: 2,
             base_dir: Some(std::path::PathBuf::from("/var/lib/openinfra")),
             encryption_key: true,
+            pull: true,
+            chain_account: true,
         }
     }
 
@@ -251,6 +329,8 @@ mod tests {
             storage_mailboxes: 0,
             base_dir: None,
             encryption_key: true,
+            pull: true,
+            chain_account: true,
         };
         assert_eq!(check_at_start(&inputs), Ok(()));
     }
@@ -278,6 +358,8 @@ mod tests {
             storage_mailboxes: 0,
             base_dir: None,
             encryption_key: true,
+            pull: true,
+            chain_account: true,
         };
         let error = check_at_start(&inputs).unwrap_err();
         assert!(error.contains("a chain source"));

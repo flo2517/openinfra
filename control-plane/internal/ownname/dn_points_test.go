@@ -65,7 +65,7 @@ func TestDN50ThreeOperatorsNotThreeAddresses(t *testing.T) {
 
 // DN44: a lease that declares a new record for a name replaces its older record in the same step.
 func TestDN44ANewRecordOfTheSameLeaseReplacesTheOld(t *testing.T) {
-	table := NewTable(100, 100, 100, "gateway.test", func(uint64) bool { return true }, func(string) {})
+	table := NewTable(100, 100, 100, "gateway.test", func(uint64) bool { return true }, func(string, uint64) {})
 	if err := table.Open("shop.example.com", Entry{Tenant: "acct", Lease: 7, Declaration: "old"}); err != nil {
 		t.Fatal(err)
 	}
