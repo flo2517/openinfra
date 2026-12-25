@@ -530,9 +530,9 @@ The rule for a waiter: a waiter counts for a pull when a cut of that pull could 
 
 The accepted limit: from five accounts that each keep a long image running, no rule of this kind keeps the wait of an honest image short. The answer there is the cost of a lease and of kept layers (ADR-077), and it is accepted as the limit.
 
-## Amendment 2: signer policy, unsigned images, and the proof on the test stack (Proposed)
+## Amendment 2: signer policy, unsigned images, and the proof on the test stack (Accepted 2026-12-25)
 
-Status: Proposed. Text only. No code depends on it. Florian accepts or rejects it; nothing in this amendment
+Status: Accepted 2026-12-25 by the repository owner (Florian, via the decision card). Text only. No code depends on it. Florian accepts or rejects it; nothing in this amendment
 turns enforcement on for any provider.
 
 **What changes in the accepted decisions.** Q3 (trust roots) stays as accepted: the tenant signs, and no third-party
