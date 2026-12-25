@@ -335,6 +335,23 @@ func loadSummary(path string) (blockchainbridge.OnchainMeteringSummary, error) {
 // (GetUsageSummary) with the test client identity, then writes the summary in
 // the settle-escrow JSON shape. The Agent answers the Control Plane's client
 // identity; nothing here goes through a Control Plane.
+// usageKeyFor returns the key the usage reader connects with: the key in force that the chain holds, or the account's key when
+// the chain holds none (a provider that never rotated, as the Control Plane's registry gives it). A read that is not exactly one
+// account, or a stored key of the wrong size, is an error.
+func usageKeyFor(account [32]byte, keys []blockchainbridge.KeyInForceRead) ([]byte, error) {
+	if len(keys) != 1 {
+		return nil, fmt.Errorf("the chain read %d keys in force for one provider, want 1", len(keys))
+	}
+	current := keys[0].Current
+	if len(current) == 0 {
+		return account[:], nil
+	}
+	if len(current) != 32 {
+		return nil, fmt.Errorf("the key in force is %d bytes, want 32", len(current))
+	}
+	return current, nil
+}
+
 func fetchUsage(ctx context.Context, out *os.File, rpcURL, endpoint, provider, workload, certFile, keyFile, caFile, outFile string) (int, error) {
 	if endpoint == "" || workload == "" || certFile == "" || keyFile == "" || caFile == "" || outFile == "" || rpcURL == "" {
 		return 1, errors.New("fetch-usage needs -rpc, -agent, -provider, -workload, -cert, -client-key, -ca and -summary (output)")
@@ -353,8 +370,9 @@ func fetchUsage(ctx context.Context, out *os.File, rpcURL, endpoint, provider, w
 	if err != nil {
 		return 1, fmt.Errorf("read the key in force: %w", err)
 	}
-	if len(keys) != 1 || len(keys[0].Current) != 32 {
-		return 1, errors.New("the chain has no key in force for this provider")
+	publicKey, err := usageKeyFor(account, keys)
+	if err != nil {
+		return 1, err
 	}
 	client, err := agentmanager.NewMTLSClient(certFile, keyFile, caFile)
 	if err != nil {
@@ -370,7 +388,7 @@ func fetchUsage(ctx context.Context, out *os.File, rpcURL, endpoint, provider, w
 	response, err := client.FetchUsageSummary(ctx, agentmanager.RegisteredProvider{
 		ProviderID:    hex.EncodeToString(providerID[:]),
 		Account:       account[:],
-		PublicKey:     keys[0].Current,
+		PublicKey:     publicKey,
 		AgentEndpoint: endpoint,
 	}, workload)
 	if err != nil {
