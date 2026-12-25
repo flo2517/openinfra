@@ -93,7 +93,14 @@ type SignedProducer struct {
 	lastHeight uint64
 	lastMove   time.Time
 	pending    map[string]*atomic.Int32
-	lanes      map[string]chan struct{}
+
+	// laneMu guards tails and behind. tails[name] is the done channel of the newest entry sent
+	// to that replica: the next entry's call waits for it. behind[name] is set once a call
+	// to the replica failed or an entry was dropped; the replica then gets no more entries from
+	// this producer until it is repaired, so the order it stores never has a gap.
+	laneMu sync.Mutex
+	tails  map[string]chan struct{}
+	behind map[string]bool
 }
 
 // SignedResult names what happened to each replica (QG54, QG57).
@@ -139,7 +146,7 @@ func NewSignedProducer(enabled bool, genesis [32]byte, queueID []byte, owner, co
 	names := map[string]bool{}
 	providers := map[[32]byte]bool{}
 	pending := map[string]*atomic.Int32{}
-	lanes := map[string]chan struct{}{}
+	tails := map[string]chan struct{}{}
 	for _, r := range replicas {
 		if r.Client == nil && r.Unavailable == nil {
 			return nil, fmt.Errorf("replica %s has no client and no reason (QG62)", r.Name)
@@ -158,14 +165,13 @@ func NewSignedProducer(enabled bool, genesis [32]byte, queueID []byte, owner, co
 		}
 		providers[r.Provider] = true
 		pending[r.Name] = new(atomic.Int32)
-		lanes[r.Name] = make(chan struct{}, 1)
 	}
 	if len(providers) < w {
 		return nil, fmt.Errorf("the set has %d distinct providers, fewer than W=%d: it could never confirm (QG54)", len(providers), w)
 	}
 	return &SignedProducer{Genesis: genesis, QueueID: append([]byte(nil), queueID...), Owner: owner, Commitment: commitment,
 		Version: version, Replicas: replicas, W: w, Pins: pins, Reader: reader, Timeout: DefaultReplicaTimeout, now: time.Now,
-		pending: pending, lanes: lanes}, nil
+		pending: pending, tails: tails, behind: map[string]bool{}}, nil
 }
 
 // CheckClock refuses to run when the producer's clock and the finalized block's time differ by
@@ -261,10 +267,13 @@ func (p *SignedProducer) Append(ctx context.Context, e queueentry.Entry, produce
 		}
 		started++
 		startedNames = append(startedNames, r.Name)
+		// The place in the replica's order is taken here, in Append's own order, not in the goroutine:
+		// goroutines start in no fixed order, so the entries would otherwise reach the replica shuffled.
+		prev, mine := p.reserveLane(r.Name)
 		p.inflight.Add(1)
 		go func(r SignedReplica) {
 			defer p.inflight.Done()
-			p.sendOne(callCtx, r, req, entryHash, e.Sequence, results)
+			p.sendOne(callCtx, r, req, entryHash, e.Sequence, results, prev, mine)
 		}(r)
 	}
 
@@ -399,35 +408,77 @@ func (p *SignedProducer) Drain(wait time.Duration) bool {
 	}
 }
 
-// sendOne runs in its own goroutine. It waits for the replica's lane (QG56), refuses at once when
-// the replica already holds MaxWaiting entries (QG60), and logs a fork that arrives after the
-// producer has returned (QG57).
+// reserveLane gives the next entry its place in the replica's order: prev is the done channel of
+// the entry before it (nil for the first), mine is closed when this entry's send  ends.
+func (p *SignedProducer) reserveLane(name string) (prev, mine chan struct{}) {
+	p.laneMu.Lock()
+	defer p.laneMu.Unlock()
+	prev = p.tails[name]
+	mine = make(chan struct{})
+	p.tails[name] = mine
+	return prev, mine
+}
+
+// markBehind records that the replica will get no more entries from this producer: it missed one.
+func (p *SignedProducer) markBehind(name string) {
+	p.laneMu.Lock()
+	defer p.laneMu.Unlock()
+	p.behind[name] = true
+}
+
+func (p *SignedProducer) isBehind(name string) bool {
+	p.laneMu.Lock()
+	defer p.laneMu.Unlock()
+	return p.behind[name]
+}
+
+// sendOne runs in its own goroutine. Entries reach a replica in the order Append sent them:
+// this call starts only after prev is done. It refuses at once when the replica already holds
+// MaxWaiting entries, and gives up its wait after one timeout. Any entry that is dropped or
+// fails marks the replica behind, so later entries are not sent past the gap: the repair fills it.
+// Closing mine on every path releases this entry's place, so a dropped send never stalls the rest.
 func (p *SignedProducer) sendOne(ctx context.Context, r SignedReplica, req *queuev1.AppendRequest,
-	entryHash [32]byte, sequence uint64, results chan<- asked) {
+	entryHash [32]byte, sequence uint64, results chan<- asked, prev, mine chan struct{}) {
+	defer close(mine)
+	reply := func(msg string) {
+		results <- asked{name: r.Name, reply: queuestore.ReplicaReply{Key: r.Key, EntryHash: entryHash, Sequence: sequence,
+			Err: errors.New(msg)}}
+	}
 	pend := p.pending[r.Name]
 	if pend.Add(1) > MaxWaiting {
 		pend.Add(-1)
-		results <- asked{name: r.Name, reply: queuestore.ReplicaReply{Key: r.Key, EntryHash: entryHash, Sequence: sequence,
-			Err: errors.New("behind: the replica holds its maximum of waiting entries (QG60)")}}
+		p.markBehind(r.Name)
+		reply("behind: the replica holds its maximum of waiting entries ")
 		return
 	}
 	defer pend.Add(-1)
-	lane := p.lanes[r.Name]
-	select {
-	case lane <- struct{}{}:
-	case <-time.After(p.timeout()):
-		results <- asked{name: r.Name, reply: queuestore.ReplicaReply{Key: r.Key, EntryHash: entryHash, Sequence: sequence,
-			Err: errors.New("behind: the previous entry to this replica is still in flight (QG56)")}}
+
+	if prev != nil {
+		select {
+		case <-prev:
+		case <-time.After(p.timeout()):
+			p.markBehind(r.Name)
+			reply("behind: the previous entry to this replica is still in flight")
+			return
+		case <-ctx.Done():
+			p.markBehind(r.Name)
+			reply("behind: the caller stopped while this entry waited for the replica")
+			return
+		}
+	}
+	if p.isBehind(r.Name) {
+		reply("behind: an earlier entry to this replica was not stored; it stays behind until repaired")
 		return
 	}
-	defer func() { <-lane }()
 	c, cancel := context.WithTimeout(ctx, p.timeout())
 	defer cancel()
-	reply := p.askOne(c, r, req, entryHash, sequence)
-	if reply.Err != nil && status.Code(reply.Err) == codes.AlreadyExists {
+	ans := p.askOne(c, r, req, entryHash, sequence)
+	if ans.Err != nil && status.Code(ans.Err) == codes.AlreadyExists {
 		log.Printf("queuequorum: replica %s reports a fork at sequence %d", r.Name, sequence)
+	} else if ans.Err != nil {
+		p.markBehind(r.Name)
 	}
-	results <- asked{name: r.Name, reply: reply}
+	results <- asked{name: r.Name, reply: ans}
 }
 
 // checkSnapshot refuses to vote on a snapshot that is not the queue's current, live state: the

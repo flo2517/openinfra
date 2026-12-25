@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,10 +30,21 @@ type fakeQueueClient struct {
 	provider [32]byte
 	hang     chan struct{}
 	calls    atomic.Int32
+	mu       sync.Mutex
+	seen     []uint64 // the sequences of the calls, in the order they arrived
+}
+
+func (f *fakeQueueClient) arrivals() []uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]uint64(nil), f.seen...)
 }
 
 func (f *fakeQueueClient) Append(ctx context.Context, in *queuev1.AppendRequest, _ ...grpc.CallOption) (*queuev1.AppendResponse, error) {
 	f.calls.Add(1)
+	f.mu.Lock()
+	f.seen = append(f.seen, in.Sequence)
+	f.mu.Unlock()
 	switch f.mode {
 	case "error":
 		return nil, errors.New("node unreachable")
@@ -361,6 +373,87 @@ func TestSlowReplicaIsBehindInsteadOfOvertaken(t *testing.T) {
 	}
 }
 
+// A replica that answers late must still get the entries in the order they were sent: the next
+// call starts only after the previous one has returned. Without the order, goroutines
+// could start out of order and the replica would refuse the entry that overtook the one before.
+func TestEntriesReachAReplicaInSendOrder(t *testing.T) {
+	f := newSignedFixture(t)
+	f.clients[4].mode = "slow" // each call answers 300 ms late, so the next entry arrives while it runs
+	p, _ := f.producer(t, true)
+	p.Timeout = 5 * time.Second
+	for seq := uint64(1); seq <= 5; seq++ {
+		e := f.entry
+		e.Sequence = seq
+		if _, err := p.Append(context.Background(), e, f.pub, f.sig, f.ct); err != nil {
+			t.Fatalf("entry %d must confirm on the other replicas: %v", seq, err)
+		}
+	}
+	if !p.Drain(10 * time.Second) {
+		t.Fatal("the late calls did not finish")
+	}
+	got := f.clients[4].arrivals()
+	want := []uint64{1, 2, 3, 4, 5}
+	if len(got) != len(want) {
+		t.Fatalf("replica e received %v; want every entry in order %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("replica e received %v; want %v", got, want)
+		}
+	}
+	if p.isBehind(f.replicas[4].Name) {
+		t.Fatal("a replica that stored every entry in order must not be marked behind")
+	}
+}
+
+// A replica that never answers must not delay the sender: Append returns at W each time, and the
+// entries that follow the stuck call are not sent past it.
+func TestABlockedReplicaDoesNotDelayTheSender(t *testing.T) {
+	f := newSignedFixture(t)
+	f.clients[4].mode = "hang" // answers only when the caller's time limit ends the call
+	p, _ := f.producer(t, true)
+	p.Timeout = 300 * time.Millisecond
+	for seq := uint64(1); seq <= 3; seq++ {
+		e := f.entry
+		e.Sequence = seq
+		start := time.Now()
+		if _, err := p.Append(context.Background(), e, f.pub, f.sig, f.ct); err != nil {
+			t.Fatalf("entry %d must confirm on the other replicas: %v", seq, err)
+		}
+		if d := time.Since(start); d > time.Second {
+			t.Fatalf("entry %d took %s with one replica blocked: the sender waited for it", seq, d)
+		}
+	}
+	if !p.Drain(3 * time.Second) {
+		t.Fatal("the blocked call did not end at its time limit")
+	}
+	if got := f.clients[4].arrivals(); len(got) != 1 || got[0] != 1 {
+		t.Fatalf("replica e received %v; want only entry 1, then nothing past the gap", got)
+	}
+}
+
+// An entry that gives up its wait releases its place: nothing stays pending on the replica, and
+// the calls end at their own limits.
+func TestAGivenUpWaitReleasesItsPlace(t *testing.T) {
+	f := newSignedFixture(t)
+	f.clients[4].mode = "hang"
+	p, _ := f.producer(t, true)
+	p.Timeout = 200 * time.Millisecond
+	for seq := uint64(1); seq <= 3; seq++ {
+		e := f.entry
+		e.Sequence = seq
+		if _, err := p.Append(context.Background(), e, f.pub, f.sig, f.ct); err != nil {
+			t.Fatalf("entry %d: %v", seq, err)
+		}
+	}
+	if !p.Drain(3 * time.Second) {
+		t.Fatal("a given-up wait kept the replica's place")
+	}
+	if n := p.pending[f.replicas[4].Name].Load(); n != 0 {
+		t.Fatalf("%d entries still pending on replica e after the calls ended", n)
+	}
+}
+
 func TestAnotherQueuesEntryIsRefusedBeforeAnySend(t *testing.T) {
 	f := newSignedFixture(t)
 	p, _ := f.producer(t, true)
@@ -444,7 +537,7 @@ func TestAReplicaHoldingTooManyEntriesIsBehindAtOnce(t *testing.T) {
 	start := time.Now()
 	res, _ := p.Append(context.Background(), f.entry, f.pub, f.sig, f.ct)
 	if time.Since(start) > 2*time.Second {
-		t.Fatal("a replica at its waiting limit must be reported behind at once (QG60)")
+		t.Fatal("a replica at its waiting limit must be reported behind at once ")
 	}
 	_ = res
 	if f.clients[4].calls.Load() != 0 {
