@@ -18,6 +18,9 @@ require_stack_up postgres redis blockchain-node control-plane
 ensure_shared_binaries
 
 chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
+# The tenant client and the mailbox are not in the shared build: this suite builds them, as 101 does.
+go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/tenantctl" ./cmd/tenantctl
+go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/mailbox" ./cmd/mailbox
 tenantctl="$E2E_BIN_DIR/tenantctl"
 test_dir="$(mktemp -d)"
 register_cleanup "rm -rf \"$test_dir\""
