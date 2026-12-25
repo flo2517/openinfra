@@ -69,6 +69,7 @@ func testPlan(t *testing.T, mailboxes []string) logGrantPlan {
 		Recipient:  recipient,
 		Mailboxes:  mailboxes,
 		CopyPath:   filepath.Join(t.TempDir(), "grant.copy"),
+		RecordPath: filepath.Join(t.TempDir(), "logs-record-7.json"),
 	}
 }
 
