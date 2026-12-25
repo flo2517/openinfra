@@ -498,6 +498,9 @@ func run(args []string) error {
 		return fmt.Errorf("the spec salt must be %d bytes", tenantclient.SaltLen)
 	}
 
+	// The workload id is printed before anything is sent: without it a rerun is not the same request.
+	fmt.Printf("workload_id:  %s\n", workload)
+
 	// The image signature is randomised, so a rerun reuses the one this salt saved. The record keeps the
 	// spec hash too, and a rerun whose spec differs is refused before anything is paid.
 	var imageSignatures []*agentv1.ImageSignature
@@ -505,9 +508,12 @@ func run(args []string) error {
 	var recordPath string
 	var stored submitRecord
 	var storedFound bool
+	recordPath = submitRecordPath(*walletPath, salt)
+	if err := refuseRerunWithoutImageKey(recordPath, *imageKeyPath != ""); err != nil {
+		return err
+	}
 	if *imageKeyPath != "" {
-		recordPath = submitRecordPath(salt)
-		stored, storedFound, err = loadSubmitRecord(recordPath)
+		stored, storedFound, err = loadSubmitRecord(recordPath, salt)
 		if err != nil {
 			return err
 		}
@@ -530,8 +536,6 @@ func run(args []string) error {
 		}
 		record = submitRecord{Salt: hex.EncodeToString(salt), ImageSignature: encoded}
 		imageSignatures = append(imageSignatures, signature)
-	} else if err := refuseRerunWithoutImageKey(submitRecordPath(salt)); err != nil {
-		return err
 	}
 
 	// Each value is checked against the width the wire carries it in, so an
@@ -603,8 +607,12 @@ func run(args []string) error {
 			}
 		} else {
 			record.SpecHash = hexOf32(specHash)
-			if err := saveSubmitRecord(recordPath, record); err != nil {
+			won, err := publishSubmitRecord(recordPath, record)
+			if err != nil {
 				return err
+			}
+			if !won {
+				return errors.New("another submit with these flags saved its record at the same moment: nothing was paid by this run; run again with the same flags and --workload-id " + workload)
 			}
 		}
 	}
@@ -653,7 +661,7 @@ func run(args []string) error {
 		fmt.Printf("spec_hash:    %x\n", result.SpecHash)
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("%w (re-run with --workload-id %s and the same flags: nothing is paid twice)", err, workload)
 	}
 	for _, locator := range result.Locators {
 		if locator.Err != nil {
@@ -670,7 +678,7 @@ func run(args []string) error {
 		return nil
 	}
 	if !result.DeliveryComplete() {
-		return fmt.Errorf("the lease is scheduled but delivery is incomplete: re-run with the SAME --salt-hex to retry (the mailbox holds one envelope per lease; a 409 on re-PUT means already delivered)")
+		return fmt.Errorf("the lease is scheduled but delivery is incomplete: re-run with --workload-id %s and the same flags to retry (the mailbox holds one envelope per lease; a 409 on re-PUT means already delivered)", workload)
 	}
 	if *logsFlag {
 		// The grant goes after placement and after the envelope. A failure here leaves the workload
