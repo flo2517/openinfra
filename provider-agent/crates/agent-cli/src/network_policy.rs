@@ -94,12 +94,15 @@ fn counts_as_running(status: &str, range: (u32, u32)) -> bool {
     status_uid_in(status, range) && !status_has_exited(status)
 }
 
-/// Whether the `State:` line of a /proc status says the process has exited (zombie or dead).
+/// Whether a /proc status says the whole process has exited: its state is zombie or dead and no other
+/// thread is left. The state is the first thread's alone: when that thread has ended and others still
+/// run, the kernel writes "Z (zombie)" for a live process. A missing or unreadable count is not an exit.
 fn status_has_exited(status: &str) -> bool {
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix("State:"))
-        .is_some_and(|state| matches!(state.trim_start().chars().next(), Some('Z' | 'X')))
+    let field = |name: &str| status.lines().find_map(|line| line.strip_prefix(name));
+    let ended = field("State:")
+        .is_some_and(|state| matches!(state.trim_start().chars().next(), Some('Z' | 'X')));
+    let threads = field("Threads:").and_then(|count| count.trim().parse::<u32>().ok());
+    ended && threads.is_some_and(|count| count <= 1)
 }
 
 /// Whether the `Uid:` line of a /proc status has a uid in `range`.
@@ -460,14 +463,26 @@ mod tests {
         let live =
             "Name:\tcloud-hyperviso\nState:\tS (sleeping)\nUid:\t61210\t61210\t61210\t61210\n";
         let zombie =
+            "Name:\tcloud-hyperviso\nState:\tZ (zombie)\nUid:\t61210\t61210\t61210\t61210\nThreads:\t1\n";
+        let dead = "Name:\tcloud-hyperviso\nState:\tX (dead)\nUid:\t61210\t61210\t61210\t61210\nThreads:\t0\n";
+        // the first thread has ended and three others still run: a live process
+        let first_thread_ended = "Name:\tcloud-hyperviso\nState:\tZ (zombie)\nUid:\t61210\t61210\t61210\t61210\nThreads:\t4\n";
+        let no_count =
             "Name:\tcloud-hyperviso\nState:\tZ (zombie)\nUid:\t61210\t61210\t61210\t61210\n";
-        let dead = "Name:\tcloud-hyperviso\nState:\tX (dead)\nUid:\t61210\t61210\t61210\t61210\n";
         let other = "Name:\tbash\nState:\tS (sleeping)\nUid:\t0\t0\t0\t0\n";
         assert!(
             counts_as_running(live, range),
             "a live VMM under the range counts"
         );
         assert!(!counts_as_running(zombie, range), "a zombie keeps no table");
+        assert!(
+            counts_as_running(first_thread_ended, range),
+            "a VMM whose first thread has ended still counts"
+        );
+        assert!(
+            counts_as_running(no_count, range),
+            "without a thread count nothing says it has exited"
+        );
         assert!(
             !counts_as_running(dead, range),
             "a dead process keeps no table"
