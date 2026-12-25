@@ -89,8 +89,8 @@ Changing an accepted date changes what is billed. It needs a decision of the own
 
 `GET /api/v1/my/workloads/{workload_id}/usage` returns the workload's spans, oldest first:
 
-- `measured`: the counters billed for the span, and the invoice line if it was priced;
-- `metering_unavailable`: no counter and no amount. It is the span before the first reading, a statement that added neither CPU nor memory, the time after the last reading of a stopped workload once the final statement window is over, and a running workload's time after two missed readings.
+- `measured`: the counters billed for the span, and the invoice line if it was priced. A span with an invoice line is always `measured`. A counter that nothing measured is left out rather than shown as zero: storage and ingress, which no Agent measures yet, and memory when Docker gave no breakdown. A zero of CPU or egress is shown when memory was read;
+- `metering_unavailable`: no counter and no amount. It is the time before the first reading, a statement that added nothing, the time after the last reading of a stopped workload once the final statement window is over, and a running workload's time after two missed readings. Only time during which the workload ran counts, read from its event log as billing reads it.
 
-Limits: an Agent that was restarted, or that could not read Docker for part of a span, can leave that part inside a `measured` span; the statement does not say so. Saying it needs a new field in the signed statement. Providers have no account on the Control Plane, so they have no such view.
+Limits: an egress of zero can also be a read that failed. An Agent that was restarted, or that could not read Docker for part of a span, can leave that part inside a `measured` span; the statement does not say so. Saying it needs a new field in the signed statement. Providers have no account on the Control Plane, so they have no such view.
 

@@ -44,68 +44,95 @@ type statementRow struct {
 	previous                           *time.Time
 	at                                 time.Time
 	cpu, ram, storage, egress, ingress uint64
-	final                              bool
 	invoiceLineID                      string
 }
 
-// timelineWorkload is what the workload's row says about when it ran.
-type timelineWorkload struct {
-	createdAt, updatedAt time.Time
-	state                string
-	hasContainer         bool
+// periodOf is the period of one statement. A span with a priced line, or with
+// anything counted, is measured; it shows only what was read. The Agent does
+// not measure storage or ingress, and Docker may give no memory breakdown: such
+// a zero is left out. A zero of CPU or egress is shown when memory was read.
+func periodOf(row statementRow, from time.Time) UsagePeriod {
+	period := UsagePeriod{From: from.UTC(), To: row.at.UTC(), Status: StatusUnavailable}
+	if row.invoiceLineID == "" && row.cpu == 0 && row.ram == 0 && row.storage == 0 && row.egress == 0 && row.ingress == 0 {
+		return period
+	}
+	period.Status, period.InvoiceLineID = StatusMeasured, row.invoiceLineID
+	counter := func(value uint64, zeroWasRead bool) *uint64 {
+		if value == 0 && !zeroWasRead {
+			return nil
+		}
+		return &value
+	}
+	read := row.ram > 0
+	period.CPUCoreSeconds, period.RAMMBSeconds = counter(row.cpu, read), counter(row.ram, false)
+	period.StorageGBSeconds = counter(row.storage, false)
+	period.NetworkEgressMB, period.NetworkIngressMB = counter(row.egress, read), counter(row.ingress, false)
+	return period
 }
 
-// periodsOf turns a page of statements into periods. A statement that added no
-// CPU and no memory measured nothing: a running container always holds
-// memory. last is true on the final page, which also says what has not been
-// read since.
-func periodsOf(workload timelineWorkload, rows []statementRow, previousPage *time.Time, final, last bool, now time.Time) []UsagePeriod {
-	ended := workload.state == "STOPPED" || workload.state == "FAILED"
+// unread is the time between from and to during which the workload ran, as one
+// metering_unavailable period per run.
+func unread(runs []Run, from, to time.Time) []UsagePeriod {
+	var periods []UsagePeriod
+	for _, run := range runs {
+		start, end := from, to
+		if run.From.After(start) {
+			start = run.From
+		}
+		if !run.To.IsZero() && run.To.Before(end) {
+			end = run.To
+		}
+		if end.After(start) {
+			periods = append(periods, UsagePeriod{From: start.UTC(), To: end.UTC(), Status: StatusUnavailable})
+		}
+	}
+	return periods
+}
+
+// periodsOf turns a page of statements into periods. runs says when the
+// workload ran, as billing reads it (runsFrom): nothing outside them is called
+// unavailable. previousPage is when the statements before this page reached.
+// last is true on the final page, which also says what has not been read since.
+func periodsOf(runs []Run, rows []statementRow, previousPage *time.Time, last bool, now time.Time) []UsagePeriod {
 	periods := []UsagePeriod{}
-	if !workload.hasContainer {
+	if len(runs) == 0 {
 		return periods
 	}
-	clip := func(at time.Time) time.Time {
-		if ended && at.After(workload.updatedAt) {
-			return workload.updatedAt
-		}
-		return at
+	reached := runs[0].From
+	if previousPage != nil {
+		reached = *previousPage
 	}
-	add := func(period UsagePeriod) {
-		if period.To.After(period.From) || period.Status == StatusMeasured {
-			periods = append(periods, period)
-		}
-	}
-	reached := previousPage
-	for i := range rows {
-		row := rows[i]
-		from := workload.createdAt
+	for _, row := range rows {
+		from := reached
 		if row.previous != nil {
 			from = *row.previous
 		}
-		period := UsagePeriod{From: from.UTC(), To: clip(row.at).UTC(), Status: StatusUnavailable}
-		if row.cpu > 0 || row.ram > 0 {
-			period.Status = StatusMeasured
-			period.CPUCoreSeconds, period.RAMMBSeconds, period.StorageGBSeconds = &row.cpu, &row.ram, &row.storage
-			period.NetworkEgressMB, period.NetworkIngressMB = &row.egress, &row.ingress
-			period.InvoiceLineID = row.invoiceLineID
+		if period := periodOf(row, from); period.Status == StatusMeasured {
+			periods = append(periods, period)
+		} else {
+			periods = append(periods, unread(runs, from, row.at)...)
 		}
-		add(period)
-		reached = &row.at
-		final = final || row.final
+		if row.at.After(reached) {
+			reached = row.at
+		}
 	}
-	if !last || final {
+	if !last {
 		return periods
 	}
-	from := workload.createdAt
-	if reached != nil {
-		from = *reached
-	}
-	switch {
-	case ended && now.Sub(workload.updatedAt) > FinalStatementGraceSeconds*time.Second:
-		add(UsagePeriod{From: from.UTC(), To: workload.updatedAt.UTC(), Status: StatusUnavailable})
-	case !ended && now.Sub(from) > unreadAfter:
-		add(UsagePeriod{From: from.UTC(), To: now.UTC(), Status: StatusUnavailable})
+	for _, run := range runs {
+		start := reached
+		if run.From.After(start) {
+			start = run.From
+		}
+		switch {
+		case run.To.IsZero():
+			// Still running: unavailable after two missed readings.
+			if now.Sub(start) > unreadAfter {
+				periods = append(periods, unread([]Run{run}, start, now)...)
+			}
+		case now.Sub(run.To) > FinalStatementGraceSeconds*time.Second && run.To.Sub(start) > stopMargin:
+			periods = append(periods, unread([]Run{run}, start, run.To)...)
+		}
 	}
 	return periods
 }
@@ -114,12 +141,14 @@ func periodsOf(workload timelineWorkload, rows []statementRow, previousPage *tim
 // owns, oldest first, after the statement numbered after (0 for the start).
 // next is the cursor of the following page, or 0.
 func (r *PostgresRepository) UsageTimelineFor(ctx context.Context, consumerID, workloadID string, after uint64, limit int, now time.Time) (periods []UsagePeriod, next uint64, err error) {
-	var workload timelineWorkload
+	var createdAt, updatedAt time.Time
+	var id, state string
+	var hasContainer bool
 	err = r.pool.QueryRow(ctx, `
-		SELECT created_at, updated_at, state, COALESCE(container_id, '') <> ''
+		SELECT workload_id::text, created_at, updated_at, state, COALESCE(container_id, '') <> ''
 		FROM workloads WHERE workload_id = $1 AND owner_id = $2`,
 		workloadID, consumerID,
-	).Scan(&workload.createdAt, &workload.updatedAt, &workload.state, &workload.hasContainer)
+	).Scan(&id, &createdAt, &updatedAt, &state, &hasContainer)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, 0, ErrWorkloadNotOwned
 	}
@@ -133,9 +162,10 @@ func (r *PostgresRepository) UsageTimelineFor(ctx context.Context, consumerID, w
 				cpu_core_seconds, ram_mb_seconds, storage_gb_seconds, network_egress_mb, network_ingress_mb, final_statement
 			FROM metering_evidence WHERE workload_id = $1)
 		SELECT s.sequence, s.previous, s.at, s.cpu_core_seconds, s.ram_mb_seconds, s.storage_gb_seconds,
-			s.network_egress_mb, s.network_ingress_mb, s.final_statement,
+			s.network_egress_mb, s.network_ingress_mb,
+			-- The original line: corrections are in the invoice view, and only it is indexed.
 			COALESCE((SELECT i.invoice_line_id::text FROM invoice_lines i WHERE i.evidence_id = s.evidence_id
-				ORDER BY i.created_at DESC LIMIT 1), '')
+				AND i.supersedes_invoice_line_id IS NULL), '')
 		FROM statements s WHERE s.sequence > $2 ORDER BY s.sequence LIMIT $3`,
 		workloadID, int64(after), limit+1,
 	)
@@ -147,7 +177,7 @@ func (r *PostgresRepository) UsageTimelineFor(ctx context.Context, consumerID, w
 	for result.Next() {
 		var row statementRow
 		if err := result.Scan(&row.sequence, &row.previous, &row.at, &row.cpu, &row.ram, &row.storage,
-			&row.egress, &row.ingress, &row.final, &row.invoiceLineID); err != nil {
+			&row.egress, &row.ingress, &row.invoiceLineID); err != nil {
 			return nil, 0, err
 		}
 		rows = append(rows, row)
@@ -160,16 +190,22 @@ func (r *PostgresRepository) UsageTimelineFor(ctx context.Context, consumerID, w
 		rows = rows[:limit]
 		next = rows[limit-1].sequence
 	}
-	// A page past the final statement has no rows: it has nothing left to say.
-	var final bool
+	// What the statements before this page reached.
 	var reached *time.Time
 	if len(rows) == 0 {
-		if err := r.pool.QueryRow(ctx, `
-			SELECT COALESCE(bool_or(final_statement), false), MAX(LEAST(period_end, received_at))
-			FROM metering_evidence WHERE workload_id = $1`, workloadID,
-		).Scan(&final, &reached); err != nil {
+		if err := r.pool.QueryRow(ctx, `SELECT MAX(LEAST(period_end, received_at)) FROM metering_evidence WHERE workload_id = $1`,
+			workloadID).Scan(&reached); err != nil {
 			return nil, 0, err
 		}
 	}
-	return periodsOf(workload, rows, reached, final, last, now), next, nil
+	// A workload that never had a container never ran.
+	var runs []Run
+	if hasContainer {
+		entries, err := r.lifecycleEntries(ctx, id)
+		if err != nil {
+			return nil, 0, err
+		}
+		runs = runsFrom(entries, createdAt, state, updatedAt)
+	}
+	return periodsOf(runs, rows, reached, last, now), next, nil
 }
