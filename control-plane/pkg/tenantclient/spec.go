@@ -89,6 +89,9 @@ type SpecInputs struct {
 	// qcow2 image's https URL and SHA-256, and no OCI image. The same request, signed, is what a
 	// provider runs as a VM; a container spec can never carry it, and the reverse.
 	VM *VMInputs
+	// Volumes are mounted in the workload (ADR-034). The Agent creates a volume
+	// for the lease's consumer, and mounts it only for that account's leases.
+	Volumes []*agentv1.VolumeAttachment
 	// Secrets are the deploy-time secrets of ADR-051 §3: named values the
 	// Agent writes into the workload's secret mount. They ride in the sealed
 	// spec only (the same envelope and the same salted commitment as every
@@ -352,6 +355,7 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 		},
 		Runtime:         inputs.Runtime,
 		ImageSignatures: inputs.ImageSignatures,
+		Volumes:         inputs.Volumes,
 		// lease_id / lease_end / scheduling_block_hash: deliberately empty
 		// -- the Agent overwrites them from the finalized chain (the module
 		// doc's chain-fills-the-lease-sourced-fields rule).

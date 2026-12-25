@@ -57,6 +57,9 @@
 #          x 3 s ~ 3.4 h) -- outside every suite's budget (run.sh's
 #          per-suite timeout is 30 min) and outside any CI job's; the
 #          mechanism is pinned where it can run, not mocked here.
+#   row V1 a volume is mounted only by the account it was made for: another
+#          tenant's lease naming it gets no container, the owner's next lease
+#          reads what the first one left.
 #
 # PREREQUISITES (the suite fails loudly, by name, when they are not met --
 # never a silent skip, never a mock):
@@ -973,6 +976,74 @@ fi
 log "row 3: the withheld lease is tracked (awaiting, abandon_at named in the Agent's log), nothing deployed, nothing confirmed, capacity untouched"
 echo "row 3  withheld spec fails closed: PASS within budget (awaiting tracked; no deploy; no early release). RESIDUAL (named, not mocked): the timeout -> abandon_unstarted_lease -> capacity-released half is proven by agent-chain's pull.rs integration test (\"a withheld spec is awaited and the timeout still abandons\": real chain double, real codec, real abandonment submission) + the pallet's own tests; the full 4096-block (~3.4 h) E2E wait is outside every suite/CI budget."
 
+# --- row V1: a volume is mounted only by the account it was made for ----------
+# A tenant's workload creates a volume and a marker is put in it. Another
+# tenant's lease naming the same volume is refused and gets no container. The
+# owner's next lease mounts it and finds the marker. `docker cp` reads and
+# writes through the mount, so the pause image is enough.
+v1_volume="$(uuidgen)"
+v1_other_seed="$test_dir/tenant-v1-other.key"
+(umask 077 && head -c 32 /dev/urandom >"$v1_other_seed")
+v1_other_account="$("$E2E_BIN_DIR/tenantctl" account --wallet "$v1_other_seed")" \
+  || fail "row V1: tenantctl account failed"
+SUBSTRATE_RPC_URL="$chain_rpc" "$repo_root/deployments/scripts/fund-dev-providers.sh" \
+  "$v1_other_account:suite70-tenant-v1" >/dev/null \
+  || fail "row V1: could not fund the other tenant"
+
+# v1_submit <seed> <workload>: schedules a lease naming the volume on this Agent,
+# funds its escrow and sets v1_lease.
+v1_submit() {
+  local seed="$1" workload="$2" out="$test_dir/tenant-v1-$2.out"
+  "$E2E_BIN_DIR/tenantctl" submit --wallet "$seed" --chain "$chain_rpc" \
+    --mailboxes "http://127.0.0.1:${mailbox_port}" \
+    --image "$row1_image" --volume "$v1_volume:/data" \
+    --workload-id "$workload" --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
+    --zone "$zone_70" --duration-blocks 20000 --wait-secs 120 >"$out" 2>&1 \
+    || { cat "$out" >&2; fail "row V1: the submission failed"; }
+  v1_lease="$(sed -n 's/^lease: *//p' "$out" | head -1)"
+  [[ "$v1_lease" =~ ^[0-9]+$ ]] && grep -q "delivery:.*HTTP 200" "$out" \
+    && grep -qE "^provider: *$pull_account\$" "$out" \
+    || { cat "$out" >&2; fail "row V1: no lease on this Agent with its spec delivered"; }
+  "$E2E_BIN_DIR/tenantctl" escrow fund --wallet "$seed" --chain "$chain_rpc" \
+    --lease "$v1_lease" --provider "$pull_account" --max-charge 200 \
+    --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 --schema 1 \
+    --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --network-mb-per-second 0 \
+    --yes >"$out.escrow" 2>&1 \
+    || { cat "$out.escrow" >&2; fail "row V1: tenantctl escrow fund failed"; }
+}
+v1_deployed() {
+  wait_until 180 3 "row V1: the Agent to deploy workload $1" deployed_from_spec "$1" \
+    || { tail -n 80 "$agent_dir/start.log" >&2 || true; fail "row V1: workload $1 was not deployed"; }
+}
+
+v1_first="$(uuidgen)"
+v1_submit "$tenant_seed" "$v1_first"
+v1_deployed "$v1_first"
+printf 'suite70-v1-%s\n' "$v1_volume" >"$test_dir/v1-marker"
+docker cp "$test_dir/v1-marker" "openinfra-${v1_first}:/data/marker" \
+  || fail "row V1: could not put the marker in the volume"
+
+v1_refused_workload="$(uuidgen)"
+v1_submit "$v1_other_seed" "$v1_refused_workload"
+v1_refused() {
+  sed 's/\x1b\[[0-9;]*m//g' "$agent_dir/start.log" \
+    | grep -E "lease_id=$v1_lease([^0-9]|$)" \
+    | grep -qF "does not belong to the account of this lease"
+}
+wait_until 180 3 "row V1: the Agent to refuse the other tenant's lease" v1_refused \
+  || { tail -n 80 "$agent_dir/start.log" >&2 || true; fail "row V1: the other tenant's lease was not refused"; }
+[[ -z "$(docker ps -a --filter "name=openinfra-${v1_refused_workload}" --format '{{.ID}}')" ]] \
+  || fail "row V1: the other tenant's workload has a container"
+
+v1_next="$(uuidgen)"
+v1_submit "$tenant_seed" "$v1_next"
+v1_deployed "$v1_next"
+docker cp "openinfra-${v1_next}:/data/marker" "$test_dir/v1-marker-read" \
+  || fail "row V1: the owner's next workload has no marker"
+cmp -s "$test_dir/v1-marker" "$test_dir/v1-marker-read" \
+  || fail "row V1: the marker differs in the owner's next workload"
+echo "row V1  a volume is mounted only by its own account: PASS (another tenant refused with no container; the owner's next lease read the marker)"
+
 # --- row R1: a certificate not on record joins again by itself ---------------
 # The state a certificate issued before the migration has: its record is not
 # on the Control Plane. The Control Plane refuses it with the join-again trailer,
@@ -1073,3 +1144,4 @@ echo "suite 70 summary (issue #229 slice 2, ADR-045 §3-§4):"
 echo "  row 1  submission with no Control Plane running: PASS"
 echo "  row 2  mismatched spec refused:                  PASS"
 echo "  row 3  withheld spec fails closed:               PASS (timeout half: integration-proven, E2E residual named above)"
+echo "  row V1 a volume is mounted only by its account:  PASS"
