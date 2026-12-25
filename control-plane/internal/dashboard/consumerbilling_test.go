@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -102,6 +103,48 @@ func TestMyInvoiceLinesAreVisibleOnlyToTheirConsumer(t *testing.T) {
 	}
 	if view["total_amount"] != float64(4) || view["sequence"] != float64(1) {
 		t.Fatalf("alice's line = %v, want total 4 and sequence 1", view)
+	}
+}
+
+func TestTenantsAndProvidersSeeTheBillingDate(t *testing.T) {
+	ctx, server, pool := newAuthTestServer(t)
+	repository := metering.NewPostgresRepository(pool)
+	server.WithMetering(repository)
+	_, key := issueSessionKeyForUser(t, server, userauth.RoleTenant)
+	if _, err := pool.Exec(ctx, `DELETE FROM metering_epoch`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), `DELETE FROM metering_epoch`) })
+
+	shown := func(path, apiKey string) any {
+		t.Helper()
+		response := doAuthedGet(t, server.Handler(), path, apiKey)
+		if response.Code != http.StatusOK {
+			t.Fatalf("%s: status %d body %s", path, response.Code, response.Body.String())
+		}
+		var body map[string]any
+		if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		date, ok := body["metering_epoch"]
+		if !ok {
+			t.Fatalf("%s: no metering_epoch in %s", path, response.Body.String())
+		}
+		return date
+	}
+	for _, want := range []any{nil, "2999-01-02T03:04:05Z"} {
+		if want != nil {
+			if _, err := repository.StoreEpoch(ctx, time.Date(2999, 1, 2, 3, 4, 5, 0, time.UTC)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Without a key: a provider has no account here.
+		if got := shown("/api/v1/metering/epoch", ""); got != want {
+			t.Fatalf("public date = %v, want %v", got, want)
+		}
+		if got := shown("/api/v1/my/invoice-lines", key); got != want {
+			t.Fatalf("date with invoice lines = %v, want %v", got, want)
+		}
 	}
 }
 

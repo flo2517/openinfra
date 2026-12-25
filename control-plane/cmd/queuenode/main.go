@@ -78,6 +78,7 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	listenPublic := fs.Bool("listen-public", false, "allow --listen beyond loopback, over TLS only (off by default; its limits and load test come first, ADR-084 Amendment 3)")
 	chainRPC := fs.String("chain-rpc", "", "the chain's JSON-RPC URL (required)")
 	pallet := fs.String("pallet", queueregistry.DefaultPallet, "the queue-registry pallet's name in the runtime")
+	behindEvery := fs.Duration("behind-check-every", behindCheckEvery, "how often each queue asks its peers whether a quorum is ahead of this replica; a test shortens it")
 	sweepEvery := fs.Duration("sweep-every", time.Minute, "how often to free acked segments past retention; 0 turns the sweep off")
 	maxQueueBytes := fs.Int64("max-queue-bytes", 1<<30, "the most this node accepts for one queue; a queue whose owner states more is refused at admission")
 	maxTotalBytes := fs.Int64("max-total-bytes", 8<<30, "the most this node accepts for all queues together, counting what it has promised")
@@ -227,10 +228,17 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	}
 	defer node.Close()
 	fmt.Fprintf(out, "queue node serving on %s (leases read from the finalized chain)\n", node.Addr())
+	behindOn, err := behindEnabled(*behindEvery)
+	if err != nil {
+		return fmt.Errorf("--behind-check-every: %w", err)
+	}
 	if auto != nil {
 		auto.Store = store
 		fmt.Fprintf(out, "self-started repair on: %d peer(s), replica sets from the bundles\n", len(peers))
 		go repairLoop(auto, stop)
+		if wiring != nil && behindOn {
+			go behindCheck(auto, store, wiring, bundleByQueue, *behindEvery, out, stop)
+		}
 		// A restarted replica may be behind with no append to refuse. Ask for one round of sequences past
 		// its tip: the repair walks the chain until a sequence no quorum holds, which ends it (ErrNotHeld).
 		for _, b := range bundleByQueue {

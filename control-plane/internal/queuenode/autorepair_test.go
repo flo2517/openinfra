@@ -193,3 +193,16 @@ func TestStartupWalkContinuesPastOneRound(t *testing.T) {
 		t.Fatal("the walk did not end on not held")
 	}
 }
+
+// QG135: a probe that finds a quorum ahead of a quiet replica starts a walk that goes on to the end of the
+// chain, not one entry per period: a replica 100 entries behind is caught up by one notice.
+func TestNoteBehindWalksAGapInOneCall(t *testing.T) {
+	w, a, _ := autoFixture(t, 100)
+	a.NoteBehind(w.queueID, w.producerKey(), 0)
+	for i := 0; i < 10 && a.Pending() > 0; i++ {
+		a.Step(context.Background())
+	}
+	if got := a.Store.Tip(w.queueID, w.producerKey()); got != 100 {
+		t.Fatalf("tip %d after one notice for a 100-entry gap, want 100", got)
+	}
+}

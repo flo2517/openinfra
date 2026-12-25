@@ -3,6 +3,7 @@ package queuenode
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"sort"
@@ -363,4 +364,73 @@ func waitTarget(answers []queuestore.RepairAnswer, w int, head uint64) uint64 {
 		}
 	}
 	return target
+}
+
+// Holders asks every peer whether it holds seq and counts the answers that pass the checks a repair makes.
+// It reads no bodies: the behind check uses it to see whether a quorum is ahead of this replica.
+func (r *Repairer) Holders(ctx context.Context, queueID []byte, producer [32]byte, seq uint64) (int, error) {
+	held, _, _, err := r.HoldersVerdict(ctx, queueID, producer, seq)
+	return held, err
+}
+
+// HoldersVerdict is Holders with the answers that say "not held": how many peers answered not held, and whether
+// one of them said the sequence was removed by retention. The behind check uses the last two to note a chain
+// whose start was removed, so the gap is said.
+func (r *Repairer) HoldersVerdict(ctx context.Context, queueID []byte, producer [32]byte, seq uint64) (held, absent int, gone bool, err error) {
+	challenge, err := r.Book.Issue()
+	if err != nil {
+		return 0, 0, false, err
+	}
+	q := RepairQuery{QueueID: queueID, Producer: producer, Sequence: seq, Challenge: challenge, ReplicaSet: r.ReplicaSet, Certificate: r.CallerCert}
+	type reply struct {
+		a     queuestore.RepairAnswer
+		found bool
+		err   error
+	}
+	replies := make([]reply, len(r.Peers))
+	var wg sync.WaitGroup
+	for i, p := range r.Peers {
+		wg.Add(1)
+		go func(i int, p RepairPeer) {
+			defer wg.Done()
+			pctx, cancel := context.WithTimeout(ctx, RepairPeerTimeout)
+			defer cancel()
+			a, found, err := p.Answer(pctx, q)
+			replies[i] = reply{a: a, found: found, err: err}
+		}(i, p)
+	}
+	wg.Wait()
+	// QG138: an answer counts only when its certificate, its signature over this challenge and its entry
+	// check out, and the peers are counted per entry: the most that agree on one entry is the count.
+	votes := map[[32]byte]map[[32]byte]bool{} // entry hash -> provider accounts that answered it
+	for i, p := range r.Peers {
+		rp := replies[i]
+		if rp.err == nil && !rp.found {
+			absent++
+			if rp.a.Expired {
+				gone = true
+			}
+		}
+		if rp.err != nil || !rp.found {
+			continue
+		}
+		a := rp.a
+		if _, err := r.verifyAnswer(a, p.Provider()); err != nil {
+			continue
+		}
+		msg := queuestore.RepairAnswerMessage(r.Genesis, a.Provider, queueID, challenge, a.EntryHash, seq, a.Height)
+		if !ed25519.Verify(ed25519.PublicKey(a.Key[:]), msg, a.Signature) {
+			continue
+		}
+		if votes[a.EntryHash] == nil {
+			votes[a.EntryHash] = map[[32]byte]bool{}
+		}
+		votes[a.EntryHash][a.Provider] = true
+	}
+	for _, who := range votes {
+		if len(who) > held {
+			held = len(who)
+		}
+	}
+	return held, absent, gone, nil
 }

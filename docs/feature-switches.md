@@ -46,6 +46,8 @@ Rules used on this page:
 | `OPENINFRA_AGENT_VM_ENABLED` (and `[executor] vm_enabled`) | Agent environment | off | The Agent runs VM workloads (ADR-033). | A KVM host (issues #167 and #176 are open). | No suite on main. |
 
 **Operators of the VM backend:** the Agent starts each VMM in its own process group, so a Ctrl-C to a foreground Agent does not end a running VM. systemd does not respect that: its default `KillMode=control-group` stops every process of the unit, VMMs included, when the unit stops or restarts. The Agent's unit must set `KillMode=process`, so that only the Agent gets the signal and its VMs keep running through a restart until their leases end.
+
+If the isolation table (`openinfra_isolation`) is missing while VMs are left, the Agent stops those VMs: it does not restore the table. The table is not kept across a reboot, and neither are the VMs. The case only comes up when someone flushes the firewall rules by hand; load the table again before any VM is left running.
 | `OPENINFRA_WORKLOAD_ALLOW` | `agent-cli network-policy` argument or environment | empty (no extra ranges) | Opens the listed CIDR ranges to workloads when the policy is loaded with `nft`. Run it on the Docker host. | The host has the capability to load the policy. | No suite on main. |
 | `OPENINFRA_AGENT_ALLOW_UNENFORCED_DISK_QUOTA_DEV` | Agent environment; Compose sets `true` | off | Development setting for the disk quota. | Development only. Not for a real provider. | Used by the development stack and suite helpers. |
 
@@ -74,7 +76,7 @@ The gateway is a separate binary. It starts only with its flags, and listens on 
 | Switch | Set by | Default | What it turns on | Must be true first | Proof |
 |---|---|---|---|---|---|
 | `OnChainSchedulingEnabled` | `set_on_chain_scheduling` (pallet-scheduling, call index 3), behind the scheduling origin | `false` | See the Control Plane table above. | The Control Plane flag is also on. | See above. |
-| Metering epoch (ADR-078) | `OPENINFRA_METERING_EPOCH`, Control Plane environment | unset | Starts the pricing of collected usage from that date. Until it is set, collected usage is recorded at zero. A date is accepted only before it arrives, is stored, and cannot then be changed or removed. A statement is billed at most the workload's reservation over the time it ran since the last statement; network is billed only where bandwidth is reserved. | The owner sets it. **Needs a security review before use.** | No suite on main. |
+| Metering epoch (ADR-078) | `OPENINFRA_METERING_EPOCH`, Control Plane environment | unset | Starts the pricing of collected usage from that date. Until it is set, collected usage is recorded at zero. A date is accepted only before it arrives, is stored, and cannot then be changed or removed. Anyone reads it at `GET /api/v1/metering/epoch`. A statement is billed at most the workload's reservation over the time it ran since the last statement; network is billed only where bandwidth is reserved. | The owner sets it. **Needs a security review before use.** | No suite on main. |
 
 ## Build-time switches
 

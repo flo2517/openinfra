@@ -165,3 +165,14 @@ Citations checked against source before writing: `blockchain/pallets/network-val
 `Currency`, stake, bond, or collateral of any kind.
 
 Refs #29. Related: #52 (out of scope here, see §5), ADR-011, ADR-012 §6.
+
+## Amendment 2: a ruling names the score (Accepted 2026-12-24 by the repository owner)
+
+- `resolve_dispute` takes `corrected_score_bps`, the score the round should
+  have had. It is required to uphold and ignored to reject.
+- An upheld dispute slashes every submitter of the round whose submission is
+  more than 500 basis points from it. No one within that distance pays.
+- The stake of every submitter, not only of those counted in rewards, is held
+  while the round can be disputed.
+- Rounds closed before their scores were kept are slashed under §2.
+- Reputation and the dispute bond behave as before.

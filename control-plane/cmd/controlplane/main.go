@@ -86,6 +86,16 @@ func run() error {
 	if err := migrations.Apply(pingCtx, pool); err != nil {
 		return fmt.Errorf("migrate PostgreSQL: %w", err)
 	}
+	// ADR-078: the date from which collected usage is priced, unset by default.
+	// Checked at every start, whether or not the collector runs, and before
+	// anything is started.
+	meteringEpoch, err := metering.ResolveEpoch(ctx, metering.NewPostgresRepository(pool), os.Getenv(metering.EpochSetting), time.Now())
+	if err != nil {
+		return err
+	}
+	if meteringEpoch.Set {
+		slog.Info("metering epoch set: usage from that date is priced", "epoch", meteringEpoch.Start.UTC().Format(time.RFC3339))
+	}
 	redisURL := os.Getenv("REDIS_URL")
 	if redisURL == "" {
 		return errors.New("REDIS_URL is required")
@@ -429,15 +439,6 @@ func run() error {
 	// released.
 	go orchestrator.NewKeepDataStopper(workloadRepository, directory, agentClient).Run(ctx)
 	go orchestrator.NewLeaseJanitor(workloadRepository, registrar, orchestrator.DefaultJanitorInterval).Run(ctx)
-	// ADR-078: the date from which collected usage is priced, unset by default.
-	// Checked at every start, whether or not the collector runs.
-	meteringEpoch, err := metering.ResolveEpoch(ctx, metering.NewPostgresRepository(pool), os.Getenv(metering.EpochSetting), time.Now())
-	if err != nil {
-		return err
-	}
-	if meteringEpoch.Set {
-		slog.Info("metering epoch set: usage from that date is priced", "epoch", meteringEpoch.Start.UTC().Format(time.RFC3339))
-	}
 	// Issue #147 / ADR-078: periodic usage collection. Off by default: when
 	// OPENINFRA_METERING_COLLECTOR_ENABLED is not true, nothing polls Agents
 	// for metering evidence. Even when on, without a metering epoch the
@@ -459,7 +460,7 @@ func run() error {
 				return agentClient.FetchUsageSummary(ctx, provider, workloadID)
 			}
 			// An Agent's statement names the chain its lease is on (ADR-029 Amendment 3).
-			meteringService := metering.NewService(meteringRepository).WithGenesis(genesisHash).WithEpoch(meteringEpoch)
+			meteringService := metering.NewService(meteringRepository).WithGenesis(genesisHash).WithEpoch(meteringEpoch).WithEpochStore(meteringRepository)
 			go metering.NewCollector(meteringRepository, fetchUsage, meteringService, collectorInterval).Run(ctx)
 			slog.Info("metering usage collector enabled (evidence is recorded; the metering epoch decides pricing)", "interval", collectorInterval, "earlier_event_log_keys", len(earlierSigners))
 		}

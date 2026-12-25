@@ -54,3 +54,18 @@ func TestOneLiarSayingExpiredPastTheEndDoesNotStopTheWalk(t *testing.T) {
 		t.Fatalf("tip = %d, want %d: one liar past the end stopped the repair", got, n)
 	}
 }
+
+// The behind check sees a quorum that says "removed by retention" for the entry after its tip, so it notes the
+// chain and the gap is said.
+func TestHoldersVerdictReportsARemovedQuorum(t *testing.T) {
+	w := newRepairWorld(t, 40)
+	r := w.behind(t, newBehindStore(t))
+	r.Peers = wrapPeers(w, func(p RepairPeer) RepairPeer { return expiredBelow{p, 10} })
+	held, absent, gone, err := r.HoldersVerdict(context.Background(), w.queueID, w.producerKey(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if held != 0 || absent < r.W || !gone {
+		t.Fatalf("held %d, absent %d, gone %v: want no holders, a quorum absent and a removed answer", held, absent, gone)
+	}
+}

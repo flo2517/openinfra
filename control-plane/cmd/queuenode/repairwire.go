@@ -35,6 +35,7 @@ type repairWiring struct {
 	presentKey func(ctx context.Context, account [32]byte) ([32]byte, error)
 	head       func() (uint64, error)
 	clients    map[[32]byte]*queuenode.GRPCPeer
+	clientMu   sync.Mutex // QG136: the behind check and the repair loop dial peers at the same time
 	// tls is the node's TLS material for peers off loopback (ADR-084 Amendment 3). Nil when the node has no key.
 	tls *tlsState
 }
@@ -128,6 +129,8 @@ func (w *repairWiring) repairer(store *queuestore.Store, queueID []byte, produce
 
 // client returns the (cached) signed client for one peer.
 func (w *repairWiring) client(p [32]byte, addr string) (*queuenode.GRPCPeer, error) {
+	w.clientMu.Lock()
+	defer w.clientMu.Unlock()
 	if c, ok := w.clients[p]; ok {
 		return c, nil
 	}

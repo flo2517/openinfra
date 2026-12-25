@@ -1063,16 +1063,14 @@ fn closing_requires_an_active_validator() {
 }
 
 #[test]
-fn exactly_quorum_sized_committee_trims_to_the_median() {
+fn a_quorum_of_a_larger_committee_leaves_one_submission_little_say() {
     new_test_ext().execute_with(|| {
         clear_recorded();
         enter_scoring_round();
         register_validators(6);
         let assigned = committee();
-        // With exactly MinQuorum (3) submissions the trim drops the lowest
-        // and highest, leaving the median alone -- a deliberately strong
-        // property: at minimum quorum a single dishonest validator cannot
-        // shift the result at all.
+        // Three submissions for five seats, and a score held of 0: no single
+        // submission moves it.
         for (member, score) in assigned.iter().take(3).zip([0u16, 4_200, 10_000]) {
             assert_ok!(submit(*member, ScoreDimension::Storage, score));
         }
@@ -1083,7 +1081,7 @@ fn exactly_quorum_sized_committee_trims_to_the_median() {
             ROUND,
             ScoreDimension::Storage
         ));
-        assert_eq!(recorded(), vec![(PROVIDER, ScoreDimension::Storage, 4_200)]);
+        assert_eq!(recorded(), vec![(PROVIDER, ScoreDimension::Storage, 0)]);
     });
 }
 
@@ -1611,7 +1609,8 @@ fn upholding_a_dispute_keeps_the_rollback() {
             PROVIDER,
             ROUND,
             ScoreDimension::Compute,
-            true
+            true,
+            Some(0)
         ));
         let result =
             crate::Rounds::<Test>::get((PROVIDER, ROUND, ScoreDimension::Compute)).expect("round");
@@ -1641,7 +1640,8 @@ fn rejecting_a_dispute_reapplies_the_aggregate() {
             PROVIDER,
             ROUND,
             ScoreDimension::Compute,
-            false
+            false,
+            None
         ));
         let result =
             crate::Rounds::<Test>::get((PROVIDER, ROUND, ScoreDimension::Compute)).expect("round");
@@ -1653,66 +1653,124 @@ fn rejecting_a_dispute_reapplies_the_aggregate() {
 // ADR-018: upholding a dispute slashes exactly the validators whose
 // submission was counted into the wrong aggregate -- not every committee
 // member, and never more than what was actually reserved.
+/// Closes ROUND with `scores` from the first seats and disputes it.
+fn disputed_round(scores: &[u16]) -> Vec<u64> {
+    register_validators(6);
+    enter_scoring_round();
+    let assigned = submit_scores(scores);
+    enter_closing_round();
+    assert_ok!(close_compute(assigned[0]));
+    assert_ok!(NetworkValidator::dispute_round(
+        RuntimeOrigin::signed(PROVIDER),
+        PROVIDER,
+        ROUND,
+        ScoreDimension::Compute
+    ));
+    assigned
+}
+
+fn rule(uphold: bool, corrected: Option<u16>) -> sp_runtime::DispatchResult {
+    NetworkValidator::resolve_dispute(
+        RuntimeOrigin::root(),
+        PROVIDER,
+        ROUND,
+        ScoreDimension::Compute,
+        uphold,
+        corrected,
+    )
+}
+
 #[test]
-fn upholding_a_dispute_slashes_only_the_considered_validators() {
+fn an_upheld_dispute_slashes_those_far_from_the_corrected_score() {
     new_test_ext().execute_with(|| {
         clear_recorded();
-        register_validators(6);
-        let assigned = close_round_at(ScoreDimension::Compute, 9_000);
-        let considered =
-            crate::RoundSubmitters::<Test>::get((PROVIDER, ROUND, ScoreDimension::Compute));
-        // close_round_at submits identical scores from exactly 3
-        // committee members (MinQuorum), so trimmed() -- which discards
-        // one lowest and one highest -- keeps exactly the middle one.
-        assert_eq!(considered.len(), 1, "exactly one submission survives trimming with 3 identical scores");
-        let slashed_validator = considered[0];
-        let untouched: Vec<u64> = assigned
-            .iter()
-            .take(3)
-            .copied()
-            .filter(|member| *member != slashed_validator)
-            .collect();
-        assert_eq!(untouched.len(), 2);
+        // 4_500 is exactly at the tolerance from 4_000, 4_501 is past it.
+        let assigned = disputed_round(&[4_000, 4_500, 4_501, 10_000, 10_000]);
+        let issuance = <Balances as frame_support::traits::Currency<u64>>::total_issuance();
 
-        let issuance_before = <Balances as frame_support::traits::Currency<u64>>::total_issuance();
-        let reserved_before = Balances::reserved_balance(slashed_validator);
+        assert_ok!(rule(true, Some(4_000)));
 
-        assert_ok!(NetworkValidator::dispute_round(
-            RuntimeOrigin::signed(PROVIDER),
-            PROVIDER,
-            ROUND,
-            ScoreDimension::Compute
-        ));
-        assert_ok!(NetworkValidator::resolve_dispute(
-            RuntimeOrigin::root(),
-            PROVIDER,
-            ROUND,
-            ScoreDimension::Compute,
-            true
-        ));
-
-        assert_eq!(
-            Balances::reserved_balance(slashed_validator),
-            reserved_before - SlashAmount::get(),
-            "the considered validator's reserved stake must drop by exactly SlashAmount"
-        );
-        assert_eq!(
-            crate::Validators::<Test>::get(slashed_validator).expect("still registered").stake,
-            100 - SlashAmount::get(),
-            "ValidatorRecord.stake bookkeeping must track the real reserved balance, or withdraw_unbonded would later try to unreserve too much"
-        );
-        for other in untouched {
+        for (seat, validator) in assigned.iter().enumerate() {
+            let expected = if seat < 2 {
+                100
+            } else {
+                100 - SlashAmount::get()
+            };
             assert_eq!(
-                Balances::reserved_balance(other),
-                100,
-                "a validator trimmed as an outlier (not in RoundSubmitters) must not be slashed"
+                Balances::reserved_balance(*validator),
+                expected,
+                "seat {seat}"
+            );
+            assert_eq!(
+                crate::Validators::<Test>::get(validator)
+                    .expect("still registered")
+                    .stake,
+                expected
             );
         }
         assert_eq!(
             <Balances as frame_support::traits::Currency<u64>>::total_issuance(),
-            issuance_before - SlashAmount::get(),
-            "slashed funds are burned (ADR-018 §3), not paid to the disputer or the provider"
+            issuance - 3 * SlashAmount::get(),
+            "slashed funds are burned (ADR-018 §3)"
         );
+    });
+}
+
+#[test]
+fn upholding_needs_a_score_in_range() {
+    new_test_ext().execute_with(|| {
+        clear_recorded();
+        disputed_round(&[4_000, 4_000, 4_000]);
+        assert_noop!(
+            rule(true, None),
+            crate::Error::<Test>::CorrectedScoreRequired
+        );
+        assert_noop!(
+            rule(true, Some(10_001)),
+            crate::Error::<Test>::ScoreOutOfBounds
+        );
+        assert_ok!(rule(false, None));
+    });
+}
+
+#[test]
+fn every_submitter_is_held_while_the_round_is_disputed() {
+    new_test_ext().execute_with(|| {
+        clear_recorded();
+        let assigned = disputed_round(&[0, 5_000, 5_000, 5_000, 10_000]);
+        for validator in &assigned {
+            assert_eq!(
+                crate::ValidatorHolds::<Test>::get(validator)
+                    .expect("held")
+                    .open_disputes,
+                1
+            );
+        }
+        assert_ok!(rule(false, None));
+        for validator in &assigned {
+            assert_eq!(
+                crate::ValidatorHolds::<Test>::get(validator)
+                    .expect("held")
+                    .open_disputes,
+                0
+            );
+        }
+    });
+}
+
+#[test]
+fn a_round_without_stored_scores_slashes_those_it_lists() {
+    new_test_ext().execute_with(|| {
+        clear_recorded();
+        let assigned = disputed_round(&[4_000, 4_000, 4_000]);
+        crate::RoundScores::<Test>::remove((PROVIDER, ROUND, ScoreDimension::Compute));
+        assert_ok!(rule(true, None));
+        for validator in &assigned[..3] {
+            assert_eq!(
+                Balances::reserved_balance(*validator),
+                100 - SlashAmount::get()
+            );
+        }
     });
 }
 
@@ -1733,7 +1791,8 @@ fn rejecting_a_dispute_slashes_no_one() {
             PROVIDER,
             ROUND,
             ScoreDimension::Compute,
-            false
+            false,
+            None
         ));
         for validator in 10u64..16 {
             assert_eq!(
@@ -1801,7 +1860,8 @@ fn a_slash_that_exhausts_stake_force_suspends_the_validator() {
                 PROVIDER,
                 round,
                 ScoreDimension::Compute,
-                true
+                true,
+            Some(0)
             ));
         }
 
@@ -1875,7 +1935,8 @@ fn a_slash_that_exhausts_the_stake_of_an_exiting_validator_is_remembered() {
             PROVIDER,
             ROUND,
             ScoreDimension::Compute,
-            true
+            true,
+            Some(0)
         ));
         assert_eq!(status(staying), Some(crate::ValidatorStatus::Suspended));
         assert!(matches!(
@@ -1902,7 +1963,8 @@ fn resolving_requires_governance_and_an_actual_dispute() {
                 PROVIDER,
                 ROUND,
                 ScoreDimension::Compute,
-                true
+                true,
+                Some(0)
             ),
             crate::Error::<Test>::NotDisputed
         );
@@ -1919,7 +1981,8 @@ fn resolving_requires_governance_and_an_actual_dispute() {
                 PROVIDER,
                 ROUND,
                 ScoreDimension::Compute,
-                true
+                true,
+                Some(0)
             ),
             DispatchError::BadOrigin
         );
@@ -2450,7 +2513,14 @@ fn dispute(who: u64, round: u64) -> sp_runtime::DispatchResult {
 }
 
 fn resolve(round: u64, uphold: bool) -> sp_runtime::DispatchResult {
-    NetworkValidator::resolve_dispute(RuntimeOrigin::root(), PROVIDER, round, DIMENSION, uphold)
+    NetworkValidator::resolve_dispute(
+        RuntimeOrigin::root(),
+        PROVIDER,
+        round,
+        DIMENSION,
+        uphold,
+        uphold.then_some(0),
+    )
 }
 
 fn expire(who: u64, round: u64) -> sp_runtime::DispatchResult {
@@ -2662,7 +2732,8 @@ fn an_account_has_at_most_three_open_disputes() {
             PROVIDER,
             ROUND,
             ScoreDimension::Compute,
-            true
+            true,
+            Some(0)
         ));
         assert_ok!(fourth());
     });
@@ -2988,6 +3059,11 @@ fn submissions_of_a_round_that_never_closed_are_removable_once_it_cannot_close()
 
 fn stored(round: u64) -> (bool, bool) {
     let key = (PROVIDER, round, DIMENSION);
+    // The scores live and go with the list of submitters.
+    assert_eq!(
+        crate::RoundScores::<Test>::contains_key(key),
+        crate::RoundSubmitters::<Test>::contains_key(key)
+    );
     (
         crate::RoundCommittee::<Test>::contains_key(key),
         crate::RoundSubmitters::<Test>::contains_key(key),
@@ -3108,26 +3184,66 @@ fn once_evidence_ends_a_round_closes_on_the_quorum() {
     });
 }
 
+/// ADR-011 Amendment 3: a seat that did not submit counts for the score held.
 #[test]
-fn the_score_is_the_median_submission() {
-    for (scores, expected) in [
-        (&[4_000u16, 4_000, 4_000, 10_000, 10_000][..], 4_000),
-        (&[0, 0, 7_000, 7_000, 7_000], 7_000),
-        (&[5_000, 6_000, 7_000, 8_000], 6_500),
-        (&[5_000, 6_001, 6_002, 8_000], 6_001),
-        (&[4_000, 4_000, 10_000], 4_000),
+fn the_score_is_the_median_of_the_committee() {
+    for (held, scores, expected) in [
+        // Every seat submitted: the score held has no say.
+        (0, &[4_000u16, 4_000, 4_000, 10_000, 10_000][..], 4_000),
+        (10_000, &[0, 0, 7_000, 7_000, 7_000], 7_000),
+        // Three that agree set the score with two seats silent.
+        (9_000, &[2_000, 2_000, 2_000], 2_000),
+        // Two that agree do not: it stays between the third and the one held.
+        (4_000, &[10_000, 10_000, 4_000], 4_000),
+        (5_000, &[10_000, 10_000, 4_000], 5_000),
+        (4_000, &[10_000, 10_000, 5_000], 5_000),
+        (4_000, &[10_000, 10_000, 4_000, 4_000], 4_000),
     ] {
         new_test_ext().execute_with(|| {
             clear_recorded();
+            <RecordingUpdater as crate::ReputationUpdater<u64>>::record_dimension_score(
+                &PROVIDER,
+                ScoreDimension::Compute,
+                held,
+            )
+            .expect("recorded");
             enter_scoring_round();
             register_validators(6);
             let assigned = submit_scores(scores);
             enter_closing_round();
             assert_ok!(close_compute(assigned[0]));
             assert_eq!(
-                recorded(),
-                vec![(PROVIDER, ScoreDimension::Compute, expected)],
-                "{scores:?}"
+                recorded().last(),
+                Some(&(PROVIDER, ScoreDimension::Compute, expected)),
+                "held {held}, {scores:?}"
+            );
+        });
+    }
+}
+
+/// With an even number of seats, the mean of the two middle ones, rounded down.
+#[test]
+fn an_even_committee_takes_the_mean_of_the_two_middle_scores() {
+    for (held, scores, expected) in [
+        (0, &[9_001u16, 9_000, 4_000, 4_000][..], 6_500),
+        (5_000, &[9_000, 8_000, 4_000], 6_500),
+    ] {
+        new_test_ext().execute_with(|| {
+            clear_recorded();
+            <RecordingUpdater as crate::ReputationUpdater<u64>>::record_dimension_score(
+                &PROVIDER,
+                ScoreDimension::Compute,
+                held,
+            )
+            .expect("recorded");
+            enter_scoring_round();
+            register_validators(4);
+            let assigned = submit_scores(scores);
+            enter_closing_round();
+            assert_ok!(close_compute(assigned[0]));
+            assert_eq!(
+                recorded().last(),
+                Some(&(PROVIDER, ScoreDimension::Compute, expected))
             );
         });
     }
@@ -3164,7 +3280,8 @@ fn storage_rounds_are_reported_from_closing_to_settlement() {
                     PROVIDER,
                     ROUND,
                     ScoreDimension::Storage,
-                    uphold
+                    uphold,
+                    uphold.then_some(0)
                 ),
                 None => {
                     System::set_block_number(
@@ -3186,6 +3303,36 @@ fn storage_rounds_are_reported_from_closing_to_settlement() {
     }
 }
 
+/// The score of the node counts the silent seat, its challenge does not.
+#[test]
+fn a_storage_challenge_is_judged_by_the_submissions_alone() {
+    new_test_ext().execute_with(|| {
+        clear_recorded();
+        <RecordingUpdater as crate::ReputationUpdater<u64>>::record_dimension_score(
+            &PROVIDER,
+            ScoreDimension::Storage,
+            9_000,
+        )
+        .expect("recorded");
+        register_validators(5);
+        enter_scoring_round();
+        let committee = committee();
+        for (validator, score) in committee.iter().zip([10_000, 10_000, 0, 0]) {
+            assert_ok!(submit(*validator, ScoreDimension::Storage, score));
+        }
+        storage_rounds();
+        enter_closing_round();
+        assert_ok!(NetworkValidator::close_round(
+            RuntimeOrigin::signed(committee[0]),
+            PROVIDER,
+            ROUND,
+            ScoreDimension::Storage
+        ));
+        assert_eq!(current_score(PROVIDER, ScoreDimension::Storage), 9_000);
+        assert_eq!(storage_rounds(), [Told::Closed(PROVIDER, ROUND, 5_000, 4)]);
+    });
+}
+
 #[test]
 fn rounds_of_other_dimensions_are_not_reported_as_storage() {
     new_test_ext().execute_with(|| {
@@ -3203,7 +3350,8 @@ fn rounds_of_other_dimensions_are_not_reported_as_storage() {
             PROVIDER,
             ROUND,
             ScoreDimension::Compute,
-            true
+            true,
+            Some(0)
         ));
         assert_eq!(storage_rounds(), []);
     });
