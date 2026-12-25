@@ -154,12 +154,24 @@ async fn read_join_rotations(
 /// (`signed || exporter`, under the bound context) only when the Control Plane
 /// advertised support and this connection's exporter value is known; otherwise
 /// the unbound form, which every Control Plane since slice 2 accepts.
+///
+/// With Portal groups only the bound form is signed (ADR-064 Amendment 2): it
+/// ties the answer to the connection it was asked on.
 fn composite_join_signature(
     composite_identity: &agent_core::composite::CompositeKeyPair,
     signed: &[u8],
     binding: Option<[u8; channel_binding::CHANNEL_BINDING_LEN]>,
     control_plane_supports_binding: bool,
+    must_bind: bool,
 ) -> Result<(Vec<u8>, bool)> {
+    if must_bind && (binding.is_none() || !control_plane_supports_binding) {
+        return Err(JoinRefusal(
+            "this Portal does not bind the join to the TLS connection: with `portals`, the Agent \
+             joins only one that does, over https"
+                .to_string(),
+        )
+        .into());
+    }
     match binding {
         Some(exporter) if control_plane_supports_binding => {
             let mut bound = signed.to_vec();
@@ -3831,6 +3843,7 @@ async fn join_with_state(
             &signed,
             join_binding.as_ref().and_then(|cell| cell.get()),
             challenge.tls_channel_binding_supported,
+            !config.control_plane.portals.is_empty(),
         )?;
 
         let mut complete_request = tonic::Request::new(controlplanev1::CompleteJoinRequest {
@@ -6430,7 +6443,7 @@ mod tests {
         };
 
         let (signature, bound) =
-            composite_join_signature(&composite, &signed, Some(exporter), true).unwrap();
+            composite_join_signature(&composite, &signed, Some(exporter), true, false).unwrap();
         assert!(bound);
         let mut bound_message = signed.clone();
         bound_message.extend_from_slice(&exporter);
@@ -6451,10 +6464,17 @@ mod tests {
 
         for (binding, supported) in [(Some(exporter), false), (None, true), (None, false)] {
             let (signature, bound) =
-                composite_join_signature(&composite, &signed, binding, supported).unwrap();
+                composite_join_signature(&composite, &signed, binding, supported, false).unwrap();
             assert!(!bound, "binding={binding:?} supported={supported}");
             assert!(verify(JOIN_COMPOSITE_CONTEXT, &signed, &signature));
+            // With Portal groups nothing unbound is signed.
+            let refused = composite_join_signature(&composite, &signed, binding, supported, true)
+                .unwrap_err();
+            assert!(refused.downcast_ref::<JoinRefusal>().is_some());
         }
+        let (_, bound) =
+            composite_join_signature(&composite, &signed, Some(exporter), true, true).unwrap();
+        assert!(bound);
     }
 
     /// The two join preconditions are told apart by the Control Plane's
