@@ -202,6 +202,7 @@ func run(args []string) error {
 	waitSeconds := flags.Int("wait-secs", 120, "how long to wait for the finalized scheduling decision")
 	trustRPC := flags.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint whose answers are NOT verified against finalized headers (ADR-062 §4 Stage A; prints a warning on every run)")
 	noDeliver := flags.Bool("no-deliver", false, "schedule + wait + seal, but skip the mailbox PUTs (test/tooling mode: the envelope is printed; result.Locators stays empty)")
+	logsFlag := flags.Bool("logs", false, "give the workload's log objects a write grant at submit (refused until the log reader's checks are merged)")
 	tsiSeedPath := flags.String("tsi-seed", "", "the tenant's 64-byte composite TSI seed file (ADR-050 §1); its public key is sealed into the spec so the Agent can verify SecretUpdates for this workload")
 	functionImage := flags.String("function-image", "", "a serverless function (ADR-061 Stage 1): the image as name@sha256:<64 hex>; replaces --image")
 	functionMemoryMB := flags.Uint("function-memory-mb", 0, "the function's memory, 1..=512 MiB (ADR-061 Q3)")
@@ -231,6 +232,9 @@ func run(args []string) error {
 	}
 	if *mailboxesRaw == "" {
 		missing = append(missing, "--mailboxes")
+	}
+	if err := logsRefusal(*logsFlag, os.Getenv(logsSwitchVar)); err != nil {
+		return err
 	}
 	var function *tenantclient.FunctionInputs
 	if *functionImage != "" || *functionMemoryMB != 0 || *functionMaxDurationMs != 0 {
