@@ -154,6 +154,33 @@ wait_until 60 1 "the own-domain gateway's intake listens" bash -c "exec 3<>/dev/
   || { tail -n 40 "$gw9_log" >&2; fail "the own-domain gateway's intake did not start"; }
 log "own-domain gateway $gw9_account listens on its own intake 127.0.0.1:$own_intake_port"
 
+# declare_until_204 EXPIRY LEASE INGRESS_STATE: the tool prints the record and then sends it. A 202 means the
+# gateway has not seen the record on the resolvers yet, and the tool says to publish it and run again. So the
+# record is published here and the same declaration is run again, until the gateway answers 204. The output of
+# the last run is in declare_last_out.
+declare_last_out=""
+declare_until_204() {
+  local tries=0 rc out txt
+  while (( tries < 10 )); do
+    tries=$((tries + 1))
+    out="$("$stack_dir/tenantctl" own-domain declare --wallet "$tenant_seed" --chain "$chain_rpc" \
+      --mailbox "$mailbox_url" --ingress-state "$3" --intake "$own_intake9" --lease "$2" \
+      --name "$name" --gateway "$gw9_account" --genesis "$genesis9" --port 8443 --expiry "$1" \
+      --dns 127.0.0.1:5300 --allow-unrestricted-caa --state-dir "$own_state9" 2>&1)" && rc=0 || rc=$?
+    declare_last_out="$out"
+    if [[ "$rc" == 0 ]] && grep -q 'gateway answered 204' <<<"$out"; then return 0; fi
+    if [[ "$rc" == 0 ]] && grep -q 'gateway answered 202' <<<"$out"; then
+      txt="$(grep -o 'v=oi4 h=[0-9a-f]*' <<<"$out" | head -1)"
+      [[ -n "$txt" ]] || return 1
+      own_publish_txt "_openinfra.$name." "$txt" || return 1
+      sleep 5
+      continue
+    fi
+    return 1
+  done
+  return 1
+}
+
 # --- row 1: a customer's name is declared, its record is published, the three resolvers answer it
 genesis9="$(rpc_result '{"jsonrpc":"2.0","id":1,"method":"chain_getBlockHash","params":[0]}' | tr -d '"' | sed 's/^0x//')"
 head9="$(finalized_head_number)"
@@ -162,13 +189,10 @@ name="shop.$zone"
 own_state9="$stack_dir/own-tenant-state"
 own_ingress9="$stack_dir/own-ingress.json"
 own_intake9="http://127.0.0.1:$own_intake_port"
-declare9_out="$("$stack_dir/tenantctl" own-domain declare --wallet "$tenant_seed" --chain "$chain_rpc" \
-  --mailbox "$mailbox_url" --ingress-state "$own_ingress9" --intake "$own_intake9" --lease "$lease" \
-  --name "$name" --gateway "$gw9_account" --genesis "$genesis9" --port 8443 --expiry "$expiry9" \
-  --dns 127.0.0.1:5300 --allow-unrestricted-caa --state-dir "$own_state9" 2>&1)" || true
+declare_until_204 "$expiry9" "$lease" "$own_ingress9" || true
+declare9_out="$declare_last_out"
 txt9="$(grep -o 'v=oi4 h=[0-9a-f]*' <<<"$declare9_out" | head -1)"
 if [[ -n "$txt9" ]] && grep -q 'gateway answered 204' <<<"$declare9_out"; then
-  own_publish_txt "_openinfra.$name." "$txt9" || row_result 1 "name proof" "FAIL: could not publish the record of $name on the resolvers"
   r1_check() {
     local addr port srv out ok=0
     for i in 0 1 2; do
@@ -225,10 +249,10 @@ declare9() {
     --ingress-state "$own_ingress9" --intake "$own_intake9" --lease "$lease" --name "$name" --gateway "$gw9_account" \
     --genesis "$genesis9" --port 8443 --expiry "$1" --dns 127.0.0.1:5300 --allow-unrestricted-caa --state-dir "$own_state9" 2>&1
 }
-renew_out="$(declare9 $((expiry9 + 300)))" && renew_rc=0 || renew_rc=$?
+if declare_until_204 "$((expiry9 + 300))" "$lease" "$own_ingress9"; then renew_rc=0; else renew_rc=$?; fi
+renew_out="$declare_last_out"
 txt_renew="$(grep -o 'v=oi4 h=[0-9a-f]*' <<<"$renew_out" | head -1)"
 if [[ "$renew_rc" == 0 && -n "$txt_renew" ]] && grep -q 'gateway answered 204' <<<"$renew_out"; then
-  own_publish_txt "_openinfra.$name." "$txt_renew" || row_result 4 renewal "FAIL: could not publish the renewed record of $name"
   if wait_until 150 5 "the TLS page after the renewal" tls_page_ok; then
     row_result 4 renewal "PASS: renewed to a later expiry (record $txt_renew); the page still answers"
   else
@@ -273,15 +297,12 @@ else
   relay2_pid=$!
   register_cleanup "relay_root kill $relay2_pid >/dev/null 2>&1 || true; wait $relay2_pid 2>/dev/null || true"
   # The name on lease 2: the same customer, its own ingress state (state is kept per lease).
-  declare_l2_out="$("$stack_dir/tenantctl" own-domain declare --wallet "$tenant_seed" --chain "$chain_rpc" \
-    --mailbox "$mailbox_url" --ingress-state "$own_ingress9b" --intake "$own_intake9" --lease "$lease2" \
-    --name "$name" --gateway "$gw9_account" --genesis "$genesis9" --port 8443 --expiry "$expiry9" \
-    --dns 127.0.0.1:5300 --allow-unrestricted-caa --state-dir "$own_state9" 2>&1)" && l2_rc=0 || l2_rc=$?
+  if declare_until_204 "$expiry9" "$lease2" "$own_ingress9b"; then l2_rc=0; else l2_rc=$?; fi
+declare_l2_out="$declare_last_out"
   txt_l2="$(grep -o 'v=oi4 h=[0-9a-f]*' <<<"$declare_l2_out" | head -1)"
   if [[ "$l2_rc" != 0 || -z "$txt_l2" ]] || ! grep -q 'gateway answered 204' <<<"$declare_l2_out"; then
     row_result 5 "two leases" "FAIL: declare on lease $lease2 rc=$l2_rc: $(head -c 1500 <<<"$declare_l2_out")"
   else
-    own_publish_txt "_openinfra.$name." "$txt_l2" || row_result 5 "two leases" "FAIL: could not publish the second record of $name"
     if ! wait_until 150 5 "the page through both leases" tls_page_ok; then
       row_result 5 "two leases" "FAIL: the page is not served with two leases: '$tls_body'; gateway log tail: $(tail -n 3 "$gw9_log" | tr '\n' ' ')"
     else
