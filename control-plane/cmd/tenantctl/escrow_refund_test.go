@@ -53,19 +53,6 @@ func TestRefundOfAnAbandonedLeaseWaitsForTheDate(t *testing.T) {
 	}
 }
 
-// A lease that ended counts the window from its end block, not from the last payment.
-func TestRefundOfAnEndedLeaseCountsFromItsEnd(t *testing.T) {
-	ended := refundLeaseView{Found: true, State: 3, End: 40000}
-	state := fundedEscrow(40000 + 28800 - 1)
-	if _, err := escrowRefundDecision(state, ended, 7, refundPayer, false); err == nil || !strings.Contains(err.Error(), "block 68800") {
-		t.Fatalf("ended, one block early: %v", err)
-	}
-	state.Head = 68800
-	if done, err := escrowRefundDecision(state, ended, 7, refundPayer, false); done || err != nil {
-		t.Fatalf("ended, at the window: done=%v err=%v", done, err)
-	}
-}
-
 func TestRefundRefusesAWalletThatIsNotThePayer(t *testing.T) {
 	other := [32]byte{9}
 	if _, err := escrowRefundDecision(fundedEscrow(1_000_000), refundLeaseView{}, 7, other, false); err == nil || !strings.Contains(err.Error(), "not the payer") {
@@ -94,26 +81,6 @@ func TestParseEscrowRefundNeedsItsFlags(t *testing.T) {
 	}
 }
 
-// The chain counts the window from the block the lease really stopped, not from its planned end.
-func TestRefundOfALeaseStoppedEarlyCountsFromTheRealStop(t *testing.T) {
-	stopped := refundLeaseView{Found: true, State: 2, End: 40000}
-	early := fundedEscrow(58799)
-	early.HasTerminal, early.TerminalBlock = true, 30000
-	if _, err := escrowRefundDecision(early, stopped, 7, refundPayer, false); err == nil || !strings.Contains(err.Error(), "block 58800") {
-		t.Fatalf("one block before the real stop's window: %v", err)
-	}
-	early.Head = 58800
-	if done, err := escrowRefundDecision(early, stopped, 7, refundPayer, false); done || err != nil {
-		t.Fatalf("at the real stop's window: done=%v err=%v", done, err)
-	}
-	// Past the planned end, but before the real stop's window: the planned end must not count.
-	early.Head = 68800
-	early.TerminalBlock = 50000
-	if _, err := escrowRefundDecision(early, stopped, 7, refundPayer, false); err == nil || !strings.Contains(err.Error(), "block 78800") {
-		t.Fatalf("the planned end must not start the window: %v", err)
-	}
-}
-
 // A dispute before the lease's end is refused like a running lease, whatever send-anyway says.
 func TestRefundRefusesADisputeBeforeTheLeaseEnds(t *testing.T) {
 	disputed := fundedEscrow(1_000_000)
@@ -134,5 +101,52 @@ func TestRefundAfterTheEndAllowsADisputeOnceTheDateHasPassed(t *testing.T) {
 	ended := refundLeaseView{Found: true, State: 3, End: 40000}
 	if done, err := escrowRefundDecision(disputed, ended, 7, refundPayer, false); done || err != nil {
 		t.Fatalf("disputed after the end, at the window: done=%v err=%v", done, err)
+	}
+}
+
+// The chain counts from the earlier of the real stop and the planned end.
+func TestRefundCountsFromTheEarlierOfTheStopAndTheEnd(t *testing.T) {
+	stoppedEarly := refundLeaseView{Found: true, State: 2, Start: 20000, End: 40000}
+	state := fundedEscrow(58799)
+	state.HasTerminal, state.TerminalBlock = true, 30000
+	if _, err := escrowRefundDecision(state, stoppedEarly, 7, refundPayer, false); err == nil || !strings.Contains(err.Error(), "block 58800") {
+		t.Fatalf("one block before the real stop's window: %v", err)
+	}
+	state.Head = 58800
+	if done, err := escrowRefundDecision(state, stoppedEarly, 7, refundPayer, false); done || err != nil {
+		t.Fatalf("at the real stop's window: done=%v err=%v", done, err)
+	}
+	// A stop after the planned end counts from the planned end: 40000 + 28800 = 68800.
+	late := fundedEscrow(68799)
+	late.HasTerminal, late.TerminalBlock = true, 50000
+	if _, err := escrowRefundDecision(late, stoppedEarly, 7, refundPayer, false); err == nil || !strings.Contains(err.Error(), "block 68800") {
+		t.Fatalf("a stop after the end, one block early: %v", err)
+	}
+	late.Head = 68800
+	if done, err := escrowRefundDecision(late, stoppedEarly, 7, refundPayer, false); done || err != nil {
+		t.Fatalf("a stop after the end, at the window: done=%v err=%v", done, err)
+	}
+}
+
+// With no stop recorded (very old leases), the chain counts from the lease's start.
+func TestRefundWithNoTerminalBlockCountsFromTheStart(t *testing.T) {
+	ended := refundLeaseView{Found: true, State: 3, Start: 20000, End: 40000}
+	state := fundedEscrow(48799)
+	if _, err := escrowRefundDecision(state, ended, 7, refundPayer, false); err == nil || !strings.Contains(err.Error(), "block 48800") {
+		t.Fatalf("no stop, one block early: %v", err)
+	}
+	state.Head = 48800
+	if done, err := escrowRefundDecision(state, ended, 7, refundPayer, false); done || err != nil {
+		t.Fatalf("no stop, at the window: done=%v err=%v", done, err)
+	}
+}
+
+// A lease that is itself disputed (state 4) is refused like a running lease, whatever send-anyway says.
+func TestRefundRefusesALeaseThatIsDisputed(t *testing.T) {
+	disputed := refundLeaseView{Found: true, State: 4, Start: 1, End: 40000}
+	for _, send := range []bool{false, true} {
+		if _, err := escrowRefundDecision(fundedEscrow(1_000_000), disputed, 7, refundPayer, send); err == nil || !strings.Contains(err.Error(), "is disputed") {
+			t.Fatalf("lease disputed (send-anyway %v): %v", send, err)
+		}
 	}
 }

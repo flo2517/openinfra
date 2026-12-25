@@ -66,8 +66,22 @@ func parseEscrowRefund(args []string, stderr io.Writer) (escrowRefundRequest, er
 type refundLeaseView struct {
 	Found   bool
 	State   byte
+	Start   uint32
 	End     uint32
 	Unstart blockchainbridge.UnstartedLeaseState
+}
+
+// refundOverBlock is the block the chain counts a started, ended lease as over from (the runtime's
+// over_since): the earlier of the real stop (TerminalLeaseBlocks) and the planned end, or the start
+// when no stop was recorded. The chain counts the window from the later of that block and funding.
+func refundOverBlock(state blockchainbridge.EscrowRefundState, lease refundLeaseView) uint64 {
+	if !state.HasTerminal {
+		return uint64(lease.Start)
+	}
+	if uint64(lease.End) < state.TerminalBlock {
+		return uint64(lease.End)
+	}
+	return state.TerminalBlock
 }
 
 // escrowRefundDecision says whether a refund is sent. done means there is nothing to do (already
@@ -87,6 +101,9 @@ func escrowRefundDecision(state blockchainbridge.EscrowRefundState, lease refund
 	}
 	stop := fmt.Sprintf("tenantctl stop --wallet <seed> --chain <rpc> --lease-id %d", leaseID)
 	ended := lease.Found && (lease.State == 2 || lease.State == 3)
+	if lease.Found && lease.State == 4 {
+		return false, fmt.Errorf("lease %d is disputed, so refund_escrow is refused; stop the lease instead (%s)", leaseID, stop)
+	}
 	switch state.State {
 	case "Funded":
 	case "Disputed":
@@ -111,7 +128,7 @@ func escrowRefundDecision(state blockchainbridge.EscrowRefundState, lease refund
 	}
 	if ended {
 		state.LeaseEnded = true
-		state.LeaseEnd = uint64(lease.End)
+		state.LeaseEnd = refundOverBlock(state, lease)
 	}
 	unlock := blockchainbridge.EscrowRefundUnlockBlock(state)
 	if state.Head < unlock && !sendAnyway {

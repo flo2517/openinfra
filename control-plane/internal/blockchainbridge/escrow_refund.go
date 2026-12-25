@@ -84,10 +84,12 @@ func ReadEscrowRefund(ctx context.Context, rpc *RPCClient, leaseID uint64) (Escr
 // before the real unlock is refused by the chain, and the fee is lost.
 func EscrowRefundUnlockBlock(state EscrowRefundState) uint64 {
 	if state.LeaseEnded {
-		if state.HasTerminal {
-			return state.TerminalBlock + escrowRefundWindowBlocks
+		// LeaseEnd is the block the lease counts as over from; the window counts from it or from funding.
+		anchor := state.LeaseEnd
+		if state.FundedAt > anchor {
+			anchor = state.FundedAt
 		}
-		return uint64(state.LeaseEnd) + escrowRefundWindowBlocks
+		return anchor + escrowRefundWindowBlocks
 	}
 	anchor := state.FundedAt
 	if state.LastStreamedAt != nil {
