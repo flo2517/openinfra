@@ -1132,6 +1132,30 @@ fn image_layers_switch_for_start(
     })
 }
 
+/// ADR-077, the default of the mirror switch. A provider's own setting always wins: true starts the
+/// layers (and refuses to start if they cannot run), false keeps them off. Without a setting they
+/// turn on only when a layer source, the Docker disk probe and a disk limit are all configured;
+/// otherwise they stay off and the state line says what to set.
+pub(crate) fn layers_mirror_default(
+    setting: Option<bool>,
+    source: bool,
+    probe_set: bool,
+    disk_limit: Option<u64>,
+) -> (bool, &'static str) {
+    match setting {
+        Some(true) => (true, "on: set by the provider"),
+        Some(false) => (false, "off: the provider turned it off"),
+        None if source && probe_set && disk_limit.is_some() => (
+            true,
+            "on: a layer source, the Docker disk probe and a disk limit are configured",
+        ),
+        None => (
+            false,
+            "off: nothing is configured; to turn it on set OPENINFRA_AGENT_IMAGE_LAYERS_STORAGE=true, OPENINFRA_AGENT_DOCKER_DISK_PROBE and OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES",
+        ),
+    }
+}
+
 /// ADR-077: the most bytes one image may unpack to, from OPENINFRA_AGENT_IMAGE_UNPACKED_BYTES
 /// (10 GiB by default). A zero or unreadable value keeps the default, and says so in the log
 /// (IL39), where the entry limit refuses to start.
@@ -1217,6 +1241,39 @@ mod image_layers_start_tests {
         let started =
             image_layers_switch_for_start(true, true, "127.0.0.1:5055", true, None, Some(1 << 30));
         assert!(matches!(started, Ok(Some(_))), "{started:?}");
+    }
+
+    #[test]
+    fn the_layers_default_is_on_only_where_everything_is_configured() {
+        // A provider's own setting always wins.
+        assert_eq!(
+            layers_mirror_default(Some(true), false, false, None).0,
+            true
+        );
+        assert_eq!(
+            layers_mirror_default(Some(false), true, true, Some(1)).0,
+            false
+        );
+        // Unset: on only with a source, the probe and a disk limit.
+        assert_eq!(
+            layers_mirror_default(None, true, true, Some(1 << 30)).0,
+            true
+        );
+        assert_eq!(layers_mirror_default(None, true, true, None).0, false);
+        assert_eq!(
+            layers_mirror_default(None, true, false, Some(1 << 30)).0,
+            false
+        );
+        assert_eq!(
+            layers_mirror_default(None, false, true, Some(1 << 30)).0,
+            false
+        );
+        // The off state from nothing names what to set.
+        let (_, state) = layers_mirror_default(None, false, false, None);
+        assert!(
+            state.contains("OPENINFRA_AGENT_IMAGE_LAYERS_STORAGE=true"),
+            "{state}"
+        );
     }
 
     #[test]
@@ -1409,10 +1466,20 @@ async fn start_image_layers_mirror(
         agent_executor::ImageLayerRecords,
     )>,
 > {
-    let enabled = parse_env::<bool>("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR")?.unwrap_or(false);
+    let mirror_setting = parse_env::<bool>("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR")?;
+    let disk_limit_setting = parse_env::<u64>("OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES")?;
+    let source_setting = storage_source_on() || dev_dir_source().is_some();
+    let probe_set = env::var_os("OPENINFRA_AGENT_DOCKER_DISK_PROBE").is_some();
+    let (enabled, state) = layers_mirror_default(
+        mirror_setting,
+        source_setting,
+        probe_set,
+        disk_limit_setting,
+    );
+    info!(state, "image layers");
     let bind = env::var("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR_BIND")
         .unwrap_or_else(|_| "127.0.0.1:5055".to_string());
-    let disk_limit_bytes = parse_env::<u64>("OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES")?;
+    let disk_limit_bytes = disk_limit_setting;
     if let Ok(raw) = env::var("OPENINFRA_AGENT_IMAGE_LAYERS_MAX_ENTRIES") {
         raw.parse::<u64>().map_err(|_| {
             anyhow::anyhow!(
