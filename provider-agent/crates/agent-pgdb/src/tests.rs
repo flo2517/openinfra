@@ -7853,9 +7853,10 @@ async fn real_path_name_reaches_the_database_only_from_its_own_tenant() {
     let placement = Placement {
         grant: grant_for(own, true).expect("grant"),
     };
+    let st = store("real-name");
     let inst = provision_with_material(
         &engine,
-        &store("real-name"),
+        &st,
         &s,
         "pw-real-name",
         &placement,
@@ -7863,7 +7864,7 @@ async fn real_path_name_reaches_the_database_only_from_its_own_tenant() {
     )
     .await
     .unwrap();
-    start_serving_and_assert_running(&inst.container_id);
+    start_database_and_wait(&engine, &st, &inst).await;
     let name = format!("{}.pgdb.openinfra.internal", s.workload_id);
     let own_net = {
         let out = std::process::Command::new("docker")
@@ -7962,31 +7963,55 @@ async fn real_path_erase_with_a_leftover_stopped_container() {
     assert!(!volume.status.success(), "the volume is still there");
 }
 
-/// Starts a serving container that setup left created and asserts it runs. A created container is
-/// not attached by name and an erase treats it as stopped, so a row that needs a running database
-/// must start it first. On failure: its state and its last log lines.
-fn start_serving_and_assert_running(container_id: &str) {
-    let start = std::process::Command::new("docker")
-        .args(["start", container_id])
-        .output()
-        .unwrap();
-    let state = std::process::Command::new("docker")
-        .args(["inspect", "--format", "{{.State.Status}}", container_id])
-        .output()
-        .unwrap();
-    let status = String::from_utf8_lossy(&state.stdout).trim().to_string();
-    if !start.status.success() || status != "running" {
+/// Starts a database's serving container through the product's own start, then waits until the
+/// server answers. Setup leaves the container created: a created container is not attached by name,
+/// and an erase treats it as stopped. A row that needs a running database calls this first. On
+/// failure it prints the container's state and its last log lines.
+async fn start_database_and_wait(
+    engine: &agent_executor::BollardEngine,
+    st: &SecretStore,
+    inst: &PgInstance,
+) {
+    start(engine, st, &fence_writer(1), inst, 1)
+        .await
+        .expect("the product start brings the database up");
+    let report = |id: &str| {
         let logs = std::process::Command::new("docker")
-            .args(["logs", "--tail", "50", container_id])
+            .args(["logs", "--tail", "50", id])
             .output()
             .unwrap();
-        panic!(
-            "the serving container is not running (state {status:?}); docker start: {}\nlogs:\n{}{}",
-            String::from_utf8_lossy(&start.stderr),
+        format!(
+            "{}{}",
             String::from_utf8_lossy(&logs.stdout),
             String::from_utf8_lossy(&logs.stderr)
-        );
+        )
+    };
+    for _ in 0..60 {
+        let ready = std::process::Command::new("docker")
+            .args(["exec", &inst.container_id, "pg_isready", "-q"])
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if ready {
+            return;
+        }
+        let running = std::process::Command::new("docker")
+            .args(["inspect", "-f", "{{.State.Running}}", &inst.container_id])
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim() == "true")
+            .unwrap_or(false);
+        if !running {
+            panic!(
+                "the database stopped before it answered:\n{}",
+                report(&inst.container_id)
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
     }
+    panic!(
+        "the database did not answer within 60 s:\n{}",
+        report(&inst.container_id)
+    );
 }
 
 /// DP21, real daemon: a running container that mounts a database's volume keeps the volume and its
@@ -8004,9 +8029,10 @@ async fn real_path_erase_refuses_while_a_container_runs_on_the_volume() {
     let placement = Placement {
         grant: grant_for(tenant, true).expect("grant"),
     };
+    let st = store("real-erase-running");
     let inst = provision_with_material(
         &engine,
-        &store("real-erase-running"),
+        &st,
         &s,
         "pw-real-erase-running",
         &placement,
@@ -8014,7 +8040,7 @@ async fn real_path_erase_refuses_while_a_container_runs_on_the_volume() {
     )
     .await
     .unwrap();
-    start_serving_and_assert_running(&inst.container_id);
+    start_database_and_wait(&engine, &st, &inst).await;
     let refused = engine.remove_volume_securely(&inst.volume_name).await;
     assert!(refused.is_err(), "a running database's volume was erased");
     let volume = std::process::Command::new("docker")
