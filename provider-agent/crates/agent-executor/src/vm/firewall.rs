@@ -50,35 +50,55 @@ pub fn guard_teardown(slot: u32) -> String {
 /// Whether the shared isolation table is loaded on this host, with the VMMs' uid rule for this
 /// Agent's own id range (VH23). The VM backend refuses to start without either: the table is loaded
 /// by another process from its own environment, and without the rule the VMMs are not refused by uid.
+/// What the isolation table is, as the host shows it (VH56): the three answers are told apart,
+/// since only one of them means the table really is not there.
+#[derive(Debug)]
+pub enum IsolationState {
+    /// The table holds this Agent's VM rule.
+    Loaded,
+    /// nft answered and the table or its VM rule is not there (flushed, or never applied).
+    Missing(String),
+    /// nft did not run or gave no usable answer: nothing is known about the table.
+    NoAnswer(String),
+}
+
+pub fn isolation_state(runner: &dyn CommandRunner, vm_ids: IdRange) -> IsolationState {
+    let output = match runner.run(
+        "nft",
+        &[
+            "list".to_string(),
+            "table".to_string(),
+            "inet".to_string(),
+            TABLE_NAME.to_string(),
+        ],
+    ) {
+        Ok(output) => output,
+        Err(error) => return IsolationState::NoAnswer(format!("running nft: {error}")),
+    };
+    if !output.status.success() {
+        return IsolationState::Missing(format!(
+            "the isolation table {TABLE_NAME} is not loaded (run openinfra-agent network-policy apply first)"
+        ));
+    }
+    let rule = format!("meta skuid {}-{}", vm_ids.start, vm_ids.end);
+    if !String::from_utf8_lossy(&output.stdout).contains(&rule) {
+        return IsolationState::Missing(format!(
+            "the isolation table {TABLE_NAME} has no `{rule}` rule (run network-policy apply with OPENINFRA_AGENT_VM_ID_RANGE set to this Agent's range)"
+        ));
+    }
+    IsolationState::Loaded
+}
+
 pub fn check_isolation_loaded(
     runner: &dyn CommandRunner,
     vm_ids: IdRange,
 ) -> Result<(), ExecutorError> {
-    let output = runner
-        .run(
-            "nft",
-            &[
-                "list".to_string(),
-                "table".to_string(),
-                "inet".to_string(),
-                TABLE_NAME.to_string(),
-            ],
-        )
-        .map_err(|error| ExecutorError::Engine(format!("running nft: {error}")))?;
-    if !output.status.success() {
-        return Err(ExecutorError::Engine(format!(
-            "the VM backend is refused: the isolation table {TABLE_NAME} is not loaded \
-             (run openinfra-agent network-policy apply first)"
-        )));
+    match isolation_state(runner, vm_ids) {
+        IsolationState::Loaded => Ok(()),
+        IsolationState::Missing(reason) | IsolationState::NoAnswer(reason) => Err(
+            ExecutorError::Engine(format!("the VM backend is refused: {reason}")),
+        ),
     }
-    let rule = format!("meta skuid {}-{}", vm_ids.start, vm_ids.end);
-    if !String::from_utf8_lossy(&output.stdout).contains(&rule) {
-        return Err(ExecutorError::Engine(format!(
-            "the VM backend is refused: the isolation table {TABLE_NAME} has no `{rule}` rule \
-             (run network-policy apply with OPENINFRA_AGENT_VM_ID_RANGE set to this Agent's range)"
-        )));
-    }
-    Ok(())
 }
 
 /// Loads a guard script from `path` (written by the caller in the VM's own folder). A
