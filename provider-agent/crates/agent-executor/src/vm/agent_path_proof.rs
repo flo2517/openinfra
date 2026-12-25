@@ -1192,19 +1192,24 @@ async fn a_flushed_table_is_loaded_again_while_the_vm_runs() {
     assert!(!table_is_loaded(crate::isolation::TABLE_NAME));
     assert!(!table_is_loaded(&vm_table));
 
-    // One lease pass later: both are back, the VMM is the same process, and nothing was stopped.
+    // One lease pass later: the Agent loads its own VM table again in the same pass; the shared table
+    // is the watcher's to load (the Agent does not load it), so it stays absent until the watcher runs.
+    // The VMM is the same process, and nothing was stopped.
     executor
         .watch_isolation()
         .await
         .expect("the lease pass looks at the table");
     assert!(
-        table_is_loaded(crate::isolation::TABLE_NAME),
-        "the table is loaded again in the same pass"
+        !table_is_loaded(crate::isolation::TABLE_NAME),
+        "the Agent does not load the shared table: that is the watcher's"
     );
     assert!(
         table_is_loaded(&vm_table),
         "the VM's guard table is loaded again in the same pass"
     );
+    // The watcher loads the shared table again, as network-policy apply does.
+    load_isolation_table(&[], (uid_first, uid_last));
+    assert!(table_is_loaded(crate::isolation::TABLE_NAME), "the watcher loads the shared table again");
     assert_eq!(
         vmm_pid(&sockets, id),
         Some(vmm),
