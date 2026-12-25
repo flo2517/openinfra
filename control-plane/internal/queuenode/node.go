@@ -92,6 +92,8 @@ type LeaseChecker interface {
 type Config struct {
 	// Enabled must be true for Start to bind anything (E6).
 	Enabled bool
+	// Limits bound a node that listens beyond loopback: connections, handshake time, streams.
+	Limits ConnLimits
 	// PublicListen is the separate, off-by-default option to listen beyond loopback (ADR-084 Amendment 3, QG123).
 	// Its limits and load test come first (QG96). It needs TLS as well.
 	PublicListen bool
@@ -191,11 +193,13 @@ type Node struct {
 	cfg Config
 	// cert is the replica certificate the node uses now: it starts as Config.Certificate and is
 	// replaced by RenewCertificate, so a renewal needs no restart.
-	cert     atomic.Pointer[queuereplica.Certificate]
-	replay   *replayCache
-	listener net.Listener
-	server   *grpc.Server
-	held     queryLimiter
+	cert atomic.Pointer[queuereplica.Certificate]
+	// replicaCerts bounds ReplicaCertificate per node: the route has no caller to limit by (ADR-084 Amendment 3).
+	replicaCerts windowLimiter
+	replay       *replayCache
+	listener     net.Listener
+	server       *grpc.Server
+	held         queryLimiter
 	// autoRepair is the self-started repair for chains this node is behind on (QG56), when configured.
 	autoRepair *AutoRepair
 	// repairLimit bounds the repair routes per caller and per node (QG83).
@@ -306,7 +310,8 @@ func New(cfg Config) (*Node, error) {
 	if err != nil {
 		return nil, fmt.Errorf("queuenode: height floor: %w", err)
 	}
-	n := &Node{cfg: cfg, replay: rc, floor: floor, autoRepair: cfg.Repair}
+	n := &Node{cfg: cfg, replay: rc, floor: floor, autoRepair: cfg.Repair,
+		replicaCerts: windowLimiter{max: replicaCertPerNodePerMinute}}
 	n.cert.Store(cfg.Certificate)
 	return n, nil
 }
@@ -354,10 +359,13 @@ func (n *Node) Start() error {
 	}
 	// Plain TCP on loopback, TLS 1.3 everywhere else (ADR-084 Amendment 3). A node given TLS material
 	// serves it only off loopback, so local tools and tests keep their plain connection.
+	limits := n.cfg.Limits.withDefaults()
 	if n.cfg.TLS != nil && !loopbackListen(n.cfg.ListenAddr) {
-		ln = tls.NewListener(ln, n.cfg.TLS)
+		ln = newLimitListener(ln, n.cfg.TLS, limits)
 	}
-	srv := grpc.NewServer(grpc.ForceServerCodec(rawCodec{}))
+	srv := grpc.NewServer(grpc.ForceServerCodec(rawCodec{}),
+		grpc.MaxConcurrentStreams(limits.Streams),
+		grpc.MaxRecvMsgSize(2*maxMessageBytes), grpc.MaxSendMsgSize(2*maxMessageBytes))
 	srv.RegisterService(n.serviceDesc(), n)
 	n.listener = ln
 	n.server = srv
@@ -640,6 +648,9 @@ func (n *Node) replicaCertificateHandler() grpc.MethodHandler {
 }
 
 func (n *Node) doReplicaCertificate() (proto.Message, error) {
+	if !n.replicaCerts.allow(n.cfg.Now()) {
+		return nil, status.Error(codes.ResourceExhausted, "too many certificate requests; try again later")
+	}
 	c := n.cert.Load()
 	if c == nil {
 		return nil, status.Error(codes.FailedPrecondition, "this node holds no replica certificate")
