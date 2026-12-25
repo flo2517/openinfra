@@ -2252,7 +2252,11 @@ impl LocalState {
         };
         let mut entry: VolumeRetention = serde_json::from_slice(&bytes)?;
         if entry.chain_until.is_none() {
-            entry.chain_until = Some(chain_now.saturating_add(entry.chain_period_secs));
+            // The chain's date is never earlier than the host's deadline, so the host's clock cannot make the
+            // volume go before the chain has agreed to it.
+            let by_period = chain_now.saturating_add(entry.chain_period_secs);
+            let by_host = entry.retained_until.unwrap_or(i64::MIN);
+            entry.chain_until = Some(by_period.max(by_host));
             self.retention
                 .insert(workload_id.as_bytes(), serde_json::to_vec(&entry)?)?;
             self.retention.flush()?;
@@ -4310,10 +4314,46 @@ mod end_retention_tests {
             .into_iter()
             .find(|(entry_id, _)| entry_id == id)
             .expect("entry");
+        // The anchor is the host's deadline (1_000), which is later than the chain reading plus its zero period.
+        assert_eq!(
+            entry.chain_until,
+            Some(1_000 + DATABASE_VOLUME_RETENTION_SECS),
+            "the chain clock keeps the period from the later of its reading and the host's deadline"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The chain's date is never earlier than the host's deadline: an anchor takes the later of the chain
+    /// reading plus its period and the host's deadline.
+    #[test]
+    fn the_chain_anchor_is_never_before_the_host_deadline() {
+        let dir = std::env::temp_dir().join(format!("end-retention-{}", uuid_like()));
+        let state = LocalState::open(&dir).expect("state");
+        let late = "pgdb-00000000-0000-0000-0000-000000000004";
+        assert!(state
+            .end_database_retention(late, Some([5u8; 32]), true, 9_000_000)
+            .expect("ran end"));
+        let entry = state
+            .anchor_volume_chain(late, 100)
+            .expect("anchor")
+            .expect("entry");
+        assert_eq!(
+            entry.chain_until,
+            Some(9_000_000),
+            "the host's later deadline is the chain's date"
+        );
+        let early = "pgdb-00000000-0000-0000-0000-000000000005";
+        assert!(state
+            .end_database_retention(early, Some([6u8; 32]), true, 200)
+            .expect("ran end"));
+        let entry = state
+            .anchor_volume_chain(early, 100)
+            .expect("anchor")
+            .expect("entry");
         assert_eq!(
             entry.chain_until,
             Some(100 + DATABASE_VOLUME_RETENTION_SECS),
-            "the chain clock keeps the zero period it was anchored with"
+            "the chain reading plus its period is later than the host's deadline"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
