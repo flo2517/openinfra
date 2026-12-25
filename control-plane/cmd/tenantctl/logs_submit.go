@@ -76,6 +76,11 @@ func logsGrantPreflight(chain string, trustRPC bool, mailboxes, mailboxCA string
 	if _, err := tenantobjects.NewGrantKey(ed25519.NewKeyFromSeed(storageSeed), mldsaSeed); err != nil {
 		return fmt.Errorf("--log-key: the grant key is not valid (refused before paying): %w", err)
 	}
+	if _, statErr := os.Stat(copyPath); statErr == nil {
+		if _, _, err := readGrantCopy(copyPath); err != nil {
+			return fmt.Errorf("the grant copy %s is damaged (refused before paying): %w", copyPath, err)
+		}
+	}
 	dir := filepath.Dir(copyPath)
 	probe, err := os.CreateTemp(dir, ".preflight-*")
 	if err != nil {

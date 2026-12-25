@@ -104,6 +104,13 @@ func TestTheLogGrantChecksRefuseBeforePaying(t *testing.T) {
 		{"a log key with no grant key", func(t *testing.T, dir string) (string, string, []string) {
 			return "", "http://127.0.0.1:50195", []string{"--allow-http-mailboxes", "--log-key-missing"}
 		}},
+		{"a damaged grant copy", func(t *testing.T, dir string) (string, string, []string) {
+			damaged := filepath.Join(dir, "damaged.json")
+			if err := os.WriteFile(damaged, []byte("{not json"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return "", "http://127.0.0.1:50195", []string{"--allow-http-mailboxes", "--log-copy", damaged}
+		}},
 		{"a copy in a folder that does not exist", func(t *testing.T, dir string) (string, string, []string) {
 			return "", "http://127.0.0.1:50195", []string{"--allow-http-mailboxes", "--log-copy", filepath.Join(dir, "missing", "copy.json")}
 		}},
