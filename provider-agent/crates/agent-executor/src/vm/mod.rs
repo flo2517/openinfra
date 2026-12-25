@@ -274,7 +274,15 @@ impl VmExecutor {
             )));
         }
         let subnet = network::VmSubnet::parse(vm_subnet, settings.max_vm_workloads)?;
-        subnet.check_no_overlap(&network::host_ipv4_networks_outside_own_taps(&subnet)?)?;
+        // VH48 (wanted): a VM being stopped is not refused by an overlap or a uid clash; it is named.
+        let overlap = network::host_ipv4_networks_outside_own_taps(&subnet)
+            .and_then(|networks| subnet.check_no_overlap(&networks));
+        if let Err(error) = overlap {
+            if !stop_only {
+                return Err(error);
+            }
+            warn!(%error, "the VM subnet overlaps a host network; the VMs left are stopped all the same");
+        }
         // ADR-079 amendment 1: each slot's VM runs as its own uid and gid, from a range the
         // operator reserved. The range must hold every slot and clash with no account on the host.
         let id_text = settings.vm_id_range.as_deref().ok_or_else(|| {
@@ -283,8 +291,16 @@ impl VmExecutor {
             )
         })?;
         let ids = ids::IdRange::parse(id_text)?;
-        ids.check_holds(subnet.slot_capacity())?;
-        ids::check_free_on_host(&ids)?;
+        // VH48 (wanted): in stop-only mode these are warnings, so a VM left can still be stopped.
+        let uids = ids
+            .check_holds(subnet.slot_capacity())
+            .and_then(|()| ids::check_free_on_host(&ids));
+        if let Err(error) = uids {
+            if !stop_only {
+                return Err(error);
+            }
+            warn!(%error, "the VM uid range is not clean on this host; the VMs left are stopped all the same");
+        }
         // The firmware every VM boots: required, and it must be a file.
         // VH48: a VM being stopped needs none of the start checks: firmware, forwarding, the isolation
         // table, landlock and the VMM version. Those are asked only when a VM may be started.
@@ -316,6 +332,9 @@ impl VmExecutor {
         if !stop_only {
             firewall::check_isolation_loaded(runner.as_ref(), ids)?;
             cloud_hypervisor::check_landlock_support(&settings.cloud_hypervisor_binary).await?;
+        } else if let Err(error) = firewall::check_isolation_loaded(runner.as_ref(), ids) {
+            // VH48 (wanted): a VM still running with no isolation table is named at each start-up.
+            warn!(%error, "the isolation table is missing; VMs left running are not confined");
         }
         let engine = Arc::new(
             cloud_hypervisor::CloudHypervisorEngine::connect(
