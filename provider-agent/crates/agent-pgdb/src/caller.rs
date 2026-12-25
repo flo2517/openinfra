@@ -331,6 +331,7 @@ pub async fn place_with_material(
                 // DP20: placed again as new, the record is written as new too, so the setup's own
                 // re-check reads Provisioning, not the phase the withdraw left.
                 Recovered::Fresh => {
+                    take_slot_again(path, &record)?;
                     path.state.store_workload(&record).map_err(|error| {
                         PgError::Refused(format!("the database is not recorded: {error}"))
                     })?;
@@ -448,6 +449,26 @@ pub async fn place_with_material(
     }
 }
 
+/// A withdrawn database holds no slot, and a reservation of its existing record does not count one. So it
+/// takes a free slot again here, through the rule for a failed record, or it stays withdrawn.
+fn take_slot_again(path: &DatabasePath<'_>, record: &WorkloadRecord) -> Result<(), PgError> {
+    let refused = |error: agent_core::local_state::LocalStateError| {
+        PgError::Refused(format!("the database is not recorded: {error}"))
+    };
+    let mut ended = path.state.workload(&record.workload_id).map_err(refused)?;
+    if ended.phase != WorkloadPhase::Stopped {
+        return Ok(());
+    }
+    ended.phase = WorkloadPhase::Failed;
+    path.state.store_workload(&ended).map_err(refused)?;
+    if let Err(error) = path.state.reserve_workload(record, path.max_workloads) {
+        ended.phase = WorkloadPhase::Stopped;
+        path.state.store_workload(&ended).map_err(refused)?;
+        return Err(refused(error));
+    }
+    Ok(())
+}
+
 /// The lease number a record and a marker carry: the first eight bytes of the lease id's SHA-256.
 fn lease_number(lease_id: &str) -> u64 {
     use sha2::{Digest, Sha256};
@@ -501,7 +522,7 @@ async fn recover_unfinished(
         .map_err(state_error)?;
     if stopped {
         // DP20, narrow rule: a withdrawn database is placed again only when nothing of it remains, under
-        // the same lease, and that lease is active on the finalized chain. Any doubt is the rule on main:
+        // the same lease, and that lease is live on the finalized chain. Any doubt is the rule on main:
         // already placed. FS26: a stopped record whose secret material remains is already placed.
         let secrets_remain = store
             .dir_for(&crate::database_secret_key(spec.workload_id))

@@ -65,10 +65,14 @@ use tracing::{info, warn};
 use crate::proto::{DatabaseBlock, DeployRequest, ResourceLimits};
 use crate::Executor;
 
-/// True when the finalized lease is Active at the head: its state is Active and the head is before its end.
-/// Read from the verified spec only, never from the Agent's clock.
+/// True when the finalized lease is live at the head: Created or Active, and the head is before its end. A
+/// lease is Created until its first deploy is confirmed, so every retry of a first deploy sees Created; an
+/// abandoned lease keeps Created and has its end moved back. Read from the verified spec only, never from
+/// the Agent's clock.
 fn lease_is_active(lease: &agent_chain::codec::Lease, head_number: u64) -> bool {
-    lease.state == agent_chain::codec::LeaseState::Active && head_number < u64::from(lease.end)
+    use agent_chain::codec::LeaseState;
+    matches!(lease.state, LeaseState::Created | LeaseState::Active)
+        && head_number < u64::from(lease.end)
 }
 
 /// The lease a database block is admitted under, taken from the verified lease (DP11): its id, its
@@ -79,8 +83,8 @@ pub struct VerifiedDatabaseLease {
     pub lease_id: String,
     pub tenant: TenantAccount,
     pub lease_end_unix: i64,
-    /// The lease is Active on the finalized chain at the head this spec was verified at (DP-narrow:
-    /// a withdrawn database is placed again only under an active lease). Read from the verified spec.
+    /// The lease is live (Created or Active, before its end) on the finalized chain at the head this spec
+    /// was verified at (DP20: a withdrawn database is placed again only under a live lease).
     pub lease_active: bool,
     /// The finalized lease's resource hash: the commitment of the whole signed spec, database block
     /// included. The database record keeps it, as a workload's verified deploy does.
@@ -1761,6 +1765,31 @@ mod tests {
             *executor.0.lock().unwrap(),
             vec![agent_core::TenantAccount::from_committed_lease([0x22; 32])]
         );
+    }
+
+    /// DP20: the lease of a first deploy is still Created, so that is what a retry after a failed first
+    /// deploy reads. An ended, disputed or abandoned lease (its end moved back) is not live.
+    #[test]
+    fn dp20_a_lease_is_live_while_created_or_active_and_before_its_end() {
+        let VerifiedSpec {
+            mut lease,
+            head_number,
+            ..
+        } = verified(Vec::new());
+        assert_eq!(lease.state, LeaseState::Created);
+        assert!(lease_is_active(&lease, head_number));
+        for (state, live) in [
+            (LeaseState::Active, true),
+            (LeaseState::Completed, false),
+            (LeaseState::Expired, false),
+            (LeaseState::Disputed, false),
+        ] {
+            lease.state = state;
+            assert_eq!(lease_is_active(&lease, head_number), live, "{state:?}");
+        }
+        lease.state = LeaseState::Created;
+        lease.end = head_number as u32;
+        assert!(!lease_is_active(&lease, head_number));
     }
 
     /// The managed database's admission in the delivery test: it names one container.

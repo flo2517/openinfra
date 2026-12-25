@@ -4410,6 +4410,38 @@ mod caller_tests {
         assert!(again.is_ok(), "placed again: {:?}", again.err());
     }
 
+    /// DP20 (narrow): a withdrawn database gave its slot back, so placing it again needs a free one.
+    #[tokio::test]
+    async fn dp39_g_a_withdrawn_database_is_not_placed_again_beyond_max_workloads() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let st = store("dp39-g");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([46u8; 32]);
+        let other = TenantAccount::from_committed_lease([47u8; 32]);
+        let mut path = path_on(&state, &e, &a);
+        path.max_workloads = 1;
+        place_flagged(&engine, &st, &path, "lease-dp39g", tenant, 1, true)
+            .await
+            .expect("first placement");
+        withdraw(&engine, &st, &path, &tenant, "lease-dp39g")
+            .await
+            .expect("the withdraw");
+        engine.volumes.lock().unwrap().clear();
+        // Another customer takes the only slot meanwhile.
+        place_flagged(&engine, &st, &path, "lease-other", other, 2, true)
+            .await
+            .expect("the slot is free");
+        let again = place_flagged(&engine, &st, &path, "lease-dp39g", tenant, 3, true).await;
+        assert!(again.is_err(), "no slot is free: not placed again");
+        withdraw(&engine, &st, &path, &other, "lease-other")
+            .await
+            .expect("the other one goes");
+        engine.volumes.lock().unwrap().clear();
+        let again = place_flagged(&engine, &st, &path, "lease-dp39g", tenant, 4, true).await;
+        assert!(again.is_ok(), "a slot is free again: {:?}", again.err());
+    }
+
     /// DP20 (narrow): the same withdrawn database is not placed again when the lease is not active.
     #[tokio::test]
     async fn dp39_b_a_withdrawn_database_is_not_placed_again_when_the_lease_is_not_active() {
