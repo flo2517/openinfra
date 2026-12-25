@@ -14,7 +14,7 @@ import (
 	"github.com/openinfra/network/internal/providerjoin"
 )
 
-func TestARotatedProviderIsRefusedAtTheRepository(t *testing.T) {
+func TestARotatedProviderIsAcceptedWithItsPresentKey(t *testing.T) {
 	ctx, pool := newTestPool(t)
 	repo := providerjoin.NewPostgresRepository(pool)
 	service := newExternalJoinService(repo, noHeartbeats{}, okRegistrar{})

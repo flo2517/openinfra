@@ -13,9 +13,13 @@
 #   7. the old state folder is refused: its join with the old key fails, and it is
 #      never accepted by a heartbeat.
 #
-# Second half, added after the first run: usage billed after the rotation, the logs
-# of a lease read back, and an Agent off longer than its certificate's life coming
-# back (with a short certificate life set for this test only).
+#   8. usage is billed after the rotation: the old lease's escrow is charged again, the
+#      new lease is charged, and the Agent's signed usage for the new workload is worth
+#      a charge (the same reading as suite 70's row 1).
+#
+# Not yet in this suite: the logs of a lease read back, and an Agent off longer than
+# its certificate's life coming back (that needs a short certificate life for this
+# test only, which the Control Plane does not have yet).
 #
 # Precondition: the full Compose stack is up (`make dev-up`). About 25 minutes.
 set -euo pipefail
@@ -197,8 +201,43 @@ log "workload $wid_a is still RUNNING on lease $lease_a after the rotation"
 seed_b="$test_dir/tenant-b.key"
 wid_b="$(uuidgen)"
 submit_workload "$seed_b" "$wid_b" "$test_dir/submit-b.out"
+lease_b="$last_lease"
 wait_running "$wid_b" "$agent_dir/start.log"
-log "after the rotation: a new workload $wid_b runs on lease $last_lease"
+log "after the rotation: a new workload $wid_b runs on lease $lease_b"
+
+# -- 6b. usage billed after the rotation ----------------------------------------------
+
+# "<state> <charged>" of a lease's escrow on the finalized head (as in suite 70).
+escrow_of() { "$E2E_BIN_DIR/killchain" escrow-charged -rpc "$chain_rpc" -lease "$1"; }
+# The escrow is Funded and charged above $2 (a figure read before the wait).
+charged_above() {
+  local lease="$1" floor="$2" state charged
+  read -r state charged < <(escrow_of "$lease" 2>/dev/null) || return 1
+  [[ "$state" == "Funded" && "$charged" -gt "$floor" ]]
+}
+
+# shellcheck source=tests/e2e/lib/k67_results.sh
+. "$repo_root/tests/e2e/lib/k67_results.sh"
+
+read -r _ billed_a < <(escrow_of "$lease_a") || fail "could not read the escrow of lease $lease_a before the billing check"
+wait_until 300 5 "lease $lease_a (from before the rotation) to be charged again" charged_above "$lease_a" "$billed_a"   || { tail -30 "$agent_dir/start.log" >&2 || true; fail "lease $lease_a was not charged after the rotation (escrow: $(escrow_of "$lease_a" 2>&1 || true))"; }
+log "after the rotation: lease $lease_a was charged again (escrow: $(escrow_of "$lease_a"))"
+
+wait_until 300 5 "lease $lease_b (from after the rotation) to be charged" charged_above "$lease_b" 0   || { tail -30 "$agent_dir/start.log" >&2 || true; fail "lease $lease_b was not charged (escrow: $(escrow_of "$lease_b" 2>&1 || true))"; }
+log "after the rotation: lease $lease_b was charged (escrow: $(escrow_of "$lease_b"))"
+
+certs="$repo_root/deployments/local/certs"
+usage_b_reached() {
+  "$E2E_BIN_DIR/killchain" fetch-usage -agent "https://127.0.0.1:${agent_port}" -provider "$agent_chain_account" \
+    -workload "$wid_b" -cert "$certs/client.crt" -client-key "$certs/client.key" -ca "$certs/ca.crt" \
+    -summary "$test_dir/usage-b.json" >"$test_dir/usage-b.out" 2>&1 || return 1
+  local charge
+  charge="$(summary_charge "$test_dir/usage-b.json")"
+  [[ -n "$charge" ]] && (( charge >= 20 ))
+}
+wait_until 240 5 "the Agent's signed usage for $wid_b to be worth 20" usage_b_reached \
+  || { cat "$test_dir/usage-b.json" "$test_dir/usage-b.out" >&2 || true; fail "the Agent's signed usage for $wid_b, after the rotation, never reached 20"; }
+log "after the rotation: the Agent signed a usage worth $(summary_charge "$test_dir/usage-b.json") for $wid_b"
 
 # -- 7. the old state is refused --------------------------------------------------
 
@@ -221,4 +260,4 @@ fi
 kill "$(cat "$old_dir/agent.pid")" 2>/dev/null || true
 log "the old state's certificate is refused after the rotation"
 
-log "suite 112 (first half) passed: the rotation with the Control Plane up, the join again, the lease followed, a new deploy, and the old key and certificate refused"
+log "suite 112 passed: the rotation with the Control Plane up, the join again, the lease followed, a new deploy, usage billed after the rotation, and the old key and certificate refused"
