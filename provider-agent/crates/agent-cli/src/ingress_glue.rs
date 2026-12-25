@@ -20,6 +20,7 @@ use agent_chain::gateway_registry::read_gateway_entry;
 use agent_chain::hybridkem::PrivateKey;
 use agent_chain::ingress_slots::SlotFloors;
 use agent_chain::ingress_wiring::{pass, GatewayEntries, PassInput, RunningContainers};
+use agent_chain::published_ports::PortError;
 use agent_chain::published_ports::{PortRange, PublishedPorts};
 use agent_chain::relay_link::RelayLink;
 use agent_chain::verifier::{ChainError, ChainVerifier, LagStatus};
@@ -373,6 +374,7 @@ pub fn spawn(
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(30));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut said: BTreeSet<(u64, String)> = BTreeSet::new();
         loop {
             tick.tick().await;
             let head = match verifier.finalized_head().await {
@@ -441,8 +443,21 @@ pub fn spawn(
                 };
                 match pass(input, &fetched, &entries, containers.as_ref()).await {
                     Ok(plan) => {
+                        // Each refusal is said once per lease, not on every pass (the reason
+                        // is kept until the lease is given a new one).
                         for why in plan.refused {
-                            info!(lease, "ingress: {why}");
+                            if !said.insert((lease, why.clone())) {
+                                continue;
+                            }
+                            if why.ends_with(&PortError::Exhausted.to_string()) {
+                                warn!(
+                                    lease,
+                                    range = format!("{}-{}", config.range.low, config.range.high),
+                                    "ingress: the lease has no published port: {why}; no endpoint is given to it, and its order should have been refused at acceptance"
+                                );
+                            } else {
+                                info!(lease, "ingress: {why}");
+                            }
                         }
                     }
                     Err(e) => {
