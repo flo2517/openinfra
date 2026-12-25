@@ -521,6 +521,7 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
+		warnMetricsShareLimits(streamsMask, os.Stderr)
 		grant := logsGrantOptions{
 			wallet: *walletPath, key: *logKey, chain: *chainRPC, mailboxes: *mailboxesRaw, copyPath: copyPath,
 			lease: leaseID, dayBytes: *logDayBytes, totalBytes: *logTotalBytes,

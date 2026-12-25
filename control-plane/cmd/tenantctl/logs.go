@@ -326,6 +326,7 @@ func reportSignedLogs(out, report io.Writer, key *hybridkem.PrivateKey, genesis 
 	var unknownGaps []observationbatch.Gap
 	multi := spansCounters(batches)
 	var lastCounter, runFrom uint64
+	var counters metricCounters
 	for i, batch := range batches {
 		sealed, signer := batch.sealed, batch.signer.composite
 		if i > 0 && batch.signer.counter < lastCounter {
@@ -354,7 +355,7 @@ func reportSignedLogs(out, report io.Writer, key *hybridkem.PrivateKey, genesis 
 		// A metrics batch is decoded whole before any of its records is printed: a malformed sample stops the read.
 		var metricText []string
 		if sealed.Header.Stream == observationbatch.StreamMetrics {
-			lines, err := metricLines(opened.Records)
+			lines, err := metricLines(opened.Records, &counters)
 			if err != nil {
 				breakErr = fmt.Errorf("batch starting at sequence %d: %w", sealed.Header.FirstSequence, err)
 				break

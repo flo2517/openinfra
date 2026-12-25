@@ -112,6 +112,7 @@ func runLogsGrant(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	o.streams = streams
+	warnMetricsShareLimits(streams, stderr)
 	if flags.NArg() > 0 {
 		return fmt.Errorf("unexpected argument %q", flags.Arg(0))
 	}
@@ -272,6 +273,14 @@ type logsGrantRetry struct {
 	mailboxCA, genesis       string
 	// copyPath is the grant copy the command reads and writes: the retry keeps the same --copy.
 	copyPath string
+}
+
+// warnMetricsShareLimits says at the flag what metrics cost: their objects count in the same day and total byte
+// limits as the logs (SG178), so a customer near the limit gets fewer log bytes once metrics are granted.
+func warnMetricsShareLimits(mask uint8, w io.Writer) {
+	if mask&tenantobjects.WriteStreamMetrics != 0 {
+		fmt.Fprintln(w, "note: metrics share the day and total byte limits with the logs: their samples (one per counter a minute) use part of the limits the logs have")
+	}
 }
 
 // retryStreams is the --streams value a retry command must repeat: empty when it is the default.

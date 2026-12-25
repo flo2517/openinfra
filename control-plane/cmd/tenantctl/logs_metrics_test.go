@@ -94,7 +94,7 @@ func TestMetricLinesRefusesTheWholeBatch(t *testing.T) {
 		{Sequence: 2, Payload: metricSample("cpu_ns_total", -2, fixedAt)},
 		{Sequence: 3, Payload: metricSample("memory_bytes", 3, fixedAt)},
 	}
-	lines, err := metricLines(records)
+	lines, err := metricLines(records, &metricCounters{})
 	if err == nil {
 		t.Fatal("a batch with a malformed record was read")
 	}
@@ -104,7 +104,7 @@ func TestMetricLinesRefusesTheWholeBatch(t *testing.T) {
 	if !strings.Contains(err.Error(), "sequence 2") {
 		t.Fatalf("the error does not name the record: %v", err)
 	}
-	ok, err := metricLines(records[:1])
+	ok, err := metricLines(records[:1], &metricCounters{})
 	if err != nil || len(ok) != 1 || ok[0] != "cpu_ns_total=1 at 2023-11-14T22:13:20Z" {
 		t.Fatalf("a good batch: %q, %v", ok, err)
 	}
@@ -172,5 +172,42 @@ func TestAGrantCoversMetricsOnlyWhenAskedFor(t *testing.T) {
 	}
 	if mask, err := parseStreams("stdout,stderr"); err != nil || mask&tenantobjects.WriteStreamMetrics != 0 {
 		t.Fatalf("the default --streams covers metrics: %d, %v", mask, err)
+	}
+}
+
+func TestAReplacedContainerIsSaidSoAcrossBatches(t *testing.T) {
+	var counters metricCounters
+	first := []observationbatch.Record{{Sequence: 1, Payload: metricSample("cpu_ns_total", 500, fixedAt)}}
+	if _, err := metricLines(first, &counters); err != nil {
+		t.Fatal(err)
+	}
+	// A value equal to the last one is not a new container.
+	same := []observationbatch.Record{{Sequence: 2, Payload: metricSample("cpu_ns_total", 500, fixedAt)}}
+	lines, err := metricLines(same, &counters)
+	if err != nil || strings.Contains(lines[0], "new container") {
+		t.Fatalf("an equal value is called a new container: %q, %v", lines, err)
+	}
+	// A lower value in the next batch is a replacement; another counter keeps its own last value.
+	back := []observationbatch.Record{
+		{Sequence: 3, Payload: metricSample("cpu_ns_total", 40, fixedAt)},
+		{Sequence: 4, Payload: metricSample("memory_bytes", 10, fixedAt)},
+	}
+	lines, err = metricLines(back, &counters)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(lines[0], "(lower than the last sample: a new container)") {
+		t.Fatalf("the replaced container is not said so: %q", lines[0])
+	}
+	if strings.Contains(lines[1], "new container") {
+		t.Fatalf("a first memory sample is called a new container: %q", lines[1])
+	}
+}
+
+func TestMetricsReportNamesTheSessionLimit(t *testing.T) {
+	var buf bytes.Buffer
+	metricsReport(&buf, false, time.Time{}, time.Time{})
+	if !strings.Contains(buf.String(), "a lease's second workload is not sampled") {
+		t.Fatalf("the one-container limit is not in the report: %q", buf.String())
 	}
 }

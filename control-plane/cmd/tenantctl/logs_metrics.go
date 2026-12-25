@@ -31,18 +31,48 @@ const metricsSilentAfter = 3 * time.Minute
 // sampleNames are the counters the Agent writes as samples. A sample under any other name is malformed.
 var sampleNames = map[string]bool{"cpu_ns_total": true, "memory_bytes": true, "egress_bytes_total": true}
 
+// metricCounters remembers the last value read for each counter of one stream, across batches. A sample carries no
+// container label, so one session follows one container: a value lower than the last one means the container was
+// replaced (ADR-053 §5, SG179), and the reader says so instead of treating it as a counter that went back.
+type metricCounters struct {
+	last map[string]int64
+}
+
 // metricLines decodes the metrics records of one batch. It is all or nothing: one malformed record refuses the batch,
 // so none of its records is printed.
-func metricLines(records []observationbatch.Record) ([]string, error) {
+func metricLines(records []observationbatch.Record, counters *metricCounters) ([]string, error) {
 	lines := make([]string, 0, len(records))
 	for _, record := range records {
 		line, err := metricLine(record.Payload)
 		if err != nil {
 			return nil, fmt.Errorf("metrics record at sequence %d is malformed: %w", record.Sequence, err)
 		}
+		if name, value, ok := sampleValue(record.Payload); ok {
+			if counters.last == nil {
+				counters.last = map[string]int64{}
+			}
+			if prev, seen := counters.last[name]; seen && value < prev {
+				line += " (lower than the last sample: a new container)"
+			}
+			counters.last[name] = value
+		}
 		lines = append(lines, line)
 	}
 	return lines, nil
+}
+
+// sampleValue returns the counter and value of a sample payload, when the payload is one. It is called only after
+// metricLine accepted the payload, so the layout is known to be right.
+func sampleValue(payload []byte) (string, int64, bool) {
+	if len(payload) < 2 || payload[0] != metricKindSample {
+		return "", 0, false
+	}
+	n := int(payload[1])
+	if len(payload) < 2+n+8 {
+		return "", 0, false
+	}
+	name := string(payload[2 : 2+n])
+	return name, int64(binary.LittleEndian.Uint64(payload[2+n : 2+n+8])), true
 }
 
 // metricLine decodes one metrics payload into the line the reader prints. Any byte beyond the record is an error.
@@ -123,6 +153,7 @@ func metricLine(payload []byte) (string, error) {
 // newest sample is too old. last is the time of the newest verified record, when hasRecords is set.
 func metricsReport(report io.Writer, hasRecords bool, now, last time.Time) {
 	fmt.Fprintln(report, "storage, ingress and GPU: not available (the Agent does not sample them)")
+	fmt.Fprintln(report, "one session follows one container: a lease's second workload is not sampled, and a sample lower than the last one is a new container")
 	switch {
 	case !hasRecords:
 		fmt.Fprintln(report, "no metrics sample has been read yet")
