@@ -1039,7 +1039,9 @@ fn parse_security_group_rule(
 // which this dispatches to `connect_with_http_defaults()`
 // (bollard.rs's own doc comment: "sourced from the DOCKER_HOST
 // environment variable") instead.
-fn connect_docker() -> Result<Docker, bollard::errors::Error> {
+/// The Docker client the executor uses. The log path uses the same one: bollard's local defaults
+/// ignore a DOCKER_HOST that names a socket proxy (SG80).
+pub fn connect_docker() -> Result<Docker, bollard::errors::Error> {
     let uses_tcp = std::env::var("DOCKER_HOST")
         .map(|host| host.starts_with("tcp://") || host.starts_with("http://"))
         .unwrap_or(false);
@@ -12692,6 +12694,30 @@ mod tests {
             "{log:?}"
         );
         assert_eq!(log[1], format!("ended {workload}"));
+    }
+
+    #[tokio::test]
+    async fn a_container_running_before_the_observer_is_installed_is_told_once_on_resume() {
+        // SG78: a container already running when the Agent starts was deployed before the log
+        // observer existed. Installing it and resuming tells it once, and resuming again tells nothing new.
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let plain = executor(engine.clone(), directory.path(), 2);
+        let request = numbered_request("45");
+        let workload = request.workload_id.clone();
+        plain.deploy(request).await.expect("deploy");
+        // The state is locked by one executor at a time: the restart is a new executor on the same state.
+        drop(plain);
+
+        let told = Arc::new(Told::default());
+        let installed = executor(engine.clone(), directory.path(), 2).with_observer(told.clone());
+        installed.resume_observer().expect("resume");
+        let log = told.0.lock().expect("told").clone();
+        assert_eq!(log.len(), 1, "the running container is told once: {log:?}");
+        assert!(
+            log[0].starts_with(&format!("running {workload} 45 ")),
+            "{log:?}"
+        );
     }
 
     #[tokio::test]

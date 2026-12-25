@@ -1795,6 +1795,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         log_switch,
         chain_verifier.is_some(),
         encryption_keypair.is_some(),
+        chain_account.is_some(),
     )
     .map_err(|reason| anyhow::anyhow!(reason))?;
     // ADR-044 Amendment 2: an Agent in verify or pull whose chain stays unreachable says so,
@@ -2265,6 +2266,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     let function_service = Arc::new(agent_core::invocation_service::InvocationService::new(
         Vec::new(),
     ));
+    let docker_for_resume = Arc::clone(&docker_executor);
     let executor: Arc<dyn Executor> = Arc::new(agent_executor::RoutingExecutor::new(
         docker_executor,
         vm_executor.map(|vm| vm as Arc<dyn Executor>),
@@ -2619,7 +2621,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                 ));
                 let observer = log_wiring::build_observer(
                     sources,
-                    bollard::Docker::connect_with_local_defaults()?,
+                    agent_executor::connect_docker()?,
                     Arc::new(identity_manager.composite_identity()?),
                     identity_manager.ed25519_seed(),
                     account,
@@ -2627,9 +2629,12 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     tokio::runtime::Handle::current(),
                 );
                 log_late.set(Arc::new(observer));
+                // SG78: a container already running at this start is told again, and the observer
+                // gets it now; a remembered call is not told twice (the executor's own record decides).
+                docker_for_resume
+                    .resume_observer()
+                    .map_err(|error| anyhow::anyhow!("tenant logs: resume: {error:?}"))?;
             }
-            log_wiring::ensure_observer(log_switch, log_late.is_set())
-                .map_err(|reason| anyhow::anyhow!(reason))?;
             layer_delivery = delivery.clone();
             if let Some(factory) = image_layer_factory(
                 layer_delivery.clone(),
@@ -2719,6 +2724,9 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             );
         }
     }
+    // ADR-053 OW1b: with the switch on, the observer must be installed on every start path (SG79).
+    log_wiring::ensure_observer(log_switch, log_late.is_set())
+        .map_err(|reason| anyhow::anyhow!(reason))?;
     let (event_bus, mut events) = tokio::sync::mpsc::channel(100);
     let event_executor = Arc::clone(&executor);
 
@@ -5984,9 +5992,9 @@ mod tests {
         persist_config_at(&path, &AgentConfig::default()).unwrap();
         let read = || parse_config(&fs::read_to_string(&path).unwrap()).unwrap();
 
-        assert!(log_wiring::check_for_start(&read(), false, false, false).is_ok());
+        assert!(log_wiring::check_for_start(&read(), false, false, false, false).is_ok());
 
-        let error = log_wiring::check_for_start(&read(), true, false, false).unwrap_err();
+        let error = log_wiring::check_for_start(&read(), true, false, false, false).unwrap_err();
         assert!(error.contains("OPENINFRA_TENANT_LOGS_ENABLED"));
         assert!(error.contains("a chain source"));
         assert!(error.contains("storage mailbox"));
@@ -5994,11 +6002,18 @@ mod tests {
 
         let mut configured = read();
         configured.chain.mailboxes = vec!["https://storage.example:8443".to_string()];
-        let error = log_wiring::check_for_start(&configured, true, true, false).unwrap_err();
+        configured.chain.chain_mode = agent_core::ChainMode::Pull;
+        let error = log_wiring::check_for_start(&configured, true, true, false, true).unwrap_err();
         assert!(error.contains("encryption key"));
         assert!(!error.contains("storage mailbox"));
 
-        assert!(log_wiring::check_for_start(&configured, true, true, true).is_ok());
+        // Verify mode starts the log path nowhere (SG79): it is refused, not silent.
+        let mut verify = configured.clone();
+        verify.chain.chain_mode = agent_core::ChainMode::Verify;
+        let error = log_wiring::check_for_start(&verify, true, true, true, true).unwrap_err();
+        assert!(error.contains("pull"));
+
+        assert!(log_wiring::check_for_start(&configured, true, true, true, true).is_ok());
     }
 
     /// The operator moves `chain_mode` while a join is still retrying: the id goes
