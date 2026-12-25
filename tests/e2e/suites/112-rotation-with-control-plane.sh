@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+# Suite 112: a provider that has a Control Plane can rotate its key (ADR-049 Amendment 6).
+#
+# First half. A pull-mode Agent joins through the Control Plane, runs a tenant's
+# workload, and then rotates its key while the Control Plane is up:
+#   1. the Agent joins, publishes its offer and encryption key, and runs workload A;
+#   2. the Agent is stopped and its state folder is copied as it was before the
+#      rotation (the old key and the old certificate);
+#   3. `agent-cli rotate-key` runs with the Control Plane up and reports the new key;
+#   4. the Agent starts again, joins again by itself, and its heartbeat is accepted;
+#   5. workload A is still running: its lease is still followed;
+#   6. a new workload B is accepted and runs from its sealed spec;
+#   7. the old state folder is refused: its join with the old key fails, and it is
+#      never accepted by a heartbeat.
+#
+# Second half, added after the first run: usage billed after the rotation, the logs
+# of a lease read back, and an Agent off longer than its certificate's life coming
+# back (with a short certificate life set for this test only).
+#
+# Precondition: the full Compose stack is up (`make dev-up`). About 25 minutes.
+set -euo pipefail
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+export E2E_REPO_ROOT="$repo_root"
+# shellcheck source=tests/e2e/lib/common.sh
+. "$repo_root/tests/e2e/lib/common.sh"
+
+require_stack_up postgres redis blockchain-node control-plane docker-socket-proxy provider-agent
+ensure_shared_binaries
+ensure_chainverify_tool
+
+chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)}"
+
+# The delivery runtime must be the pair tenantctl encodes against (as in suite 70).
+tenant_spec_version="$(grep -oE 'SupportedSpecVersion\s*=\s*[0-9]+' "$repo_root/control-plane/pkg/tenantclient/runtime_version_generated.go" | grep -oE '[0-9]+')"
+tenant_tx_version="$(grep -oE 'SupportedTransactionVersion\s*=\s*[0-9]+' "$repo_root/control-plane/pkg/tenantclient/runtime_version_generated.go" | grep -oE '[0-9]+')"
+chain_version_json="$(curl -s -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"state_getRuntimeVersion","params":[]}' "$chain_rpc")"
+chain_spec_version="$(grep -oE '"specVersion":[0-9]+' <<<"$chain_version_json" | grep -oE '[0-9]+')"
+chain_tx_version="$(grep -oE '"transactionVersion":[0-9]+' <<<"$chain_version_json" | grep -oE '[0-9]+')"
+if [[ "$chain_spec_version" != "$tenant_spec_version" || "$chain_tx_version" != "$tenant_tx_version" ]]; then
+  fail "the chain's runtime version (spec=$chain_spec_version tx=$chain_tx_version) is not the pair tenantctl encodes against (spec=$tenant_spec_version tx=$tenant_tx_version)"
+fi
+log "runtime version gate passed (spec=$chain_spec_version tx=$chain_tx_version)"
+
+# The tools: mailbox and tenantctl, built as in suite 70.
+if [[ ! -x "${E2E_BIN_DIR:-}/mailbox" || ! -x "${E2E_BIN_DIR:-}/tenantctl" ]]; then
+  if [[ -z "${E2E_BIN_DIR:-}" ]]; then
+    E2E_BIN_DIR="$(mktemp -d)"
+    export E2E_BIN_DIR
+    register_cleanup "rm -rf \"$E2E_BIN_DIR\""
+  fi
+  ( cd "$repo_root/control-plane" && go build -o "$E2E_BIN_DIR/mailbox" ./cmd/mailbox )
+  ( cd "$repo_root/control-plane" && go build -o "$E2E_BIN_DIR/tenantctl" ./cmd/tenantctl )
+fi
+
+test_dir="$(mktemp -d)"
+register_cleanup "rm -rf \"$test_dir\""
+
+# Every always-on Compose provider is stopped, so the suite's Agent is the only candidate (as in suite 70).
+declare -a stopped_services=()
+for svc in provider-agent provider-agent-2 provider-agent-3; do
+  "${compose[@]}" ps --status running --services 2>/dev/null | grep -qx "$svc" || continue
+  "${compose[@]}" stop "$svc" >/dev/null || fail "could not stop $svc"
+  svc_provider_id="$(psql_exec "SELECT provider_id FROM providers WHERE agent_endpoint='https://${svc}:50052' ORDER BY registered_at DESC LIMIT 1;" | tr -d '[:space:]' || true)"
+  if [[ "$svc_provider_id" =~ ^[0-9a-f]{64}$ ]]; then
+    wait_until 120 5 "provider $svc's heartbeat TTL expires" heartbeat_ttl_expired "$svc_provider_id" \
+      || fail "provider $svc's heartbeat never expired after stop"
+  fi
+  stopped_services+=("$svc")
+done
+if [[ ${#stopped_services[@]} -gt 0 ]]; then
+  register_cleanup "${compose[*]} start ${stopped_services[*]} >/dev/null 2>&1 || true"
+fi
+
+peer_id="$(blockchain_node_peer_id)" || fail "cannot discover blockchain-node's p2p peer id"
+chain_spec_path="$test_dir/chain-spec-dev.json"
+export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/$(e2e_port BLOCKCHAIN_P2P_PORT 30333)/p2p/$peer_id" \
+  || fail "chain spec export failed"
+
+mailbox_port=$((28112 + ${OPENINFRA_PORT_OFFSET:-0}))
+mailbox_log="$test_dir/mailbox.log"
+( "$E2E_BIN_DIR/mailbox" --chain "$chain_rpc" --listen "127.0.0.1:${mailbox_port}" --max-leases 64 --sweep-secs 10 ) \
+  >"$mailbox_log" 2>&1 &
+mailbox_pid=$!
+register_cleanup "kill $mailbox_pid >/dev/null 2>&1 || true; wait $mailbox_pid 2>/dev/null || true"
+mailbox_ready=0
+for _ in $(seq 1 15); do
+  if curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${mailbox_port}/envelopes/1" | grep -qE '404|400'; then
+    mailbox_ready=1
+    break
+  fi
+  sleep 1
+done
+[[ "$mailbox_ready" == "1" ]] || fail "the mailbox never answered (see $mailbox_log)"
+
+# -- 1. the joined Agent ------------------------------------------------------
+
+agent_dir="$(mktemp -d)"
+agent_port=$((50180 + ${OPENINFRA_PORT_OFFSET:-0}))
+zone_112="e2e-112-$(date +%s)-$RANDOM"
+provider_id="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_MIN_FUNDED_SECS=1 E2E_AGENT_ZONE="$zone_112" E2E_AGENT_ENROLL=1 \
+  start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "http://127.0.0.1:${mailbox_port}")" \
+  || fail "the Agent did not join and start"
+log "the Agent joined through the Control Plane as $provider_id"
+
+wait_until 120 2 "the Agent's encryption key publication" \
+  grep -qE "encryption key published on chain|already carries this Agent's encryption key" "$agent_dir/start.log" \
+  || fail "the Agent never published its encryption key (see $agent_dir/start.log)"
+
+agent_chain_account="$(cd "$agent_dir" && "$E2E_BIN_DIR/agent-cli" account)" \
+  || fail "could not derive the Agent's chain account"
+[[ "$agent_chain_account" =~ ^[0-9a-f]{64}$ ]] || fail "the Agent's chain account is not 64-hex: '$agent_chain_account'"
+wait_until_reporting 180 5 "the Agent's on-chain resource offer" --fatal 3 -- \
+  "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$agent_chain_account" \
+  || fail "the Agent's on-chain resource offer never landed (account $agent_chain_account)"
+
+docker pull -q registry.k8s.io/pause:3.9 >/dev/null
+image_ref="$(docker inspect --format='{{index .RepoDigests 0}}' registry.k8s.io/pause:3.9)"
+
+# submit_workload <seed file> <workload id> <output file>: submits, checks the lease is on this Agent and its spec was
+# delivered, then funds its escrow. Sets last_lease.
+submit_workload() {
+  local seed="$1" wid="$2" out="$3" account
+  if [[ ! -s "$seed" ]]; then
+    (umask 077 && head -c 32 /dev/urandom >"$seed")
+  fi
+  account="$("$E2E_BIN_DIR/tenantctl" account --wallet "$seed")" || fail "tenantctl account failed for $wid"
+  SUBSTRATE_RPC_URL="$chain_rpc" "$repo_root/deployments/scripts/fund-dev-providers.sh" \
+    "$account:suite112-$wid" >/dev/null || fail "could not fund the tenant of $wid"
+  "$E2E_BIN_DIR/tenantctl" submit --wallet "$seed" --chain "$chain_rpc" \
+    --mailboxes "http://127.0.0.1:${mailbox_port}" \
+    --image "$image_ref" --workload-id "$wid" --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
+    --zone "$zone_112" --duration-blocks 20000 --wait-secs 120 >"$out" 2>&1 \
+    || { cat "$out" >&2; fail "the submission of $wid failed"; }
+  last_lease="$(sed -n 's/^lease: *//p' "$out" | head -1)"
+  [[ "$last_lease" =~ ^[0-9]+$ ]] || fail "no lease id for $wid (see $out)"
+  grep -qE "^provider: *$agent_chain_account\$" "$out" && grep -q "delivery:.*HTTP 200" "$out" \
+    || { cat "$out" >&2; fail "the lease of $wid is not on this Agent, or its spec was not delivered"; }
+  "$E2E_BIN_DIR/tenantctl" escrow fund --wallet "$seed" --chain "$chain_rpc" \
+    --lease "$last_lease" --provider "$agent_chain_account" --max-charge 600 \
+    --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 --schema 1 \
+    --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --network-mb-per-second 0 \
+    --yes >"$out.escrow" 2>&1 || { cat "$out.escrow" >&2; fail "the escrow of $wid could not be funded"; }
+}
+
+# Waits until the Agent's own log shows the workload deployed from its sealed spec, and the workload is RUNNING.
+wait_running() {
+  local wid="$1" log_file="$2"
+  wait_until 240 3 "workload $wid to deploy from its sealed spec" \
+    bash -c "grep 'pull-path deploy succeeded from a verified tenant-signed spec' '$log_file' | grep -qF '$wid'" \
+    || fail "workload $wid did not deploy (see $log_file)"
+  wait_until 120 3 "workload $wid to be RUNNING" workload_state_is "$wid" RUNNING \
+    || fail "workload $wid is $(workload_state "$wid"), not RUNNING"
+}
+
+seed_a="$test_dir/tenant-a.key"
+wid_a="$(uuidgen)"
+submit_workload "$seed_a" "$wid_a" "$test_dir/submit-a.out"
+lease_a="$last_lease"
+wait_running "$wid_a" "$agent_dir/start.log"
+log "before the rotation: workload $wid_a runs on lease $lease_a"
+
+# -- 2. the old state, kept -----------------------------------------------------
+
+old_pid="$(cat "$agent_dir/agent.pid")"
+kill "$old_pid" || fail "could not stop the Agent before the rotation"
+wait_until 60 1 "the Agent to exit" bash -c "! kill -0 $old_pid 2>/dev/null || grep -q '^State:.Z' /proc/$old_pid/status" \
+  || fail "the Agent did not exit"
+old_dir="$test_dir/agent-before-rotation"
+cp -a "$agent_dir" "$old_dir" || fail "could not keep the state folder from before the rotation"
+cp "$agent_dir/start.log" "$agent_dir/start-before-rotation.log"
+
+# -- 3. the rotation, with the Control Plane up ------------------------------------
+
+SUBSTRATE_RPC_URL="$chain_rpc" "$repo_root/deployments/scripts/fund-dev-providers.sh" \
+  "$agent_chain_account:suite112-rotation" >/dev/null || fail "could not top up the provider's account"
+rotate_out="$(cd "$agent_dir" && env -u OPENINFRA_AGENT_PORTAL_KEYS_FILE "$E2E_BIN_DIR/agent-cli" rotate-key 2>&1)" \
+  || fail "agent-cli rotate-key failed with the Control Plane up: $rotate_out"
+grep -q "^Rotated: the provider account $agent_chain_account is now signed for by the key " <<<"$rotate_out" \
+  || fail "rotate-key did not report a new key for $agent_chain_account: $rotate_out"
+log "$rotate_out"
+
+# -- 4. the restart: join again by itself -------------------------------------------
+
+launch_agent "$agent_dir" "$agent_dir/agent.pid" || fail "the Agent did not start after the rotation"
+wait_until 300 3 "the Agent to join again by itself and have its heartbeat accepted" \
+  bash -c "grep -q 'joining again' '$agent_dir/start.log' && grep -q 'heartbeat accepted' '$agent_dir/start.log'" \
+  || fail "the rotated Agent did not join again and get a heartbeat accepted (see $agent_dir/start.log)"
+log "the rotated Agent joined again by itself and its heartbeat is accepted"
+
+# -- 5. the lease from before the rotation is still followed ------------------------
+
+workload_state_is "$wid_a" RUNNING || fail "workload $wid_a left RUNNING after the rotation: $(workload_state "$wid_a")"
+log "workload $wid_a is still RUNNING on lease $lease_a after the rotation"
+
+# -- 6. a new deploy after the rotation ---------------------------------------------
+
+seed_b="$test_dir/tenant-b.key"
+wid_b="$(uuidgen)"
+submit_workload "$seed_b" "$wid_b" "$test_dir/submit-b.out"
+wait_running "$wid_b" "$agent_dir/start.log"
+log "after the rotation: a new workload $wid_b runs on lease $last_lease"
+
+# -- 7. the old state is refused --------------------------------------------------
+
+kill "$(cat "$agent_dir/agent.pid")" 2>/dev/null || true
+wait_until 60 1 "the rotated Agent to exit" bash -c "! kill -0 \$(cat '$agent_dir/agent.pid') 2>/dev/null" \
+  || fail "the rotated Agent did not exit before the old state is tried"
+
+if (cd "$old_dir" && timeout 150 "$E2E_BIN_DIR/agent-cli" join >"$test_dir/old-join.out" 2>&1); then
+  fail "a join with the old key was accepted after the rotation: $(cat "$test_dir/old-join.out")"
+fi
+log "a join with the old key is refused after the rotation"
+
+launch_agent "$old_dir" "$old_dir/agent.pid" || fail "the old state did not start for the refusal check"
+wait_until 150 3 "the old state to be refused by its heartbeat" \
+  grep -q "joining again" "$old_dir/start.log" \
+  || fail "the old state never tried to join again (see $old_dir/start.log)"
+if grep -q "heartbeat accepted" "$old_dir/start.log"; then
+  fail "the old state's heartbeat was accepted after the rotation (see $old_dir/start.log)"
+fi
+kill "$(cat "$old_dir/agent.pid")" 2>/dev/null || true
+log "the old state's certificate is refused after the rotation"
+
+log "suite 112 (first half) passed: the rotation with the Control Plane up, the join again, the lease followed, a new deploy, and the old key and certificate refused"
