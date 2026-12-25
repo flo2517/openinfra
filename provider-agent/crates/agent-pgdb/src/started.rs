@@ -166,6 +166,17 @@ impl ContainerEngine for GuardedEngine {
         self.inner.ensure_tenant_network(grant).await
     }
 
+    async fn tenant_network_subnet(
+        &self,
+        network: &TenantNetwork,
+    ) -> Result<String, ExecutorError> {
+        self.inner.tenant_network_subnet(network).await
+    }
+
+    async fn container_tenant_subnet(&self, container_id: &str) -> Result<String, ExecutorError> {
+        self.inner.container_tenant_subnet(container_id).await
+    }
+
     async fn remove_tenant_network(&self, tenant: TenantAccount) -> Result<(), ExecutorError> {
         self.inner.remove_tenant_network(tenant).await
     }
