@@ -268,7 +268,7 @@ func (s *Store) Append(e queueentry.Entry, signature, ciphertext []byte) error {
 		limit = s.cfg.MaxQueueBytes
 	}
 	if s.queues[qh]+int64(len(frame)) > limit {
-		return fmt.Errorf("%w: this replica holds %d of its %d bytes for the queue; space comes back once entries are acknowledged",
+		return fmt.Errorf("%w: this replica holds %d of its %d bytes for the queue; space comes back once every consumer has acknowledged the entries and they are past the store's retention (14 days)",
 			ErrResourceExhausted, s.queues[qh], limit)
 	}
 	if tip == 0 {
@@ -433,7 +433,7 @@ func (s *Store) Close() {
 func (s *Store) activeSegment(c *chain, qh string, producer [32]byte, n int64) (*segment, error) {
 	if len(c.segs) > 0 {
 		last := c.segs[len(c.segs)-1]
-		if last.size+n <= s.cfg.MaxSegmentBytes || last.count == 0 {
+		if last.size+n <= s.segmentLimit(qh) || last.count == 0 {
 			return last, nil
 		}
 	}
@@ -459,6 +459,26 @@ func (s *Store) activeSegment(c *chain, qh string, producer [32]byte, n int64) (
 	c.segs = append(c.segs, seg)
 	return seg, nil
 }
+
+// segmentLimit is the most bytes one segment of a queue holds. A segment is a sixteenth of the queue's own size,
+// at most the configured maximum and at least minSegmentBytes. A queue smaller than one configured segment would
+// otherwise keep its only segment for ever, and an acked queue would stay full. The newest segment of each
+// producer's chain is never freed, so the bytes it keeps are at most a sixteenth of the queue per producer.
+func (s *Store) segmentLimit(qh string) int64 {
+	max := s.cfg.MaxSegmentBytes
+	if lim := s.limits[qh]; lim > 0 {
+		sized := lim / 16
+		if sized < minSegmentBytes {
+			sized = minSegmentBytes
+		}
+		if sized < max {
+			max = sized
+		}
+	}
+	return max
+}
+
+const minSegmentBytes = 64 << 10
 
 func (s *Store) readLoc(l loc) (Stored, error) {
 	buf := make([]byte, l.n)

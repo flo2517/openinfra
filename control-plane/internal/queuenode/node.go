@@ -209,12 +209,18 @@ func (n *Node) ReserveQueueAt(queueID []byte, policyBytes uint64) (closed bool, 
 	if want > n.cfg.MaxQueueBytes {
 		return refuse(fmt.Errorf("the queue asks for %d bytes, this node accepts at most %d per queue", want, n.cfg.MaxQueueBytes))
 	}
-	if want > old {
+	// The node keeps room for what the queue holds, even above its size: lowering a size frees nothing that
+	// is still on disk. The append limit is still the size the owner states.
+	keep := want
+	if held > keep {
+		keep = held
+	}
+	if keep > old {
 		var total int64
 		for _, v := range n.promised {
 			total += v
 		}
-		if free := n.cfg.MaxTotalBytes - total; want-old > free {
+		if free := n.cfg.MaxTotalBytes - total; keep-old > free {
 			if reserved {
 				// A raise without room is not granted: the queue keeps the size it had.
 				return false, nil
@@ -222,7 +228,7 @@ func (n *Node) ReserveQueueAt(queueID []byte, policyBytes uint64) (closed bool, 
 			return refuse(fmt.Errorf("the queue asks for %d more bytes, this node has %d left for all queues", want-old, free))
 		}
 	}
-	n.promised[key] = want
+	n.promised[key] = keep
 	n.cfg.Store.SetQueueLimit(queueID, want)
 	return false, nil
 }

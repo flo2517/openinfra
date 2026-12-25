@@ -61,6 +61,10 @@ const MaxPolicyListLen = 64
 
 // Validate refuses a policy the queue could not honour: quorum above the
 // replication factor, or a zero count.
+// QueueMinMaxBytes is the least a queue may state: three of the largest entries the store takes (256 KiB each).
+// A smaller queue can fill, be acked and still have no whole segment that is freed.
+const QueueMinMaxBytes = 3 * (256 << 10)
+
 func (p QueuePolicy) Validate() error {
 	switch {
 	case p.ReplicationFactor == 0:
@@ -73,6 +77,8 @@ func (p QueuePolicy) Validate() error {
 		return errors.New("max receives must be at least 1")
 	case p.MaxBytes == 0:
 		return errors.New("max bytes must be set: the owner states how much the queue may hold on each replica")
+	case p.MaxBytes < QueueMinMaxBytes:
+		return fmt.Errorf("max bytes must hold at least three entries of the largest size (%d bytes): a queue that smaller could fill and never free space", QueueMinMaxBytes)
 	case p.Owner == ([32]byte{}):
 		return errors.New("owner must be set")
 	case len(p.Producers) == 0 || len(p.Producers) > MaxPolicyListLen:
