@@ -225,6 +225,8 @@ jobs:
           # loading or ordering between packages is needed.
           OPENINFRA_TEST_DATABASE_URL: postgres://openinfra:openinfra@127.0.0.1:5432/openinfra_test?sslmode=disable
           OPENINFRA_REQUIRE_ARCHIVE_TO_FILE: "1"
+          # Runs the TLS replica test on this runner's private interface address (see the test).
+          OPENINFRA_TLS_PROCESS_PROOF: "1"
         # -count=1: setup-go's cache: true (default) restores GOCACHE
         # across runs keyed on go.sum, and blockchainbridge's spec_version
         # drift test reads a file outside the Go module that go test's

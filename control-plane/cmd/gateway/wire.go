@@ -331,7 +331,7 @@ func (a *app) serve(ctx context.Context, logger *slog.Logger) error {
 	defer a.revisions.Close()
 	startOwn := func() {
 		go func() {
-			if err := http.Serve(a.ownLn, a.own.Handler()); err != nil && !errors.Is(err, context.Canceled) {
+			if err := a.own.Serve(ctx, a.ownLn); err != nil && !errors.Is(err, context.Canceled) {
 				logger.Error("gateway: own-domain intake stopped", "error", err)
 			}
 		}()

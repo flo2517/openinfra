@@ -182,3 +182,38 @@ func TestAgentEndpointRejectsAnOversizedProviderID(t *testing.T) {
 		t.Fatalf("status = %d, want 400", recorder.Code)
 	}
 }
+
+// A rotated provider's endpoint carries the key in force: the present key, not the account's first key.
+func TestAgentEndpointOfARotatedProviderCarriesThePresentKey(t *testing.T) {
+	ctx, server, pool := newAuthTestServer(t)
+	handler := server.Handler()
+
+	first := make([]byte, 32)
+	first[0] = 0xAB
+	present := make([]byte, 32)
+	present[0] = 0xCD
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO providers (provider_id, public_key, protocol_version, agent_version, capabilities, status, registered_at, agent_endpoint)
+		VALUES ('provider-rotated-endpoint', $1, '1', 'test', $2, 2, now(), 'https://agent.example.invalid:50052')`,
+		first, []byte{},
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE providers SET present_public_key = $1 WHERE provider_id = 'provider-rotated-endpoint'`, present); err != nil {
+		t.Fatal(err)
+	}
+
+	recorder := doJSON(t, handler, http.MethodGet, "/api/v1/agent-endpoint/provider-rotated-endpoint", nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	var response struct {
+		PublicKey string `json:"public_key"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.PublicKey != hex.EncodeToString(present) {
+		t.Fatalf("public_key = %q, want the present key %q", response.PublicKey, hex.EncodeToString(present))
+	}
+}
