@@ -55,7 +55,7 @@ use agent_core::local_state::UsageTotals;
 use agent_core::{
     disconnect::DisconnectState,
     identity::IdentityManager,
-    local_state::{LocalState, LocalStateError},
+    local_state::{docker_volume_name, LocalState, LocalStateError},
     AgentConfig, ChainMode,
 };
 use agent_inventory::InventoryManager;
@@ -553,6 +553,60 @@ const METERING_FLOOR_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// This Agent's gRPC service implementation.
 impl AgentGrpcServer {
+    /// The executor mounts a volume only for the account it was made for.
+    /// Keeps the account of this lease, and reads it for the records that
+    /// mounted a volume of this request before it was kept. A chain that
+    /// cannot be read asks the caller to try again.
+    async fn note_consumers(
+        &self,
+        chain: &dyn ChainVerifier,
+        req: &DeployRequest,
+        consumer: [u8; 32],
+        account: &[u8; 32],
+    ) -> Result<(), Status> {
+        let failed =
+            |error: LocalStateError| Status::internal(format!("local state failed: {error}"));
+        self.local_state
+            .note_lease_consumer(&req.lease_id, consumer)
+            .map_err(failed)?;
+        let asked: Vec<String> = req
+            .volumes
+            .iter()
+            .map(|volume| docker_volume_name(&volume.volume_id))
+            .collect();
+        if asked.is_empty() {
+            return Ok(());
+        }
+        for record in self.local_state.workloads().map_err(failed)? {
+            if record.tenant.is_some()
+                || !self.local_state.is_named(&record)
+                || !record
+                    .volume_mounts
+                    .iter()
+                    .any(|used| asked.contains(&used.volume_name))
+                || self
+                    .local_state
+                    .lease_consumer(&record.lease_id)
+                    .map_err(failed)?
+                    .is_some()
+            {
+                continue;
+            }
+            let Ok(lease_id) = record.lease_id.parse::<u64>() else {
+                continue;
+            };
+            let lease = chain.read_lease(lease_id).await.map_err(|error| {
+                Status::unavailable(format!("could not read lease {lease_id}: {error}"))
+            })?;
+            if let Some(lease) = lease.filter(|lease| lease.provider == *account) {
+                self.local_state
+                    .note_lease_consumer(&record.lease_id, lease.consumer)
+                    .map_err(failed)?;
+            }
+        }
+        Ok(())
+    }
+
     /// A stop is made under the workload's lease (ADR-064: several Portals may
     /// serve one Agent). Another lease is refused, and so is none when several
     /// Portal keys are pinned. Checked before anything is given up.
@@ -976,12 +1030,16 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                     );
                     return Err(refusal.into_status(&req));
                 }
-                Ok(Ok(())) => {
+                Ok(Ok(consumer)) => {
                     info!(
                         lease_id = %req.lease_id,
                         workload_id = %req.workload_id,
                         "deploy passed chain verification (check 0 readiness + checks 1-4)"
                     );
+                    let noted = self.note_consumers(&**chain, &req, consumer, &account);
+                    tokio::time::timeout(timeout, noted)
+                        .await
+                        .map_err(|_| Status::unavailable("reading the chain timed out"))??;
                 }
             }
         }
@@ -1714,7 +1772,7 @@ async fn run_predeploy_verification(
     local_state: &LocalState,
     req: &DeployRequest,
     account: &[u8; 32],
-) -> Result<(), PreDeployRefusal> {
+) -> Result<[u8; 32], PreDeployRefusal> {
     // -- Check 0: chain readiness (design §3.2) ----------------------------
     // Synced (a source without a finalized head refuses), runtime-version
     // exact-match, and the ADR-044 §5 lag gate. This is also what makes
@@ -2040,7 +2098,8 @@ async fn run_predeploy_verification(
         .expect_workload(&req.workload_id, &req.lease_id, lease.resource_hash)
         .map_err(|error| {
             PreDeployRefusal::VerificationError(format!("local state write failed: {error}"))
-        })
+        })?;
+    Ok(lease.consumer)
 }
 
 #[cfg(test)]
@@ -3909,6 +3968,108 @@ mod tests {
             status.message()
         );
         // Strictly before the executor: the event bus was never touched.
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_pushed_deploy_keeps_its_leases_consumer_and_reads_that_of_older_volumes() {
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let image =
+            "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        let definition = definition(2.0, 4096, None);
+        let chain = MockChain::new();
+        chain.with_lease(7, &lease_for(account, &definition, image));
+        // The lease of a volume an older record mounts, and another provider's.
+        let older = Lease {
+            consumer: [0x33; 32],
+            ..lease_for(account, &definition, image)
+        };
+        chain.with_lease(5, &older);
+        let elsewhere = Lease {
+            provider: [0x44; 32],
+            ..older.clone()
+        };
+        chain.with_lease(6, &elsewhere);
+        let (server, receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(Arc::new(chain) as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        for (workload_id, lease_id) in [("older", "5"), ("elsewhere", "6")] {
+            let mut record = workload_record(workload_id, lease_id, WorkloadPhase::Stopped);
+            record.volume_mounts = vec![agent_core::local_state::VolumeMount {
+                volume_name: docker_volume_name("6f0e3f0a-0000-4000-8000-000000000000"),
+                mount_path: "/data".to_string(),
+                read_only: false,
+            }];
+            server
+                .local_state
+                .reserve_workload(&record, 8)
+                .expect("reserve");
+        }
+        let mut request = deploy_request("workload-7", "7", image, definition, None);
+        request.volumes = vec![crate::proto::VolumeAttachment {
+            volume_id: "6f0e3f0a-0000-4000-8000-000000000000".to_string(),
+            mount_path: "/data".to_string(),
+            ..Default::default()
+        }];
+        let local_state = server.local_state.clone();
+        drive_deploy(server, receiver, Request::new(request))
+            .await
+            .expect("deploy");
+
+        let kept = |lease_id| local_state.lease_consumer(lease_id).expect("read");
+        assert_eq!(kept("7"), Some([0x22; 32]));
+        assert_eq!(kept("5"), Some([0x33; 32]));
+        assert_eq!(kept("6"), None, "another provider's lease says nothing");
+    }
+
+    #[tokio::test]
+    async fn a_lease_that_cannot_be_read_asks_for_another_try() {
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let image =
+            "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        let definition = definition(2.0, 4096, None);
+        let chain = MockChain::new();
+        chain.with_lease(7, &lease_for(account, &definition, image));
+        chain
+            .storage
+            .lock()
+            .unwrap()
+            .insert(codec::leases_storage_key(5), vec![0xff]);
+        let (server, mut receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(Arc::new(chain) as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        let volume_id = "6f0e3f0a-0000-4000-8000-000000000000";
+        let mut record = workload_record("older", "5", WorkloadPhase::Stopped);
+        record.volume_mounts = vec![agent_core::local_state::VolumeMount {
+            volume_name: docker_volume_name(volume_id),
+            mount_path: "/data".to_string(),
+            read_only: false,
+        }];
+        server
+            .local_state
+            .reserve_workload(&record, 8)
+            .expect("reserve");
+        let mut request = deploy_request("workload-7", "7", image, definition, None);
+        request.volumes = vec![crate::proto::VolumeAttachment {
+            volume_id: volume_id.to_string(),
+            mount_path: "/data".to_string(),
+            ..Default::default()
+        }];
+
+        let status = server
+            .deploy(Request::new(request))
+            .await
+            .expect_err("not now");
+
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
         assert!(receiver.try_recv().is_err());
     }
 
