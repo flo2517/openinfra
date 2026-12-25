@@ -102,6 +102,9 @@ const MESH_ROLE_TREE: &str = "mesh-role-v1";
 /// A managed database whose first start completed on this Agent. Key = workload id. Read from disk each pass,
 /// so a restarted Agent keeps the flag and its server stays ready only if this record is there.
 const DATABASE_STARTED_TREE: &str = "database-started-v1";
+/// The Agent's own record of a database's setup (first-start design, FS3/FS4). Key = workload id; value = one
+/// phase byte (1 started, 2 complete), the genesis hash (32), the lease number (8, big-endian).
+const DATABASE_SETUP_TREE: &str = "database-setup-v1";
 /// Databases that ended with no tenant known and no retention entry: their volumes are kept, and each start says so.
 const UNOWNED_TREE: &str = "database-volume-unowned-v1";
 /// DP15: databases the write gate stopped (ADR-076). Key = workload id; the reason is kept apart
@@ -808,6 +811,7 @@ pub struct LocalState {
     created: sled::Tree,
     mesh_roles: sled::Tree,
     database_started: sled::Tree,
+    database_setup: sled::Tree,
     unowned: sled::Tree,
     gate_stops: sled::Tree,
     group_claims: sled::Tree,
@@ -855,6 +859,7 @@ impl LocalState {
         let created = database.open_tree(CREATED_TREE)?;
         let mesh_roles = database.open_tree(MESH_ROLE_TREE)?;
         let database_started = database.open_tree(DATABASE_STARTED_TREE)?;
+        let database_setup = database.open_tree(DATABASE_SETUP_TREE)?;
         let unowned = database.open_tree(UNOWNED_TREE)?;
         let gate_stops = database.open_tree(GATE_STOP_TREE)?;
         let group_claims = database.open_tree(GROUP_CLAIM_TREE)?;
@@ -888,6 +893,7 @@ impl LocalState {
             created,
             mesh_roles,
             database_started,
+            database_setup,
             unowned,
             gate_stops,
             group_claims,
@@ -2145,6 +2151,76 @@ impl LocalState {
     }
 
     /// Records that a managed database's first start completed.
+    /// Writes the setup record "started" before a setup run (FS3): genesis and lease, flushed. A record that is
+    /// already complete is never moved back.
+    pub fn note_setup_started(
+        &self,
+        workload_id: &str,
+        genesis: &[u8; 32],
+        lease: u64,
+    ) -> Result<(), LocalStateError> {
+        if self.setup_record(workload_id)?.is_some_and(|r| r.complete) {
+            return Err(LocalStateError::CorruptMeshRole(workload_id.to_string()));
+        }
+        self.database_setup.insert(
+            workload_id.as_bytes(),
+            setup_bytes(1, genesis, lease).as_slice(),
+        )?;
+        self.database_setup.flush()?;
+        Ok(())
+    }
+
+    /// Moves the setup record to "complete", after the marker is on disk (FS3). Refused unless it was started
+    /// for the same genesis and lease.
+    pub fn note_setup_complete(
+        &self,
+        workload_id: &str,
+        genesis: &[u8; 32],
+        lease: u64,
+    ) -> Result<(), LocalStateError> {
+        match self.setup_record(workload_id)? {
+            Some(r) if &r.genesis == genesis && r.lease == lease => {
+                self.database_setup.insert(
+                    workload_id.as_bytes(),
+                    setup_bytes(2, genesis, lease).as_slice(),
+                )?;
+                self.database_setup.flush()?;
+                Ok(())
+            }
+            _ => Err(LocalStateError::CorruptMeshRole(workload_id.to_string())),
+        }
+    }
+
+    /// The setup record of a database, or `None` when none was written.
+    pub fn setup_record(
+        &self,
+        workload_id: &str,
+    ) -> Result<Option<SetupRecordState>, LocalStateError> {
+        let Some(bytes) = self.database_setup.get(workload_id.as_bytes())? else {
+            return Ok(None);
+        };
+        let b = bytes.as_ref();
+        if b.len() != 41 || !(b[0] == 1 || b[0] == 2) {
+            return Err(LocalStateError::CorruptMeshRole(workload_id.to_string()));
+        }
+        let mut genesis = [0u8; 32];
+        genesis.copy_from_slice(&b[1..33]);
+        let mut lease = [0u8; 8];
+        lease.copy_from_slice(&b[33..41]);
+        Ok(Some(SetupRecordState {
+            complete: b[0] == 2,
+            genesis,
+            lease: u64::from_be_bytes(lease),
+        }))
+    }
+
+    /// Removes a setup record (only after its data directory is gone, FS4).
+    pub fn forget_setup_record(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        self.database_setup.remove(workload_id.as_bytes())?;
+        self.database_setup.flush()?;
+        Ok(())
+    }
+
     pub fn note_database_started(&self, workload_id: &str) -> Result<(), LocalStateError> {
         self.database_started
             .insert(workload_id.as_bytes(), &[1u8][..])?;
@@ -4654,5 +4730,48 @@ mod mesh_role_store_tests {
             state.mesh_role(id),
             Err(LocalStateError::CorruptMeshRole(_))
         ));
+    }
+}
+
+/// The stored setup record of a database (see `LocalState::setup_record`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetupRecordState {
+    pub complete: bool,
+    pub genesis: [u8; 32],
+    pub lease: u64,
+}
+
+fn setup_bytes(phase: u8, genesis: &[u8; 32], lease: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(41);
+    out.push(phase);
+    out.extend_from_slice(genesis);
+    out.extend_from_slice(&lease.to_be_bytes());
+    out
+}
+
+#[cfg(test)]
+mod setup_record_tests {
+    use super::*;
+
+    #[test]
+    fn a_setup_record_goes_started_then_complete_and_is_kept_for_its_own_lease_only() {
+        let dir =
+            std::env::temp_dir().join(format!("setup-rec-{}-{}", std::process::id(), line!()));
+        let st = LocalState::open(&dir).expect("state");
+        let id = "pgdb-11111111-1111-1111-1111-111111111111";
+        let g = [3u8; 32];
+        assert!(st.setup_record(id).unwrap().is_none());
+        st.note_setup_started(id, &g, 9).unwrap();
+        let r = st.setup_record(id).unwrap().unwrap();
+        assert!(!r.complete && r.genesis == g && r.lease == 9);
+        // Complete only for the same genesis and lease.
+        assert!(st.note_setup_complete(id, &[4u8; 32], 9).is_err());
+        assert!(st.note_setup_complete(id, &g, 10).is_err());
+        st.note_setup_complete(id, &g, 9).unwrap();
+        assert!(st.setup_record(id).unwrap().unwrap().complete);
+        // A complete record is never moved back to started.
+        assert!(st.note_setup_started(id, &g, 9).is_err());
+        st.forget_setup_record(id).unwrap();
+        assert!(st.setup_record(id).unwrap().is_none());
     }
 }
