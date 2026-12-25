@@ -1449,10 +1449,16 @@ impl VmExecutor {
 
     /// Writes a record that recovery has read, under the operation lock, so that a stop which ran
     /// meanwhile is not written over: a record stopped since it was read is left as it is.
-    async fn store_recovered(&self, record: &WorkloadRecord) -> Result<(), ExecutorError> {
+    async fn store_recovered(
+        &self,
+        record: &WorkloadRecord,
+        read_phase: WorkloadPhase,
+    ) -> Result<(), ExecutorError> {
         let _guard = self.operation_lock.lock().await;
         match self.state.workload(&record.workload_id) {
-            Ok(current) if current.phase == WorkloadPhase::Stopped => Ok(()),
+            // Written only when the record still has the phase recovery read: a stop, a failure or
+            // a shutdown that came meanwhile is not written over (VH67, VH70).
+            Ok(current) if current.phase != read_phase => Ok(()),
             Ok(_) => Ok(self.state.store_workload(record)?),
             Err(LocalStateError::WorkloadNotFound(_)) => Ok(()),
             Err(error) => Err(error.into()),
@@ -1466,11 +1472,12 @@ impl VmExecutor {
             if record.runtime != WorkloadRuntime::Vm || record.phase == WorkloadPhase::Stopped {
                 continue;
             }
+            let read_phase = record.phase;
             // VH39: a workload the Agent has closed (retired, or given up) is stopped, whatever its
             // phase: its lease is over. The lease pass completes the stop, as for a Stopping record.
             if self.state.is_retired(&record.workload_id)? {
                 record.phase = WorkloadPhase::Stopping;
-                self.store_recovered(&record).await?;
+                self.store_recovered(&record, read_phase).await?;
                 continue;
             }
             // VH28: a stop the Agent did not finish stays a stop. The lease pass completes it (as for
@@ -1488,7 +1495,7 @@ impl VmExecutor {
                     WorkloadPhase::Running | WorkloadPhase::Starting
                 ) {
                     record.phase = WorkloadPhase::Lost;
-                    self.store_recovered(&record).await?;
+                    self.store_recovered(&record, read_phase).await?;
                 }
                 continue;
             }
@@ -1509,7 +1516,7 @@ impl VmExecutor {
                 }
                 if record.phase.consumes_capacity() {
                     record.phase = WorkloadPhase::Failed;
-                    self.store_recovered(&record).await?;
+                    self.store_recovered(&record, read_phase).await?;
                 }
                 continue;
             };
@@ -1522,7 +1529,7 @@ impl VmExecutor {
                     warn!(workload_id = %record.workload_id, %error, "a given-up VM could not be stopped at restart; it is kept and retried");
                     if record.phase.consumes_capacity() || record.phase == WorkloadPhase::Lost {
                         record.phase = WorkloadPhase::Lost;
-                        self.store_recovered(&record).await?;
+                        self.store_recovered(&record, read_phase).await?;
                     }
                 }
                 continue;
@@ -1555,7 +1562,7 @@ impl VmExecutor {
                     }
                 }
             }
-            self.store_recovered(&record).await?;
+            self.store_recovered(&record, read_phase).await?;
         }
         Ok(())
     }
@@ -3883,7 +3890,7 @@ mod tests {
         vm_executor.stop(&request.workload_id).await.expect("stop");
 
         vm_executor
-            .store_recovered(&read_before_the_stop)
+            .store_recovered(&read_before_the_stop, WorkloadPhase::Running)
             .await
             .expect("the write of the recovery");
         assert_eq!(
@@ -3894,6 +3901,43 @@ mod tests {
                 .phase,
             WorkloadPhase::Stopped,
             "a stopped record is not written back as it was read"
+        );
+    }
+
+    /// A record that recovery read as Running is not written back as Running after a shutdown that
+    /// kept its disk left it Failed.
+    #[tokio::test]
+    async fn recovery_does_not_revive_a_vm_that_was_shut_down_meanwhile() {
+        let directory = tempfile::tempdir().expect("dir");
+        let cache = directory.path().join("cache");
+        let (bytes, digest) = image_fixture();
+        let engine = Arc::new(FakeVmEngine::default());
+        let vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
+        let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        vm_executor.deploy(request.clone()).await.expect("deploy");
+        let read = vm_executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        let mut shut_down = read.clone();
+        shut_down.phase = WorkloadPhase::Failed;
+        vm_executor
+            .state
+            .store_workload(&shut_down)
+            .expect("the shutdown");
+
+        vm_executor
+            .store_recovered(&read, WorkloadPhase::Running)
+            .await
+            .expect("the write of the recovery");
+        assert_eq!(
+            vm_executor
+                .state
+                .workload(&request.workload_id)
+                .expect("record")
+                .phase,
+            WorkloadPhase::Failed,
+            "a VM shut down meanwhile is not written back as Running"
         );
     }
 
