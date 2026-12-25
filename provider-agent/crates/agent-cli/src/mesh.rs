@@ -22,7 +22,7 @@ use agent_mesh::addressing::port_range;
 use agent_mesh::cadence::Cadence;
 use agent_mesh::controller::{
     AccountId, Arrived, BlockHash, Controller, Head, LeaseState, Link, LocalLease, Membership,
-    MeshChain, NetworkTag, Now, PeerRecords, Report, Turn,
+    MeshChain, MeshRole, NetworkTag, Now, PeerRecords, Report, Turn,
 };
 use agent_mesh::protocol::HelperClient;
 use agent_mesh::reconcile::PeerState;
@@ -134,9 +134,14 @@ fn local_leases(records: Vec<WorkloadRecord>) -> Vec<LocalLease> {
                 // Set only by the deploy of a spec verified against the
                 // finalized lease's consumer.
                 tenant: r.tenant,
-                // Database containers are not yet told apart here: the executor's
-                // role for them is wired in a later change, so this is Workload only.
-                role: Default::default(),
+                // A database is refused until the executor marks its server ready (the
+                // first start is complete on disk); that marking is not wired yet, so no
+                // database container is attached. Anything else is an ordinary workload.
+                role: if agent_core::local_state::is_database_record_id(&r.workload_id) {
+                    MeshRole::DatabaseServer { ready: false }
+                } else {
+                    MeshRole::Workload
+                },
             })
         })
         .collect()

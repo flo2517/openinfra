@@ -175,7 +175,9 @@ pub struct LocalLease {
 /// when its tenant subnet overlaps the mesh range. The executor sets `ready`; this module only obeys it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MeshRole {
+    /// Not known to be an ordinary workload: never attached.
     #[default]
+    Unknown,
     Workload,
     DatabaseServer {
         ready: bool,
@@ -862,7 +864,9 @@ impl<C: MeshChain + 'static, R: PeerRecords, H: MeshHelper> Controller<C, R, H> 
         // A database's helper containers never join the mesh, and its server only once the executor says it is ready.
         if matches!(
             lease.role,
-            MeshRole::DatabaseHelper | MeshRole::DatabaseServer { ready: false }
+            MeshRole::Unknown
+                | MeshRole::DatabaseHelper
+                | MeshRole::DatabaseServer { ready: false }
         ) {
             self.leave(lease_id, false).await?;
             return Ok(Report::Refused);

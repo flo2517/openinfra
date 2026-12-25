@@ -1272,3 +1272,18 @@ async fn a_ready_database_server_is_attached() {
         .iter()
         .any(|r| matches!(r, Request::Attach { .. })));
 }
+
+#[tokio::test]
+async fn a_lease_of_unknown_role_is_never_attached() {
+    let world = World::new();
+    let mut controller = world.controller(51820..=51821);
+    let reports = controller
+        .reconcile(&[database_lease(MeshRole::Unknown)], world.at(0))
+        .await;
+    assert_eq!(reports[&OWN], Report::Refused);
+    assert!(!world
+        .fake
+        .requests()
+        .iter()
+        .any(|r| matches!(r, Request::Attach { .. })));
+}
