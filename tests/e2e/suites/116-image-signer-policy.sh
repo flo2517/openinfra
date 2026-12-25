@@ -170,7 +170,8 @@ fund_lease() {
 }
 
 # A workload submitted on chain has no row in the Control Plane's workloads table: its container is read.
-container_runs() { [[ -n "$1" && -n "$(docker ps --filter "name=openinfra-$1" --filter status=running --format '{{.ID}}')" ]]; }
+# The Agent labels each workload's container openinfra.workload_id=<id>; the container name is random.
+container_runs() { [[ -n "$1" && -n "$(docker ps --filter "label=openinfra.workload_id=$1" --filter status=running --format '{{.ID}}')" ]]; }
 
 # Row A: all three up. The first attempts are refused until the statements have reached the
 # mailboxes, which is itself before payment; retry until one is accepted.
@@ -216,6 +217,8 @@ unknown_account="$(printf '%064x' 1)"
 if lease_d="$(submit_policy D "$tenant_key_id" "$unknown_account" "$mailbox_csv")"; then
   fail "row D: a policy for an unregistered provider was accepted (lease $lease_d)"
 fi
+grep -q "the provider is not registered on this chain" "$test_dir/submit-D.out" \
+  || fail "row D: refused, but not for the unregistered-provider reason (see $test_dir/submit-D.out)"
 log "4. row D: a policy for an unregistered provider was refused before payment"
 
 # Row F, the control: the suite-only tool with a correctly signed image really runs.
@@ -238,7 +241,7 @@ wait_until 240 5 "row G: the Agent's named refusal" \
   grep -q "no signature is by a signer the spec names" "$agent_dir/start.log" \
   || fail "row G: the Agent did not refuse the order by name (see $agent_dir/start.log)"
 [[ -n "$workload_g" ]] || fail "row G: could not read the workload id from the submit output"
-containers_g="$(docker ps -a --filter "name=openinfra-$workload_g" --format '{{.ID}} {{.Status}}')" || fail "row G: docker ps failed"
+containers_g="$(docker ps -a --filter "label=openinfra.workload_id=$workload_g" --format '{{.ID}} {{.Status}}')" || fail "row G: docker ps failed"
 [[ -z "$containers_g" ]] || fail "row G: a container was made for the refused order: $containers_g"
 submit_tool=""
 log "7. row G: the Agent refused an order that named another signer, by name; no container started; nothing was funded"
