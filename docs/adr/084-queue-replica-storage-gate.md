@@ -235,7 +235,7 @@ Steps, in order:
    caught-up marker for Q. A replica that lost its disk never gets its marker back for Q. It is refused in every later set of the
    queue.
 6. **Retention.** A replica may have removed old files, so "every entry from the beginning" may be impossible. Each producer's start
-   point is the lowest sequence that the newcomer receives from every answering survivor in an unbroken chain of entry hashes up
+   point is the lowest sequence that the newcomer receives from any answering survivor in an unbroken chain of entry hashes up
    to P(k), each entry naming the hash of the one before it. Nothing is trusted for this: a start that a survivor states but does
    not deliver counts for nothing. Receipts and acks come along when the bodies do. Where they do not, a message may be delivered
    again; the consumer's record is the reference, not the producer's.
@@ -270,8 +270,7 @@ Cases the design must answer:
   therefore cannot raise P, and three statements 2 are needed to commit.
 - **A replica that lost its disk speaks.** Its statements count for nothing. It may give bodies.
 - **Replays and the end block.** Freeze, statement and unfreeze carry an attempt number that only rises, stored on the replica's disk,
-  and an end block. The end block never thaws a replica by itself. After it, a replica that did not have the freeze accepts no
-  append under v; a replica already frozen stays frozen until a newer unfreeze (higher attempt number) or v+1 is finalized. An old
+  and an end block. The end block never thaws a replica by itself. After it, a replica that did not have the freeze no longer accepts that freeze order; a replica already frozen stays frozen until a newer unfreeze (higher attempt number) or v+1 is finalized. An old
   unfreeze or statement cannot wake a replica in the middle of a later attempt. This replaces any reading of step 1 that lets a
   freeze lapse at its end block.
 
@@ -285,8 +284,7 @@ the producer's status code; the owner's resume command; the set time in step 3; 
 
 These sentences are normative. They take precedence over any looser wording above.
 
-- **The end block never thaws a survivor by itself.** After a freeze's end block, a replica that did not have the freeze does not
-  accept an append under v. A replica already frozen stays frozen until a newer unfreeze (higher attempt number) or v+1 is
+- **The end block never thaws a survivor by itself.** After a freeze's end block, a replica that did not have the freeze no longer accepts that freeze order. A replica already frozen stays frozen until a newer unfreeze (higher attempt number) or v+1 is
   finalized. The owner's tool writes "commit signed" to its disk before it signs, so a restarted tool never signs an unfreeze
   after a commit.
 - **The newcomer's start point needs no trust.** Each entry names the hash of the entry before it. The newcomer asks every
