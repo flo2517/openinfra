@@ -4,11 +4,13 @@ import (
 	"crypto/tls"
 	"errors"
 	"testing"
+
+	"github.com/openinfra/network/internal/pki"
 )
 
 // QG123: a listen address beyond loopback is refused unless the separate option is set, even with TLS.
 func TestPublicListenNeedsItsOwnOption(t *testing.T) {
-	tlsCfg := &tls.Config{}
+	tlsCfg := &tls.Config{CurvePreferences: pki.CurvePreferences()}
 	cases := []struct {
 		name string
 		cfg  Config
