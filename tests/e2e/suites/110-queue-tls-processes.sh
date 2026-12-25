@@ -290,10 +290,10 @@ row send "PASS: one send confirmed by 5 of 5"
 # Row: receive and ack, from this machine only (loopback replicas).
 recv_out="$("$tenantctl" queue receive --wallet "$tenant_seed" --genesis-hex "$genesis_hex" --producer-hex "$producer_short" \
   --bundle "$work/bundle.json" --chain-rpc "$chain" --replicas-file "$work/replicas.json" \
-  --queue-id-hex "$queue_id" --consumer-private-file "$consumer_private" --producer-pub-file "$producer_pub" 2>&1)" \
-  || fail "receive failed: $recv_out"
+  --queue-id-hex "$queue_id" --consumer-private-file "$consumer_private" --producer-pub-file "$producer_pub" 2>"$work/receive.err")" \
+  || fail "receive failed: $recv_out $(grep -v 'plaintext seed' "$work/receive.err" || true)"
 seq="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read())["sequence"])' <<<"$recv_out")" \
-  || fail "receive did not print a JSON sequence: $recv_out"
+  || fail "receive did not print a JSON sequence: $recv_out $(grep -v 'plaintext seed' "$work/receive.err" || true)"
 text="$(python3 -c 'import json,sys,base64; print(base64.b64decode(json.loads(sys.stdin.read())["plaintext_base64"]).decode())' <<<"$recv_out")" \
   || fail "receive did not print the payload: $recv_out"
 [[ "$text" == "hello from suite 110" ]] || fail "receive returned '$text', not the sent payload"
