@@ -125,7 +125,7 @@ func runLogs(args []string) error {
 	}
 	composite, err := providerkey.VerifyV2(statement, inForce, genesis, lease.Provider)
 	if err != nil {
-		return fmt.Errorf("key statement: %w", err)
+		return fmt.Errorf("key statement: %w", staleStatementError(err))
 	}
 	if err := providerkey.CheckPin(*pinPath, genesis, lease.Provider[:], composite, *acceptChangedKey); err != nil {
 		if errors.Is(err, providerkey.ErrPinChanged) {
@@ -1249,4 +1249,14 @@ func pinChangedError(pinned []byte, inForce providerkey.ChainKey) error {
 		return &pinChangeError{why: "the provider's Ed25519 key differs from the pinned one, and the chain shows no rotation; do not accept it without checking with the provider"}
 	}
 	return &pinChangeError{why: "the post-quantum half of the provider's key changed, but its Ed25519 key did not and the chain shows no rotation; this is not a normal change, so do not accept it without checking with the provider"}
+}
+
+// staleStatementError says what a refused key statement means for the tenant. A statement that names a key or a
+// counter the provider no longer has in force is a statement from before a rotation. This tool cannot read logs
+// written before a rotation yet, so it says so, rather than reporting a bad signature.
+func staleStatementError(err error) error {
+	if errors.Is(err, providerkey.ErrCounter) || errors.Is(err, providerkey.ErrNotChainKey) {
+		return fmt.Errorf("the provider rotated its key after these logs were written; this tool cannot read logs written before a rotation yet, so these logs cannot be verified here: %w", err)
+	}
+	return err
 }

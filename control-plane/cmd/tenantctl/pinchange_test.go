@@ -38,3 +38,20 @@ func TestPinChangedMessageSaysWhatChanged(t *testing.T) {
 		t.Fatal("the message must keep the pin error for errors.Is")
 	}
 }
+
+// A statement from before a rotation is named as such, so the tenant is not told the signature is bad.
+func TestStaleStatementIsNamedAsBeforeARotation(t *testing.T) {
+	for _, cause := range []error{providerkey.ErrCounter, providerkey.ErrNotChainKey} {
+		got := staleStatementError(cause)
+		if !strings.Contains(got.Error(), "before a rotation") {
+			t.Fatalf("a statement refused for %v must say the logs predate a rotation, got %q", cause, got)
+		}
+		if !errors.Is(got, cause) {
+			t.Fatalf("the message must keep %v for errors.Is", cause)
+		}
+	}
+	other := errors.New("bad signature")
+	if staleStatementError(other) != other {
+		t.Fatal("a refusal that is not about the counter or the key passes unchanged")
+	}
+}
