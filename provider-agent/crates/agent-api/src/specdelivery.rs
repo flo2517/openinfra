@@ -65,14 +65,30 @@ use tracing::{info, warn};
 use crate::proto::{DatabaseBlock, DeployRequest, ResourceLimits};
 use crate::Executor;
 
+/// True when the finalized lease is live at the head: Created or Active, and the head is before its end. A
+/// lease is Created until its first deploy is confirmed, so every retry of a first deploy sees Created; an
+/// abandoned lease keeps Created and has its end moved back. Read from the verified spec only, never from
+/// the Agent's clock.
+fn lease_is_active(lease: &agent_chain::codec::Lease, head_number: u64) -> bool {
+    use agent_chain::codec::LeaseState;
+    matches!(lease.state, LeaseState::Created | LeaseState::Active)
+        && head_number < u64::from(lease.end)
+}
+
 /// The lease a database block is admitted under, taken from the verified lease (DP11): its id, its
 /// tenant (the account that signed the spec) and its end. The tenant's workload id is not part of
 /// it, so an admission can never be keyed by a name the tenant chose.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedDatabaseLease {
     pub lease_id: String,
+    /// The workload id the customer signed in the spec: the database's name on its network is made from it, as
+    /// the name in the customer's certificate is.
+    pub workload_id: String,
     pub tenant: TenantAccount,
     pub lease_end_unix: i64,
+    /// The lease is live (Created or Active, before its end) on the finalized chain at the head this spec
+    /// was verified at (DP20: a withdrawn database is placed again only under a live lease).
+    pub lease_active: bool,
     /// The finalized lease's resource hash: the commitment of the whole signed spec, database block
     /// included. The database record keeps it, as a workload's verified deploy does.
     pub resource_hash: [u8; 32],
@@ -100,6 +116,12 @@ pub trait DatabaseAdmission: Send + Sync {
     /// Undoes an admission whose workload deploy failed (DP14): the database placed for this lease
     /// is stopped and its volume is removed, or it is refused if it cannot be undone.
     async fn withdraw(&self, lease: &VerifiedDatabaseLease) -> Result<(), String>;
+
+    /// Whether new databases are accepted now (ADR-058: a missing prerequisite closes it). Only new
+    /// placements look at this; databases already held keep their admit, withdraw and erase paths.
+    fn accepting_new(&self) -> bool {
+        true
+    }
 }
 
 /// The decision for a spec's database block. `None` in the spec means nothing to decide. A block
@@ -122,6 +144,11 @@ pub async fn decide_database_block(
         (None, Some(_)) => Err(
             "this spec carries a managed database block (ADR-058): the database path is not \
              enabled on this Agent, so nothing was created"
+                .into(),
+        ),
+        (Some(admission), Some(_)) if !admission.accepting_new() => Err(
+            "new managed databases are refused while a prerequisite is missing (ADR-058): nothing \
+             was created"
                 .into(),
         ),
         (Some(admission), Some(block)) => admission.admit(block, lease, secrets).await.map(Some),
@@ -203,6 +230,11 @@ pub const BLOCK_TIME_MILLIS: u64 = 3_000;
 /// hash covers all of `spec_bytes`) but carries no deploy meaning -- the
 /// hook strips it and decodes the payload.
 pub const SPEC_SALT_LEN: usize = agent_chain::codec::SPEC_SALT_BYTES;
+
+/// DeployRequest field 19: the database block (ADR-058).
+const DATABASE_BLOCK_FIELD: u32 = 19;
+/// The highest sub-field number DatabaseBlock defines (group_id = 13).
+const DATABASE_BLOCK_LAST_FIELD: u32 = 13;
 
 /// Wall-clock unix seconds (0 if the clock is before the epoch).
 pub fn now_unix() -> u64 {
@@ -667,6 +699,24 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             )
         })?;
 
+        // -- DP18 (ADR-058): the generated decoder drops unknown fields, so the database block's
+        // sub-fields are read from the wire bytes. A field the block does not define is refused,
+        // whatever its number, before any branch below reads the block.
+        let database_fields = agent_chain::codec::nested_field_numbers(
+            &spec_bytes[SPEC_SALT_LEN..],
+            DATABASE_BLOCK_FIELD,
+        )
+        .map_err(|error| format!("the spec's database block does not scan as protobuf: {error}"))?;
+        if let Some(unknown) = database_fields
+            .iter()
+            .find(|f| !(1..=DATABASE_BLOCK_LAST_FIELD).contains(*f))
+        {
+            return Err(DeployRefusal::from(format!(
+                "the spec's database block carries field {unknown}, which this Agent does not \
+                 define: the block is refused, not read past it"
+            )));
+        }
+
         // -- IL31: image layers (field 17) are not combined with a function block (field 18) or a
         // database block (field 19). Refused before any branch below, so the layers are never looked
         // at for such a spec, and no fetch or deploy can start from it.
@@ -929,8 +979,10 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         // decided only for a spec that passed them, so nothing is created for a refused spec.
         let database_lease = VerifiedDatabaseLease {
             lease_id: lease_id.to_string(),
+            workload_id: request.workload_id.clone(),
             tenant,
             lease_end_unix: request.lease_end.as_ref().map(|t| t.seconds).unwrap_or(0),
+            lease_active: lease_is_active(&lease, head_number),
             resource_hash: lease.resource_hash,
         };
         if let Some(block) = request.database.as_ref() {
@@ -1728,6 +1780,83 @@ mod tests {
             *executor.0.lock().unwrap(),
             vec![agent_core::TenantAccount::from_committed_lease([0x22; 32])]
         );
+    }
+
+    /// ADR-058: an admission that is closed to new databases (a prerequisite is missing).
+    struct ClosedAdmission {
+        admitted: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl DatabaseAdmission for ClosedAdmission {
+        async fn admit(
+            &self,
+            _block: &DatabaseBlock,
+            _lease: &VerifiedDatabaseLease,
+            _secrets: &[crate::proto::SecretFile],
+        ) -> Result<AdmittedDatabase, String> {
+            self.admitted
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(AdmittedDatabase {
+                created_here: true,
+                container_id: "managed-closed".to_string(),
+            })
+        }
+        async fn withdraw(&self, _lease: &VerifiedDatabaseLease) -> Result<(), String> {
+            Ok(())
+        }
+        fn accepting_new(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn dp_gate_a_closed_gate_refuses_a_new_database_before_anything_is_admitted() {
+        let admission = ClosedAdmission {
+            admitted: std::sync::atomic::AtomicBool::new(false),
+        };
+        let lease = VerifiedDatabaseLease {
+            lease_id: "lease-closed".to_string(),
+            workload_id: "closed-workload".to_string(),
+            tenant: agent_core::TenantAccount::from_committed_lease([0x33; 32]),
+            lease_end_unix: i64::MAX,
+            lease_active: true,
+            resource_hash: [0x44; 32],
+        };
+        let block = DatabaseBlock::default();
+        let refused = decide_database_block(Some(&admission), Some(&block), &lease, &[])
+            .await
+            .expect_err("a closed gate must refuse");
+        assert!(refused.contains("prerequisite is missing"), "{refused}");
+        assert!(
+            !admission.admitted.load(std::sync::atomic::Ordering::SeqCst),
+            "nothing is admitted while the gate is closed"
+        );
+    }
+
+    /// DP20: the lease of a first deploy is still Created, so that is what a retry after a failed first
+    /// deploy reads. An ended, disputed or abandoned lease (its end moved back) is not live.
+    #[test]
+    fn dp20_a_lease_is_live_while_created_or_active_and_before_its_end() {
+        let VerifiedSpec {
+            mut lease,
+            head_number,
+            ..
+        } = verified(Vec::new());
+        assert_eq!(lease.state, LeaseState::Created);
+        assert!(lease_is_active(&lease, head_number));
+        for (state, live) in [
+            (LeaseState::Active, true),
+            (LeaseState::Completed, false),
+            (LeaseState::Expired, false),
+            (LeaseState::Disputed, false),
+        ] {
+            lease.state = state;
+            assert_eq!(lease_is_active(&lease, head_number), live, "{state:?}");
+        }
+        lease.state = LeaseState::Created;
+        lease.end = head_number as u32;
+        assert!(!lease_is_active(&lease, head_number));
     }
 
     /// The managed database's admission in the delivery test: it names one container.
@@ -2572,6 +2701,35 @@ mod tests {
         let mut spec = vec![0x5au8; SPEC_SALT_LEN];
         spec.extend_from_slice(&request.encode_to_vec());
         spec
+    }
+
+    /// DP18: a database block whose only sub-field is one the block does not define is refused
+    /// by name, before the database gate reads the block. Raw wire bytes: the spec's payload is the
+    /// request (workload id, image) then field 19 holding just field 14 = 1.
+    #[tokio::test]
+    async fn dp18_a_database_block_with_an_undefined_sub_field_is_refused_by_name() {
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let handler: &dyn VerifiedSpecHandler = &handler;
+        let request = DeployRequest {
+            workload_id: "tenant-wl-dp18".to_string(),
+            image: format!("registry.example/app@sha256:{}", "e".repeat(64)),
+            ..Default::default()
+        };
+        let mut payload = request.encode_to_vec();
+        // tag 19 wire 2 (0x9a 0x01), length 2, then field 14 varint 1 (0x70 0x01).
+        payload.extend_from_slice(&[0x9a, 0x01, 0x02, 0x70, 0x01]);
+        let mut spec = vec![0x5au8; SPEC_SALT_LEN];
+        spec.extend_from_slice(&payload);
+        let refused = handler
+            .on_verified_spec(verified(spec))
+            .await
+            .expect_err("an undefined sub-field is refused");
+        assert!(refused.reason().contains("field 14"), "{refused}");
+        assert!(refused.reason().contains("database block"), "{refused}");
+        assert!(executor.deploys.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

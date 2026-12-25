@@ -43,6 +43,37 @@ type chainLeases struct {
 
 // accountKeyInForce reads Keys::CurrentKey at the finalized head: the key that signs for an account after a
 // rotation, or the account itself when it has never rotated. A value that is not 32 bytes is an error.
+// producerKeyRetired reads, at the finalized head, whether a producer's classic key has been rotated out. A key
+// that was retired is in Keys::RetiredKeys (a rotation after the first one records it there). The first key of an
+// account and a rotated-in key are found through Keys::IdentityOfKey, and their account's key in force then decides.
+func producerKeyRetired(reader *queueregistry.ChainReader, inForce func(account [32]byte) ([32]byte, error)) func(ctx context.Context, classic [32]byte) (bool, error) {
+	return func(_ context.Context, classic [32]byte) (bool, error) {
+		_, retired, err := reader.StorageAtFinalized(blockchainbridge.MapStorageKey("Keys", "RetiredKeys", classic[:]))
+		if err != nil {
+			return false, err
+		}
+		if retired {
+			return true, nil
+		}
+		raw, found, err := reader.StorageAtFinalized(blockchainbridge.MapStorageKey("Keys", "IdentityOfKey", classic[:]))
+		if err != nil {
+			return false, err
+		}
+		identity := classic
+		if found {
+			if len(raw) != 32 {
+				return false, fmt.Errorf("Keys.IdentityOfKey is %d bytes, want 32", len(raw))
+			}
+			copy(identity[:], raw)
+		}
+		present, err := inForce(identity)
+		if err != nil {
+			return false, err
+		}
+		return present != classic, nil
+	}
+}
+
 func accountKeyInForce(reader *queueregistry.ChainReader) func(account [32]byte) ([32]byte, error) {
 	return func(account [32]byte) ([32]byte, error) {
 		raw, found, err := reader.StorageAtFinalized(blockchainbridge.MapStorageKey("Keys", "CurrentKey", account[:]))
@@ -227,7 +258,8 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	}
 	node, store, err := openNode(nodeSetup{
 		PresentKey: presentKey, AccountKey: accountKeyInForce(reader), TLS: tlsServer, PublicListen: *listenPublic,
-		ListenAddr: *listen, StoreDir: *storeDir, StateDir: *stateDir, ReplayDir: *replayDir,
+		ProducerKeyRetired: producerKeyRetired(reader, accountKeyInForce(reader)),
+		ListenAddr:         *listen, StoreDir: *storeDir, StateDir: *stateDir, ReplayDir: *replayDir,
 		Genesis: genesis, Provider: provider, NodeKeyFile: *nodeKeyFile, CertFile: *certFile,
 		Registry: reader, Leases: leases, Admissions: admissions, Out: out, Repair: auto,
 		MaxQueueBytes: *maxQueueBytes, MaxTotalBytes: *maxTotalBytes,

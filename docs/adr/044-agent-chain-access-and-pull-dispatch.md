@@ -717,3 +717,36 @@ This replaces "today's behaviour" as the meaning of `off` in §8, and required t
   nothing when there is no offer.
 - An Agent in `off` reports nothing free and unchanged totals.
 - `make dev-up` moves its Agent from `off` to `pull`, and the offer is then published.
+
+## Amendment 9 — reading a customer's current key on chain (Accepted, 2026-12-25)
+
+Status: Accepted by the repository owner, 2026-12-25, after the security review. The repository owner said yes on 2026-12-25 to the question: may the Agent read a customer's current key on the chain, read-only, so that a customer who changed their key can still call their functions?
+
+**Why.** A customer may rotate the key that signs their requests. Today the Agent compares the signer of a function call with the lease's `consumer`, which is the customer's account and doesn't change. So a customer who rotated their key cannot call their functions, and the replaced key keeps working while the lease runs.
+
+**Change to §2 (reads).** Add one row:
+
+| Storage | Used for |
+|---|---|
+| `pallet-keys::CurrentKey[account]` | the key in force for the `consumer` of a lease this Agent runs, to check the signer of a function call (ADR-067 §1.2) |
+
+**Rule.**
+- **Use.** Only for a tenant-signed function call (`FunctionService/Invoke`). Another use needs its own amendment.
+- **Whose key.** The account is the `consumer` of the finalized lease the call names, never an account taken from the request. The key is read only after the signature verifies under the key the request gives, and only when the lease is `Active` and names this Agent. The call is accepted when the signing key equals the key in force. The function still belongs to the account: everything after this check uses the lease's `consumer`, not the signing key.
+- **No entry.** A read that succeeds and finds no entry means that the account never rotated: the key in force is the account itself. A read that fails, or an entry that does not decode, is not "no entry".
+- **Head.** Finalized state only, never best-block. The lease and the key are read at the same finalized head.
+- **Maximum age.** The call is refused when §5's bounds are passed: the finalized head has not advanced for `max_finality_stale_secs` (60 seconds by default), or is more than `max_finality_lag` blocks behind. This covers the lease read too.
+- **Cache.** At most one finalized block, as ADR-067 Q1 recommends: when the finalized head changes, the key is read again.
+- **The old key.** It is refused from the first finalized head that holds the rotation, for every call checked at that head or later, also a call signed before the rotation. If the Agent's head stops, the old key can pass until the maximum age above, and then every call is refused. A call already accepted runs to its end.
+- **When the chain cannot be read.** The call is refused (no connection, no finalized head, a head too old, an entry that does not decode). The Agent never falls back to a key it has seen before.
+
+**What does not change.** No new write. No new request field: the request already names the signing key. The accepted signature schemes stay those of ADR-067 (Ed25519 and Sr25519).
+
+**Limit.** As in Amendment 5, a head that is slowed down but still moves counts as fresh.
+
+**Tests required.**
+- The new key is accepted and the old key refused at the first finalized head that holds the rotation; before it, the reverse.
+- A customer who never rotated is accepted, and a failed or undecodable read is refused, not taken as "never rotated".
+- A key that is in force for another account is refused.
+- A head older than the bound refuses the call, with the old and with the new key.
+- After a rotation, the function handler receives the lease's `consumer` as the account.

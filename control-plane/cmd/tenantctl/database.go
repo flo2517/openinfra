@@ -55,6 +55,9 @@ func runDatabase(args []string, stdout, stderr io.Writer) error {
 	fmt.Fprintf(stdout, "database keys written to %s (the tenant password is in %s, mode 0600; it is never printed)\n",
 		dir, tenantdbkeys.PasswordFile)
 
+	// Before anything is paid: a provider takes a database only when its database switch is on and
+	// every prerequisite is present (ADR-058), so the customer is told that first.
+	fmt.Fprintln(stdout, databaseProviderNotice())
 	submit := append(append([]string{"submit"}, rest...), "--workload-id", workload, "--database-dir", dir)
 	if err := run(submit); err != nil {
 		fmt.Fprintf(stderr, "the submit failed; the keys in %s are kept. Retry with the same keys: tenantctl %s\n",
@@ -84,4 +87,12 @@ func takeValue(args []string, flag string) (string, []string, error) {
 		}
 	}
 	return value, out, nil
+}
+
+// databaseProviderNotice is what a customer reads before paying for a database. The provider may refuse
+// it, and a refused lease stays pending. It names the way back, as the image-layer advice does.
+func databaseProviderNotice() string {
+	return "notice: a provider takes a managed database only when its database switch is on and every prerequisite is present, " +
+		"so it may refuse this one. A refused lease stays pending and does not start. " +
+		"To get the deposit and the escrow back, run `tenantctl stop` from the block it names, or `tenantctl abandon` later."
 }

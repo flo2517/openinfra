@@ -55,3 +55,12 @@ func TestTakeValueRemovesTheFlagInBothForms(t *testing.T) {
 		t.Fatal("a flag without a value is refused")
 	}
 }
+
+func TestDatabaseProviderNoticeIsShownBeforePaying(t *testing.T) {
+	notice := databaseProviderNotice()
+	for _, want := range []string{"may refuse", "stays pending", "tenantctl stop", "tenantctl abandon"} {
+		if !strings.Contains(notice, want) {
+			t.Fatalf("the notice lacks %q: %s", want, notice)
+		}
+	}
+}

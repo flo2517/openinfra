@@ -115,7 +115,9 @@ pub mod image;
 pub mod network;
 pub mod seed;
 pub mod tap;
+pub mod usage;
 
+use crate::usage_meter;
 use crate::ExecutorError;
 use crate::WorkloadBandwidth;
 use agent_api::proto::{get_workload_status_response::State, DeployRequest};
@@ -182,6 +184,12 @@ pub trait VmEngine: Send + Sync {
     /// `ContainerEngine::bandwidth`. See
     /// `bandwidth::read_bandwidth_for_interface` for the exact mechanism.
     async fn bandwidth(&self, handle: &str) -> Result<WorkloadBandwidth, ExecutorError>;
+    /// The host-side reading of this VM's VMM process (CPU ticks and start time), for metering.
+    /// `None` when the process cannot be found, or more than one fits: the counter is then left
+    /// out, never shown as zero. See `usage::find_vmm`.
+    async fn vmm_reading(&self, _handle: &str) -> Result<Option<usage::VmmReading>, ExecutorError> {
+        Ok(None)
+    }
     /// ADR-033 §5: applies this workload's reserved egress rate as a
     /// host-side `tc` ceiling against its tap device -- the VM equivalent
     /// of `ContainerEngine::rate_limit`. Callers must only invoke this
@@ -298,6 +306,15 @@ pub struct VmExecutor {
     /// The isolation table is looked at on every lease pass, with the runner and the range
     /// this executor was started with. None in tests that build an executor directly.
     isolation: Option<IsolationWatch>,
+    /// Per-workload meters for the VM's CPU and egress (ADR-078), as the container path keeps them.
+    usage_meters: std::sync::Mutex<std::collections::HashMap<String, usage_meter::UsageMeter>>,
+    network_meters: std::sync::Mutex<std::collections::HashMap<String, usage_meter::NetworkMeter>>,
+    /// The VMM start time last read for each workload: a different start time is a new process,
+    /// so its CPU counter starts again and its meter starts a new baseline.
+    vmm_starts: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    /// One sample at a time per workload, as the container path: two readings applied out of order
+    /// would count the same time twice.
+    sampling: std::sync::Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>,
 }
 
 /// What a lease pass needs to look at the isolation table again, and how many passes in a row it has
@@ -567,6 +584,14 @@ impl VmExecutor {
                 settings.vm_sockets_dir.display()
             )));
         }
+        // VH86: a VM folder that already exists must be root's, closed to others, and not a link.
+        // A VM being stopped is not refused by it either: it is named, as the overlap is.
+        if let Err(error) = check_vm_folder(&settings.vm_sockets_dir) {
+            if !stop_only {
+                return Err(error);
+            }
+            warn!(%error, "the VM folder is not safe; the VMs left are stopped all the same");
+        }
         let subnet = network::VmSubnet::parse(vm_subnet, settings.max_vm_workloads)?;
         // A VM being stopped is not refused by an overlap or a uid clash; it is named.
         let overlap = network::host_ipv4_networks_outside_own_taps(&subnet)
@@ -661,12 +686,9 @@ impl VmExecutor {
             cloud_hypervisor::check_cloud_hypervisor_version(&settings.cloud_hypervisor_binary)
                 .await?;
         }
-        let mut executor = Self::with_parts(
-            engine,
-            state,
-            settings,
-            Arc::new(image::HttpsImageFetcher::new()),
-        )?;
+        let image_fetcher =
+            image::HttpsImageFetcher::with_trust_root(settings.vm_image_trust_root.as_deref())?;
+        let mut executor = Self::with_parts(engine, state, settings, Arc::new(image_fetcher))?;
         executor.isolation = Some(IsolationWatch {
             runner: watch_runner,
             ids,
@@ -705,6 +727,10 @@ impl VmExecutor {
             test_reservation: None,
             accepts_new: true,
             isolation: None,
+            usage_meters: Default::default(),
+            network_meters: Default::default(),
+            vmm_starts: Default::default(),
+            sampling: Default::default(),
         })
     }
 
@@ -879,7 +905,7 @@ impl VmExecutor {
 
     fn check_disk_reservation(&self) -> Result<(), ExecutorError> {
         let dir = self.settings.vm_sockets_dir.as_path();
-        std::fs::create_dir_all(dir)
+        make_vm_folder(dir)
             .map_err(|error| ExecutorError::Engine(format!("creating VM sockets dir: {error}")))?;
         // The same count as the room (see vms_holding_capacity).
         let active = vms_holding_capacity(&self.state, dir)?.len() as u64;
@@ -1963,26 +1989,148 @@ impl Executor for VmExecutor {
         })
     }
 
-    /// Mirrors `DockerExecutor::usage_summary`'s own honesty: `lease_id`
-    /// and the sequence/period bounds are real and durable
-    /// (`LocalState::next_metering_period`, shared verbatim with the
-    /// Docker path); the five usage counters are honest zero stubs --
-    /// there is no per-VM CPU/RAM/storage/network metric source in this
-    /// codebase yet, matching agent-api's `UsageSample` doc comment.
+    /// The VM form of `DockerExecutor::usage_summary`, with the same rules: one sample at a time per
+    /// workload, nothing counted for a failed or lost workload, and a new baseline when it comes
+    /// back. CPU and egress are measured from the host. Memory and storage are still zero.
     async fn usage_summary(
         &self,
         workload_id: &str,
         now: u64,
         max_period_seconds: u64,
     ) -> anyhow::Result<UsageSample> {
+        self.state.workload(workload_id)?;
+        let sampling = Arc::clone(
+            self.sampling
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entry(workload_id.to_string())
+                .or_default(),
+        );
+        let _one_at_a_time = sampling.lock().await;
         let record = self.state.workload(workload_id)?;
         let period = self
             .state
             .next_metering_period(workload_id, now, max_period_seconds)?;
-        // Nothing is added for a VM yet; the lease's totals still go out.
-        let totals =
-            self.state
-                .add_metering_usage(workload_id, &record.lease_id, Default::default())?;
+        // Usage counts up to the last real sample, never for time after a failure. Without its
+        // meters, a workload that recovers starts from a new baseline and the gap is not billed.
+        let measured = !matches!(
+            record.phase,
+            WorkloadPhase::Failed | WorkloadPhase::Lost | WorkloadPhase::Stopped
+        );
+        if !measured {
+            self.usage_meters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(workload_id);
+            self.network_meters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(workload_id);
+        }
+        // A key that holds another workload's name is another VM: its usage is not ours.
+        let handle = match record.vm_handle.as_deref().filter(|_| measured) {
+            Some(handle) => match self.handle_is_ours(workload_id, handle) {
+                Ok(true) => Some(handle),
+                Ok(false) => None,
+                Err(error) => {
+                    warn!(workload_id, error = %error, "VM key not checked; billing deferred to the next sample");
+                    None
+                }
+            },
+            None => None,
+        };
+        // Host-side readings only (never the guest's own report): the VMM process's CPU time and
+        // the tap's counters, the same egress the container path bills. A reading that fails or
+        // is ambiguous is left out, so nothing is billed for it and the next reading catches up.
+        let (reading, egress_bytes) = match handle {
+            Some(handle) => {
+                let reading = match self.engine.vmm_reading(handle).await {
+                    Ok(Some(reading)) => Some(reading),
+                    Ok(None) => {
+                        if record.phase == WorkloadPhase::Running {
+                            warn!(workload_id, "NOT PAID: no single VMM process fits this running VM, so its CPU is not charged");
+                        }
+                        None
+                    }
+                    Err(error) => {
+                        warn!(workload_id, error = %error, "VM CPU sample failed; billing deferred to the next sample");
+                        None
+                    }
+                };
+                let egress = match self.engine.bandwidth(handle).await {
+                    Ok(bandwidth) => Some(bandwidth.egress_bytes_total),
+                    Err(error) => {
+                        warn!(workload_id, error = %error, "VM egress sample failed; billing deferred to the next sample");
+                        None
+                    }
+                };
+                (reading, egress)
+            }
+            None => (None, None),
+        };
+        let hz = usage::clock_ticks_per_second();
+        let totals = {
+            let mut meters = self
+                .usage_meters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut network_meters = self
+                .network_meters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut starts = self
+                .vmm_starts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // A different start time is a new VMM process after a restart: its counter starts
+            // again, so the meter starts a new baseline and bills nothing for the gap.
+            if let Some(reading) = reading {
+                if starts
+                    .get(workload_id)
+                    .is_some_and(|previous| *previous != reading.start_ticks)
+                {
+                    meters.remove(workload_id);
+                }
+            }
+            let observed = match (reading, hz) {
+                (Some(reading), Some(hz)) => {
+                    let cpu_ns = u64::try_from(usage::ticks_to_nanos(reading.cpu_ticks, hz))
+                        .unwrap_or(u64::MAX);
+                    // Memory is not billed for a VM yet: the owner's answer on RAM is pending.
+                    Some(usage_meter::observe(
+                        meters.get(workload_id).copied(),
+                        now,
+                        cpu_ns,
+                        None,
+                    ))
+                }
+                _ => None,
+            };
+            let egress = egress_bytes.map(|bytes| {
+                usage_meter::observe_egress(network_meters.get(workload_id).copied(), bytes)
+            });
+            let usage = observed.map_or_else(Default::default, |(_, usage)| usage);
+            // The meters move only once the usage is in the totals, as the container path does.
+            let totals = self.state.add_metering_usage(
+                workload_id,
+                &record.lease_id,
+                agent_core::local_state::UsageTotals {
+                    cpu_core_seconds: usage.cpu_core_seconds,
+                    network_egress_mb: egress.map_or(0, |(_, mb)| mb),
+                    ..Default::default()
+                },
+            )?;
+            if let Some((meter, _)) = observed {
+                meters.insert(workload_id.to_string(), meter);
+            }
+            if let Some((meter, _)) = egress {
+                network_meters.insert(workload_id.to_string(), meter);
+            }
+            if let Some(reading) = reading {
+                starts.insert(workload_id.to_string(), reading.start_ticks);
+            }
+            totals
+        };
         Ok(UsageSample {
             lease_id: record.lease_id,
             sequence: period.sequence,
@@ -2004,6 +2152,214 @@ mod agent_path_proof;
 
 #[cfg(test)]
 mod tests {
+    #[cfg(test)]
+    mod vm_usage_tests {
+        use super::*;
+
+        const MB: u64 = 1024 * 1024;
+
+        /// Deploys one VM, then asks for a usage statement once per step, with each step's readings.
+        async fn usage_samples(
+            readings: Vec<Option<usage::VmmReading>>,
+            egress: Vec<u64>,
+        ) -> Vec<UsageSample> {
+            let directory = tempfile::tempdir().expect("directory");
+            let cache = tempfile::tempdir().expect("cache");
+            let engine = Arc::new(FakeVmEngine::default());
+            let (bytes, digest) = image_fixture();
+            let vm_executor = executor(
+                engine.clone(),
+                directory.path(),
+                bytes,
+                4,
+                cache.path().to_path_buf(),
+            );
+            let workload = Uuid::new_v4();
+            vm_executor
+                .deploy(request(workload, Uuid::new_v4(), &digest))
+                .await
+                .expect("deploy");
+            let steps = readings.len();
+            assert_eq!(egress.len(), steps);
+            engine.vmm_readings.lock().unwrap().extend(readings);
+            engine.egress_totals.lock().unwrap().extend(egress);
+            let mut samples = Vec::new();
+            for step in 0..steps {
+                let now = 1_000 + 60 * step as u64;
+                samples.push(
+                    vm_executor
+                        .usage_summary(&workload.to_string(), now, 3600)
+                        .await
+                        .expect("usage statement"),
+                );
+            }
+            samples
+        }
+
+        fn reading(hz: u64, start_ticks: u64, seconds: u64) -> Option<usage::VmmReading> {
+            Some(usage::VmmReading {
+                pid: 4242,
+                start_ticks,
+                cpu_ticks: hz * seconds,
+            })
+        }
+
+        #[tokio::test]
+        async fn vm_cpu_and_egress_are_billed_from_host_readings_through_the_statement() {
+            let hz = usage::clock_ticks_per_second().expect("clock ticks");
+            let samples = usage_samples(
+                vec![reading(hz, 10, 2), reading(hz, 10, 5)],
+                vec![0, 5 * MB],
+            )
+            .await;
+            // The first reading only sets the baseline; the second bills the 3 s and 5 MB since.
+            assert_eq!(samples[0].cpu_core_seconds, 0);
+            assert_eq!(samples[1].cpu_core_seconds, 3);
+            assert_eq!(samples[1].network_egress_mb, 5);
+            // Memory and storage are not billed for a VM yet, and nothing else is claimed.
+            assert_eq!(samples[1].ram_mb_seconds, 0);
+        }
+
+        #[tokio::test]
+        async fn a_vm_gone_between_readings_is_billed_once_not_twice() {
+            let hz = usage::clock_ticks_per_second().expect("clock ticks");
+            let samples = usage_samples(
+                vec![reading(hz, 10, 2), None, reading(hz, 10, 4)],
+                vec![0, 0, 0],
+            )
+            .await;
+            assert_eq!(samples[1].cpu_core_seconds, 0, "no reading, nothing billed");
+            // Seconds 2 to 4 are billed once when the VM is seen again; the gap is not counted twice.
+            assert_eq!(samples[2].cpu_core_seconds, 2);
+        }
+
+        #[tokio::test]
+        async fn a_restarted_vmm_starts_a_new_baseline_and_bills_no_gap() {
+            let hz = usage::clock_ticks_per_second().expect("clock ticks");
+            let samples = usage_samples(
+                vec![
+                    reading(hz, 10, 2),
+                    reading(hz, 10, 5),
+                    // A new process (a new start time) whose CPU counter starts again.
+                    reading(hz, 11, 1),
+                    reading(hz, 11, 3),
+                ],
+                vec![0, 0, 0, 0],
+            )
+            .await;
+            assert_eq!(samples[1].cpu_core_seconds, 3);
+            // The restart sets a baseline at 1 s and bills nothing for the gap before it.
+            assert_eq!(samples[2].cpu_core_seconds, 3);
+            assert_eq!(samples[3].cpu_core_seconds, 5);
+        }
+
+        // The escrow watch, the partial statements and the Control Plane can ask at the same time.
+        #[tokio::test]
+        async fn two_samples_at_once_do_not_bill_the_same_time_twice() {
+            let hz = usage::clock_ticks_per_second().expect("clock ticks");
+            let (_directory, _cache, engine, vm_executor, _key, request) =
+                stale_key_record(WorkloadPhase::Running, true).await;
+            own_handle(&vm_executor, &request.workload_id);
+            let id = request.workload_id.as_str();
+            engine.vmm_readings.lock().unwrap().extend([
+                reading(hz, 10, 2),
+                reading(hz, 10, 3),
+                reading(hz, 10, 5),
+                reading(hz, 10, 5),
+            ]);
+            engine.egress_totals.lock().unwrap().extend([0; 4]);
+            // The older reading of the two answers last.
+            engine.vmm_reading_delays.lock().unwrap().extend([
+                std::time::Duration::ZERO,
+                std::time::Duration::from_millis(100),
+            ]);
+            vm_executor
+                .usage_summary(id, 1_000, 3600)
+                .await
+                .expect("baseline");
+            let (first, second) = tokio::join!(
+                vm_executor.usage_summary(id, 1_060, 3600),
+                vm_executor.usage_summary(id, 1_061, 3600)
+            );
+            first.expect("first");
+            second.expect("second");
+            let last = vm_executor
+                .usage_summary(id, 1_120, 3600)
+                .await
+                .expect("last");
+            assert_eq!(last.cpu_core_seconds, 3, "seconds 2 to 5, once");
+        }
+
+        #[tokio::test]
+        async fn a_lost_vm_is_not_billed_and_starts_again_from_a_new_baseline() {
+            let hz = usage::clock_ticks_per_second().expect("clock ticks");
+            let (_directory, _cache, engine, vm_executor, _key, request) =
+                stale_key_record(WorkloadPhase::Running, true).await;
+            own_handle(&vm_executor, &request.workload_id);
+            let id = request.workload_id.as_str();
+            engine.vmm_readings.lock().unwrap().extend([
+                reading(hz, 10, 2),
+                reading(hz, 10, 9),
+                reading(hz, 10, 10),
+            ]);
+            engine
+                .egress_totals
+                .lock()
+                .unwrap()
+                .extend([0, 5 * MB, 6 * MB]);
+            vm_executor
+                .usage_summary(id, 1_000, 3600)
+                .await
+                .expect("baseline");
+            set_phase(&vm_executor, id, WorkloadPhase::Lost);
+            let lost = vm_executor
+                .usage_summary(id, 1_060, 3600)
+                .await
+                .expect("lost");
+            assert_eq!((lost.cpu_core_seconds, lost.network_egress_mb), (0, 0));
+            set_phase(&vm_executor, id, WorkloadPhase::Running);
+            let back = vm_executor
+                .usage_summary(id, 1_120, 3600)
+                .await
+                .expect("back");
+            assert_eq!((back.cpu_core_seconds, back.network_egress_mb), (0, 0));
+            let next = vm_executor
+                .usage_summary(id, 1_180, 3600)
+                .await
+                .expect("next");
+            assert_eq!((next.cpu_core_seconds, next.network_egress_mb), (1, 1));
+        }
+
+        #[tokio::test]
+        async fn the_usage_of_another_workloads_vm_is_never_read() {
+            let hz = usage::clock_ticks_per_second().expect("clock ticks");
+            let (_directory, _cache, engine, vm_executor, _key, request) =
+                stale_key_record(WorkloadPhase::Running, true).await;
+            let id = request.workload_id.as_str();
+            engine
+                .vmm_readings
+                .lock()
+                .unwrap()
+                .extend([reading(hz, 10, 2), reading(hz, 10, 9)]);
+            engine.egress_totals.lock().unwrap().extend([0, 5 * MB]);
+            for now in [1_000, 1_060] {
+                let sample = vm_executor
+                    .usage_summary(id, now, 3600)
+                    .await
+                    .expect("statement");
+                assert_eq!((sample.cpu_core_seconds, sample.network_egress_mb), (0, 0));
+            }
+            assert_eq!(engine.vmm_readings.lock().unwrap().len(), 2, "never asked");
+        }
+
+        /// Gives the record a key that no other workload's name holds.
+        fn own_handle(vm_executor: &VmExecutor, workload_id: &str) {
+            let mut record = vm_executor.state.workload(workload_id).expect("record");
+            record.vm_handle = Some(handle_for_workload(workload_id));
+            vm_executor.state.store_workload(&record).expect("store");
+        }
+    }
+
     use super::*;
     use sha2::Sha256 as ShaHasher;
     use std::collections::HashMap;
@@ -2029,6 +2385,11 @@ mod tests {
         rate_limit_failures: StdMutex<HashMap<String, String>>,
         // per-handle configured failure for remove(); absent means succeed.
         remove_failures: StdMutex<HashMap<String, String>>,
+        // VM usage readings handed out in order: one per usage_summary call.
+        vmm_readings: StdMutex<std::collections::VecDeque<Option<usage::VmmReading>>>,
+        egress_totals: StdMutex<std::collections::VecDeque<u64>>,
+        // How long each vmm_reading() call takes to answer, in order; absent means at once.
+        vmm_reading_delays: StdMutex<std::collections::VecDeque<std::time::Duration>>,
         // Set to make create() / stop() fail.
         fail_create: std::sync::atomic::AtomicBool,
         fail_stop: std::sync::atomic::AtomicBool,
@@ -2148,14 +2509,28 @@ mod tests {
         }
 
         async fn bandwidth(&self, _handle: &str) -> Result<WorkloadBandwidth, ExecutorError> {
-            // No test in this module exercises VmExecutor's own bandwidth
-            // collection today (there is no VM analog of
-            // collect_workload_bandwidth wired yet -- see the PR
-            // description); this stub exists only so FakeVmEngine
-            // satisfies the trait.
-            Err(ExecutorError::Engine(
-                "bandwidth not configured in this test".to_string(),
-            ))
+            match self.egress_totals.lock().unwrap().pop_front() {
+                Some(egress_bytes_total) => Ok(WorkloadBandwidth {
+                    ingress_bytes_total: 0,
+                    egress_bytes_total,
+                    window_started_at: SystemTime::now(),
+                }),
+                None => Err(ExecutorError::Engine(
+                    "bandwidth not configured in this test".to_string(),
+                )),
+            }
+        }
+
+        async fn vmm_reading(
+            &self,
+            _handle: &str,
+        ) -> Result<Option<usage::VmmReading>, ExecutorError> {
+            let reading = self.vmm_readings.lock().unwrap().pop_front().flatten();
+            let delay = self.vmm_reading_delays.lock().unwrap().pop_front();
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
+            Ok(reading)
         }
 
         async fn rate_limit(&self, handle: &str, egress_mbps: i32) -> Result<(), ExecutorError> {
@@ -2346,6 +2721,46 @@ mod tests {
         };
         assert!(message.contains("above the disk limit"), "{message}");
         assert!(engine.created.lock().expect("created lock").is_empty());
+    }
+
+    /// A fetch that fails the way the real one did on a runner: the send fails before any byte.
+    struct FailingImageFetcher;
+
+    #[async_trait]
+    impl ImageFetcher for FailingImageFetcher {
+        async fn fetch_to_file(
+            &self,
+            _url: &str,
+            _dest: &std::path::Path,
+        ) -> Result<String, ExecutorError> {
+            Err(ExecutorError::Engine(
+                "the VM image could not be fetched".to_string(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_image_fetch_leaves_no_vm_record_holding_capacity() {
+        let directory = tempfile::tempdir().expect("dir");
+        let cache = directory.path().join("cache");
+        let (bytes, digest) = image_fixture();
+        let engine = Arc::new(FakeVmEngine::default());
+        let mut vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
+        vm_executor.image_fetcher = Arc::new(FailingImageFetcher);
+
+        let error = vm_executor
+            .deploy(request(Uuid::new_v4(), Uuid::new_v4(), &digest))
+            .await
+            .expect_err("the fetch fails");
+        assert!(
+            error.to_string().contains("could not be fetched"),
+            "{error}"
+        );
+        // no VM was created, and nothing under the sockets folder names one
+        assert!(engine.created.lock().expect("created lock").is_empty());
+        let held = vms_holding_capacity(&vm_executor.state, &vm_executor.settings.vm_sockets_dir)
+            .expect("holding");
+        assert!(held.is_empty(), "a refused fetch holds capacity: {held:?}");
     }
 
     #[tokio::test]
@@ -4932,6 +5347,161 @@ fn unsafe_effective_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// VH86: the VM folder must be safe to hand VM files to. The path is walked from `/`:
+/// every part must be a real directory (no link anywhere, a trailing `/` included), owned by
+/// root, and writable by neither its group nor others. One exception: a sticky parent such as
+/// /tmp may hold the folder, but only when the folder already exists and is root's.
+/// A folder that does not exist yet is made by `make_vm_folder`, with an explicit 0755.
+pub(crate) fn check_vm_folder(folder: &std::path::Path) -> Result<(), ExecutorError> {
+    check_vm_folder_below(folder, std::path::Path::new("/"), 0)
+}
+
+/// The walk of `check_vm_folder`, starting at `from`: the parts above `from` are not checked.
+/// Only the tests start below `/`, because /tmp, where they keep their folders, is sticky.
+/// `owner` is the uid each checked part must belong to: root for the Agent, the test's own
+/// account for the tests, which run as an ordinary user on CI.
+fn check_vm_folder_below(
+    folder: &std::path::Path,
+    from: &std::path::Path,
+    owner: u32,
+) -> Result<(), ExecutorError> {
+    use std::os::unix::fs::MetadataExt as _;
+    use std::path::{Component, PathBuf};
+    let refuse = |why: String| {
+        Err(ExecutorError::InvalidRequest(format!(
+            "the VM backend is refused: {why}"
+        )))
+    };
+    if !folder.is_absolute() {
+        return refuse(format!(
+            "the VM folder {} is not an absolute path",
+            folder.display()
+        ));
+    }
+    let parts: Vec<Component> = folder.components().collect();
+    // the path as lstat must see it: a trailing / would make lstat follow a link
+    let folder: PathBuf = parts.iter().collect();
+    let folder = folder.as_path();
+    let from_parts = from.components().count();
+    if parts
+        .iter()
+        .any(|part| matches!(part, Component::CurDir | Component::ParentDir))
+    {
+        return refuse(format!(
+            "the VM folder {} has a . or .. part",
+            folder.display()
+        ));
+    }
+    // symlink_metadata, not metadata: a link is refused as a link, never followed.
+    let lstat = |path: &std::path::Path| std::fs::symlink_metadata(path);
+    let (_, ancestors) = parts.split_last().expect("an absolute path has a root");
+    // the folder itself: absent (to be made), or a real root-owned directory closed to others
+    let folder_meta = match lstat(folder) {
+        Ok(meta) => Some(meta),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(ExecutorError::Engine(format!(
+                "the VM folder {} cannot be checked: {error}",
+                folder.display()
+            )))
+        }
+    };
+    let folder_is_safe = match &folder_meta {
+        None => false,
+        Some(meta) => {
+            if meta.file_type().is_symlink() {
+                return refuse(format!(
+                    "the VM folder {} is a link; use a real folder",
+                    folder.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return refuse(format!(
+                    "the VM folder {} is not a directory",
+                    folder.display()
+                ));
+            }
+            if meta.uid() != owner {
+                return refuse(format!(
+                    "the VM folder {} is owned by uid {}, not uid {owner}",
+                    folder.display(),
+                    meta.uid()
+                ));
+            }
+            if meta.mode() & 0o022 != 0 {
+                return refuse(format!(
+                    "the VM folder {} is writable by its group or others; use mode 0755",
+                    folder.display()
+                ));
+            }
+            true
+        }
+    };
+    // every part above the folder, from / down
+    let mut prefix = PathBuf::new();
+    for (index, part) in ancestors.iter().enumerate() {
+        prefix.push(part);
+        if index + 1 < from_parts {
+            continue;
+        }
+        let meta = match lstat(&prefix) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return refuse(format!(
+                    "the VM folder's parent {} does not exist",
+                    prefix.display()
+                ))
+            }
+            Err(error) => {
+                return Err(ExecutorError::Engine(format!(
+                    "the VM folder's parent {} cannot be checked: {error}",
+                    prefix.display()
+                )))
+            }
+        };
+        if meta.file_type().is_symlink() {
+            return refuse(format!(
+                "{} is a link on the path to the VM folder",
+                prefix.display()
+            ));
+        }
+        if !meta.is_dir() {
+            return refuse(format!(
+                "{} on the path to the VM folder is not a directory",
+                prefix.display()
+            ));
+        }
+        if meta.uid() != owner {
+            return refuse(format!(
+                "{} on the path to the VM folder is owned by uid {}, not uid {owner}",
+                prefix.display(),
+                meta.uid()
+            ));
+        }
+        let sticky = meta.mode() & 0o1000 != 0;
+        if meta.mode() & 0o022 != 0 && !(sticky && folder_is_safe) {
+            return refuse(format!(
+                "{} on the path to the VM folder is writable by its group or others",
+                prefix.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// VH86: makes the VM folder with an explicit 0755 (not the umask). Its parent must exist:
+/// `check_vm_folder` refuses a missing parent, so none is made here.
+pub(crate) fn make_vm_folder(folder: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    match std::fs::DirBuilder::new().mode(0o755).create(folder) {
+        // a folder that is already there is kept as it is: connect checked it
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && folder.is_dir() => {
+            Ok(())
+        }
+        other => other,
+    }
+}
+
 /// the VM backend hands each VM's files to the VMM account, which only root can do.
 /// A non-root Agent refuses to start the backend and says which right is missing.
 pub(crate) fn check_agent_privilege(effective_uid: u32) -> Result<(), ExecutorError> {
@@ -4943,6 +5513,172 @@ pub(crate) fn check_agent_privilege(effective_uid: u32) -> Result<(), ExecutorEr
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod vm_folder_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    /// The test's own account: the folders it makes belong to it, root or not.
+    fn me() -> u32 {
+        unsafe_effective_uid()
+    }
+
+    /// A scratch base for one test, made 0755 and removed when the test ends. The walk starts
+    /// here, not at /tmp, which is sticky and writable by others.
+    struct Base(PathBuf);
+    impl Base {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("vh86-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Base(dir)
+        }
+        fn folder(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+        fn check(&self, folder: &std::path::Path) -> Result<(), ExecutorError> {
+            check_vm_folder_below(folder, &self.0, me())
+        }
+        fn refused(&self, folder: &std::path::Path, text: &str) {
+            let error = self.check(folder).expect_err("the folder must be refused");
+            assert!(error.to_string().contains(text), "{error}");
+        }
+    }
+    impl Drop for Base {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn mode(path: &std::path::Path, bits: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
+    }
+
+    #[test]
+    fn a_missing_folder_under_a_closed_parent_is_allowed_and_made_at_0755() {
+        let base = Base::new("missing");
+        let folder = base.folder("vm-sockets");
+        assert!(base.check(&folder).is_ok());
+        make_vm_folder(&folder).unwrap();
+        let made = std::fs::metadata(&folder).unwrap().permissions().mode() & 0o777;
+        assert_eq!(made, 0o755);
+    }
+
+    #[test]
+    fn a_missing_parent_is_refused() {
+        let base = Base::new("no-parent");
+        base.refused(&base.folder("gone/vm-sockets"), "does not exist");
+    }
+
+    #[test]
+    fn a_parent_writable_by_others_is_refused() {
+        let base = Base::new("open-parent");
+        let parent = base.folder("parent");
+        std::fs::create_dir(&parent).unwrap();
+        mode(&parent, 0o777);
+        base.refused(
+            &parent.join("vm-sockets"),
+            "writable by its group or others",
+        );
+    }
+
+    #[test]
+    fn a_parent_writable_by_its_group_is_refused() {
+        let base = Base::new("group-parent");
+        let parent = base.folder("parent");
+        std::fs::create_dir(&parent).unwrap();
+        mode(&parent, 0o775);
+        base.refused(
+            &parent.join("vm-sockets"),
+            "writable by its group or others",
+        );
+    }
+
+    #[test]
+    fn a_folder_writable_by_its_group_is_refused() {
+        let base = Base::new("group-folder");
+        let folder = base.folder("vm-sockets");
+        std::fs::create_dir(&folder).unwrap();
+        mode(&folder, 0o775);
+        base.refused(&folder, "writable by its group or others");
+    }
+
+    #[test]
+    fn a_link_as_the_folder_is_refused_and_not_followed() {
+        let base = Base::new("link");
+        let target = base.folder("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = base.folder("vm-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        base.refused(&link, "is a link");
+    }
+
+    #[test]
+    fn a_link_with_a_trailing_slash_is_refused() {
+        let base = Base::new("link-slash");
+        let target = base.folder("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = base.folder("vm-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        base.refused(&PathBuf::from(format!("{}/", link.display())), "is a link");
+    }
+
+    #[test]
+    fn a_link_in_the_middle_of_the_path_is_refused() {
+        let base = Base::new("link-middle");
+        let target = base.folder("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = base.folder("hop");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        base.refused(&link.join("vm-sockets"), "is a link on the path");
+    }
+
+    #[test]
+    fn a_file_in_place_of_the_folder_is_refused() {
+        let base = Base::new("file");
+        let file = base.folder("vm-sockets");
+        std::fs::write(&file, b"x").unwrap();
+        base.refused(&file, "not a directory");
+    }
+
+    #[test]
+    fn a_relative_path_or_a_dot_part_is_refused() {
+        let error = check_vm_folder(std::path::Path::new("vm-sockets")).expect_err("relative");
+        assert!(
+            error.to_string().contains("not an absolute path"),
+            "{error}"
+        );
+        let error = check_vm_folder(std::path::Path::new("/tmp/../etc/vm")).expect_err("dot part");
+        assert!(error.to_string().contains("a . or .. part"), "{error}");
+    }
+
+    #[test]
+    fn a_folder_under_a_sticky_parent_is_allowed_only_when_it_exists_and_is_owned_by_the_owner() {
+        let base = Base::new("sticky");
+        let parent = base.folder("parent");
+        std::fs::create_dir(&parent).unwrap();
+        mode(&parent, 0o1777);
+        let folder = parent.join("vm-sockets");
+        // the parent is sticky: a folder that does not exist yet is refused
+        base.refused(&folder, "writable by its group or others");
+        std::fs::create_dir(&folder).unwrap();
+        mode(&folder, 0o755);
+        assert!(base.check(&folder).is_ok());
+    }
+
+    #[test]
+    fn a_folder_owned_by_another_account_is_refused() {
+        if unsafe_effective_uid() != 0 {
+            return; // handing a folder to another account needs root
+        }
+        let base = Base::new("other-account");
+        let folder = base.folder("vm-sockets");
+        std::fs::create_dir(&folder).unwrap();
+        std::os::unix::fs::chown(&folder, Some(1000), None).unwrap();
+        base.refused(&folder, "owned by uid 1000");
+    }
 }
 
 #[cfg(test)]

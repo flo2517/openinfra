@@ -362,8 +362,17 @@ func tlsQueueProof(t *testing.T, rotated bool) {
 	quorumArgs := []string{"--wallet", wallet, "--genesis-hex", h(genesis[:]), "--queue-id-hex", h(b.QueueID),
 		"--producer-hex", h(producerShort[:]), "--bundle", bundle, "--chain-rpc", srv.URL, "--replicas-file", replicasPath}
 	var recv bytes.Buffer
-	if err := runQueueReceive(append(append([]string{}, quorumArgs...),
-		"--consumer-private-file", consumerPriv, "--producer-pub-file", producerPub), &recv); err != nil {
+	receiveArgs := append(append([]string{}, quorumArgs...),
+		"--consumer-private-file", consumerPriv, "--producer-pub-file", producerPub)
+	if rotated {
+		// The chain says this key was rotated in, and it has no read record and no marker: refused until the
+		// customer says that the account has never read this queue (QG245).
+		if err := runQueueReceive(receiveArgs, &recv); err == nil || !strings.Contains(err.Error(), "--first-read") || recv.Len() != 0 {
+			t.Fatalf("a rotated key with no record must be refused, got %v %q", err, recv.String())
+		}
+		receiveArgs = append(receiveArgs, "--first-read")
+	}
+	if err := runQueueReceive(receiveArgs, &recv); err != nil {
 		t.Fatalf("receive over TLS: %v", err)
 	}
 	if !strings.Contains(recv.String(), "b25l") {

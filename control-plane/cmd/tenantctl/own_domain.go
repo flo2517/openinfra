@@ -379,6 +379,10 @@ func checkOwnExpiry(expiry, number uint64) error {
 
 // runOwnDeclare signs a declaration for a name through one lease, sends it and prints the TXT
 // string to publish and the older strings to remove.
+// ownNotOpenCode is the exit code of a declare the gateway answered 202 to: nothing is stored, and the
+// run goes on once the printed string is published. A script must not read it as done.
+const ownNotOpenCode = 8
+
 func runOwnDeclare(args []string, out io.Writer) error {
 	f := newOwnFlags("declare")
 	if err := f.fs.Parse(args); err != nil {
@@ -516,7 +520,7 @@ func runOwnDeclare(args []string, out io.Writer) error {
 	case status == http.StatusAccepted:
 		// DN58: 202 is not open. Nothing is stored, so a later run goes on from the same state.
 		fmt.Fprintln(out, "not open yet: publish the string above, then run again. Nothing is stored, and the older string stays.")
-		return nil
+		return exitCodeError{code: ownNotOpenCode, msg: "the gateway has not seen the record yet: publish the string above, then run again"}
 	}
 	return fmt.Errorf("the gateway did not accept the declaration (%d)", status)
 }

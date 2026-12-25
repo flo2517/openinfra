@@ -182,9 +182,12 @@ func progressAlerts(prev *verifiedPoint, r logReport, acceptLaterStart bool) []s
 // answered without the head: a rollback or a withheld head. When every holder is silent in this read, the
 // head is explained: nothing is lowered and the holders are named in notes.
 func headRegression(prev *verifiedPoint, r logReport) (explained bool, alarms, notes []string, kept bool) {
-	if prev == nil || prev.HeadHeight == 0 || len(prev.Holders) == 0 || r.HeadHeight >= prev.HeadHeight {
+	if prev == nil || prev.HeadHeight == 0 || len(prev.Holders) == 0 {
 		return false, nil, nil, false
 	}
+	// The silence of the saved holders is decided first, whatever the heads say: a silent holder explains a
+	// shorter stream or a stream that no longer verifies, even when another node serves a newer head.
+	lower := r.HeadHeight < prev.HeadHeight
 	silent := map[string]bool{}
 	for _, n := range r.SilentNodes {
 		silent[n] = true
@@ -195,19 +198,25 @@ func headRegression(prev *verifiedPoint, r logReport) (explained bool, alarms, n
 			quiet = append(quiet, h)
 			continue
 		}
+		if !lower {
+			// a holder answers and the head is not lower: nothing to explain, nothing to alarm.
+			return false, nil, nil, false
+		}
 		if r.NodeHeight[h] >= prev.HeadHeight {
 			continue
 		}
 		// after a rotation the saved head is still served, under the key that signed it, as a
 		// head the chain confirms; that is the saved head, not a rollback.
-		if rt := r.NodeRetired[h]; prev.HeadBlockHex != "" && rt.Height == prev.HeadHeight &&
-			hex.EncodeToString(rt.Hash[:]) == prev.HeadBlockHex {
+		if prev.HeadBlockHex != "" && servesRetired(r.NodeRetired[h], prev.HeadHeight, prev.HeadBlockHex) {
 			return false, nil, []string{fmt.Sprintf("the saved head at height %d is still served by %s under a retired key", prev.HeadHeight, h)}, true
 		}
 		return false, []string{fmt.Sprintf("holder %s answered without its head at height %d: the store rolled back or withheld it", h, prev.HeadHeight)}, nil, false
 	}
 	if len(quiet) != len(prev.Holders) {
 		return false, nil, nil, false
+	}
+	if !lower {
+		return true, nil, []string{fmt.Sprintf("the saved holders %s are silent; a head at or above the saved height is served elsewhere", strings.Join(quiet, ", "))}, false
 	}
 	notes = append(notes, fmt.Sprintf("the head at height %d is not seen: holders %s are silent; nothing is lowered", prev.HeadHeight, strings.Join(quiet, ", ")))
 	return true, nil, notes, false
@@ -271,7 +280,11 @@ func applyProgressNotes(path string, genesis [32]byte, lease uint64, stream stri
 		return nil, exitCodeError{code: 5, msg: "the stream changed since it was last read; the progress file is unchanged"}
 	}
 	if !r.Started {
-		return notes, nil
+		more, err := saveSilentRun(path, file, prev, explained)
+		if err != nil {
+			return nil, err
+		}
+		return append(notes, more...), nil
 	}
 	if prev != nil && acceptLaterStart && r.From > prev.FirstSequence {
 		fmt.Fprintf(stderr, "accepted: the stream starts at sequence %d, after the %d remembered; the verified start moves to %d\n",
@@ -279,12 +292,20 @@ func applyProgressNotes(path string, genesis [32]byte, lease uint64, stream stri
 	}
 	if explained && prev != nil && r.Last < prev.LastSequence {
 		// The batches a silent holder kept are not in this read: nothing is lowered.
-		return notes, nil
+		more, err := saveSilentRun(path, file, prev, explained)
+		if err != nil {
+			return nil, err
+		}
+		return append(notes, more...), nil
 	}
 	link, ok := linkOf(r.Spans, r.Last)
 	if !ok {
 		if explained {
-			return notes, nil
+			more, err := saveSilentRun(path, file, prev, explained)
+			if err != nil {
+				return nil, err
+			}
+			return append(notes, more...), nil
 		}
 		return nil, errors.New("progress: the verified point is not in any batch")
 	}
@@ -296,13 +317,15 @@ func applyProgressNotes(path string, genesis [32]byte, lease uint64, stream stri
 			headHeight = prev.HeadHeight
 		}
 		switch {
-		case explained:
-			holders = prev.Holders
-			silentRuns = prev.SilentRuns + 1
 		case r.HeadHeight > prev.HeadHeight:
 			// the newer head replaces the holders
 		case r.HeadHeight == prev.HeadHeight:
+			// a node that serves the saved head joins the holders, even while the others are silent: a later
+			// rollback of that node must still alarm.
 			holders = union(prev.Holders, holders)
+		case explained:
+			holders = prev.Holders
+			silentRuns = prev.SilentRuns + 1
 		default:
 			holders = prev.Holders
 		}
@@ -344,4 +367,40 @@ func prev0HeadBlock(prev *verifiedPoint, r logReport) string {
 		return ""
 	}
 	return prev.HeadBlockHex
+}
+
+// servesRetired reports whether one of the heads a node served under a retired key is the saved head: the
+// same height and the same block hash.
+func servesRetired(heads []retiredHead, height uint64, blockHex string) bool {
+	for _, rt := range heads {
+		if rt.Height == height && hex.EncodeToString(rt.Hash[:]) == blockHex {
+			return true
+		}
+	}
+	return false
+}
+
+// saveSilentRun saves the count of reads in a row that silent holders explained, before a read returns early:
+// the count alone, so that a read with everything down still counts toward the customer's replacement notice.
+func saveSilentRun(path string, file progressFile, prev *verifiedPoint, explained bool) ([]string, error) {
+	if prev == nil || !explained {
+		return nil, nil
+	}
+	prev.SilentRuns++
+	if err := writeProgress(path, file); err != nil {
+		return nil, err
+	}
+	return silentNotice(prev), nil
+}
+
+// silentNotice tells the customer to replace the saved holders once their silence has lasted silentRunsLimit reads.
+func silentNotice(prev *verifiedPoint) []string {
+	if prev.SilentRuns < silentRunsLimit {
+		return nil
+	}
+	var notes []string
+	for _, h := range prev.Holders {
+		notes = append(notes, fmt.Sprintf("node %s has been silent for %d reads: replace it", h, prev.SilentRuns))
+	}
+	return notes
 }
