@@ -282,8 +282,9 @@ fi
 log "a join with the old key is refused after the rotation: $(grep -m1 "$old_join_refusal" "$test_dir/old-join.out" | cut -c1-200)"
 
 launch_agent "$old_dir" "$old_dir/agent.pid" || fail "the old state did not start for the refusal check"
-# Only the Control Plane's refusal of the old certificate counts: its heartbeat is refused with this text, and the Agent joins again.
-old_heartbeat_refusal="this certificate was issued before a key rotation"
+# Only the Control Plane's refusal of the old key counts: its heartbeat, signed by the replaced key, is refused with this text
+# (the Control Plane checks a heartbeat against the key in force).
+old_heartbeat_refusal="invalid heartbeat signature"
 wait_until 150 3 "the old state to be refused by its heartbeat" \
   grep -q "$old_heartbeat_refusal" "$old_dir/start.log" \
   || { echo "the old state's log, last 60 lines:" >&2; tail -n 60 "$old_dir/start.log" >&2 || true
