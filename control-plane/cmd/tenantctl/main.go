@@ -449,6 +449,8 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
+		// DP127: a provider may refuse a database, so the customer reads the notice before anything is paid.
+		fmt.Println(databaseProviderNotice())
 		if *storageGB > 1<<20 || *ramMB > 1<<40>>20 {
 			return errors.New("--storage-gb or --ram-mb is out of range for a database")
 		}

@@ -186,9 +186,9 @@ A lease id is public on chain. The check therefore catches a stop sent about the
 
 **Upgrade order.** Update the Control Plane before pinning a second Portal key, including the old and new key of a rotation: an older Control Plane names no lease and its stops are then refused.
 
-## Amendment 2: which Portal may act on a workload (Proposed)
+## Amendment 2: which Portal may act on a workload (Accepted)
 
-Status: Proposed. Required before Portals of different owners serve the same Agents.
+Status: Accepted by Florian, the repository owner, on 2026-12-25: Portals of different owners may serve the same Agents, and each provider chooses the ones it accepts.
 
 **The right comes from the lease's consumer.** In the Agent's configuration, each group of pinned keys is one Portal and names the chain account that signs its leases. The Agent takes a deployment, a stop (`Stop`, `StopKeepingData`) or `DeleteVolume` from a group only when the consumer of the finalized lease is that group's account. A lease's consumer never changes, so the same rule covers a deployment sent again, a record made before this rule, and the rotation of a Portal's keys.
 
