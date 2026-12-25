@@ -302,17 +302,30 @@ pub enum PgError {
 /// The masked, shortened output of a setup run: lines that could hold a secret are replaced, and each line
 /// and the whole are cut, so a provider's logs never carry a secret or an unbounded text.
 pub(crate) fn masked_tail(output: &str) -> String {
-    const SECRET_WORDS: [&str; 5] = ["password", "secret", "scram", "token", "passwd"];
+    // Words that always end what is shown: a value can follow them anywhere, paths included.
+    const ALWAYS: [&str; 4] = ["password", "passwd", "token", "scram"];
     let lines: Vec<String> = output
         .lines()
         .map(|line| {
             // Lower-casing ASCII keeps every byte position, so a found position indexes the original line.
             let lower = line.to_ascii_lowercase();
-            let shown = match SECRET_WORDS
+            let mut cut: Option<usize> = ALWAYS
                 .iter()
                 .filter_map(|word| lower.find(word).map(|at| at + word.len()))
-                .min()
-            {
+                .min();
+            // "secret" is a value's label only when it is set as "secret=" or "secret:", so a path such as
+            // a secrets folder stays readable.
+            let mut from = 0;
+            while let Some(found) = lower[from..].find("secret") {
+                let at = from + found + "secret".len();
+                let rest = lower[at..].trim_start();
+                if rest.starts_with('=') || rest.starts_with(':') {
+                    cut = Some(cut.map_or(at, |c| c.min(at)));
+                    break;
+                }
+                from = at;
+            }
+            let shown = match cut {
                 Some(end) => format!("{} [value masked]", &line[..end]),
                 None => line.to_string(),
             };
@@ -1389,10 +1402,19 @@ mod setup_failure_tests {
     fn a_setup_failure_names_its_status_and_masks_lines_that_could_hold_a_secret() {
         let tail = masked_tail("initdb ok\nPASSWORD_FILE=/run/x\nsecond line");
         assert_eq!(tail, "initdb ok\nPASSWORD [value masked]\nsecond line");
-        // A key-file line names the file and the reason, so it stays readable.
+        // A path and a reason stay readable, even when they name the secrets folder or a certificate.
+        let reason = "FATAL:  could not load server certificate file \"/run/openinfra/secrets/server.crt\"";
+        assert_eq!(masked_tail(reason), reason);
+        // Every label that can carry a value hides the value, wherever it sits on the line.
+        assert_eq!(masked_tail("secret: abc123"), "secret [value masked]");
+        assert_eq!(masked_tail("set token xyz"), "set token [value masked]");
         assert_eq!(
-            masked_tail("FATAL:  could not load private key file \"/run/x/server.key\""),
-            "FATAL:  could not load private key file \"/run/x/server.key\""
+            masked_tail("/run/openinfra/secrets/postgres_password: denied"),
+            "/run/openinfra/secrets/postgres_password [value masked]"
+        );
+        assert_eq!(
+            masked_tail("SCRAM-SHA-256$4096:c2FsdA==$c3RvcmVk:c2VydmVy"),
+            "SCRAM [value masked]"
         );
         let error = PgError::SetupExited {
             code: 3,

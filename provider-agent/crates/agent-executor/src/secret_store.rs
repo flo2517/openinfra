@@ -348,11 +348,22 @@ fn write_atomic(dir: &Path, name: &str, value: &[u8], file_mode: FileMode) -> st
     fs::rename(&tmp, dir.join(name))
 }
 
+/// A file the Agent handed to a database's server user is owned by that user, mode 0400 or 0444. Only its
+/// owner can change it, so the Agent takes it back first: the owner becomes the directory's owner (the
+/// Agent's own uid), and the mode 0600. This needs the same chown right the hand-over needed (agent-cli
+/// refuses without it), and it fails, rather than skipping, when that right is missing.
+fn take_back_for_erase(path: &Path) -> std::io::Result<()> {
+    let agent_uid = fs::metadata(path.parent().unwrap_or(path))?.uid();
+    if fs::metadata(path)?.uid() != agent_uid {
+        std::os::unix::fs::chown(path, Some(agent_uid), None)?;
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
 fn zero_and_remove(path: &Path) -> std::io::Result<()> {
     let len = fs::metadata(path)?.len();
     if len > 0 {
-        // Files are 0444: take write permission back before zeroing.
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        take_back_for_erase(path)?;
         let mut file: File = OpenOptions::new().write(true).open(path)?;
         let zeros = [0u8; 4096];
         let mut remaining = len;
@@ -382,6 +393,21 @@ fn filesystem_type(path: &Path) -> std::io::Result<i64> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A server-owned file is erased by the Agent, which takes it back first. Needs CAP_CHOWN, as the
+    /// hand-over does: this is the case the suite hit, a 0400 file owned by the server's uid.
+    #[test]
+    fn erasing_a_file_the_server_user_owns_takes_it_back_first() {
+        let dir = private_tempdir();
+        let path = dir.path().join("server.key");
+        fs::write(&path, b"key-bytes").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        let agent_uid = fs::metadata(dir.path()).unwrap().uid();
+        std::os::unix::fs::chown(&path, Some(999), None).expect("chown needs CAP_CHOWN");
+        zero_and_remove(&path).expect("erase");
+        assert!(!path.exists());
+        assert_eq!(agent_uid, fs::metadata(dir.path()).unwrap().uid());
+    }
     /// A temporary base with owner-only mode, as a real secrets base must be.
     fn private_tempdir() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
