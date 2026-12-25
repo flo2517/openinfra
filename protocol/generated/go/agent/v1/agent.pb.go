@@ -1620,8 +1620,11 @@ func (x *DeployResponse) GetGaveUp() bool {
 }
 
 type StopRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	WorkloadId    string                 `protobuf:"bytes,1,opt,name=workload_id,json=workloadId,proto3" json:"workload_id,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	WorkloadId string                 `protobuf:"bytes,1,opt,name=workload_id,json=workloadId,proto3" json:"workload_id,omitempty"`
+	// The lease the caller stops the workload under. The Agent refuses another
+	// one. It may be empty only while the Agent pins a single Portal key.
+	LeaseId       string `protobuf:"bytes,2,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1659,6 +1662,13 @@ func (*StopRequest) Descriptor() ([]byte, []int) {
 func (x *StopRequest) GetWorkloadId() string {
 	if x != nil {
 		return x.WorkloadId
+	}
+	return ""
+}
+
+func (x *StopRequest) GetLeaseId() string {
+	if x != nil {
+		return x.LeaseId
 	}
 	return ""
 }
@@ -1716,8 +1726,11 @@ func (x *StopResponse) GetError() string {
 }
 
 type StopKeepingDataRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	WorkloadId    string                 `protobuf:"bytes,1,opt,name=workload_id,json=workloadId,proto3" json:"workload_id,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	WorkloadId string                 `protobuf:"bytes,1,opt,name=workload_id,json=workloadId,proto3" json:"workload_id,omitempty"`
+	// The lease the caller stops the workload under. The Agent refuses another
+	// one. It may be empty only while the Agent pins a single Portal key.
+	LeaseId       string `protobuf:"bytes,2,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1755,6 +1768,13 @@ func (*StopKeepingDataRequest) Descriptor() ([]byte, []int) {
 func (x *StopKeepingDataRequest) GetWorkloadId() string {
 	if x != nil {
 		return x.WorkloadId
+	}
+	return ""
+}
+
+func (x *StopKeepingDataRequest) GetLeaseId() string {
+	if x != nil {
+		return x.LeaseId
 	}
 	return ""
 }
@@ -2720,16 +2740,18 @@ const file_openinfra_agent_v1_agent_proto_rawDesc = "" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12!\n" +
 	"\fcontainer_id\x18\x02 \x01(\tR\vcontainerId\x12\x14\n" +
 	"\x05error\x18\x03 \x01(\tR\x05error\x12\x17\n" +
-	"\agave_up\x18\x04 \x01(\bR\x06gaveUp\".\n" +
+	"\agave_up\x18\x04 \x01(\bR\x06gaveUp\"I\n" +
 	"\vStopRequest\x12\x1f\n" +
 	"\vworkload_id\x18\x01 \x01(\tR\n" +
-	"workloadId\">\n" +
+	"workloadId\x12\x19\n" +
+	"\blease_id\x18\x02 \x01(\tR\aleaseId\">\n" +
 	"\fStopResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x14\n" +
-	"\x05error\x18\x02 \x01(\tR\x05error\"9\n" +
+	"\x05error\x18\x02 \x01(\tR\x05error\"T\n" +
 	"\x16StopKeepingDataRequest\x12\x1f\n" +
 	"\vworkload_id\x18\x01 \x01(\tR\n" +
-	"workloadId\"I\n" +
+	"workloadId\x12\x19\n" +
+	"\blease_id\x18\x02 \x01(\tR\aleaseId\"I\n" +
 	"\x17StopKeepingDataResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\tR\x05error\";\n" +

@@ -259,7 +259,7 @@ type stopCountingDispatcher struct {
 	stops int
 }
 
-func (d *stopCountingDispatcher) StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string) error {
+func (d *stopCountingDispatcher) StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string, string) error {
 	d.stops++
 	return nil
 }
