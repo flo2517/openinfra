@@ -101,10 +101,8 @@ func (in *OwnIntake) status(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusConflict)
 		return
 	}
-	if !bytes.Equal(key[:32], facts.Consumer[:]) {
-		w.WriteHeader(http.StatusForbidden) // the signer is not this lease's account
-		return
-	}
+	// The signer must be the account's present key, read at the same head. The account id
+	// itself is not compared: after a rotation it is the retired key.
 	if in.cfg.PresentKey == nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
@@ -138,7 +136,7 @@ func (in *OwnIntake) statusOf(name string, lease uint64, active bool, number uin
 	case !active:
 		ans.State, ans.Reason = "closed", "the lease is not live on chain"
 	case !ok:
-		ans.State, ans.Reason = "closed", "no declaration of this lease is kept: withdrawn, ended, or never accepted"
+		ans.State, ans.Reason = "closed", "nothing kept: withdrawn, ended, refused, or the string is not seen yet"
 	case cur.Expiry <= number:
 		ans.State, ans.Reason = "closed", "the declaration has expired"
 	case cur.State.Routed == cur.H:

@@ -131,7 +131,7 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 	}
 	builder.WithHead(head)
 	var own *gateway.OwnIntake
-	ownTable := ownname.NewTable(4096, 64, 4096, s.ownSuffix, func(uint64) bool { return false }, func(string) {})
+	ownTable := ownname.NewTable(4096, 64, 4096, s.ownSuffix, func(uint64) bool { return false }, func(string, uint64) {})
 	if s.ownDomain {
 		if s.ownAddr == "" {
 			return nil, errors.New("--own-domain needs --own-addr")
