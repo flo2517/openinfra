@@ -164,11 +164,6 @@ func pairDeclare(ctx context.Context, in pairInputs, out io.Writer) (int, string
 	if ok {
 		v1 = held
 		fmt.Fprintln(out, "version 1 held for this lease and gateway covers the expiry: no new version 1 is signed")
-		if st.Renewal != nil {
-			if err := pairSetRenewal(in.statePath, in.lease, nil); err != nil {
-				return 0, "", err
-			}
-		}
 	} else {
 		sendReuse := (*gateway.IngressDeclaration)(nil)
 		slot := -1
@@ -178,10 +173,9 @@ func pairDeclare(ctx context.Context, in pairInputs, out io.Writer) (int, string
 		}
 		plan, err = planPairV1(ctx, in, validFor, sendReuse, slot)
 		if errors.Is(err, errStaleRenewal) {
-			fmt.Fprintf(out, "the saved renewal is dropped: %v\n", err)
-			if err := pairSetRenewal(in.statePath, in.lease, nil); err != nil {
-				return 0, "", err
-			}
+			// The saved renewal is replaced by the new one before the gateway is asked, so it is not
+			// cleared here: a failed plan (the mailbox does not answer) keeps it.
+			fmt.Fprintf(out, "the saved renewal is replaced: %v\n", err)
 			renewal = pairHasV1(st, gwHex, in.head)
 			plan, err = planPairV1(ctx, in, validFor, nil, -1)
 		}
@@ -206,6 +200,10 @@ func pairDeclare(ctx context.Context, in pairInputs, out io.Writer) (int, string
 			return 0, "", err
 		}
 	}
+	if renewal && !ok {
+		// The customer keeps the record it published before until the gateway accepts this one.
+		fmt.Fprintln(out, "renewal: keep the record already published until the gateway accepts the new one, then publish the new one")
+	}
 	if !ok && !firstDeclaration {
 		if err := pairSetRenewal(in.statePath, in.lease, &ingressRenewal{
 			Key: plan.key, Gateway: gwHex, Declaration: ingressFileOf(plan.signed),
@@ -223,10 +221,9 @@ func pairDeclare(ctx context.Context, in pairInputs, out io.Writer) (int, string
 		}
 	}
 	if status != http.StatusNoContent && !ok && !firstDeclaration {
-		// The gateway refused the renewal: nothing of it is in force, so it is not sent again.
-		if err := pairSetRenewal(in.statePath, in.lease, nil); err != nil {
-			return status, reply, err
-		}
+		// Any other answer than 204 may still have stored the declaration: the saved renewal is kept,
+		// and the next run sends the same bytes again.
+		fmt.Fprintf(out, "the gateway answered %d, not 204: the renewal is kept and sent again by the next run\n", status)
 	}
 	if status == http.StatusNoContent {
 		fmt.Fprintf(out, "the declaration is valid until about %s (the earliest of the version 1 expiry, the version 2 expiry and the frame's end)\n",

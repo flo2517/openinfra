@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -602,6 +603,11 @@ func (l *SNIListener) dialAttempts(gw *Gateway, dialer net.Dialer, client net.Co
 		}
 		if !refused {
 			return nil, nil, err
+		}
+		// A silent lease has used its share of the visitor's budget: the other digest would wait
+		// on it again, so the visitor goes on to the next lease at once.
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			break
 		}
 	}
 	return nil, nil, errOpeningRefused
