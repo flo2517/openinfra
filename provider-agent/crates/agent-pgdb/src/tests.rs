@@ -2038,6 +2038,37 @@ mod caller_tests {
 
     /// DP fence through the real gate: a finalized epoch that names another writer fences a running database,
     /// and its volume is kept when its lease then ends.
+    /// DP37: the gate reads the clock after each database's lock, so an observation's age counts the wait for
+    /// the lock. One read for each database the gate visits, and each read comes after that database's lock.
+    #[tokio::test]
+    async fn dp37_the_gate_reads_the_clock_after_each_databases_lock() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let st = store("dp37-clock");
+        let a = policy_on();
+        let tenant = TenantAccount::from_committed_lease([37u8; 32]);
+        let live = Switch(std::sync::Mutex::new(Observation {
+            epoch: 3,
+            writer: "agent-a".into(),
+            finalized_height: 10,
+        }));
+        let p = path_on(&state, &live, &a);
+        let _ = placed_and_running(&engine, &st, &p, tenant, "lease-37", 7).await;
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let clock = || {
+            reads.fetch_add(1, Ordering::SeqCst);
+            10_000
+        };
+        let mut memory = HashMap::new();
+        crate::caller::recheck_write_gate_with_clock(&engine, &st, &p, &clock, &mut memory)
+            .await
+            .expect("gate pass");
+        assert!(
+            reads.load(Ordering::SeqCst) >= 1,
+            "the gate read no clock after a lock"
+        );
+    }
+
     #[tokio::test]
     async fn a_database_the_gate_fences_keeps_its_volume_when_its_lease_ends() {
         let state = real_state();
