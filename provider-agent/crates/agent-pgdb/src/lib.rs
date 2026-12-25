@@ -461,8 +461,6 @@ pub struct PreparedDatabase {
     pub serving: ContainerSpec,
     pub volume_name: String,
     pub workload_id: Uuid,
-    /// The uid of the image's postgres user: the owner of the volume's root before a run.
-    pub owner_uid: u32,
 }
 
 /// The user a database container runs as, from the image's postgres user read by its numeric ids. Its
@@ -495,9 +493,16 @@ pub async fn run_prepared_setup(
     store: &SecretStore,
     prepared: &PreparedDatabase,
 ) -> Result<(), PgError> {
-    engine
-        .chown_volume(&prepared.volume_name, prepared.owner_uid)
-        .await?;
+    let prepare = marker::prepare_spec(
+        &prepared.setup.image,
+        &prepared.volume_name,
+        &format!("openinfra-pgprep-{}", prepared.workload_id),
+    );
+    if !marker::write(engine, &prepare, &prepared.volume_name).await? {
+        return Err(PgError::Refused(
+            "the volume cannot be prepared for the database: nothing is served".into(),
+        ));
+    }
     let run = run_setup(
         engine,
         &prepared.setup,
@@ -880,7 +885,6 @@ pub(crate) async fn create_database_stepped<'a>(
         serving: container_spec(spec, secrets_dir, &network, &run_as),
         volume_name: spec.volume_name.clone(),
         workload_id: spec.workload_id,
-        owner_uid: server_uid,
     };
     engine
         .ensure_volume(&spec.volume_name, Some(spec.disk_limits.volume_bytes))

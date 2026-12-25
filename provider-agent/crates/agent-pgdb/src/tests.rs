@@ -32,8 +32,6 @@ struct FakeEngine {
     wipes_refused: std::sync::atomic::AtomicBool,
     /// The setup run never exits within its limit while this is set.
     setup_outlives: std::sync::atomic::AtomicBool,
-    /// The owners the volume root was set to, in order.
-    owners: Mutex<Vec<u32>>,
     inspect_missing: std::sync::atomic::AtomicBool,
     created: Mutex<Vec<ContainerSpec>>,
     calls: Mutex<Vec<String>>,
@@ -99,6 +97,10 @@ impl ContainerEngine for FakeEngine {
         _id: &str,
         _timeout: std::time::Duration,
     ) -> Result<Option<i64>, ExecutorError> {
+        if _id.starts_with("prepare") {
+            self.calls.lock().unwrap().push("wait_prepare".into());
+            return Ok(Some(0));
+        }
         self.calls.lock().unwrap().push("wait_setup".into());
         if let (Some(lock), true) = (self.probe_lock.as_ref(), _id.starts_with("setup")) {
             self.lock_free_during_setup
@@ -155,11 +157,19 @@ impl ContainerEngine for FakeEngine {
         Ok(Vec::new())
     }
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError> {
+        // The volume helper is kept out of the fake's record: it always succeeds and changes nothing examined.
+        if spec.name.contains("pgprep") {
+            self.calls.lock().unwrap().push("create_prepare".into());
+            return Ok("prepare-1".into());
+        }
         // The one-shot setup run is its own call and id, so the server's calls read as before.
         let marker = spec.name.contains("pgmarker");
+        let prepare = false;
         self.calls.lock().unwrap().push(
             if marker {
                 "create_marker"
+            } else if prepare {
+                "create_prepare"
             } else if spec.isolated {
                 "create_setup"
             } else {
@@ -174,6 +184,8 @@ impl ContainerEngine for FakeEngine {
         }
         Ok(if marker {
             "marker-1"
+        } else if prepare {
+            "prepare-1"
         } else if spec.isolated {
             "setup-1"
         } else {
@@ -186,6 +198,10 @@ impl ContainerEngine for FakeEngine {
         _id: &str,
         _mounts: agent_core::gate::StartMounts<'_>,
     ) -> Result<(), ExecutorError> {
+        if _id.starts_with("prepare") {
+            self.calls.lock().unwrap().push("start_prepare".into());
+            return Ok(());
+        }
         let helper = _id.starts_with("setup") || _id.starts_with("marker");
         self.calls.lock().unwrap().push(
             if _id.starts_with("marker") {
@@ -273,10 +289,6 @@ impl ContainerEngine for FakeEngine {
             }
             .into(),
         })
-    }
-    async fn chown_volume(&self, _volume: &str, owner: u32) -> Result<(), ExecutorError> {
-        self.owners.lock().unwrap().push(owner);
-        Ok(())
     }
     async fn remove(&self, _id: &str) -> Result<(), ExecutorError> {
         self.calls.lock().unwrap().push("remove".into());
@@ -579,6 +591,10 @@ async fn start_proceeds_for_the_named_writer_and_stop_cleans_up() {
         calls,
         vec![
             "ensure_tenant_network",
+            "create_prepare",
+            "start_prepare",
+            "wait_prepare",
+            "remove",
             "create_setup",
             "start_setup",
             "wait_setup",
@@ -1189,6 +1205,13 @@ mod backup_job_tests {
 
 #[cfg(test)]
 mod caller_tests {
+    /// The database block for the image the suite names, read from the environment.
+    fn real_block() -> agent_api::proto::DatabaseBlock {
+        let mut b = block();
+        b.image = std::env::var("OPENINFRA_PGDB_TEST_IMAGE").expect("set the test image");
+        b
+    }
+
     /// The server, read on the daemon: it runs as a user that is not root, and no capability is in its set.
     fn assert_server_is_unprivileged(id: &str) {
         let exec = |args: &[&str]| {
@@ -1240,7 +1263,7 @@ mod caller_tests {
             &engine,
             &store("real-restart"),
             &path_on(&state, &e, &a),
-            Some(&block()),
+            Some(&real_block()),
             "lease-real-restart",
             LEASE_END,
             [0x44u8; 32],
@@ -1295,7 +1318,7 @@ mod caller_tests {
         };
         let st = store("real-hard");
         let path = path_on(&state, &e, &a);
-        let blk = block();
+        let blk = real_block();
         let (first, killed) = tokio::join!(
             place(
                 &engine,

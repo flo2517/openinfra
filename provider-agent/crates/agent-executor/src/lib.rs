@@ -313,13 +313,6 @@ pub trait ContainerEngine: Send + Sync {
             "this engine cannot wait for a container".to_string(),
         ))
     }
-    /// Sets the owner of a volume's root folder, from the host, before a container that runs as that owner
-    /// starts. The default refuses.
-    async fn chown_volume(&self, _volume: &str, _owner: u32) -> Result<(), ExecutorError> {
-        Err(ExecutorError::Engine(
-            "this engine cannot set a volume's owner".to_string(),
-        ))
-    }
     /// The last lines of a container's output, stdout and stderr together. The default refuses.
     async fn log_tail(&self, _container_id: &str, _lines: usize) -> Result<String, ExecutorError> {
         Err(ExecutorError::Engine(
@@ -2708,23 +2701,6 @@ impl ContainerEngine for BollardEngine {
             .host_config
             .and_then(|host| host.network_mode)
             .unwrap_or_default())
-    }
-
-    async fn chown_volume(&self, name: &str, owner: u32) -> Result<(), ExecutorError> {
-        let volume = self
-            .docker
-            .inspect_volume(name)
-            .await
-            .map_err(container_error)?;
-        let mountpoint = volume.mountpoint.clone();
-        tokio::task::spawn_blocking(move || {
-            std::os::unix::fs::chown(&mountpoint, Some(owner), Some(owner))
-        })
-        .await
-        .map_err(|error| ExecutorError::Engine(error.to_string()))?
-        .map_err(|error| {
-            ExecutorError::Engine(format!("the volume's owner cannot be set: {error}"))
-        })
     }
 
     async fn log_tail(&self, container_id: &str, lines: usize) -> Result<String, ExecutorError> {

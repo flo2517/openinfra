@@ -91,6 +91,40 @@ fn helper_spec(
     }
 }
 
+/// The helper that makes the volume root writable for the database's user before a run. It runs as the
+/// image's default user with no capability: that user owns the volume root, so `chmod` needs no right. The
+/// sticky bit keeps one writer from removing another's files.
+pub fn prepare_spec(image: &str, volume: &str, name: &str) -> ContainerSpec {
+    ContainerSpec {
+        network: None::<TenantNetwork>,
+        isolated: true,
+        user: None,
+        name: name.to_string(),
+        image: image.to_string(),
+        labels: Default::default(),
+        memory_bytes: 64 << 20,
+        nano_cpus: 500_000_000,
+        pids_limit: 64,
+        egress_mbps: 0,
+        volume_mounts: vec![VolumeMount {
+            volume_name: volume.to_string(),
+            mount_path: DATA_DIR.to_string(),
+            read_only: false,
+        }],
+        disk_quota: None,
+        security_group_rules: None,
+        secrets_dir: None,
+        init_dir: None,
+        gpu_device_ids: Vec::new(),
+        env: Vec::new(),
+        cmd: vec![
+            "sh".into(),
+            "-c".into(),
+            format!("chmod 1777 {DATA_DIR} && sync; exit $?"),
+        ],
+    }
+}
+
 /// Maps the helper's exit status to the marker's reading. A helper that did not answer is `Unknown`.
 pub fn read_from_exit(status: Option<i64>) -> MarkerRead {
     match status {
