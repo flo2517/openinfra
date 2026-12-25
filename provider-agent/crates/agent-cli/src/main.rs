@@ -678,17 +678,20 @@ async fn handle_pause() -> Result<()> {
     agent_core::pause::pause(state_path)
         .map_err(|error| anyhow::anyhow!("nothing is paused, the pause was not saved: {error}"))?;
     println!("Paused: this Agent offers nothing until `resume`, also after a restart. Workloads already placed run on.");
+    // A retry of the withdrawal is sent only while the pause is still in place (a `resume` during the wait stops it).
+    let still_paused = || agent_core::pause::is_paused(state_path).unwrap_or(false);
     let withdrawn = async {
         let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
         let account = chain_account_from_identity(&identity).await?;
         let verifier = agent_chain::build_verifier_any_mode(&config.chain).await?;
         let timing = agent_chain::submit::SubmitTiming::default();
         anyhow::Ok(
-            agent_chain::offer::withdraw_and_confirm(
+            agent_chain::offer::withdraw_and_confirm_while(
                 verifier.as_ref(),
                 &identity,
                 &account,
                 &timing,
+                &still_paused,
             )
             .await?,
         )
@@ -699,8 +702,8 @@ async fn handle_pause() -> Result<()> {
         }
         Ok(false) => println!("The finalized chain carries no offer of this provider."),
         Err(error) => anyhow::bail!(
-            "the pause is saved, but the offer may still stand on the chain: {error}. An Agent \
-             running in verify or pull mode withdraws it by itself; otherwise run `pause` again"
+            "the offer may still stand on the chain: {error}. If the pause is still in place, run \
+             `pause` again; a running Agent in verify or pull mode also withdraws it on its own loop"
         ),
     }
     Ok(())
