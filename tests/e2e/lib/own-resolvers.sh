@@ -36,6 +36,7 @@ own_resolvers_start() {
 
   # The TLS front end's key and certificate in one file (stunnel wants both).
   cat "$dir/tls.crt" "$dir/tls.key" >"$dir/tls.pem"
+  chmod 0600 "$dir/tls.pem"
 
   # The signed zone. The KSK's DS record is the resolvers' trust anchor.
   cat >"$dir/zone/$zone.db" <<ZONE
@@ -69,6 +70,8 @@ server:
   logfile: "$dir/nsd/nsd.log"
   username: "$(id -un)"
   verbosity: 0
+remote-control:
+  control-enable: no
 zone:
   name: "$zone"
   zonefile: "$zone.signed"
@@ -111,8 +114,6 @@ UB
   {
     echo "foreground = no"
     echo "pid = $dir/stunnel.pid"
-    echo "setuid = $(id -un)"
-    echo "setgid = $(id -gn)"
     echo "cert = $dir/tls.pem"
     for i in 0 1 2; do
       addr="${own_dot_addrs[$i]%:*}"
