@@ -25,8 +25,8 @@ const (
 	// ownChainTimeout bounds the chain reads of one own lease, so a chain node that hangs on one
 	// lease cannot hold the refresh.
 	ownChainTimeout = 2 * time.Second
-	// ownSlowWorkers is the lane for leases whose last read ran out of time: they are read by
-	// these workers read the lane first, so a silent lease waits for them, not for the common ones.
+	// ownSlowWorkers is the number of workers that read the slow lane first, so a silent lease
+	// waits for them, not for the common ones.
 	ownSlowWorkers = 2
 )
 
@@ -125,16 +125,17 @@ func (s *OwnRouteSource) FinalizedView(ctx context.Context, _, _ [32]byte) (gate
 		planned = append(planned, order[(start+i)%n])
 	}
 	var common, slow []uint64
-	lane := map[uint64]bool{}
 	for _, l := range planned {
 		if _, good := s.lastRead[l]; !good || now.Sub(s.lastSlow[l]) < 10*time.Minute {
 			slow = append(slow, l)
-			lane[l] = true
 		} else {
 			common = append(common, l)
 		}
 	}
 	slow = laneOrder(slow, want, s.lastTry)
+	// The common queue is in lane order too: a hostile lease that went silent together costs
+	// honest accounts less.
+	common = laneOrder(common, want, s.lastTry)
 	type result struct {
 		lease  uint64
 		target gateway.Target
@@ -294,9 +295,15 @@ func (s *OwnRouteSource) readOwn(ctx context.Context, head string, lease, number
 	if err != nil {
 		return gateway.Target{}, false, "", err
 	}
+	cctx, ccancel = context.WithTimeout(ctx, ownChainTimeout)
+	rotations, err := s.Base.Chain.RotationsAt(cctx, head, facts.Provider)
+	ccancel()
+	if err != nil {
+		return gateway.Target{}, false, "", err
+	}
 	rctx, cancel := context.WithTimeout(ctx, ownRecordTimeout)
 	defer cancel()
-	t, ok := s.Base.resolve(rctx, lease, number, facts.Provider, present, now)
+	t, ok := s.Base.resolve(rctx, lease, number, facts.Provider, present, rotations, now)
 	if rctx.Err() != nil {
 		// The record ran out of time. A kept record may still have answered (served).
 		return t, ok, "", errRecordSlow

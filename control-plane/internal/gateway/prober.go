@@ -12,6 +12,8 @@ import (
 	"net/netip"
 	"sync"
 	"time"
+
+	"github.com/openinfra/network/internal/providerkey"
 )
 
 // Prober runs the endpoint-ownership probe against an endpoint, under the GW1
@@ -138,7 +140,7 @@ func (p *Prober) fetchVerified(ctx context.Context, endpoint string, chainKey []
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(p.timeout))
-	return FetchStatement(conn, p.transport, c.Lease, p.now(), c.Genesis, chain, fp)
+	return FetchStatement(conn, p.transport, c.Lease, p.now(), c.Genesis, c.Account, providerkey.ChainKey{Present: chain, Rotations: c.Rotations}, fp)
 }
 
 // proveComposite resolves the provider's composite key and proves the endpoint with it. A key is pinned only

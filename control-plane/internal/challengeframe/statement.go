@@ -19,9 +19,10 @@ const StatementAuthDomain = "openinfra/gateway-statement-auth/v1\x00"
 // StatementRequestLen is the fixed size of a request: kind, gateway account, lease, expires, signature.
 const StatementRequestLen = 1 + 32 + 8 + 8 + SignatureSize
 
-// StatementLen is the only statement size a gateway accepts: genesis 32, Ed25519 32,
-// ML-DSA-65 public key 1952, signature 3373 (providerkey.Encode, Composite65).
-const StatementLen = 32 + 32 + 1952 + 3373
+// StatementLen is the only statement size a gateway accepts: version 4, genesis 32, account 32,
+// counter 8, Ed25519 public key 32, ML-DSA-65 public key 1952, signature 3373 (providerkey.EncodeV2,
+// Composite65). A version 1 statement has another length and is refused.
+const StatementLen = 4 + 32 + 32 + 8 + 32 + 1952 + 3373
 
 // StatementMaxLifetime bounds how far ahead a statement request may expire, as for challenges.
 const StatementMaxLifetime = MaxLifetime

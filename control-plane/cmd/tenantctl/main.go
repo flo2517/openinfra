@@ -274,6 +274,12 @@ func run(args []string) error {
 			return fmt.Errorf("--vm-image-url / --vm-image-sha256: %w", err)
 		}
 	}
+	if vm != nil {
+		// VH51: the Agent's VM runs whole vCPUs and no GPU; refused here, before anything is signed.
+		if err := vmResources(uint64(*cpuMillicores), *gpuCount); err != nil {
+			return err
+		}
+	}
 	if *cpuMillicores == 0 {
 		missing = append(missing, "--cpu-millicores")
 	}
@@ -782,4 +788,15 @@ func runtimeOf(vm *tenantclient.VMInputs) agentv1.Runtime {
 		return agentv1.Runtime_RUNTIME_VM
 	}
 	return agentv1.Runtime_RUNTIME_CONTAINER
+}
+
+// vmResources is VH51: a VM gets whole vCPUs (a multiple of 1000 millicores) and no GPU.
+func vmResources(cpuMillicores uint64, gpus int) error {
+	if gpus != 0 {
+		return fmt.Errorf("a VM workload takes no GPU (--gpu-count must be 0 with --vm-image-url)")
+	}
+	if cpuMillicores != 0 && cpuMillicores%1000 != 0 {
+		return fmt.Errorf("a VM workload takes whole vCPUs: --cpu-millicores must be a multiple of 1000, got %d", cpuMillicores)
+	}
+	return nil
 }
