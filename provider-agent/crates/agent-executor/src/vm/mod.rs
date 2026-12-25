@@ -723,7 +723,7 @@ impl VmExecutor {
         let dir = self.settings.vm_sockets_dir.as_path();
         std::fs::create_dir_all(dir)
             .map_err(|error| ExecutorError::Engine(format!("creating VM sockets dir: {error}")))?;
-        // VH34, VH44, The same count as the room (see vms_holding_capacity).
+        // The same count as the room (see vms_holding_capacity).
         let active = vms_holding_capacity(&self.state, dir)?.len() as u64;
         let limit = self.settings.vm_disk_limit_bytes;
         let needed = active.saturating_mul(limit);
@@ -952,7 +952,9 @@ impl VmExecutor {
         let _guard = self.operation_lock.lock().await;
         let mut record = match self.state.workload(workload_id) {
             Ok(record) => record,
-            Err(LocalStateError::WorkloadNotFound(_)) => return Ok(()),
+            Err(LocalStateError::WorkloadNotFound(_)) => {
+                return self.stop_unrecorded(workload_id).await
+            }
             Err(error) => return Err(error.into()),
         };
         if record.runtime != WorkloadRuntime::Vm {
@@ -1208,6 +1210,29 @@ impl VmExecutor {
         record.phase = WorkloadPhase::Stopped;
         self.state.store_workload(&record)?;
         Ok(())
+    }
+
+    /// The stop of a workload this Agent has no record of. A lost or rebuilt state does not
+    /// mean that no VM runs, so the VM under the workload's key is shut down when its name file
+    /// names this workload and it runs. Its disk is kept: without a record its value is not known.
+    async fn stop_unrecorded(&self, workload_id: &str) -> Result<(), ExecutorError> {
+        // Only a hyphenated UUID can name a VM of this Agent; any other id is left alone.
+        if workload_id.len() != 36 || Uuid::parse_str(workload_id).is_err() {
+            return Ok(());
+        }
+        let key = handle_for_workload(workload_id);
+        if self.name_held_by(&key)?.as_deref() != Some(format!("openinfra-{workload_id}").as_str())
+        {
+            return Ok(());
+        }
+        match self.engine.inspect(&key).await {
+            Err(ExecutorError::NotFound(_)) => return Ok(()),
+            Ok(seen) if !seen.running => return Ok(()),
+            Ok(_) => {}
+            Err(error) => return Err(error),
+        }
+        warn!(%workload_id, handle = %key, "shutting down a VM this Agent has no record of; its disk is kept");
+        self.shut_down(&key).await
     }
 
     async fn shut_down(&self, handle: &str) -> Result<(), ExecutorError> {
@@ -3554,6 +3579,48 @@ mod tests {
             missing_passes: std::sync::atomic::AtomicU32::new(0),
             unanswered_passes: std::sync::atomic::AtomicU32::new(0),
         }
+    }
+
+    /// A stop for a workload with no record shuts down the VM under its key when the name
+    /// file names that workload, and leaves a VM of another name alone.
+    #[tokio::test]
+    async fn a_stop_with_no_record_shuts_the_vm_under_its_key_down() {
+        let directory = tempfile::tempdir().expect("dir");
+        let cache = directory.path().join("cache");
+        let (bytes, digest) = image_fixture();
+        let engine = Arc::new(FakeVmEngine::default());
+        let vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
+        let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        vm_executor.deploy(request.clone()).await.expect("deploy");
+        let key = handle_for_workload(&request.workload_id);
+        // The path a stop takes when no record exists: the VM under its key is running, and its name
+        // file names this workload.
+        std::fs::write(
+            cloud_hypervisor::name_file(&vm_executor.settings.vm_sockets_dir, &key),
+            format!("openinfra-{}", request.workload_id),
+        )
+        .expect("name file");
+        engine.observations.lock().expect("observations").insert(
+            key.clone(),
+            VmObservation {
+                running: true,
+                status: "running".to_string(),
+            },
+        );
+        vm_executor
+            .stop_unrecorded(&request.workload_id)
+            .await
+            .expect("the stop with no record");
+
+        assert!(
+            engine
+                .stopped
+                .lock()
+                .expect("stopped")
+                .iter()
+                .any(|handle| handle == &key),
+            "the VM under the workload's key is shut down"
+        );
     }
 
     /// A flush of the table is loaded again from the saved list in the same pass: the VM keeps

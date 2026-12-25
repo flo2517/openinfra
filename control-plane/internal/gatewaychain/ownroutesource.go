@@ -295,9 +295,15 @@ func (s *OwnRouteSource) readOwn(ctx context.Context, head string, lease, number
 	if err != nil {
 		return gateway.Target{}, false, "", err
 	}
+	cctx, ccancel = context.WithTimeout(ctx, ownChainTimeout)
+	rotations, err := s.Base.Chain.RotationsAt(cctx, head, facts.Provider)
+	ccancel()
+	if err != nil {
+		return gateway.Target{}, false, "", err
+	}
 	rctx, cancel := context.WithTimeout(ctx, ownRecordTimeout)
 	defer cancel()
-	t, ok := s.Base.resolve(rctx, lease, number, facts.Provider, present, now)
+	t, ok := s.Base.resolve(rctx, lease, number, facts.Provider, present, rotations, now)
 	if rctx.Err() != nil {
 		// The record ran out of time. A kept record may still have answered (served).
 		return t, ok, "", errRecordSlow

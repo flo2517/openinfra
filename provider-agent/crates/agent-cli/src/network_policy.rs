@@ -110,8 +110,8 @@ pub async fn run(command: NetworkPolicyCommand) -> Result<()> {
         NetworkPolicyCommand::Apply { allow, watch } => {
             let allow = allowed(allow, env)?;
             load(&allow)?;
-            // The list is saved, so the Agent can load the table again after a flush (VH58).
-            // VH61: only a host with VMs needs the list; a failed save is a warning, never a failed apply,
+            // The list is saved, so the Agent can load the table again after a flush.
+            // Only a host with VMs needs the list; a failed save is a warning, never a failed apply,
             // since the reload of the containers' protection must go on on a read-only disk.
             if std::env::var("OPENINFRA_AGENT_VM_ID_RANGE")
                 .is_ok_and(|text| !text.trim().is_empty())
