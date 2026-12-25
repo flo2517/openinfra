@@ -56,6 +56,11 @@ if [[ ! -x "${E2E_BIN_DIR:-}/mailbox" || ! -x "${E2E_BIN_DIR:-}/tenantctl" ]]; t
   ( cd "$repo_root/control-plane" && go build -o "$E2E_BIN_DIR/tenantctl" ./cmd/tenantctl )
 fi
 
+# killchain reads the escrow and fetches the usage for the billing check after the rotation (as suite 70 builds it).
+if [[ ! -x "$E2E_BIN_DIR/killchain" ]]; then
+  ( cd "$repo_root/control-plane" && go build -o "$E2E_BIN_DIR/killchain" ./cmd/killchain ) || fail "could not build cmd/killchain"
+fi
+
 test_dir="$(mktemp -d)"
 register_cleanup "rm -rf \"$test_dir\""
 
