@@ -540,19 +540,8 @@ func (n *Node) unary(path string, op func(msg []byte, caller callerauth.Request)
 		}
 		frame := frameOf(msg)
 		req.BodyHash = sha256.Sum256(frame)
-		// The signature is checked under the key in force for the account. An account whose key cannot
-		// be read is refused, not checked under the account bytes.
-		key := req.Account
-		if n.cfg.AccountKey != nil {
-			k, err := n.cfg.AccountKey(req.Account)
-			if err != nil {
-				return nil, status.Error(codes.Unavailable, "the account's key in force cannot be read; refusing")
-			}
-			key = k
-		}
-		if err := callerauth.VerifyUnder(req, n.cfg.Genesis, frame, key); err != nil {
-			return nil, status.Error(codes.PermissionDenied, err.Error())
-		}
+		// Order (ADR-067, QG200): the lease first, then the key in force, then the signature, then the replay
+		// record. A refused stranger cannot fill the replay log, and an unreadable key is never a fallback.
 		// Q3: the lease is checked before any replay record is written, so a
 		// refused stranger cannot fill the replay log. Append needs a known lease;
 		// Receive, Ack and DeadLetters need the caller to be its consumer.
@@ -566,6 +555,19 @@ func (n *Node) unary(path string, op func(msg []byte, caller callerauth.Request)
 			// QG56: a repair caller is a provider of the replica set, not a lease consumer.
 			// The route checks that membership itself (repairCaller) against the admitted commitment.
 		} else if err := n.leaseConsumer(req); err != nil {
+			return nil, status.Error(codes.PermissionDenied, err.Error())
+		}
+		// The signature is checked under the key in force for the account. An account whose key cannot
+		// be read is refused, not checked under the account bytes.
+		key := req.Account
+		if n.cfg.AccountKey != nil {
+			k, err := n.cfg.AccountKey(req.Account)
+			if err != nil {
+				return nil, status.Error(codes.Unavailable, "the account's key in force cannot be read; refusing")
+			}
+			key = k
+		}
+		if err := callerauth.VerifyUnder(req, n.cfg.Genesis, frame, key); err != nil {
 			return nil, status.Error(codes.PermissionDenied, err.Error())
 		}
 		if replayPaths[path] {
@@ -646,6 +648,9 @@ func frameOf(msg []byte) []byte {
 	return out
 }
 
+// doAppend stores the entry. QG218: the caller's account is not passed on here. An append needs only a known
+// lease, so the account is not proven to be the lease's owner, and nothing below uses it. The entry's own
+// producer signature is what the store keeps.
 func (n *Node) doAppend(msg []byte, _ callerauth.Request) (proto.Message, error) {
 	var b queuev1.AppendRequest
 	if err := proto.Unmarshal(msg, &b); err != nil {

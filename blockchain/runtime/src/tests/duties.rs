@@ -5,7 +5,7 @@
 
 use super::threats::{chain, id, register, register_provider, signed, start_round, DIMENSION};
 use super::*;
-use frame_support::{assert_ok, dispatch::GetDispatchInfo};
+use frame_support::{assert_noop, assert_ok, dispatch::GetDispatchInfo};
 use polkadot_sdk::sp_runtime::{traits::DispatchTransaction, DispatchError};
 
 /// Runs `call` signed by `who`: whether it succeeded, and what `who` paid.
@@ -81,6 +81,104 @@ fn provider_with_leases(
                 .lease_id
         })
         .collect()
+}
+
+/// A lease the provider never confirmed (its Agent refused the layers, and nothing started). At the
+/// deployment timeout anyone may abandon it, and the deposit comes back to the tenant by itself. The
+/// escrow stays held until the tenant claims it after the refund window from its funding. Then the
+/// tenant has its whole deposit and escrow back, the provider gets nothing, and nothing is burned.
+#[test]
+fn a_refused_unstarted_lease_comes_back_in_full_at_the_timeout() {
+    let (provider, tenant, other) = (id(1), id(2), id(3));
+    chain(&[provider.clone(), tenant.clone(), other.clone()]).execute_with(|| {
+        let leases = provider_with_leases(&provider, &tenant, 1);
+        // The tenant funds the lease's escrow, as it does before the lease is placed.
+        assert_ok!(Escrow::fund_escrow(
+            signed(&tenant),
+            leases[0],
+            provider.clone(),
+            MinEscrowAmount::get(),
+            pallet_escrow::PriceSchedule {
+                cpu_core_second: 1,
+                ram_mb_second: 0,
+                storage_gb_second: 0,
+                network_mb: 0,
+            },
+            1,
+            pallet_escrow::UsageLimits {
+                cpu_millicores: 1_000,
+                ram_mb: 100,
+                storage_gb: 10,
+                network_mb_per_second: 1,
+            },
+        ));
+        let tenant_before = Balances::free_balance(&tenant) + Balances::reserved_balance(&tenant);
+        let provider_before = Balances::free_balance(&provider);
+
+        // Before the timeout nobody can close it. The refused call pays its own fee, which is burned
+        // as a failed transaction's fee, so issuance is read after it.
+        let abandon =
+            |lease_id| pallet_scheduling::Call::<Runtime>::abandon_unstarted_lease { lease_id };
+        refused_and_charged(
+            &other,
+            abandon(leases[0]),
+            pallet_scheduling::Error::<Runtime>::DeploymentTimeoutNotElapsed,
+        );
+        let issuance_before = Balances::total_issuance();
+        // Both the deposit and the escrow are held by the tenant before the close.
+        assert!(
+            pallet_escrow::Escrows::<Runtime>::get(leases[0])
+                .is_some_and(|escrow| escrow.state == pallet_escrow::EscrowState::Funded),
+            "the lease has no funded escrow, so the escrow is not part of this check"
+        );
+        assert!(
+            Balances::reserved_balance(&tenant) > 0,
+            "nothing is held for the lease"
+        );
+        System::set_block_number(System::block_number() + DeploymentTimeout::get());
+        free(&other, abandon(leases[0]));
+
+        // The deposit comes back by itself: the tenant holds only the escrow now.
+        assert_eq!(
+            Balances::reserved_balance(&tenant),
+            MinEscrowAmount::get(),
+            "the deposit did not come back by itself, or the escrow moved"
+        );
+        assert_eq!(
+            Balances::free_balance(&provider),
+            provider_before,
+            "the provider was paid for a lease that never started"
+        );
+
+        // The escrow is the tenant's to claim, and only after the refund window from its funding.
+        assert_noop!(
+            Escrow::refund_escrow(signed(&tenant), leases[0]),
+            pallet_escrow::Error::<Runtime>::RefundWindowNotElapsed
+        );
+        System::set_block_number(System::block_number() + EscrowRefundWindow::get());
+        assert_ok!(Escrow::refund_escrow(signed(&tenant), leases[0]));
+
+        assert_eq!(
+            Balances::free_balance(&tenant) + Balances::reserved_balance(&tenant),
+            tenant_before,
+            "the tenant did not get its whole deposit and escrow back"
+        );
+        assert_eq!(
+            Balances::reserved_balance(&tenant),
+            0,
+            "money stayed reserved"
+        );
+        assert_eq!(
+            Balances::free_balance(&provider),
+            provider_before,
+            "the provider was paid for a lease that never started"
+        );
+        assert_eq!(
+            Balances::total_issuance(),
+            issuance_before,
+            "money was burned on the way back"
+        );
+    });
 }
 
 #[test]

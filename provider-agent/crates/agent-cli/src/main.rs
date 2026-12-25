@@ -1139,6 +1139,72 @@ fn image_layers_switch_for_start(
     })
 }
 
+/// ADR-077, the default of the mirror switch. A provider's own setting always wins: true starts the
+/// layers (and refuses to start if they cannot run), false keeps them off. Without a setting they
+/// turn on only when a layer source, the Docker disk probe and a disk limit are all configured;
+/// otherwise they stay off and the state line says what to set.
+/// The bind the mirror uses unless the owner sets one.
+fn bind_for_default() -> String {
+    env::var("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR_BIND")
+        .unwrap_or_else(|_| "127.0.0.1:5055".to_string())
+}
+
+/// IL64: a mirror that cannot be served (its address taken) stops the start only when the owner
+/// turned the layers on. With the setting unset the layers stay off and the Agent starts.
+pub(crate) fn mirror_serve_failure_is_fatal(setting_unset: bool) -> bool {
+    !setting_unset
+}
+
+/// IL58: with the setting unset, the layers may start only when the switch accepts every
+/// condition. The same check the explicit switch makes, so a refusal here is a refusal there.
+pub(crate) fn unset_setting_check(
+    pull_mode: bool,
+    source: bool,
+    bind: &str,
+    disk_limit_bytes: Option<u64>,
+) -> Result<(), String> {
+    agent_core::image_layers_switch::check_switch(agent_core::image_layers_switch::SwitchInputs {
+        enabled: true,
+        pull_mode,
+        bind,
+        source_configured: source,
+        disk_limit_bytes,
+    })
+    .map(|_| ())
+}
+
+/// IL58: whether the Docker disk probe folder can be read right now (the same free-space read the
+/// layers use). No folder set is not an answer.
+pub(crate) fn probe_answers_at_start(probe: Option<&std::path::Path>) -> bool {
+    probe.is_some_and(|path| agent_core::layer_fetch::filesystem_space(path).is_ok())
+}
+
+/// IL58: a start is refused for layers that cannot read Docker's disk only when the owner turned
+/// them on. An unset switch never stops the Agent: its layers stay refused at each deploy.
+pub(crate) fn refuse_start_for_layers(explicit_on: bool) -> bool {
+    explicit_on
+}
+
+pub(crate) fn layers_mirror_default(
+    setting: Option<bool>,
+    source: bool,
+    probe_set: bool,
+    disk_limit: Option<u64>,
+) -> (bool, &'static str) {
+    match setting {
+        Some(true) => (true, "on: set by the provider"),
+        Some(false) => (false, "off: the provider turned it off"),
+        None if source && probe_set && disk_limit.is_some() => (
+            true,
+            "on: a layer source, the Docker disk probe and a disk limit are configured",
+        ),
+        None => (
+            false,
+            "off: nothing is configured; to turn it on set OPENINFRA_AGENT_IMAGE_LAYERS_STORAGE=true, OPENINFRA_AGENT_DOCKER_DISK_PROBE and OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES",
+        ),
+    }
+}
+
 /// ADR-077: the most bytes one image may unpack to, from OPENINFRA_AGENT_IMAGE_UNPACKED_BYTES
 /// (10 GiB by default). A zero or unreadable value keeps the default, and says so in the log
 /// (IL39), where the entry limit refuses to start.
@@ -1226,6 +1292,88 @@ mod image_layers_start_tests {
         assert!(matches!(started, Ok(Some(_))), "{started:?}");
     }
 
+    /// IL58 table: every condition of the layers, with the setting unset and then explicit. With
+    /// the setting unset the layers are on only in the full row, and no row stops the start (the
+    /// check's refusal is folded into "off"). Explicit on refuses exactly the rows the check refuses.
+    #[test]
+    fn the_unset_setting_never_stops_the_start_in_any_combination() {
+        // (pull, source, probe answers, disk limit, bind, expected on when unset)
+        type Row = (bool, bool, bool, Option<u64>, &'static str, bool);
+        let rows: [Row; 12] = [
+            (true, true, true, Some(1 << 30), "127.0.0.1:5055", true),
+            (false, true, true, Some(1 << 30), "127.0.0.1:5055", false),
+            (true, false, true, Some(1 << 30), "127.0.0.1:5055", false),
+            (true, true, false, Some(1 << 30), "127.0.0.1:5055", false),
+            (true, true, true, None, "127.0.0.1:5055", false),
+            (true, true, true, Some(0), "127.0.0.1:5055", false),
+            (true, true, true, Some(1 << 30), "0.0.0.0:5055", false),
+            (false, false, false, None, "0.0.0.0:5055", false),
+            (true, true, true, Some(1), "127.0.0.1:5055", true),
+            (false, true, true, None, "127.0.0.1:5055", false),
+            (true, false, false, Some(0), "0.0.0.0:5055", false),
+            (false, true, false, Some(1 << 30), "127.0.0.1:5055", false),
+        ];
+        for (pull, source, probe, limit, bind, expected) in rows {
+            let default_on = layers_mirror_default(None, source, probe, limit).0;
+            let checked = unset_setting_check(pull, source, bind, limit).is_ok();
+            let unset_on = default_on && checked;
+            assert_eq!(
+                unset_on, expected,
+                "unset: pull={pull} source={source} probe={probe} limit={limit:?} bind={bind}"
+            );
+            // Explicit on: the same rows are refused exactly where the check refuses.
+            let explicit = layers_mirror_default(Some(true), source, probe, limit).0;
+            assert!(explicit, "an explicit on is always on by the default rule");
+            assert_eq!(
+                unset_setting_check(pull, source, bind, limit).is_err(),
+                !checked
+            );
+        }
+    }
+
+    #[test]
+    fn a_taken_mirror_address_stops_the_start_only_when_the_owner_turned_the_layers_on() {
+        // IL64: unset, the layers stay off and the Agent starts; explicitly on, it refuses.
+        assert!(!mirror_serve_failure_is_fatal(true));
+        assert!(mirror_serve_failure_is_fatal(false));
+    }
+
+    #[test]
+    fn an_unset_switch_never_stops_the_agent_for_a_probe_that_does_not_answer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // No probe, or a probe folder that does not exist: not an answer.
+        assert!(!probe_answers_at_start(None));
+        assert!(!probe_answers_at_start(Some(&dir.path().join("missing"))));
+        // A readable folder answers.
+        assert!(probe_answers_at_start(Some(dir.path())));
+        // Unset and not answering: the layers stay off and the Agent starts.
+        let (on, _) = layers_mirror_default(None, true, false, Some(1 << 30));
+        assert!(!on);
+        assert!(!refuse_start_for_layers(false));
+        // Explicitly on: the start is refused, with the reason.
+        let (on, _) = layers_mirror_default(Some(true), true, false, Some(1 << 30));
+        assert!(on);
+        assert!(refuse_start_for_layers(true));
+    }
+
+    #[test]
+    fn the_layers_default_is_on_only_where_everything_is_configured() {
+        // A provider's own setting always wins, both ways.
+        assert!(layers_mirror_default(Some(true), false, false, None).0);
+        assert!(!layers_mirror_default(Some(false), true, true, Some(1)).0);
+        // Unset: on only with a source, the probe and a disk limit.
+        assert!(layers_mirror_default(None, true, true, Some(1 << 30)).0);
+        assert!(!layers_mirror_default(None, true, true, None).0);
+        assert!(!layers_mirror_default(None, true, false, Some(1 << 30)).0);
+        assert!(!layers_mirror_default(None, false, true, Some(1 << 30)).0);
+        // The off state from nothing names what to set.
+        let (_, state) = layers_mirror_default(None, false, false, None);
+        assert!(
+            state.contains("OPENINFRA_AGENT_IMAGE_LAYERS_STORAGE=true"),
+            "{state}"
+        );
+    }
+
     #[test]
     fn storage_and_the_dev_directory_together_refuse_to_start() {
         let dir = tempfile::tempdir().expect("dir");
@@ -1254,6 +1402,16 @@ mod image_layers_start_tests {
         )
         .expect_err("refused");
         assert!(refused.contains("image layers source"), "{refused}");
+    }
+
+    #[test]
+    fn only_an_explicit_off_frees_the_kept_layers() {
+        // IL65: an empty setting leaves them alone (another Agent may use the same images).
+        assert!(!frees_kept_layers_at_start(false, None));
+        assert!(frees_kept_layers_at_start(false, Some(false)));
+        // On never frees them, and an explicit on never does either.
+        assert!(!frees_kept_layers_at_start(true, Some(false)));
+        assert!(!frees_kept_layers_at_start(false, Some(true)));
     }
 
     #[test]
@@ -1416,10 +1574,42 @@ async fn start_image_layers_mirror(
         agent_executor::ImageLayerRecords,
     )>,
 > {
-    let enabled = parse_env::<bool>("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR")?.unwrap_or(false);
+    let mirror_setting = parse_env::<bool>("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR")?;
+    let disk_limit_setting = parse_env::<u64>("OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES")?;
+    let source_setting = storage_source_on() || dev_dir_source().is_some();
+    // IL58: an unset switch turns on only if the disk probe answers now. A probe that does not
+    // answer leaves the layers off, with a warning, and the Agent starts. An explicit "on" is
+    // checked again below and refuses to start with the reason.
+    let probe_path = env::var_os("OPENINFRA_AGENT_DOCKER_DISK_PROBE").map(PathBuf::from);
+    let probe_set = probe_path.is_some();
+    let probe_answers = probe_answers_at_start(probe_path.as_deref());
+    if mirror_setting.is_none() && source_setting && probe_set && !probe_answers {
+        warn!("image layers stay off: the Docker disk probe does not answer at start; set OPENINFRA_AGENT_DOCKER_DISK_PROBE to a folder on Docker's disk to turn them on");
+    }
+    let (mut enabled, state) = layers_mirror_default(
+        mirror_setting,
+        source_setting,
+        probe_set && probe_answers,
+        disk_limit_setting,
+    );
+    // IL58: with the setting unset, no layer condition may stop the start. A combination the switch
+    // would refuse (a chain mode other than pull, a disk limit of 0, a bind that is not loopback)
+    // leaves the layers off with a warning.
+    if mirror_setting.is_none() && enabled {
+        if let Err(reason) = unset_setting_check(
+            pull_mode,
+            source_setting,
+            &bind_for_default(),
+            disk_limit_setting,
+        ) {
+            warn!(%reason, "image layers stay off: a condition for them is not met");
+            enabled = false;
+        }
+    }
+    info!(state, "image layers");
     let bind = env::var("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR_BIND")
         .unwrap_or_else(|_| "127.0.0.1:5055".to_string());
-    let disk_limit_bytes = parse_env::<u64>("OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES")?;
+    let disk_limit_bytes = disk_limit_setting;
     if let Ok(raw) = env::var("OPENINFRA_AGENT_IMAGE_LAYERS_MAX_ENTRIES") {
         raw.parse::<u64>().map_err(|_| {
             anyhow::anyhow!(
@@ -1458,10 +1648,18 @@ async fn start_image_layers_mirror(
         agent_core::layer_blob_store::FolderBlobStore::new(blob_dir.clone())
             .map_err(|error| anyhow::anyhow!("image layers folder: {error}"))?,
     );
-    let (address, task) =
-        agent_core::lease_mirror::serve(leases.clone(), blobs, listener, liveness.clone())
-            .await
-            .map_err(|error| anyhow::anyhow!("image layers mirror: {error:?}"))?;
+    // IL64: with the setting unset, a mirror address that is already taken (another Agent on this
+    // machine) leaves the layers off with a warning; the Agent starts. An explicit on refuses.
+    let served =
+        agent_core::lease_mirror::serve(leases.clone(), blobs, listener, liveness.clone()).await;
+    let (address, task) = match served {
+        Ok(served) => served,
+        Err(error) if !mirror_serve_failure_is_fatal(mirror_setting.is_none()) => {
+            warn!(%bind, ?error, "image layers stay off: the mirror address cannot be served; the Agent starts without layers");
+            return Ok(None);
+        }
+        Err(error) => return Err(anyhow::anyhow!("image layers mirror: {error:?}")),
+    };
     info!("image layers mirror listening on {address} (loopback only)");
     let records = agent_executor::ImageLayerRecords {
         records: leases,
@@ -1471,6 +1669,13 @@ async fn start_image_layers_mirror(
         liveness,
     };
     Ok(Some((task, records)))
+}
+
+/// IL65: a start frees the layers kept while the switch was on only when the owner turned the
+/// switch off explicitly. With the setting empty another Agent on this machine may use the same
+/// images, so nothing is removed.
+pub(crate) fn frees_kept_layers_at_start(layers_on: bool, setting: Option<bool>) -> bool {
+    !layers_on && setting == Some(false)
 }
 
 async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
@@ -2163,7 +2368,11 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         };
         // IL42: with the layers on, Docker's data root must be readable: otherwise the room of the
         // layers would be checked on the wrong disk. Refuse to start, and say what to mount.
-        if image_layers.is_some() && !executor.publish_docker_root().await {
+        let layers_explicit = env::var_os("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR").is_some();
+        if image_layers.is_some()
+            && !executor.publish_docker_root().await
+            && refuse_start_for_layers(layers_explicit)
+        {
             anyhow::bail!(
                 "image layers are on, but this Agent cannot read Docker's data root or its free space: mount Docker's data root folder (usually /var/lib/docker) into this Agent read-only, or turn the layers off"
             );
@@ -2171,8 +2380,13 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         if let Err(error) = executor.reconcile_image_layers().await {
             warn!(%error, "image layers: start-up cleanup failed");
         }
-        // ADR-077 switch off: the layers this Agent kept while the switch was on are freed.
-        if image_layers.is_none() {
+        // ADR-077 switch off: the layers this Agent kept while the switch was on are freed. IL65:
+        // only an explicit off does it. With the setting empty a second Agent on this machine may
+        // use the same images, so nothing is removed.
+        let setting = parse_env::<bool>("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR")
+            .ok()
+            .flatten();
+        if frees_kept_layers_at_start(image_layers.is_some(), setting) {
             let freed = executor
                 .free_layers_left_by_switch_off(&image_layers_folder)
                 .await;
@@ -2195,6 +2409,21 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         }
         Arc::new(executor)
     };
+    // IL63: with the layers on and Docker's root not read at start (Docker not ready yet), the root
+    // is read again every 10 seconds until it answers. Until then every layer deploy is refused.
+    if image_layers.is_some() && !docker_executor.publish_docker_root().await {
+        warn!("image layers: Docker's root is not read yet; layer deploys are refused until it is, and it is read again every 10 seconds");
+        let retry = Arc::clone(&docker_executor);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                if retry.publish_docker_root().await {
+                    info!("image layers: Docker's root is read; layer deploys are admitted again");
+                    break;
+                }
+            }
+        });
+    }
     let watched_executor = Arc::clone(&docker_executor);
     tokio::spawn(async move { watched_executor.watch_containers().await });
 

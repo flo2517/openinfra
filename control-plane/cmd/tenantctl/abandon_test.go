@@ -51,4 +51,36 @@ func TestAbandonRefusesWhileTheEscrowIsHeldAndNamesTheStop(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "tenantctl stop") || !strings.Contains(err.Error(), "from block 1200") {
 		t.Fatalf("held escrow: %v", err)
 	}
+	advised := advisedStopArgs(t, err.Error())
+	// The advised command is parsed by the real stop command: an option it does not define fails here.
+	stopErr := runStop(advised)
+	if stopErr != nil && (strings.Contains(stopErr.Error(), "flag provided but not defined") || strings.Contains(stopErr.Error(), "missing required flags")) {
+		t.Fatalf("the advised stop is refused by its own options: %v (%v)", stopErr, advised)
+	}
+}
+
+// advisedStopArgs takes the `tenantctl stop ...` command out of an error message and returns its
+// arguments, with the placeholders filled in so that only the options are checked.
+func advisedStopArgs(t *testing.T, msg string) []string {
+	t.Helper()
+	const marker = "run `tenantctl stop "
+	i := strings.Index(msg, marker)
+	if i < 0 {
+		t.Fatalf("no stop command in: %s", msg)
+	}
+	rest := msg[i+len(marker):]
+	j := strings.Index(rest, "`")
+	if j < 0 {
+		t.Fatalf("unterminated stop command in: %s", msg)
+	}
+	args := strings.Fields(rest[:j])
+	for k, a := range args {
+		switch a {
+		case "<seed>":
+			args[k] = "/nonexistent/seed"
+		case "<rpc>":
+			args[k] = "http://127.0.0.1:9944"
+		}
+	}
+	return args
 }
