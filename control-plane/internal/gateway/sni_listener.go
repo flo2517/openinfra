@@ -78,8 +78,11 @@ type sniConn struct {
 // in order. The own-domain table implements it. An empty answer refuses the name.
 type OwnRoutes interface {
 	ServeAll(name string) []uint64
-	// OwnDeclaration is the declaration digest and declared port of an open name on a lease.
-	OwnDeclaration(name string, lease uint64) ([32]byte, uint16, bool)
+	// OwnDeclaration is the declaration digest, declared port and expiry block of an open name
+	// on a lease.
+	OwnDeclaration(name string, lease uint64) ([32]byte, uint16, uint64, bool)
+	// HeadNumber is the finalized block of the last good refresh.
+	HeadNumber() uint64
 }
 
 // SNIListener routes connections by exact server name.
@@ -472,8 +475,9 @@ func (l *SNIListener) handle(client net.Conn) {
 		}
 		// The opening names the declaration the tenant signed, and the declared port must be
 		// the lease record's container port. Anything else opens nothing.
-		d, port, ok := l.ownDeclaration(name, lease)
-		if !ok || port != target.ContainerPort {
+		d, port, expiry, ok := l.ownDeclaration(name, lease)
+		// A declaration ends at its expiry block: from that block the route is closed.
+		if !ok || port != target.ContainerPort || expiry <= l.ownHead() {
 			return
 		}
 		target.Digest = d
@@ -536,14 +540,26 @@ func (l *SNIListener) splice(gw *Gateway, client, backend net.Conn) {
 }
 
 // ownDeclaration reads the declaration of an own name on a lease from the own source.
-func (l *SNIListener) ownDeclaration(name string, lease uint64) ([32]byte, uint16, bool) {
+func (l *SNIListener) ownDeclaration(name string, lease uint64) ([32]byte, uint16, uint64, bool) {
 	l.mu.Lock()
 	own := l.own
 	l.mu.Unlock()
 	if own == nil {
-		return [32]byte{}, 0, false
+		return [32]byte{}, 0, 0, false
 	}
 	return own.OwnDeclaration(name, lease)
+}
+
+// ownHead is the finalized block of the last good refresh. With no own source it is zero,
+// so nothing opens.
+func (l *SNIListener) ownHead() uint64 {
+	l.mu.Lock()
+	own := l.own
+	l.mu.Unlock()
+	if own == nil {
+		return 0
+	}
+	return own.HeadNumber()
 }
 
 // ownCandidates returns the live proven leases of an own-domain name, or none when

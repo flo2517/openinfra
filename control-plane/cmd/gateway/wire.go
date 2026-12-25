@@ -242,7 +242,7 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 		}
 		if s.ownDomain {
 			// Own names are served only through this listener (ADR-082 Amendment 1).
-			if err := sni.SetOwnRoutes(ownSNISource{table: ownTable, intake: own}, gw); err != nil {
+			if err := sni.SetOwnRoutes(ownSNISource{table: ownTable, intake: own, builder: builder}, gw); err != nil {
 				_ = revisions.Close()
 				_ = ln.Close()
 				return nil, err
@@ -320,12 +320,15 @@ func (a *app) serve(ctx context.Context, logger *slog.Logger) error {
 // ownSNISource is what the SNI listener reads for an own-domain name: the live proven leases
 // of the table, and the declaration of the name on a lease from the intake.
 type ownSNISource struct {
-	table  *ownname.Table
-	intake *gateway.OwnIntake
+	table   *ownname.Table
+	intake  *gateway.OwnIntake
+	builder *gateway.RouteBuilder
 }
 
 func (o ownSNISource) ServeAll(name string) []uint64 { return o.table.ServeAll(name) }
 
-func (o ownSNISource) OwnDeclaration(name string, lease uint64) ([32]byte, uint16, bool) {
+func (o ownSNISource) OwnDeclaration(name string, lease uint64) ([32]byte, uint16, uint64, bool) {
 	return o.intake.OwnDeclaration(name, lease)
 }
+
+func (o ownSNISource) HeadNumber() uint64 { return o.builder.HeadNumber() }

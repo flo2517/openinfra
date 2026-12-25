@@ -169,6 +169,14 @@ func (b *RouteBuilder) OwnLive(lease uint64) bool {
 	return ok && b.now().Sub(at) <= StaleHeadBound
 }
 
+// HeadNumber is the finalized block of the last refresh that advanced the head. It is read
+// by the SNI listener, so it is taken under the own-state lock.
+func (b *RouteBuilder) HeadNumber() uint64 {
+	b.ownMu.Lock()
+	defer b.ownMu.Unlock()
+	return b.headNumber
+}
+
 // WithLeaseEnd sets the hook that runs when the chain says a lease is over.
 func (b *RouteBuilder) WithLeaseEnd(fn func(lease uint64)) { b.onLeaseEnd = fn }
 
@@ -219,7 +227,10 @@ func (b *RouteBuilder) Refresh(ctx context.Context) error {
 		return fmt.Errorf("%w: %v", ErrNoFinalizedView, err)
 	}
 	if found && (!b.headSeen || view.Number > b.headNumber) {
-		b.headNumber, b.headAt, b.headSeen = view.Number, b.now(), true
+		b.ownMu.Lock()
+		b.headNumber = view.Number
+		b.ownMu.Unlock()
+		b.headAt, b.headSeen = b.now(), true
 	}
 	// The view is measured by the chain's own clock. A view older than ViewMaxAge (20 blocks of 3 s, plus
 	// the clock and finality allowance), or one dated after the gateway's clock by more than the allowance,

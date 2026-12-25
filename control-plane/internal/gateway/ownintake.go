@@ -970,21 +970,22 @@ func (in *OwnIntake) load() {
 // OwnDeclaration returns the declaration digest and the declared container port of an open
 // name on a lease. The own-domain route opens with these: the opening names the digest of the
 // declaration the tenant signed, and the port must be the lease record's container port.
-func (in *OwnIntake) OwnDeclaration(name string, lease uint64) ([32]byte, uint16, bool) {
+// The expiry is the block at which the declaration ends: the route is closed from that block.
+func (in *OwnIntake) OwnDeclaration(name string, lease uint64) (digest [32]byte, port uint16, expiry uint64, ok bool) {
 	in.mu.Lock()
 	defer in.mu.Unlock()
-	if _, ok := in.decls[dkey(name, lease)]; !ok {
-		return [32]byte{}, 0, false
+	dc, ok := in.decls[dkey(name, lease)]
+	if !ok {
+		return [32]byte{}, 0, 0, false
 	}
 	r, ok := in.revisions[revKey(lease, name)]
 	if !ok {
-		return [32]byte{}, 0, false
+		return [32]byte{}, 0, 0, false
 	}
 	raw, err := hex.DecodeString(r.Digest)
 	if err != nil || len(raw) != 32 {
-		return [32]byte{}, 0, false
+		return [32]byte{}, 0, 0, false
 	}
-	var d [32]byte
-	copy(d[:], raw)
-	return d, r.Port, true
+	copy(digest[:], raw)
+	return digest, r.Port, dc.Expiry, true
 }

@@ -10,8 +10,10 @@ import (
 
 // fakeOwnRoutes answers the live proven leases of each own-domain name.
 type fakeOwnRoutes struct {
-	mu sync.Mutex
-	by map[string][]uint64
+	mu     sync.Mutex
+	by     map[string][]uint64
+	expiry uint64
+	head   uint64
 }
 
 func (f *fakeOwnRoutes) ServeAll(name string) []uint64 {
@@ -169,7 +171,39 @@ func TestAnOwnLeaseTheTableNoLongerServesIsNotPicked(t *testing.T) {
 	}
 }
 
-// OwnDeclaration gives a fixed digest; the fake targets carry no container port, so the port check passes.
-func (f *fakeOwnRoutes) OwnDeclaration(string, uint64) ([32]byte, uint16, bool) {
-	return [32]byte{1}, 0, true
+// OwnDeclaration gives a fixed digest and expiry; the fake targets carry no container port, so the port check passes.
+// Zero means the default: the declaration runs far past the head, and the head is block 1000.
+func (f *fakeOwnRoutes) OwnDeclaration(string, uint64) ([32]byte, uint16, uint64, bool) {
+	e := f.expiry
+	if e == 0 {
+		e = ^uint64(0)
+	}
+	return [32]byte{1}, 0, e, true
+}
+
+// HeadNumber is the fake chain's finalized block.
+func (f *fakeOwnRoutes) HeadNumber() uint64 {
+	if f.head == 0 {
+		return 1000
+	}
+	return f.head
+}
+
+// A declaration whose expiry block is at or before the head opens nothing: the route is
+// closed from that block, even while the lease is still live.
+func TestAnExpiredDeclarationOpensNothing(t *testing.T) {
+	clk := &clock{now: time.Unix(1_700_000_000, 0)}
+	a := startSNIReplica(t, "a")
+	l := startSNI(t, SNIConfig{})
+	own := &fakeOwnRoutes{expiry: 1000, head: 1000}
+	own.set("x.example.test", 1)
+	if err := l.SetOwnRoutes(own, ownSNIGateway(t, clk, map[uint64]*sniReplica{1: a})); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := sniSend(t, l.Addr(), clientHelloFor("x.example.test")); err == nil {
+		t.Fatalf("an expired declaration got an answer: %q", got)
+	}
+	if a.hits.Load() != 0 {
+		t.Fatal("the replica was dialled for an expired declaration")
+	}
 }
