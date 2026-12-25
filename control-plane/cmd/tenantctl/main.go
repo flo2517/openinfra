@@ -636,6 +636,14 @@ func run(args []string) error {
 			}
 		}
 	}
+	// An https mailbox is verified against its own --mailbox-ca certificate, for the envelope and for the grant.
+	var locatorClients map[string]*http.Client
+	if *mailboxCA != "" {
+		locatorClients, err = mailboxClients(*mailboxesRaw, *mailboxCA)
+		if err != nil {
+			return err
+		}
+	}
 	result, err := tenantclient.Submit(ctx, client, tenantclient.SubmitOptions{
 		Spec: spec,
 		Salt: salt,
@@ -651,9 +659,10 @@ func run(args []string) error {
 			DurationBlocks:   uint32(duration),
 			DeliveryLocators: locators,
 		},
-		WaitTimeout:  time.Duration(*waitSeconds) * time.Second,
-		PollInterval: time.Second,
-		NoDeliver:    *noDeliver,
+		WaitTimeout:    time.Duration(*waitSeconds) * time.Second,
+		PollInterval:   time.Second,
+		NoDeliver:      *noDeliver,
+		LocatorClients: locatorClients,
 	})
 
 	// Report what landed, whatever the outcome (a scheduling decision that

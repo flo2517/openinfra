@@ -210,6 +210,10 @@ func issueLeaseLogGrant(ctx context.Context, o logsGrantOptions, pin genesisOpti
 		return fmt.Errorf("the provider's published encryption key is malformed: %w", err)
 	}
 
+	clients, err := mailboxClients(o.mailboxes, o.mailboxCA)
+	if err != nil {
+		return err
+	}
 	err = issueLogGrant(ctx, logGrantPlan{
 		Genesis:    genesis,
 		Lease:      o.lease,
@@ -226,6 +230,7 @@ func issueLeaseLogGrant(ctx context.Context, o logsGrantOptions, pin genesisOpti
 		Recipient:  recipient,
 		Mailboxes:  splitLocators(o.mailboxes),
 		CopyPath:   o.copyPath,
+		Clients:    clients,
 	})
 	if err != nil {
 		return err
