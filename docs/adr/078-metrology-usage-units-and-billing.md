@@ -94,3 +94,19 @@ Changing an accepted date changes what is billed. It needs a decision of the own
 
 Limits: an egress of zero can also be a read that failed. An Agent that was restarted, or that could not read Docker for part of a span, can leave that part inside a `measured` span; the statement does not say so. Open point for the next statement version: a signed field saying that part of the span was not read. Providers have no account on the Control Plane, so they have no such view.
 
+
+## Amendment 1: VM memory and disk, billed at the configured size
+
+Status: the choice (configured size, not measured use) is accepted by the repository owner on 2026-12-25, as the coordinator recommended. The text is for the security review before the code merges.
+
+Context: a VM's CPU and egress are measured from the host (its VMM process and its tap). Its memory and disk were not billed at all, so a VM lease never paid for them.
+
+Decision:
+
+- **Memory** is billed as the configured memory of the VM (`memory_mb`), for the time the VM runs. The guest's own use does not change the amount.
+- **Disk** is billed as the configured size of the VM's disk, for the time the VM runs.
+- **When a VM runs.** A VM runs from a reading that finds its VMM process to the next reading that finds it again. Time between two readings counts only when the VMM was found in both, so a VM that is gone for a reading bills nothing for that reading's span. The time is measured by the Agent's own clock at each reading, never by the guest.
+- **Restart.** When the Agent restarts, the first reading only sets the baseline (the rule of section 3). The gap before it is not billed. A VMM with a new start time is a new run: it starts a new baseline in the same way.
+- **Not running, nothing billed.** A VM that is stopped, not found, or ambiguous (more than one VMM process) bills no memory and no disk for that span.
+- **Within the reservation.** The amounts are billed under the lease's reserved escrow, which caps the total on chain (ADR-029). A statement never claims more than the escrow allows.
+- **Ingress** is still not billed for a VM, as for a container.
