@@ -667,6 +667,12 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             )
         })?;
 
+        // ADR-052 amendment 2, stage 1 (report-only): the carried signatures are checked and logged.
+        // Off unless OPENINFRA_AGENT_IMAGE_SIGNATURE_REPORT is "true". It never refuses or delays.
+        if image_signature_report_enabled() {
+            report_carried_signatures(&request);
+        }
+
         // -- IL31: image layers (field 17) are not combined with a function block (field 18) or a
         // database block (field 19). Refused before any branch below, so the layers are never looked
         // at for such a spec, and no fetch or deploy can start from it.
@@ -3062,5 +3068,37 @@ mod tenant_key_tests {
             err.to_string().contains("not a composite public key"),
             "{err}"
         );
+    }
+}
+
+/// ADR-052 amendment 2, stage 1: report-only is off unless the provider sets it to "true".
+fn image_signature_report_enabled() -> bool {
+    std::env::var("OPENINFRA_AGENT_IMAGE_SIGNATURE_REPORT")
+        .map(|value| value.trim() == "true")
+        .unwrap_or(false)
+}
+
+/// Logs what the carried signatures say about the image's digest (the part of the image reference after
+/// `@`). Report only: nothing here refuses the spec.
+fn report_carried_signatures(request: &DeployRequest) {
+    let Some(digest) = request.image.split_once('@').map(|(_, digest)| digest) else {
+        info!(image = %request.image, "image signatures: the image is not pinned by digest, nothing to check");
+        return;
+    };
+    if request.image_signatures.is_empty() {
+        info!(image = %request.image, "image signatures: unsigned (the spec carries none)");
+        return;
+    }
+    let carried: Vec<(&[u8], &[u8])> = request
+        .image_signatures
+        .iter()
+        .map(|sig| (sig.publisher_public_key.as_slice(), sig.signature.as_slice()))
+        .collect();
+    for (index, outcome) in agent_core::image_signature::report_signatures(digest, &carried)
+        .into_iter()
+        .enumerate()
+    {
+        info!(image = %request.image, signature = index, outcome = outcome.label(),
+            "image signatures (report only, ADR-052 amendment 2): this refuses nothing");
     }
 }

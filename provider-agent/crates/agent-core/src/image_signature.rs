@@ -96,6 +96,37 @@ pub fn verify_image_signature(
     .map_err(|_| ImageSignatureError::InvalidSignature)
 }
 
+/// ADR-052 amendment 2, stage 1 (report-only): the result for one carried signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignatureReport {
+    Valid,
+    DoesNotVerify,
+    UnsupportedKey,
+}
+
+impl SignatureReport {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Valid => "valid",
+            Self::DoesNotVerify => "does not verify (wrong key, or the digest changed after signing)",
+            Self::UnsupportedKey => "unsupported key (only composite Ed25519 + ML-DSA-65 is accepted)",
+        }
+    }
+}
+
+/// Checks each carried (publisher key, signature) pair against `digest`. It only reports: it never
+/// refuses or delays a deployment, and the caller decides what to log.
+pub fn report_signatures(digest: &str, carried: &[(&[u8], &[u8])]) -> Vec<SignatureReport> {
+    carried
+        .iter()
+        .map(|(key, signature)| match verify_image_signature(key, digest, signature) {
+            Ok(()) => SignatureReport::Valid,
+            Err(ImageSignatureError::UnsupportedKey) => SignatureReport::UnsupportedKey,
+            Err(_) => SignatureReport::DoesNotVerify,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,6 +220,34 @@ mod tests {
             Err(ImageSignatureError::InvalidDigest)
         );
     }
+
+    #[test]
+    fn report_says_valid_wrong_key_and_changed_digest_without_refusing() {
+        let key = publisher();
+        let other = publisher();
+        let signature = sign_image_digest(&key, DIGEST).expect("sign");
+        let other_signature = sign_image_digest(&other, DIGEST).expect("sign");
+        let public = key.public_key();
+        let other_public = other.public_key();
+        let carried: Vec<(&[u8], &[u8])> = vec![
+            (&public, &signature),
+            (&other_public, &signature),
+            (&public, &signature),
+        ];
+        assert_eq!(
+            report_signatures(DIGEST, &carried),
+            vec![
+                SignatureReport::Valid,
+                SignatureReport::DoesNotVerify,
+                SignatureReport::Valid,
+            ]
+        );
+        assert_eq!(
+            report_signatures(OTHER_DIGEST, &carried[..1]),
+            vec![SignatureReport::DoesNotVerify]
+        );
+        assert!(report_signatures(DIGEST, &[]).is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -230,4 +289,5 @@ mod cross_language_tests {
             Err(ImageSignatureError::InvalidSignature)
         );
     }
+
 }
