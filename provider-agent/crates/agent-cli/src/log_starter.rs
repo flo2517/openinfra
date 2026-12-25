@@ -239,14 +239,8 @@ impl SessionStarter for LogStarter {
                         ));
                     }
                     if stream == Stream::Metrics {
-                        if let Err(error) = create_stream(&dir, lease_id, stream) {
-                            tracing::warn!(%error, "tenant metrics: the metrics folder was not made; the logs go on");
-                            continue;
-                        }
-                        if let Err(error) = std::fs::write(base.join(METRICS_CREATED_MARKER), b"") {
-                            tracing::warn!(%error, "tenant metrics: the metrics folder was not recorded; the logs go on");
-                            // Without its record, a later loss of the folder would not be noticed.
-                            let _ = std::fs::remove_dir_all(&dir);
+                        if let Err(error) = make_metrics_folder(&base, &dir, lease_id) {
+                            tracing::warn!(%error, "tenant metrics: the metrics folder was not made and recorded; the logs go on");
                             continue;
                         }
                     } else {
@@ -321,6 +315,21 @@ impl SessionStarter for LogStarter {
 /// Whether a stream whose folder is missing must be refused, because its folder was made before and
 /// its state is gone. The log streams answer to the lease's marker, and metrics only to
 /// its own: a lease with logs can still start metrics, and a lost metrics folder never ends the logs.
+/// Makes the metrics folder and records it with its marker. A marker that cannot be written takes the folder back: without
+/// its record, a later loss of the folder would not be noticed. The caller goes on with the logs only.
+fn make_metrics_folder(
+    base: &std::path::Path,
+    dir: &std::path::Path,
+    lease_id: u64,
+) -> Result<(), String> {
+    create_stream(dir, lease_id, Stream::Metrics).map_err(|error| error.to_string())?;
+    if let Err(error) = std::fs::write(base.join(METRICS_CREATED_MARKER), b"") {
+        let _ = std::fs::remove_dir_all(dir);
+        return Err(format!("the marker was not written: {error}"));
+    }
+    Ok(())
+}
+
 fn folder_refused(stream: Stream, lease_made_before: bool, metrics_made_before: bool) -> bool {
     match stream {
         Stream::Metrics => metrics_made_before,
@@ -839,6 +848,28 @@ mod tests {
     use super::*;
     use crate::log_grant::tests::{accepted_part, agent, EXPIRY, LEASE, NOW};
     use std::sync::Mutex;
+
+    #[test]
+    fn the_metrics_folder_is_taken_back_when_its_marker_cannot_be_written() {
+        let base = tempfile::tempdir().expect("a base folder");
+        let dir = base.path().join(stream_folder(Stream::Metrics));
+        // The marker's name is taken by a folder, so writing the marker fails after the folder is made.
+        std::fs::create_dir(base.path().join(METRICS_CREATED_MARKER)).expect("a blocking folder");
+        assert!(make_metrics_folder(base.path(), &dir, LEASE).is_err());
+        assert!(
+            !dir.exists(),
+            "the metrics folder is kept without its marker: a later loss would not be noticed"
+        );
+    }
+
+    #[test]
+    fn the_metrics_folder_and_its_marker_are_made_together() {
+        let base = tempfile::tempdir().expect("a base folder");
+        let dir = base.path().join(stream_folder(Stream::Metrics));
+        make_metrics_folder(base.path(), &dir, LEASE).expect("the folder and its marker");
+        assert!(dir.exists());
+        assert!(base.path().join(METRICS_CREATED_MARKER).exists());
+    }
 
     #[test]
     fn a_lease_with_logs_can_start_metrics_and_a_lost_folder_refuses_only_its_own_stream() {
