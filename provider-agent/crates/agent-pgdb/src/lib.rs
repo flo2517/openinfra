@@ -529,6 +529,8 @@ async fn create_database(
         })?;
     let tenant_files = database_material(material)?;
     let network = engine.ensure_tenant_network(&placement.grant).await?;
+    // DP103: the access file names the subnet Docker gave the tenant's network, read back from the network.
+    let subnet = engine.tenant_network_subnet(&network).await?;
     // ADR-058 amendment 4 (BR12, BR14): the CA lives on the Agent's own mount, under its own key. The
     // database's mount receives only the CA certificate, for `ssl_ca_file`.
     let ca_cert = ca::ensure_ca_on_mount(
@@ -551,7 +553,7 @@ async fn create_database(
     // starts, so it is part of what create makes.
     secrets.push(SecretFile {
         name: HBA_FILE_NAME.to_string(),
-        value: rules::hba_conf(&spec.database, &spec.username)?.into_bytes(),
+        value: rules::hba_conf(&spec.database, &spec.username, &subnet)?.into_bytes(),
     });
     let secrets_dir = store
         .materialize_with(
@@ -591,21 +593,72 @@ async fn create_database(
 }
 
 /// Start only when the fence allows writes now. A refused fence never reaches the engine.
+/// Proof that a database's access file named the tenant network's subnet, as Docker gives it, when the
+/// container was started. Only `prepare_start` makes one, and only `start_checked` takes one, so a start that
+/// does not check the file cannot be written.
+pub struct AccessChecked {
+    container_id: String,
+}
+
+/// Reads the subnet of `container_id` back from Docker now, and makes the access file's backup line name it
+/// (DP103). A file that names another subnet is rewritten, atomically, before the server starts; a network
+/// that was made again with another subnet therefore cannot cut the backups or let another subnet in.
+pub async fn prepare_start(
+    engine: &dyn ContainerEngine,
+    store: &agent_executor::SecretStore,
+    secret_key: &str,
+    container_id: &str,
+) -> Result<AccessChecked, PgError> {
+    let subnet = engine.container_tenant_subnet(container_id).await?;
+    let path = store.dir_for(secret_key).join(HBA_FILE_NAME);
+    let current = std::fs::read_to_string(&path).map_err(|error| {
+        PgError::Refused(format!(
+            "the access file is not read, so nothing is started: {error}"
+        ))
+    })?;
+    let wanted = rules::with_backup_subnet(&current, &subnet)?;
+    if wanted != current {
+        store
+            .rotate(secret_key, HBA_FILE_NAME, wanted.as_bytes())
+            .map_err(PgError::Engine)?;
+    }
+    Ok(AccessChecked {
+        container_id: container_id.to_string(),
+    })
+}
+
+/// Starts the container that `proof` was made for. The only way a database's container is started.
+pub async fn start_checked(
+    engine: &dyn ContainerEngine,
+    proof: AccessChecked,
+    mounts: agent_core::gate::StartMounts<'_>,
+) -> Result<(), PgError> {
+    engine.start(&proof.container_id, mounts).await?;
+    Ok(())
+}
+
+/// Starts a database after the write fence allows it: the access check, then the start.
 pub async fn start(
     engine: &dyn ContainerEngine,
+    store: &agent_executor::SecretStore,
     fence: &EpochFence<String>,
     instance: &PgInstance,
     now_ms: u64,
 ) -> Result<(), PgError> {
     fence.check_write(now_ms).map_err(PgError::Fenced)?;
-    // The engine probes the network the container is on before starting it.
-    engine
-        .start(
-            &instance.container_id,
-            agent_core::gate::StartMounts::Volumes(&[instance.volume_name.as_str()]),
-        )
-        .await?;
-    Ok(())
+    let proof = prepare_start(
+        engine,
+        store,
+        &database_secret_key(instance.workload_id),
+        &instance.container_id,
+    )
+    .await?;
+    start_checked(
+        engine,
+        proof,
+        agent_core::gate::StartMounts::Volumes(&[instance.volume_name.as_str()]),
+    )
+    .await
 }
 
 /// Clean stop: stop the container, remove it, erase its secret files. The
@@ -654,7 +707,7 @@ mod access_tests {
 
     #[test]
     fn the_access_file_lets_only_the_tenant_role_in_over_tls() {
-        let conf = hba_conf("tenantdb", "tenant_app").expect("hba");
+        let conf = hba_conf("tenantdb", "tenant_app", "10.210.0.0/16").expect("hba");
         // The Agent's superuser on the local socket, with its password (peer would refuse it, DP16 3.2).
         assert!(conf.contains("local all openinfra_admin scram-sha-256"));
         assert!(!conf.contains("peer"));
@@ -662,7 +715,7 @@ mod access_tests {
         assert!(conf.contains("hostssl \"tenantdb\" \"tenant_app\" samenet scram-sha-256"));
         assert!(!conf.contains("0.0.0.0/0"));
         assert!(conf.contains(
-            "hostssl replication \"openinfra_backup\" samenet cert clientcert=verify-full"
+            "hostssl replication \"openinfra_backup\" 10.210.0.0/16 cert clientcert=verify-full"
         ));
         assert!(!conf
             .lines()
@@ -674,10 +727,10 @@ mod access_tests {
 
     #[test]
     fn a_name_that_is_not_a_plain_identifier_is_refused() {
-        assert!(hba_conf("db;drop", "role").is_err());
-        assert!(hba_conf("db", "postgres x").is_err());
-        assert!(hba_conf("", "role").is_err());
-        assert!(hba_conf("1db", "role").is_err());
+        assert!(hba_conf("db;drop", "role", "10.210.0.0/16").is_err());
+        assert!(hba_conf("db", "postgres x", "10.210.0.0/16").is_err());
+        assert!(hba_conf("", "role", "10.210.0.0/16").is_err());
+        assert!(hba_conf("1db", "role", "10.210.0.0/16").is_err());
     }
 
     #[test]
