@@ -98,9 +98,20 @@ type SignedProducer struct {
 	// to that replica: the next entry's call waits for it. behind[name] is set once a call
 	// to the replica failed or an entry was dropped; the replica then gets no more entries from
 	// this producer until it is repaired, so the order it stores never has a gap.
-	laneMu sync.Mutex
-	tails  map[string]chan struct{}
-	behind map[string]bool
+	laneMu  sync.Mutex
+	tails   map[string]chan struct{}
+	tailSeq map[string]uint64 // the sequence of the entry each tail belongs to
+	behind  map[string]bool
+	// gap[name] is the first sequence a behind replica still lacks. resending[name] is set while a
+	// resender goroutine works on it. recent holds the latest RecentEntries entries, so a resend can
+	// send them again in order, and lastSeq is the newest sequence sent.
+	gap       map[string]uint64
+	resending map[string]bool
+	recent    map[uint64]recentEntry
+	lastSeq   uint64
+	// resendMin and resendMax bound the wait between two resend attempts.
+	resendMin time.Duration
+	resendMax time.Duration
 }
 
 // SignedResult names what happened to each replica (QG54, QG57).
@@ -171,7 +182,9 @@ func NewSignedProducer(enabled bool, genesis [32]byte, queueID []byte, owner, co
 	}
 	return &SignedProducer{Genesis: genesis, QueueID: append([]byte(nil), queueID...), Owner: owner, Commitment: commitment,
 		Version: version, Replicas: replicas, W: w, Pins: pins, Reader: reader, Timeout: DefaultReplicaTimeout, now: time.Now,
-		pending: pending, tails: tails, behind: map[string]bool{}}, nil
+		pending: pending, tails: tails, tailSeq: map[string]uint64{}, behind: map[string]bool{}, gap: map[string]uint64{},
+		resending: map[string]bool{}, recent: map[uint64]recentEntry{},
+		resendMin: 100 * time.Millisecond, resendMax: 30 * time.Second}, nil
 }
 
 // CheckClock refuses to run when the producer's clock and the finalized block's time differ by
@@ -253,6 +266,7 @@ func (p *SignedProducer) Append(ctx context.Context, e queueentry.Entry, produce
 	}
 
 	results := make(chan asked, len(p.Replicas))
+	p.remember(e.Sequence, req, entryHash)
 	callCtx := context.WithoutCancel(ctx) // a caller's cancel does not stop a node from storing
 	started := 0
 	var startedNames []string
@@ -269,11 +283,11 @@ func (p *SignedProducer) Append(ctx context.Context, e queueentry.Entry, produce
 		startedNames = append(startedNames, r.Name)
 		// The place in the replica's order is taken here, in Append's own order, not in the goroutine:
 		// goroutines start in no fixed order, so the entries would otherwise reach the replica shuffled.
-		prev, mine := p.reserveLane(r.Name)
+		prev, mine, prevSeq := p.reserveLane(r.Name, e.Sequence)
 		p.inflight.Add(1)
 		go func(r SignedReplica) {
 			defer p.inflight.Done()
-			p.sendOne(callCtx, r, req, entryHash, e.Sequence, results, prev, mine)
+			p.sendOne(callCtx, r, req, entryHash, e.Sequence, results, prev, mine, prevSeq, false)
 		}(r)
 	}
 
@@ -408,22 +422,58 @@ func (p *SignedProducer) Drain(wait time.Duration) bool {
 	}
 }
 
-// reserveLane gives the next entry its place in the replica's order: prev is the done channel of
-// the entry before it (nil for the first), mine is closed when this entry's send  ends.
-func (p *SignedProducer) reserveLane(name string) (prev, mine chan struct{}) {
-	p.laneMu.Lock()
-	defer p.laneMu.Unlock()
-	prev = p.tails[name]
-	mine = make(chan struct{})
-	p.tails[name] = mine
-	return prev, mine
+// RecentEntries is how many of the producer's latest entries it keeps to send again to a replica
+// that missed one. An older gap is left to the node's own repair.
+const RecentEntries = 64
+
+type recentEntry struct {
+	seq  uint64
+	req  *queuev1.AppendRequest
+	hash [32]byte
 }
 
-// markBehind records that the replica will get no more entries from this producer: it missed one.
-func (p *SignedProducer) markBehind(name string) {
+// reserveLane gives the next entry its place in the replica's order: prev is the done channel of
+// the entry before it (nil for the first), mine is closed when this entry's send ends.
+func (p *SignedProducer) reserveLane(name string, seq uint64) (prev, mine chan struct{}, prevSeq uint64) {
 	p.laneMu.Lock()
 	defer p.laneMu.Unlock()
-	p.behind[name] = true
+	prev, prevSeq = p.tails[name], p.tailSeq[name]
+	mine = make(chan struct{})
+	p.tails[name] = mine
+	p.tailSeq[name] = seq
+	return prev, mine, prevSeq
+}
+
+// remember keeps the entry for a resend and drops the ones that have left the buffer.
+func (p *SignedProducer) remember(seq uint64, req *queuev1.AppendRequest, hash [32]byte) {
+	p.laneMu.Lock()
+	defer p.laneMu.Unlock()
+	p.recent[seq] = recentEntry{seq: seq, req: req, hash: hash}
+	if seq > p.lastSeq {
+		p.lastSeq = seq
+	}
+	for s := range p.recent {
+		if s+RecentEntries <= seq {
+			delete(p.recent, s)
+		}
+	}
+}
+
+// markBehind records that the replica missed the entry seq, so it gets no more live entries until a
+// resend has delivered the gap. It starts the resender for the replica if none runs.
+func (p *SignedProducer) markBehind(name string, seq uint64) {
+	p.laneMu.Lock()
+	defer p.laneMu.Unlock()
+	if !p.behind[name] {
+		p.behind[name] = true
+		p.gap[name] = seq
+	} else if seq < p.gap[name] {
+		p.gap[name] = seq
+	}
+	if !p.resending[name] {
+		p.resending[name] = true
+		go p.resend(name)
+	}
 }
 
 func (p *SignedProducer) isBehind(name string) bool {
@@ -432,13 +482,87 @@ func (p *SignedProducer) isBehind(name string) bool {
 	return p.behind[name]
 }
 
+// nextToResend names the entry the resender sends next. When the gap is still in the buffer that
+// is the gap itself. When it has left the buffer, the oldest entry kept is a probe: the replica
+// confirms it only if it holds every entry before it, because a chain has no holes, so the gap
+// then moves up to it. The node's own repair fills the older entries. It returns false, and stops
+// the resender, once the replica is no longer behind.
+func (p *SignedProducer) nextToResend(name string) (recentEntry, bool) {
+	p.laneMu.Lock()
+	defer p.laneMu.Unlock()
+	if !p.behind[name] {
+		p.resending[name] = false
+		return recentEntry{}, false
+	}
+	if rec, ok := p.recent[p.gap[name]]; ok {
+		return rec, true
+	}
+	var oldest *recentEntry
+	for s := range p.recent {
+		rec := p.recent[s]
+		if oldest == nil || rec.seq < oldest.seq {
+			oldest = &rec
+		}
+	}
+	if oldest == nil {
+		p.resending[name] = false
+		return recentEntry{}, false
+	}
+	return *oldest, true
+}
+
+// delivered records that the replica holds every entry up to seq. Once it holds the latest entry
+// sent, it is no longer behind.
+func (p *SignedProducer) delivered(name string, seq uint64) {
+	p.laneMu.Lock()
+	defer p.laneMu.Unlock()
+	if seq+1 > p.gap[name] {
+		p.gap[name] = seq + 1
+	}
+	if p.gap[name] > p.lastSeq {
+		p.behind[name] = false
+		delete(p.gap, name)
+	}
+}
+
+// resend sends the entries a behind replica lacks, in order, through its lane, with a growing wait
+// between failed attempts. It runs off the sender's path and ends when the replica is caught up.
+func (p *SignedProducer) resend(name string) {
+	var replica SignedReplica
+	for _, r := range p.Replicas {
+		if r.Name == name {
+			replica = r
+		}
+	}
+	backoff := p.resendMin
+	for {
+		rec, ok := p.nextToResend(name)
+		if !ok {
+			return
+		}
+		prev, mine, prevSeq := p.reserveLane(name, rec.seq)
+		answer := make(chan asked, 1)
+		p.sendOne(context.Background(), replica, rec.req, rec.hash, rec.seq, answer, prev, mine, prevSeq, true)
+		a := <-answer
+		if a.reply.Err == nil && p.signatureVerifies(name, a.reply) {
+			p.delivered(name, rec.seq)
+			backoff = p.resendMin
+			continue
+		}
+		time.Sleep(backoff)
+		if backoff *= 2; backoff > p.resendMax {
+			backoff = p.resendMax
+		}
+	}
+}
+
 // sendOne runs in its own goroutine. Entries reach a replica in the order Append sent them:
 // this call starts only after prev is done. It refuses at once when the replica already holds
-// MaxWaiting entries, and gives up its wait after one timeout. Any entry that is dropped or
-// fails marks the replica behind, so later entries are not sent past the gap: the repair fills it.
+// MaxWaiting entries, and gives up its wait after one timeout. A live entry is refused while
+// the replica is behind; a resend (resend true) is not. Any failure marks the replica behind.
 // Closing mine on every path releases this entry's place, so a dropped send never stalls the rest.
 func (p *SignedProducer) sendOne(ctx context.Context, r SignedReplica, req *queuev1.AppendRequest,
-	entryHash [32]byte, sequence uint64, results chan<- asked, prev, mine chan struct{}) {
+	entryHash [32]byte, sequence uint64, results chan<- asked, prev, mine chan struct{}, prevSeq uint64, resend bool) {
 	defer close(mine)
 	reply := func(msg string) {
 		results <- asked{name: r.Name, reply: queuestore.ReplicaReply{Key: r.Key, EntryHash: entryHash, Sequence: sequence,
@@ -447,8 +571,8 @@ func (p *SignedProducer) sendOne(ctx context.Context, r SignedReplica, req *queu
 	pend := p.pending[r.Name]
 	if pend.Add(1) > MaxWaiting {
 		pend.Add(-1)
-		p.markBehind(r.Name)
-		reply("behind: the replica holds its maximum of waiting entries ")
+		p.markBehind(r.Name, sequence)
+		reply("behind: the replica holds its maximum of waiting entries")
 		return
 	}
 	defer pend.Add(-1)
@@ -457,17 +581,20 @@ func (p *SignedProducer) sendOne(ctx context.Context, r SignedReplica, req *queu
 		select {
 		case <-prev:
 		case <-time.After(p.timeout()):
-			p.markBehind(r.Name)
+			// The previous entry may still be in flight, so it may be the one the replica lacks. A
+			// resend of an entry the replica already holds is confirmed again, so this is safe.
+			p.markBehind(r.Name, prevSeq)
 			reply("behind: the previous entry to this replica is still in flight")
 			return
 		case <-ctx.Done():
-			p.markBehind(r.Name)
+			p.markBehind(r.Name, prevSeq)
 			reply("behind: the caller stopped while this entry waited for the replica")
 			return
 		}
 	}
-	if p.isBehind(r.Name) {
-		reply("behind: an earlier entry to this replica was not stored; it stays behind until repaired")
+	if !resend && p.isBehind(r.Name) {
+		p.markBehind(r.Name, sequence)
+		reply("behind: an earlier entry to this replica was not stored; it is resent in order")
 		return
 	}
 	c, cancel := context.WithTimeout(ctx, p.timeout())
@@ -476,7 +603,7 @@ func (p *SignedProducer) sendOne(ctx context.Context, r SignedReplica, req *queu
 	if ans.Err != nil && status.Code(ans.Err) == codes.AlreadyExists {
 		log.Printf("queuequorum: replica %s reports a fork at sequence %d", r.Name, sequence)
 	} else if ans.Err != nil {
-		p.markBehind(r.Name)
+		p.markBehind(r.Name, sequence)
 	}
 	results <- asked{name: r.Name, reply: ans}
 }
