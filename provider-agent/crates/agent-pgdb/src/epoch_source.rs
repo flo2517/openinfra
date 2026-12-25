@@ -626,9 +626,9 @@ impl agent_api::specdelivery::DatabaseAdmission for PgDatabaseAdmission {
         )
         .await
         {
-            // Created by this call.
+            // Created by this call, or served again from the volume it had: only the first is undone on a failure.
             Ok(Some((instance, _))) => Ok(agent_api::specdelivery::AdmittedDatabase {
-                created_here: true,
+                created_here: !instance.recovered,
                 container_id: instance.container_id,
             }),
             // Nothing to place: the block is absent (not reached from a database spec).
