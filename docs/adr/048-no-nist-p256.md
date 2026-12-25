@@ -185,21 +185,36 @@ Checked on `main`:
 
 ## Amendment 1: public image hosts (Proposed)
 
-Status: Proposed, for the repository owner. Not in force until accepted. Security reviews the text before the owner decides.
+Status: Proposed, for the repository owner. Not in force until accepted.
 
-**Scope.** This amendment changes one client only: the TLS client that fetches a VM image from the URL a customer names (`provider-agent/crates/agent-executor/src/vm/image.rs`). It changes nothing for the Agent's other connections (mTLS, the Control Plane, the chain, the operator node, the dashboard), which keep §1 and §2 as written, including the ED25519-only signature rule.
+**What the owner decides.** §1 allows RSA for browser-facing certificates only, with 3072 bits or more. This amendment adds one more use of RSA, from 2048 bits, for one client. P-256, P-384 and P-521 stay prohibited everywhere, this client included.
 
-**What the client may verify, and only for that client:**
-- handshake signatures: RSA-PSS with SHA-256, with RSA keys of 2048 bits or more;
-- certificate chains: RSA with SHA-256, keys of 2048 bits or more, and ECDSA on the P-384 curve for an intermediate or root certificate only, never a leaf key the Agent holds or generates;
-- P-256 and P-521 stay prohibited everywhere, and the Agent generates no RSA or P-384 key.
+**Scope.** One client only: the TLS client that fetches a VM image from the URL a customer names (`provider-agent/crates/agent-executor/src/vm/image.rs`). The Agent's other connections (mTLS, the Control Plane, the chain, the operator node, storage, mailboxes) keep §1 and §2 as written, including the ED25519-only signature rule.
 
-**Why.** Four public image hosts were read on 25 Dec 2026 from a CI runner (`/mnt/project-files/audit-341/image-tls-facts-2026-12-25.md`). Each one serves TLS 1.3 to a normal client and fails the handshake when the offer is ED25519 only (alert 40). Their chains are RSA 2048 (Let's Encrypt), or RSA 4096 with an ECDSA P-384 intermediate (DigiCert, on the Fedora host). An RSA 3072 floor would not reach the Ubuntu, Debian or GitHub hosts.
+**What this client may verify, besides Ed25519:**
+- in the handshake: RSA-PSS with SHA-256 (`rsa_pss_rsae_sha256`), with an RSA key of 2048 bits or more;
+- in the certificate chain: RSA PKCS#1 v1.5 with SHA-256, with keys of 2048 bits or more.
 
-**Why this is bounded.** The image's content is never trusted through TLS. The lease carries the image's sha256 digest, and the Agent checks the downloaded file against that digest before it uses a byte. A TLS failure, or a wrong certificate, can only stop a fetch; it cannot change which image runs.
+Nothing else changes: TLS 1.3 only, the key exchange groups and cipher suites of §2, the host's name checked against the certificate, the built-in public roots (and the operator's own file, if one is named). No SHA-1 and no ECDSA. The Agent generates and holds no RSA key.
 
-**What stays exposed.** The host name and the URL of the image are visible to the network path and to the site. The download's size and timing are visible too. The fetch is made by the provider's Agent, which the site can see. None of this exposes the Agent's keys or the lease.
+**Why.** Four public image hosts were read on 25 Dec 2026 from a CI runner. Each serves TLS 1.3 to a normal client and fails the handshake when the offer is ED25519 only. No public certificate authority issues Ed25519 certificates to web sites, so this is not a matter of choosing other hosts. On the Ubuntu, Debian and GitHub hosts every key and signature of the chain is RSA with SHA-256; the site's own key has 2048 bits, so a floor of 3072 would reach none of them.
 
-**Alternative C (not chosen here).** Refuse public image URLs. Customers then use an image from a provider's own mirror with an Ed25519 certificate, which an operator names with `OPENINFRA_AGENT_VM_IMAGE_TRUST_ROOT` (PR #1611). Nothing in §2 changes, but public Ubuntu, Debian and Fedora images cannot be used.
+**What it does not reach.** The client follows no redirect, and that rule stays. An address that only redirects still fails: GitHub release links do (seen on 25 Dec 2026: 302 to a signed, short-lived address), and Fedora's download address sends clients to mirrors. The Fedora host's certificate is also signed with a P-384 key, which stays refused. Customers use the direct address of a file. Before the code counts as done, one whole download from Ubuntu's host and one from Debian's must pass with the real client.
 
-**Test consequence.** Suite 108 serves its image from its own server with an Ed25519 certificate. It does not cover public image hosts. Public hosts are covered only by a run under this amendment, once accepted.
+**Why this is bounded.** TLS never vouches for the image. The lease commits to the image's SHA-256 digest, and the Agent checks the downloaded file against it before it uses the file. A wrong certificate can stop a fetch; it cannot change which image runs. Container images already work this way: the Docker daemon fetches them over ordinary web certificates, and their digest decides.
+
+**What the exception exposes.** Someone on the network path who also holds a wrongly issued certificate for the host, or who can break its RSA key, could:
+- read the whole URL, with any token in its query. Without that, the network path sees only the host's name, the size and the time. A customer therefore never puts a lasting secret in an image URL; the provider sees it in any case;
+- answer with other bytes. They fail the digest check, after at most the limits a customer can already use up with their own URL (size, time and disk space of one download);
+- learn nothing about the Agent's keys, the lease or other customers. The site itself sees the provider's address, as with any download.
+
+The Agent also reads RSA certificates that a customer's chosen host sends, with the same library as before.
+
+**Conditions on the code.**
+- The image client gets its own explicit TLS configuration. The process default stays the one of §2, and no other client may take this configuration.
+- Tests with real handshakes: an RSA 2048 chain is accepted by the image client and refused by the Agent's other clients; RSA 1024, SHA-1, P-256 and P-384 (as the site's key and as an issuer's), a wrong name and an unknown issuer are refused by the image client; bytes that do not match the digest are never used.
+- The address, redirect, proxy, size and time rules of the client do not change.
+
+**Alternative C (not recommended).** Keep §2 without exception. Since no public authority issues Ed25519 certificates, a customer could then only use images from a mirror that the provider trusts by name, with `OPENINFRA_AGENT_VM_IMAGE_TRUST_ROOT` (PR #1611). Every provider would have to run or choose such a mirror, on a public address, and the same VM order would work with one provider and fail with the next. It protects the URL better, and not the image, which the digest already protects. The setting stays available either way.
+
+**Test consequence.** Suite 108 serves its image from its own server with an Ed25519 certificate. It does not cover public image hosts: only the two downloads above do.
