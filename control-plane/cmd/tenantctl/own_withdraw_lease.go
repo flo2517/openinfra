@@ -119,10 +119,10 @@ func runOwnWithdrawLease(args []string, out io.Writer) error {
 			return fmt.Errorf("the gateway closed the lease's names, but the slot was not withdrawn: %w. Run the command again", err)
 		}
 	}
-	if err := dropNameEntry(st, path, first, lk); err != nil {
-		return err
-	}
-	for _, n := range names[1:] {
+	// Every name's version 2 withdrawal is posted alone after the pair, the first name included:
+	// the pair's version 1 withdrawal returns before its version 2 is read, so the first name's old
+	// version 2 would stay open. Each entry is dropped only once its withdrawal is accepted.
+	for _, n := range names {
 		v2, err := withdrawalDeclaration(ck, st, n, *f.lease, genesis)
 		if err != nil {
 			return err
