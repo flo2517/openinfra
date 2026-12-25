@@ -13,6 +13,8 @@ import (
 type goneSettlePeer struct {
 	*settlePeer
 	first uint64
+	// hideBelow marks every line below it as not held, as a replica that has not caught up shows it.
+	hideBelow uint64
 }
 
 func (p *goneSettlePeer) Settled(ctx context.Context, q SettledQuery) (SettledAnswer, error) {
@@ -21,7 +23,7 @@ func (p *goneSettlePeer) Settled(ctx context.Context, q SettledQuery) (SettledAn
 		return a, err
 	}
 	for i := range a.Lines {
-		if a.Lines[i].Sequence < p.first {
+		if a.Lines[i].Sequence < p.first || a.Lines[i].Sequence < p.hideBelow {
 			a.Lines[i].Held = false
 		}
 	}
@@ -63,5 +65,23 @@ func TestSettleRoundDoesNotMarkOnTwoProviders(t *testing.T) {
 	}
 	if r.Store.IsFreedElsewhere(w.queueID, w.producerKey(), 1) {
 		t.Fatal("two providers are not enough for rule 4")
+	}
+}
+
+// lateSettlePeer is a replica that has not caught up: it does not hold sequence 1 yet, and its first retained
+// sequence is 1, not above it. Three such providers must not free the entry (QG225).
+func TestLateProvidersDoNotFreeAnEntry(t *testing.T) {
+	w, r, consumers := settleWorld(t)
+	for i := 0; i < 3; i++ {
+		r.Peers[i] = &goneSettlePeer{settlePeer: r.Peers[i].(*settlePeer), first: 1, hideBelow: 2}
+	}
+	if _, err := r.SettleRound(context.Background(), w.queueID, w.producerKey(), 1, 1, consumers); err != nil {
+		t.Fatal(err)
+	}
+	if r.Store.IsFreedElsewhere(w.queueID, w.producerKey(), 1) {
+		t.Fatal("providers that are merely late must not free an entry; the store would lose unread messages")
+	}
+	if _, err := r.Store.Get(w.queueID, w.producerKey(), 1); err != nil {
+		t.Fatalf("the entry must still be held here: %v", err)
 	}
 }

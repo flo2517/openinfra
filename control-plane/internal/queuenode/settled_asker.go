@@ -4,8 +4,11 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"sort"
+	"strings"
 
 	"github.com/openinfra/network/internal/queueentry"
 	"github.com/openinfra/network/internal/queuestore"
@@ -116,6 +119,16 @@ func decideSettled(held [32]byte, votes []settledVote) (state byte, ok bool) {
 		return queuestore.SettledDead, true
 	}
 	return 0, false
+}
+
+// providerList names the providers of a set, in hex, sorted, for a log line.
+func providerList(set map[[32]byte]bool) string {
+	ids := make([]string, 0, len(set))
+	for p := range set {
+		ids = append(ids, hex.EncodeToString(p[:]))
+	}
+	sort.Strings(ids)
+	return strings.Join(ids, ", ")
 }
 
 // verifySettledAnswer checks one answer under the peer's provider and the present key, as a repair answer
@@ -253,6 +266,11 @@ func (r *Repairer) SettleRound(ctx context.Context, queueID []byte, producer [32
 			// has passed, and no consumer state is written for it.
 			if _, err := r.Store.MarkFreedElsewhere(queueID, producer, seq); err != nil {
 				return written, err
+			}
+			if r.Logf != nil {
+				// QG226: say which providers allowed the deletion, so the operator can check them.
+				r.Logf("queue settle: sequence %d is gone at %d providers (%s); freed here once retention passes",
+					seq, len(gone[seq]), providerList(gone[seq]))
 			}
 			continue
 		}

@@ -377,6 +377,16 @@ rotation makes an old ack unverifiable. A replica that removed an entry answers 
 4. **Freed elsewhere.** Three providers whose first retained sequence is above a sequence say that it is gone there.
    The entry then counts as settled for the free only, and only past this replica's own retention. No state is written
    for it.
+   **Against ADR-060 Amendment 5, "Space".** That amendment frees a segment only when every entry in it is acked by every
+   consumer on the policy's list. Rule 4 frees an entry with no ack from any consumer, once three providers say it is
+   gone. The two cannot both stand. This amendment is Proposed: if it is accepted, ADR-060 Amendment 5 needs a matching
+   sentence, and that change is for Florian to accept. ADR-060 is not edited here.
+   **A consumer added later.** An entry freed under rule 4 is not kept for a consumer added to the policy after the mark,
+   and this replica cannot restore it for that consumer. A consumer added to a queue that holds such entries therefore
+   does not receive them from this replica. Whether the owner may add a consumer to such a queue is a choice for Florian
+   before this rule is accepted; until then the rule stays Proposed.
+   **Providers that are only late.** A provider that has not caught up shows the entry as not held, but its first
+   retained sequence is not above it, so it is not counted. Only a provider that has freed the entry counts.
 5. **Walk and limits.** The asker walks the whole queue, a window at a time, not the same oldest sequences each round
    (so that a replica that is far behind is not starved). Each answer is limited and checked before any of it is kept:
    the sequence range, the count, the signature, the node key, the provider and the challenge.
