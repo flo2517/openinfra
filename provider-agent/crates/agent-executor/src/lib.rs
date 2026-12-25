@@ -7526,7 +7526,7 @@ impl Executor for DockerExecutor {
     }
 }
 
-/// VH49: the VM executor, bound once the Agent has started. Until one is set, every VM request
+/// The VM executor, bound once the Agent has started. Until one is set, every VM request
 /// is refused with `VmDisabled`, and nothing reaches the container path. The Agent's start-up
 /// retries the VM backend at each pass, and sets it here when it comes up.
 #[derive(Clone, Default)]
@@ -7689,6 +7689,34 @@ impl RoutingExecutor {
     /// idempotent no-op for one; `get_status`/`usage_summary` surface the
     /// identical `WorkloadNotFound` from either executor), so which one
     /// answers does not change the outcome.
+    /// The answer to a stop for a workload with no record. The VM side answers `VmDisabled` while
+    /// the VM option is off or its backend has not started: that is no VM here, so the Docker answer
+    /// stands. Any other VM error is passed on, and so is `VmDisabled` while the records show VMs.
+    fn no_record_answer(&self, docker: Result<()>, vm: Result<()>) -> Result<()> {
+        docker?;
+        match vm {
+            Ok(()) => Ok(()),
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<ExecutorError>(),
+                    Some(ExecutorError::VmDisabled)
+                ) && !self.vm_records_exist() =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Whether this Agent's records hold a VM workload. A records file that cannot be read counts
+    /// as yes: a VM may then be left behind.
+    fn vm_records_exist(&self) -> bool {
+        self.state
+            .workloads()
+            .map(|records| records.iter().any(|r| r.runtime == WorkloadRuntime::Vm))
+            .unwrap_or(true)
+    }
+
     fn executor_for(&self, runtime: Option<WorkloadRuntime>) -> Result<&Arc<dyn Executor>> {
         match runtime {
             Some(WorkloadRuntime::Vm) => self
@@ -7779,13 +7807,36 @@ impl Executor for RoutingExecutor {
     }
 
     async fn stop(&self, workload_id: &str) -> Result<()> {
-        let runtime = self.runtime_of(workload_id);
-        self.executor_for(runtime)?.stop(workload_id).await
+        match self.runtime_of(workload_id) {
+            Some(runtime) => self.executor_for(Some(runtime))?.stop(workload_id).await,
+            None => {
+                // No record: a VM under this workload's key may still run, so the VM executor is asked too.
+                let docker = self.docker.stop(workload_id).await;
+                let vm = match &self.vm {
+                    Some(vm) => vm.stop(workload_id).await,
+                    None => Ok(()),
+                };
+                self.no_record_answer(docker, vm)
+            }
+        }
     }
 
     async fn stop_at_term(&self, workload_id: &str) -> Result<()> {
-        let runtime = self.runtime_of(workload_id);
-        self.executor_for(runtime)?.stop_at_term(workload_id).await
+        match self.runtime_of(workload_id) {
+            Some(runtime) => {
+                self.executor_for(Some(runtime))?
+                    .stop_at_term(workload_id)
+                    .await
+            }
+            None => {
+                let docker = self.docker.stop_at_term(workload_id).await;
+                let vm = match &self.vm {
+                    Some(vm) => vm.stop_at_term(workload_id).await,
+                    None => Ok(()),
+                };
+                self.no_record_answer(docker, vm)
+            }
+        }
     }
 
     async fn stop_keeping_volumes(&self, workload_id: &str) -> Result<bool> {
@@ -20358,7 +20409,7 @@ mod routing_tests {
     }
 
     #[tokio::test]
-    async fn stop_and_status_for_an_unknown_workload_default_to_docker() {
+    async fn stop_for_an_unknown_workload_asks_docker_and_the_vm_executor() {
         let directory = tempfile::tempdir().expect("dir");
         let state = Arc::new(LocalState::open(directory.path()).expect("state"));
         let docker = Arc::new(FakeExecutor::default());
@@ -20371,7 +20422,69 @@ mod routing_tests {
             .expect("stop of an unknown id");
 
         assert_eq!(docker.stopped.lock().expect("lock").len(), 1);
-        assert!(vm.stopped.lock().expect("lock").is_empty());
+        // A VM under the id's key may run although its record is lost, so the VM executor is asked too.
+        assert_eq!(vm.stopped.lock().expect("lock").len(), 1);
+    }
+
+    /// With the VM option off, agent-cli binds no VM executor yet: the late one answers `VmDisabled`.
+    /// A stop with no record must then answer as Docker does (as on main), not fail.
+    #[tokio::test]
+    async fn a_stop_with_no_record_succeeds_when_the_vm_option_is_off() {
+        let directory = tempfile::tempdir().expect("dir");
+        let state = Arc::new(LocalState::open(directory.path()).expect("state"));
+        let docker = Arc::new(FakeExecutor::default());
+        let late = Arc::new(LateVmExecutor::default());
+        let router = RoutingExecutor::new(docker.clone(), Some(late.clone()), state);
+
+        router
+            .stop("never-heard-of-this-workload")
+            .await
+            .expect("stop");
+        router
+            .stop_at_term("never-heard-of-this-workload")
+            .await
+            .expect("stop at term");
+        assert_eq!(docker.stopped.lock().expect("lock").len(), 2);
+    }
+
+    /// A VM backend that failed to start, while records still hold a VM, is an honest error.
+    #[tokio::test]
+    async fn a_stop_with_no_record_is_an_error_while_a_vm_record_is_left() {
+        let directory = tempfile::tempdir().expect("dir");
+        let state = Arc::new(LocalState::open(directory.path()).expect("state"));
+        let docker = Arc::new(FakeExecutor::default());
+        let late = Arc::new(LateVmExecutor::default());
+        let router = RoutingExecutor::new(docker.clone(), Some(late.clone()), state.clone());
+        let vm_record = agent_core::local_state::WorkloadRecord {
+            tenant: None,
+            tenant_network: false,
+            volume_uuid: None,
+            tenant_key: None,
+            gpu_devices: Vec::new(),
+            workload_id: Uuid::new_v4().to_string(),
+            lease_id: Uuid::new_v4().to_string(),
+            image: "registry.example/image:tag".to_string(),
+            spec_hash: [0u8; 32],
+            container_id: None,
+            vm_handle: Some("oinfra00000001".to_string()),
+            runtime: agent_core::local_state::WorkloadRuntime::Vm,
+            phase: agent_core::local_state::WorkloadPhase::Running,
+            egress_mbps: 0,
+            rate_limited: false,
+            lease_end: None,
+            first_lease_end: None,
+            volume_mounts: Vec::new(),
+            security_group_rules: None,
+            security_groups_applied: false,
+            verified_deploy: None,
+            chain: None,
+        };
+        state.reserve_workload(&vm_record, 1).expect("record");
+
+        assert!(
+            router.stop("never-heard-of-this-workload").await.is_err(),
+            "a VM record is left, and no VM backend answers for it"
+        );
     }
 }
 
