@@ -167,6 +167,9 @@ func TestASymlinkToTheWalletFindsTheSameRecord(t *testing.T) {
 	if got := records(t, wallet); len(got) != 1 {
 		t.Fatalf("through a symlink: %d records beside the wallet, want one: %v", len(got), got)
 	}
+	if got, _ := filepath.Glob(link + ".submit-*.json"); len(got) != 0 {
+		t.Fatalf("a record was written beside the symlink, where the rerun cannot find it: %v", got)
+	}
 }
 
 // A plain rerun after a submit with --logs is checked against the record too: a changed flag is refused
