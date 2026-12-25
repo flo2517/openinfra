@@ -314,6 +314,9 @@ pub struct VmExecutor {
     vmm_starts: std::sync::Mutex<std::collections::HashMap<String, u64>>,
     /// The configured disk's byte-seconds per VM, billed in whole GB-seconds (ADR-078 Amendment 1).
     vm_disks: std::sync::Mutex<std::collections::HashMap<String, VmDiskMeter>>,
+    /// Maps the caller's time to the clock the meters use. Production reads the monotonic clock,
+    /// so a wall-clock change bills nothing; tests map the time they pass in.
+    usage_clock: Arc<dyn Fn(u64) -> u64 + Send + Sync>,
     /// One sample at a time per workload, as the container path: two readings applied out of order
     /// would count the same time twice.
     sampling: std::sync::Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>,
@@ -767,6 +770,7 @@ impl VmExecutor {
             network_meters: Default::default(),
             vmm_starts: Default::default(),
             vm_disks: Default::default(),
+            usage_clock: Arc::new(|_| monotonic_seconds()),
             sampling: Default::default(),
         })
     }
@@ -2134,7 +2138,7 @@ impl Executor for VmExecutor {
             _ => None,
         };
         // The span between readings comes from the host's monotonic clock, never the wall clock.
-        let mono = monotonic_seconds();
+        let mono = (self.usage_clock)(now);
         let hz = usage::clock_ticks_per_second();
         let resources = match (record.vm_handle.as_deref(), reading) {
             (Some(handle), Some(_)) => read_vm_resources(&self.settings.vm_sockets_dir, handle),
@@ -2789,6 +2793,8 @@ mod tests {
         )
         .expect("executor");
         vm_executor.test_reservation = Some(0);
+        // The tests pass their own sample times, so the meters read those times as the clock.
+        vm_executor.usage_clock = Arc::new(|now| now);
         vm_executor
     }
 
