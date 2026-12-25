@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"log/slog"
 	"strconv"
 )
 
@@ -57,8 +58,11 @@ func (e LeaseEnd) String() string {
 // escrow back whole.
 //
 // Ending a lease makes its Agent delete the workload's volumes. With
-// keepToTerm, a lease whose term is not over is left alone.
-func (r *Registrar) EndStoppedLease(ctx context.Context, leaseID uint64, keepToTerm bool) (LeaseEnd, error) {
+// keepToTerm, a lease whose term is not over is left alone. A lease whose
+// resource hash is not resourceHash is not the workload's, and is left alone
+// too: a database restored from a backup must not end a lease it has no record
+// of.
+func (r *Registrar) EndStoppedLease(ctx context.Context, leaseID uint64, resourceHash [32]byte, keepToTerm bool) (LeaseEnd, error) {
 	head, err := r.rpc.FinalizedHead(ctx)
 	if err != nil {
 		return 0, err
@@ -68,6 +72,10 @@ func (r *Registrar) EndStoppedLease(ctx context.Context, leaseID uint64, keepToT
 		return 0, err
 	}
 	if !found || lease.Consumer != r.Account() {
+		return LeaseNothingToEnd, nil
+	}
+	if lease.ResourceHash != resourceHash {
+		slog.Warn("the lease under an ended workload's id is another workload's; left as it is", "lease_id", leaseID)
 		return LeaseNothingToEnd, nil
 	}
 	if lease.State == leaseStateCreated {
@@ -86,7 +94,7 @@ func (r *Registrar) EndStoppedLease(ctx context.Context, leaseID uint64, keepToT
 	if keepToTerm && lease.FinalizedBlockNumber < uint64(lease.End) {
 		return LeaseKept, nil
 	}
-	if _, err := r.EnsureLeaseCompleted(ctx, leaseID); err != nil {
+	if _, err := r.EnsureLeaseCompleted(ctx, leaseID, resourceHash); err != nil {
 		return 0, err
 	}
 	return LeaseEnded, nil

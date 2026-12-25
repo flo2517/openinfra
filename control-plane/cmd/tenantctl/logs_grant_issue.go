@@ -74,6 +74,8 @@ type logGrantPlan struct {
 	Mailboxes  []string
 	CopyPath   string
 	Client     *http.Client
+	// Clients holds the client of each https mailbox, which verifies it against its own certificate.
+	Clients map[string]*http.Client
 }
 
 // issueLogGrant signs the write grant for a lease's logs and sends it: it chooses the nodes, saves the copy,
@@ -155,7 +157,11 @@ func issueLogGrant(ctx context.Context, p logGrantPlan) error {
 	}
 	accepted := 0
 	for _, mailbox := range p.Mailboxes {
-		status, err := putLogGrantPart(ctx, client, mailbox, p.Lease, frame, signature)
+		mailboxClient := client
+		if own := p.Clients[mailbox]; own != nil {
+			mailboxClient = own
+		}
+		status, err := putLogGrantPart(ctx, mailboxClient, mailbox, p.Lease, frame, signature)
 		if err != nil || status < 200 || status >= 300 {
 			return fmt.Errorf("mailbox %s did not take the grant (status %d, err %v)", mailbox, status, err)
 		}

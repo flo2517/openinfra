@@ -131,6 +131,10 @@ func behindEnabled(every time.Duration) (bool, error) {
 // settleWalkWindow bounds one settle round: the sequences asked of the peers at a time.
 const settleWalkWindow = 16
 
+// settleSkipLimit bounds how many settled windows one round crosses without asking anyone (QG211): at most this
+// many windows, so one round stays short even on a long chain.
+const settleSkipLimit = 2048
+
 // settleWalk settles the next window of this chain (ADR-084 Amendment 5, part 2). The cursor moves forward one
 // window per period and wraps to the start, so the walk covers the whole chain and not the same oldest
 // sequences each round. A round writes only what three providers agree on.
@@ -147,6 +151,8 @@ func settleWalk(store *queuestore.Store, wiring *repairWiring, queueID []byte, p
 	if first == 0 {
 		return
 	}
+	// QG211: cross every settled window in this round (bounded), so the walk does not spend one round per window.
+	store.SkipSettledWindows(queueID, producer, consumers, cursor, tip, first, settleWalkWindow, settleSkipLimit)
 	// QG211: the walk starts at the first sequence still held, not at 1, so erased sequences cost no probes.
 	if *cursor < first || *cursor > tip {
 		*cursor = first
@@ -157,6 +163,10 @@ func settleWalk(store *queuestore.Store, wiring *repairWiring, queueID []byte, p
 		count = tip - from + 1
 	}
 	*cursor = from + count
+	// QG211: a window already settled here is not asked again; the cursor has moved on, so the walk still ends.
+	if store.WindowSettled(queueID, producer, consumers, from, int(count)) {
+		return
+	}
 	r, err := wiring.repairer(store, queueID, producer)
 	if err != nil {
 		return

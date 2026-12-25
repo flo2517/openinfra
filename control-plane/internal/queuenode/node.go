@@ -294,6 +294,11 @@ type Node struct {
 	repairLimit repairLimits
 	// presents caches the members' present keys for the repair certificate check (chain reads are bounded).
 	presents presentCache
+	// sourceReads, leaseCache and keyCache bound and keep the chain reads a caller causes (QG199).
+	sourceReads sourceLimits
+	leaseCache  readCache[uint64, leaseAnswer]
+	keyCache    readCache[[32]byte, [32]byte]
+	readSlots   chan struct{}
 	// gate serializes the Append deadline check with its write, and the
 	// held-entry query's height read with its lookup (QR3), so a query never
 	// sees a height newer than the entries it looks at.
@@ -402,7 +407,7 @@ func New(cfg Config) (*Node, error) {
 		return nil, fmt.Errorf("queuenode: height floor: %w", err)
 	}
 	n := &Node{cfg: cfg, replay: rc, floor: floor, autoRepair: cfg.Repair,
-		replicaCerts: windowLimiter{max: replicaCertPerNodePerMinute}}
+		replicaCerts: windowLimiter{max: replicaCertPerNodePerMinute}, readSlots: make(chan struct{}, maxReadsInFlight)}
 	n.cert.Store(cfg.Certificate)
 	return n, nil
 }
@@ -526,6 +531,7 @@ func (n *Node) unary(path string, op func(msg []byte, caller callerauth.Request)
 		}
 		// The signed method is the route's RPC path.
 		req.Method = path
+		req.Source = readSourceOf(ctx)
 		if req.Provider != n.cfg.Provider {
 			return nil, status.Error(codes.PermissionDenied, "request is for a different provider")
 		}
@@ -540,32 +546,40 @@ func (n *Node) unary(path string, op func(msg []byte, caller callerauth.Request)
 		}
 		frame := frameOf(msg)
 		req.BodyHash = sha256.Sum256(frame)
-		// The signature is checked under the key in force for the account. An account whose key cannot
-		// be read is refused, not checked under the account bytes.
-		key := req.Account
-		if n.cfg.AccountKey != nil {
-			k, err := n.cfg.AccountKey(req.Account)
-			if err != nil {
-				return nil, status.Error(codes.Unavailable, "the account's key in force cannot be read; refusing")
-			}
-			key = k
-		}
-		if err := callerauth.VerifyUnder(req, n.cfg.Genesis, frame, key); err != nil {
-			return nil, status.Error(codes.PermissionDenied, err.Error())
-		}
+		// Order (ADR-067, QG200): the lease first, then the key in force, then the signature, then the replay
+		// record. A refused stranger cannot fill the replay log, and an unreadable key is never a fallback.
 		// Q3: the lease is checked before any replay record is written, so a
 		// refused stranger cannot fill the replay log. Append needs a known lease;
 		// Receive, Ack and DeadLetters need the caller to be its consumer.
 		if path == PathAppend {
 			// Producers append under a lease they hold; the queue registry (Q1)
 			// will decide which producers a queue accepts.
-			if _, ok := n.cfg.Leases.Consumer(req.LeaseID); !ok {
+			_, ok, err := n.consumerOf(req, req.LeaseID)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
 				return nil, status.Error(codes.PermissionDenied, "append needs a known lease")
 			}
 		} else if path == PathRepairAnswer || path == PathRepairRead || path == PathSettledState {
 			// QG56: a repair caller is a provider of the replica set, not a lease consumer.
 			// The route checks that membership itself (repairCaller) against the admitted commitment.
 		} else if err := n.leaseConsumer(req); err != nil {
+			return nil, refusal(err)
+		}
+		// The signature is checked under the key in force for the account. An account whose key cannot
+		// be read is refused, not checked under the account bytes. The repair routes are signed by a node
+		// key, which is not a chain identity: repairCaller ties the account to the certificate's node key,
+		// so they verify under the account's own bytes and read no key (QG219).
+		key := req.Account
+		if n.cfg.AccountKey != nil && !nodeKeyRoute(path) {
+			k, err := n.keyOf(req)
+			if err != nil {
+				return nil, status.Error(codes.Unavailable, "the account's key in force cannot be read; refusing")
+			}
+			key = k
+		}
+		if err := callerauth.VerifyUnder(req, n.cfg.Genesis, frame, key); err != nil {
 			return nil, status.Error(codes.PermissionDenied, err.Error())
 		}
 		if replayPaths[path] {
@@ -575,6 +589,14 @@ func (n *Node) unary(path string, op func(msg []byte, caller callerauth.Request)
 		}
 		return op(msg, req)
 	}
+}
+
+// refusal is the status of a refused call: a read limit keeps its own code, and any other refusal is PermissionDenied.
+func refusal(err error) error {
+	if _, isStatus := status.FromError(err); isStatus {
+		return err
+	}
+	return status.Error(codes.PermissionDenied, err.Error())
 }
 
 // callerFromContext builds the signed request from the Agent's forwarded
@@ -646,6 +668,9 @@ func frameOf(msg []byte) []byte {
 	return out
 }
 
+// doAppend stores the entry. QG218: the caller's account is not passed on here. An append needs only a known
+// lease, so the account is not proven to be the lease's owner, and nothing below uses it. The entry's own
+// producer signature is what the store keeps.
 func (n *Node) doAppend(msg []byte, _ callerauth.Request) (proto.Message, error) {
 	var b queuev1.AppendRequest
 	if err := proto.Unmarshal(msg, &b); err != nil {
@@ -804,7 +829,7 @@ func (n *Node) doReceive(msg []byte, caller callerauth.Request) (proto.Message, 
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	if err := n.leaseConsumer(caller); err != nil {
-		return nil, status.Error(codes.PermissionDenied, err.Error())
+		return nil, refusal(err)
 	}
 	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
 		return nil, admitError(err)
@@ -853,7 +878,7 @@ func (n *Node) doDeadLetterRead(msg []byte, caller callerauth.Request) (proto.Me
 		return nil, admitError(err)
 	}
 	if err := n.leaseConsumer(caller); err != nil {
-		return nil, status.Error(codes.PermissionDenied, err.Error())
+		return nil, refusal(err)
 	}
 	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
 		return nil, admitError(err)
@@ -894,7 +919,10 @@ func (n *Node) doDeadLetterRead(msg []byte, caller callerauth.Request) (proto.Me
 // leaseConsumer enforces E4: the caller must be the lease's consumer on
 // finalized chain state, even when the gate passed.
 func (n *Node) leaseConsumer(req callerauth.Request) error {
-	consumer, ok := n.cfg.Leases.Consumer(req.LeaseID)
+	consumer, ok, err := n.consumerOf(req, req.LeaseID)
+	if err != nil {
+		return err
+	}
 	if !ok || consumer != req.Account {
 		return errors.New("caller is not the consumer of this lease")
 	}
@@ -910,7 +938,7 @@ func (n *Node) doAck(msg []byte, caller callerauth.Request) (proto.Message, erro
 		return nil, admitError(err)
 	}
 	if err := n.leaseConsumer(caller); err != nil {
-		return nil, status.Error(codes.PermissionDenied, err.Error())
+		return nil, refusal(err)
 	}
 	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
 		return nil, admitError(err)
@@ -951,7 +979,7 @@ func (n *Node) doDeadLetters(msg []byte, caller callerauth.Request) (proto.Messa
 		return nil, admitError(err)
 	}
 	if err := n.leaseConsumer(caller); err != nil {
-		return nil, status.Error(codes.PermissionDenied, err.Error())
+		return nil, refusal(err)
 	}
 	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
 		return nil, admitError(err)

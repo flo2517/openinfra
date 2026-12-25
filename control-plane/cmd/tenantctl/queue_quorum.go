@@ -563,5 +563,6 @@ func setReplicaDial(f *queueFlags, src quorumSource, replicaSet [][32]byte) erro
 		return err
 	}
 	f.dial = dial
+	f.signChainURL = src.chainURL
 	return nil
 }

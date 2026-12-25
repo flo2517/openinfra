@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/openinfra/network/internal/compositesig"
 )
 
 func TestTheLogMailboxesAreCheckedBeforePaying(t *testing.T) {
@@ -104,7 +106,24 @@ func TestTheLogGrantChecksRefuseBeforePaying(t *testing.T) {
 		{"a log key with no grant key", func(t *testing.T, dir string) (string, string, []string) {
 			return "", "http://127.0.0.1:50195", []string{"--allow-http-mailboxes", "--log-key-missing"}
 		}},
+		{"a valid grant copy from an earlier lease", func(t *testing.T, dir string) (string, string, []string) {
+			earlier := filepath.Join(dir, "earlier.json")
+			if err := os.WriteFile(earlier, []byte(`{"lease":1}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			writeGrantSeedFor(t, filepath.Join(dir, "storage.key"))
+			return "", "http://127.0.0.1:50195", []string{"--allow-http-mailboxes", "--log-copy", earlier}
+		}},
+		{"a damaged grant copy", func(t *testing.T, dir string) (string, string, []string) {
+			writeGrantSeedFor(t, filepath.Join(dir, "storage.key"))
+			damaged := filepath.Join(dir, "damaged.json")
+			if err := os.WriteFile(damaged, []byte("{not json"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return "", "http://127.0.0.1:50195", []string{"--allow-http-mailboxes", "--log-copy", damaged}
+		}},
 		{"a copy in a folder that does not exist", func(t *testing.T, dir string) (string, string, []string) {
+			writeGrantSeedFor(t, filepath.Join(dir, "storage.key"))
 			return "", "http://127.0.0.1:50195", []string{"--allow-http-mailboxes", "--log-copy", filepath.Join(dir, "missing", "copy.json")}
 		}},
 	}
@@ -162,5 +181,29 @@ func TestTheLogGrantChecksRefuseBeforePaying(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// writeGrantSeedFor writes the ML-DSA half of the grant key next to logKey, as object grant-key does,
+// so that a case reaches the check it is about and not the missing-seed refusal.
+func writeGrantSeedFor(t *testing.T, logKey string) {
+	t.Helper()
+	if _, err := compositesig.LoadOrCreateSeedFile(grantSeedPath(logKey)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestTheLogGrantPreflightPassesWhenAllIsReady is the case where every check passes: the refusals above
+// are only meaningful if a complete setup gets through.
+func TestTheLogGrantPreflightPassesWhenAllIsReady(t *testing.T) {
+	dir := t.TempDir()
+	logKey := filepath.Join(dir, "storage.key")
+	if err := os.WriteFile(logKey, make([]byte, 32), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeGrantSeedFor(t, logKey)
+	copyPath := filepath.Join(dir, "copy.json")
+	if err := logsGrantPreflight("http://127.0.0.1:9944", false, "http://127.0.0.1:50195", "", true, logKey, copyPath, io.Discard); err != nil {
+		t.Fatalf("a complete setup was refused: %v", err)
 	}
 }
