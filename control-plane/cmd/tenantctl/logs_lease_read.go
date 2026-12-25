@@ -183,6 +183,7 @@ func (sig leaseSignatures) checkStreams(contents leaseContents) ([]string, error
 	var incomplete []string
 	var hard error
 	for _, stream := range []observationbatch.Stream{observationbatch.StreamStdout, observationbatch.StreamStderr} {
+		fmt.Fprintln(os.Stdout, headsLimitation(stream))
 		batches, forks, err := readSealedBatchesConsent(dir, sig.leaseID, stream, sig.signers, nil)
 		if err != nil {
 			hard = keepFirst(hard, err)
@@ -201,6 +202,17 @@ func (sig leaseSignatures) checkStreams(contents leaseContents) ([]string, error
 		incomplete = append(incomplete, streamIncomplete(report)...)
 	}
 	return incomplete, hard
+}
+
+// headsLimitation says what this reader does not check yet: the signed heads (SG96). A stream whose end
+// was deleted, or cut by the nodes or the provider, can look like one still running. The reader says so
+// on every run until the heads are read.
+func headsLimitation(stream observationbatch.Stream) string {
+	label, err := streamLabel(stream)
+	if err != nil {
+		label = "a stream"
+	}
+	return fmt.Sprintf("the end of %s is not checked against its signed heads: a stream cut at its end can look like one still running", label)
 }
 
 // streamIncomplete names what keeps one stream from being complete: a declared gap, no closing record,
