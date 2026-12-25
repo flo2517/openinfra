@@ -1262,7 +1262,28 @@ mod caller_tests {
         );
     }
 
-    /// Waits until the server answers on the daemon, for at most a minute.
+    /// The server's state, exit code and last log lines, masked as the setup's failures are. Read before a
+    /// stopped server is removed, so a failure shows why it stopped.
+    fn server_report(id: &str) -> String {
+        let state = std::process::Command::new("docker")
+            .args(["inspect", "-f", "status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}", id])
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .unwrap_or_else(|error| format!("(inspect failed: {error})"));
+        let logs = std::process::Command::new("docker")
+            .args(["logs", "--tail", "60", id])
+            .output()
+            .map(|out| {
+                let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+                text.push_str(&String::from_utf8_lossy(&out.stderr));
+                crate::masked_tail(&text)
+            })
+            .unwrap_or_else(|error| format!("(logs failed: {error})"));
+        format!("server {id}: {state}\n{logs}")
+    }
+
+    /// Waits until the server answers on the daemon, for at most a minute. A server that is no longer
+    /// running fails at once, with its state and last log lines.
     fn wait_server_ready(id: &str) {
         for _ in 0..60 {
             let ready = std::process::Command::new("docker")
@@ -1273,9 +1294,17 @@ mod caller_tests {
             if ready {
                 return;
             }
+            let running = std::process::Command::new("docker")
+                .args(["inspect", "-f", "{{.State.Running}}", id])
+                .output()
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim() == "true")
+                .unwrap_or(false);
+            if !running {
+                panic!("the server stopped before it answered: {}", server_report(id));
+            }
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
-        panic!("the server did not answer within a minute");
+        panic!("the server did not answer within a minute: {}", server_report(id));
     }
 
     /// Restart on the daemon: the server comes back as the image's postgres user, with no capability.
