@@ -113,7 +113,7 @@ PY
 {
   echo "owner=$owner"
   echo "producer=$producer_pub_hex"
-  echo "consumer=$(cat "$consumer_key")"
+  echo "consumer=$owner"
   echo "replication_factor=5"
   echo "write_quorum=3"
   echo "retention_days=7"
