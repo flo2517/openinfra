@@ -1,0 +1,84 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"math/rand"
+	"sync"
+	"time"
+
+	"github.com/openinfra/network/internal/compositesig"
+	"github.com/openinfra/network/internal/queuenode"
+	"github.com/openinfra/network/internal/queueregistry"
+	"github.com/openinfra/network/internal/queuestore"
+)
+
+// behindCheckEvery is the period of the behind check for each queue and producer (the default; a flag
+// changes it, and tests shorten it). Each one starts at a random offset within the period, so the replicas
+// and the queues do not all ask at once.
+const behindCheckEvery = 5 * time.Minute
+
+// behindMaxProbes bounds how many queues are probed at the same time.
+const behindMaxProbes = 2
+
+// behindCheck runs the behind check until stop closes. A replica that went quiet while the others kept
+// going is found here, not only by the next append it refuses: it asks its peers whether a quorum holds the
+// entry after its tip, and when one does, it starts the repair for that chain. A quiet, even chain costs
+// one probe per period and logs nothing.
+func behindCheck(auto *queuenode.AutoRepair, store *queuestore.Store, wiring *repairWiring,
+	bundles map[string]*queueregistry.Bundle, every time.Duration, out io.Writer, stop <-chan struct{}) {
+	sem := make(chan struct{}, behindMaxProbes)
+	var wg sync.WaitGroup
+	for _, b := range bundles {
+		for _, pub := range b.Policy.Producers {
+			id := compositesig.ShortID(pub)
+			wg.Add(1)
+			go func(queueID []byte) {
+				defer wg.Done()
+				offset := time.Duration(rand.Int63n(int64(every)))
+				select {
+				case <-stop:
+					return
+				case <-time.After(offset):
+				}
+				t := time.NewTicker(every)
+				defer t.Stop()
+				for {
+					select {
+					case <-stop:
+						return
+					case <-t.C:
+						select {
+						case sem <- struct{}{}:
+						case <-stop:
+							return
+						}
+						probeBehind(auto, store, wiring, queueID, id, out)
+						<-sem
+					}
+				}
+			}(b.QueueID)
+		}
+	}
+	<-stop
+	wg.Wait()
+}
+
+// probeBehind asks the peers for the entry after this replica's tip. When a quorum holds it, the repair for
+// the chain starts (the repair loop walks it).
+func probeBehind(auto *queuenode.AutoRepair, store *queuestore.Store, wiring *repairWiring, queueID []byte, producer [32]byte, out io.Writer) {
+	tip := store.Tip(queueID, producer)
+	r, err := wiring.repairer(store, queueID, producer)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), queuenode.RepairPeerTimeout*2)
+	defer cancel()
+	held, err := r.Holders(ctx, queueID, producer, tip+1)
+	if err != nil || held < r.W {
+		return
+	}
+	fmt.Fprintf(out, "queue repair: a quorum is ahead of this replica (sequence %d held by %d peers); repair starts\n", tip+1, held)
+	auto.Note(queueID, producer, tip+1)
+}

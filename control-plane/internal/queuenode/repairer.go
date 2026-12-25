@@ -381,3 +381,43 @@ func waitTarget(answers []queuestore.RepairAnswer, w int, head uint64) uint64 {
 	}
 	return target
 }
+
+// Holders asks every peer whether it holds seq and counts the answers that pass the checks a repair makes.
+// It reads no bodies: the behind check uses it to see whether a quorum is ahead of this replica.
+func (r *Repairer) Holders(ctx context.Context, queueID []byte, producer [32]byte, seq uint64) (int, error) {
+	challenge, err := r.Book.Issue()
+	if err != nil {
+		return 0, err
+	}
+	q := RepairQuery{QueueID: queueID, Producer: producer, Sequence: seq, Challenge: challenge, ReplicaSet: r.ReplicaSet, Certificate: r.CallerCert}
+	type reply struct {
+		a     queuestore.RepairAnswer
+		found bool
+		err   error
+	}
+	replies := make([]reply, len(r.Peers))
+	var wg sync.WaitGroup
+	for i, p := range r.Peers {
+		wg.Add(1)
+		go func(i int, p RepairPeer) {
+			defer wg.Done()
+			pctx, cancel := context.WithTimeout(ctx, RepairPeerTimeout)
+			defer cancel()
+			a, found, err := p.Answer(pctx, q)
+			replies[i] = reply{a: a, found: found, err: err}
+		}(i, p)
+	}
+	wg.Wait()
+	held := 0
+	for i, p := range r.Peers {
+		rp := replies[i]
+		if rp.err != nil || !rp.found {
+			continue
+		}
+		if _, err := r.verifyAnswer(rp.a, p.Provider()); err != nil {
+			continue
+		}
+		held++
+	}
+	return held, nil
+}

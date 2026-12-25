@@ -184,8 +184,14 @@ func (a *AutoRepair) repairOne(ctx context.Context, b *behindChain) {
 	case errors.Is(err, ErrNotHeld):
 		// QG84: no quorum holds the sequence. Retrying cannot change that, so the chain is dropped and reported.
 		a.mu.Lock()
+		open := b.open
 		delete(a.behind, k)
 		a.mu.Unlock()
+		if open {
+			// A start-up walk asks past the chain's end on purpose; the first sequence nobody holds is the end.
+			a.logf("queue repair: reached the end of the chain at sequence %d (no quorum holds it yet)", from)
+			return
+		}
 		a.logf("queue repair: stopped at sequence %d, no quorum holds it (removed by retention or never stored): %v", from, err)
 	default:
 		a.mu.Lock()
