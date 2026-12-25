@@ -41,7 +41,7 @@ func TestOnlyOneContentPerSealedNameIsWritten(t *testing.T) {
 	}
 	defer os.RemoveAll(dir)
 	entries, _ := os.ReadDir(dir)
-	if len(entries) != 1 || entries[0].Name() != "observation_7_stdout_s_0001.sealed" {
+	if len(entries) != 1 || entries[0].Name() != "000000.sealed" {
 		var names []string
 		for _, e := range entries {
 			names = append(names, e.Name())

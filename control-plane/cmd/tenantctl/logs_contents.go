@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"time"
 
 	"github.com/openinfra/network/pkg/tenantlogs"
 	"github.com/openinfra/network/pkg/tenantobjects"
@@ -26,6 +27,15 @@ const (
 	maxTotalBytes  = 64 << 20
 	maxNodeBytes   = maxTotalBytes / 2
 )
+
+// nodeCallTimeout bounds one listing page or one object read from one node (SG93). A node that runs
+// one out is not asked again in this read, so one node that hangs cannot stop the others. A variable
+// so a test can shorten it.
+var nodeCallTimeout = 30 * time.Second
+
+// copyAccept decides whether one node's copy of a name is what its name says (SG91). A copy it refuses
+// is not a content: its node is named as rejected, and the other nodes' copies are still read.
+type copyAccept func(c leaseCopy, data []byte) error
 
 // rawReader reads a named object's stored bytes from one node. The store implements it.
 type rawReader interface {
@@ -52,10 +62,12 @@ type version struct {
 type namedContents struct {
 	Name     string
 	Versions []version
-	// Unserved are the nodes that list the name and did not give a copy of it.
+	// Unserved are the nodes that list the name and did not give a copy of it (or ran out of time).
 	Unserved []string
 	// TooLarge are the nodes whose copy is over the per-object limit: not downloaded.
 	TooLarge []string
+	// Rejected are the nodes whose copy failed the check for its name, with the reason.
+	Rejected []string
 }
 
 // leaseContents is the result of the contents step.
@@ -66,39 +78,44 @@ type leaseContents struct {
 	// Unread are the names not read because the budget ran out: the customer may raise the limit or
 	// read them another way. Names listed by more nodes come first.
 	Unread []string
+	// Rejections are the copies that failed the check, with the reason (SG91).
+	Rejections []string
+}
+
+// incompleteReasons lists what keeps this read from being complete. Each is a piece the reader did not
+// get or could not check. An empty list is still not a proof that nothing is missing (SG94).
+func (c leaseContents) incompleteReasons() []string {
+	var out []string
+	if c.Unreadable > 0 {
+		out = append(out, fmt.Sprintf("%d name(s) with no readable copy", c.Unreadable))
+	}
+	for _, name := range c.Unread {
+		out = append(out, "not read, the budget ran out: "+name)
+	}
+	for _, named := range c.Names {
+		for _, node := range named.Unserved {
+			out = append(out, fmt.Sprintf("%s lists %s and gives no usable copy", node, named.Name))
+		}
+		for _, node := range named.TooLarge {
+			out = append(out, fmt.Sprintf("%s lists %s over the per-object limit", node, named.Name))
+		}
+		for _, node := range named.Rejected {
+			out = append(out, fmt.Sprintf("%s gave a copy of %s that failed its check", node, named.Name))
+		}
+	}
+	return out
 }
 
 // listLeaseCopies lists every node's names with the blob id and size of each, under the lease prefix.
+// A node is answered only when its listing ends within the page bound; a node that gives a name outside
+// the grammar, fails, or runs out of time is not answered, and the other nodes are still listed (SG91,
+// SG93, SG94).
 func listLeaseCopies(ctx context.Context, lister nodeLister, nodes []tenantobjects.NodeAddress, leaseID uint64) ([]leaseCopy, []string, error) {
-	prefix := fmt.Sprintf("observation/%d/", leaseID)
 	var copies []leaseCopy
 	var unanswered []string
 	for _, node := range nodes {
-		var after string
-		answered := true
-		var mine []leaseCopy
-		for page := 0; page < maxListPages; page++ {
-			p, err := lister.ListNamed(ctx, node, prefix, after)
-			if err != nil {
-				answered = false
-				break
-			}
-			for _, o := range p.Objects {
-				if err := tenantlogs.ValidName(o.Name, leaseID); err != nil {
-					return nil, nil, fmt.Errorf("node %s: %w", node.HostPort, err)
-				}
-				mine = append(mine, leaseCopy{Node: node.HostPort, Address: node, Name: o.Name, BlobID: o.BlobID, Size: o.Size})
-				after = o.Name
-			}
-			if !p.More {
-				break
-			}
-			if len(p.Objects) == 0 {
-				answered = false
-				break
-			}
-		}
-		if !answered {
+		mine, ok := listOneNode(ctx, lister, node, leaseID)
+		if !ok {
 			unanswered = append(unanswered, node.HostPort)
 			continue
 		}
@@ -107,10 +124,47 @@ func listLeaseCopies(ctx context.Context, lister nodeLister, nodes []tenantobjec
 	return copies, unanswered, nil
 }
 
+// listOneNode pages through one node's listing. It reports false unless the listing ends.
+func listOneNode(ctx context.Context, lister nodeLister, node tenantobjects.NodeAddress, leaseID uint64) ([]leaseCopy, bool) {
+	prefix := fmt.Sprintf("observation/%d/", leaseID)
+	var mine []leaseCopy
+	var after string
+	for page := 0; page < maxListPages; page++ {
+		lctx, cancel := context.WithTimeout(ctx, nodeCallTimeout)
+		p, err := lister.ListNamed(lctx, node, prefix, after)
+		cancel()
+		if err != nil {
+			return nil, false
+		}
+		for _, o := range p.Objects {
+			if err := tenantlogs.ValidName(o.Name, leaseID); err != nil {
+				return nil, false
+			}
+			mine = append(mine, leaseCopy{Node: node.HostPort, Address: node, Name: o.Name, BlobID: o.BlobID, Size: o.Size})
+			after = o.Name
+		}
+		if !p.More {
+			return mine, true
+		}
+		if len(p.Objects) == 0 {
+			return nil, false
+		}
+	}
+	// The page bound was reached without the listing ending: the node is not answered (SG94).
+	return nil, false
+}
+
 // fetchLeaseContents reads each listed name from every node that lists it, and groups the copies by
-// content. A copy that fails is not a content; a name whose copies all fail is counted as unreadable,
-// and a node that lists a name and gives no copy is named as unserved.
+// content, with no check of the copies.
 func fetchLeaseContents(ctx context.Context, reader rawReader, copies []leaseCopy) (leaseContents, error) {
+	return fetchCheckedContents(ctx, reader, copies, nil)
+}
+
+// fetchCheckedContents reads each listed name from every node that lists it. A copy that fails the
+// check is rejected and its node named, and only copies that pass group into contents (SG91). A copy
+// that fails to read, or whose node ran out of time, is not a content; a node that runs out of time is
+// not asked again (SG93). A name whose copies all fail is counted as unreadable.
+func fetchCheckedContents(ctx context.Context, reader rawReader, copies []leaseCopy, accept copyAccept) (leaseContents, error) {
 	byName := map[string][]leaseCopy{}
 	var order []string
 	for _, c := range copies {
@@ -125,10 +179,15 @@ func fetchLeaseContents(ctx context.Context, reader rawReader, copies []leaseCop
 	var out leaseContents
 	var total uint64
 	used := map[string]uint64{}
+	timedOut := map[string]bool{}
 	for _, name := range order {
 		var named namedContents
 		named.Name = name
 		for _, c := range byName[name] {
+			if timedOut[c.Node] {
+				named.Unserved = append(named.Unserved, c.Node)
+				continue
+			}
 			if c.Size > maxObjectBytes {
 				named.TooLarge = append(named.TooLarge, c.Node)
 				continue
@@ -138,10 +197,22 @@ func fetchLeaseContents(ctx context.Context, reader rawReader, copies []leaseCop
 				continue
 			}
 			var buf bytes.Buffer
-			err := reader.ReadNamedBlob(ctx, c.Address, c.BlobID, c.Size, maxObjectBytes, &buf)
+			rctx, cancel := context.WithTimeout(ctx, nodeCallTimeout)
+			err := reader.ReadNamedBlob(rctx, c.Address, c.BlobID, c.Size, maxObjectBytes, &buf)
+			if err != nil && rctx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+				timedOut[c.Node] = true
+			}
+			cancel()
 			if err != nil {
 				named.Unserved = append(named.Unserved, c.Node)
 				continue
+			}
+			if accept != nil {
+				if reason := accept(c, buf.Bytes()); reason != nil {
+					named.Rejected = append(named.Rejected, c.Node)
+					out.Rejections = append(out.Rejections, fmt.Sprintf("%s from %s: %v", name, c.Node, reason))
+					continue
+				}
 			}
 			total += uint64(buf.Len())
 			used[c.Node] += uint64(buf.Len())
@@ -194,6 +265,12 @@ func reportLeaseContents(out io.Writer, contents leaseContents) {
 		for _, node := range named.TooLarge {
 			fmt.Fprintf(out, "  %s lists %s over the %d-byte limit: not read\n", node, named.Name, maxObjectBytes)
 		}
+		for _, node := range named.Rejected {
+			fmt.Fprintf(out, "  %s gave a copy of %s that failed its check: not used\n", node, named.Name)
+		}
+	}
+	for _, r := range contents.Rejections {
+		fmt.Fprintf(out, "rejected: %s\n", r)
 	}
 	if contents.Unreadable > 0 {
 		fmt.Fprintf(out, "%d name(s) with no readable copy\n", contents.Unreadable)
