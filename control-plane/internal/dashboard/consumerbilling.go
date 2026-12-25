@@ -58,7 +58,40 @@ func (s *Server) myInvoiceLines(w http.ResponseWriter, r *http.Request) {
 	if len(lines) == limit {
 		next = lines[len(lines)-1].InvoiceLineID
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"invoice_lines": lines, "next_cursor": next})
+	epoch, err := s.acceptedMeteringEpoch(ctx)
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "invoice lines unavailable"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"invoice_lines": lines, "next_cursor": next, "metering_epoch": epoch})
+}
+
+// meteringEpoch says from which date usage is priced (ADR-078 §5). It is public:
+// tenants and providers both have to see it.
+func (s *Server) meteringEpoch(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	if s.metering == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "metering epoch unavailable"})
+		return
+	}
+	epoch, err := s.acceptedMeteringEpoch(ctx)
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "metering epoch unavailable"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"metering_epoch": epoch})
+}
+
+// acceptedMeteringEpoch is the stored date in RFC 3339, or nil while none is
+// accepted: nothing is priced then.
+func (s *Server) acceptedMeteringEpoch(ctx context.Context) (*string, error) {
+	start, found, err := s.metering.StoredEpoch(ctx)
+	if err != nil || !found {
+		return nil, err
+	}
+	date := start.UTC().Format(time.RFC3339)
+	return &date, nil
 }
 
 // myInvoiceLine returns one of the caller's invoice lines. Another consumer's

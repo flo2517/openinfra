@@ -75,6 +75,10 @@ func (p QueuePolicy) MinMaxBytes() uint64 {
 
 // Validate refuses a policy the queue could not honour: quorum above the
 // replication factor, or a zero count.
+// QueueMinMaxBytes is the least a queue may state: three of the largest entries the store takes (256 KiB each).
+// A smaller queue can fill, be acked and still have no whole segment that is freed.
+const QueueMinMaxBytes = 3 * (256 << 10)
+
 func (p QueuePolicy) Validate() error {
 	switch {
 	case p.ReplicationFactor == 0:

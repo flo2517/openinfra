@@ -21,7 +21,7 @@ func TestParallelFirstSightsKeepEveryPin(t *testing.T) {
 			provider[0] = byte(i + 1)
 			pub := make([]byte, 1984)
 			pub[0] = byte(i + 1)
-			errs <- CheckPin(path, genesis, provider, pub, false)
+			errs <- CheckPin(path, genesis, provider, 0, pub, false)
 		}(i)
 	}
 	wg.Wait()

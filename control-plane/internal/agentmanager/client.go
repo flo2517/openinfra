@@ -305,13 +305,22 @@ func stopKeepingDataResult(response *agentv1.StopKeepingDataResponse, err error)
 }
 
 // StopAndConfirm is idempotent at the Agent boundary and returns only after
-// inspection reports the exact persisted workload container as completed.
+// inspection reports the exact persisted workload container as completed, or
+// after an Agent that accepted the stop says it has no record of the workload.
 func (c *Client) StopAndConfirm(ctx context.Context, provider RegisteredProvider, workloadID string) error {
 	connection, client, err := c.ConnectVerified(ctx, provider)
 	if err != nil {
 		return err
 	}
 	defer connection.Close()
+	return stopAndConfirm(ctx, client, workloadID)
+}
+
+// stopAndConfirm stops and then reads the status on one connection. NotFound
+// means stopped only there: the Agent answers a Stop for a workload it has no
+// record of with success once no container of that workload runs. NotFound
+// alone says nothing, since a rebuilt Agent may have forgotten a container.
+func stopAndConfirm(ctx context.Context, client agentv1.ProviderAgentServiceClient, workloadID string) error {
 	stopCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	response, err := client.Stop(stopCtx, &agentv1.StopRequest{WorkloadId: workloadID})
 	cancel()
@@ -324,6 +333,9 @@ func (c *Client) StopAndConfirm(ctx context.Context, provider RegisteredProvider
 	statusCtx, statusCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer statusCancel()
 	workloadStatus, err := client.GetWorkloadStatus(statusCtx, &agentv1.GetWorkloadStatusRequest{WorkloadId: workloadID})
+	if status.Code(err) == codes.NotFound {
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("confirm stopped workload status: %w", err)
 	}
