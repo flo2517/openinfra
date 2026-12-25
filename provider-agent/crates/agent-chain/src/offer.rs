@@ -368,12 +368,62 @@ pub async fn withdraw_and_confirm(
     account: &[u8; 32],
     timing: &SubmitTiming,
 ) -> Result<bool, OfferError> {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match withdraw_and_confirm_once(verifier, identity, account, timing).await {
+            Ok(withdrawn) => return Ok(withdrawn),
+            Err(error) if withdraw_is_worth_retrying(tries, &error) => {
+                // A stopped Agent's last extrinsic can still be in the best block: the nonce read from the
+                // finalized head is then stale, and the chain never answers this one. The next try reads
+                // the offer and the nonce again, after the wait that finality needs.
+                tokio::time::sleep(timing.finality_wait).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// How many times the operator's withdrawal is tried when the chain does not answer in time.
+pub const WITHDRAW_TRIES: u32 = 3;
+
+/// Whether a failed withdrawal is tried again: only a chain that did not answer in time, and only
+/// while tries are left. A refusal, a codec failure or a bad zone is final.
+pub fn withdraw_is_worth_retrying(tries: u32, error: &OfferError) -> bool {
+    tries < WITHDRAW_TRIES && matches!(error, OfferError::Chain(ChainError::Timeout))
+}
+
+async fn withdraw_and_confirm_once(
+    verifier: &dyn ChainVerifier,
+    identity: &dyn IdentityManager,
+    account: &[u8; 32],
+    timing: &SubmitTiming,
+) -> Result<bool, OfferError> {
     let mut outcome = withdraw_once(verifier, identity, account, timing).await?;
     if outcome == OfferOutcome::InSync {
         tokio::time::sleep(timing.finality_wait).await;
         outcome = withdraw_once(verifier, identity, account, timing).await?;
     }
     Ok(outcome == OfferOutcome::Published(OfferPlan::Withdraw))
+}
+
+#[cfg(test)]
+mod withdraw_retry_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_chain_timeout_is_tried_again_and_only_while_tries_are_left() {
+        let timeout = OfferError::Chain(ChainError::Timeout);
+        assert!(withdraw_is_worth_retrying(1, &timeout));
+        assert!(withdraw_is_worth_retrying(WITHDRAW_TRIES - 1, &timeout));
+        assert!(!withdraw_is_worth_retrying(WITHDRAW_TRIES, &timeout));
+        let refused = OfferError::Chain(ChainError::Source("refused".into()));
+        assert!(!withdraw_is_worth_retrying(1, &refused));
+        assert!(!withdraw_is_worth_retrying(
+            1,
+            &OfferError::ZoneTooLong { len: 999 }
+        ));
+    }
 }
 
 /// The first wait of [`withdraw_left_offer`] after a failure; it doubles up to

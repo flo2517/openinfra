@@ -699,8 +699,8 @@ async fn handle_pause() -> Result<()> {
         }
         Ok(false) => println!("The finalized chain carries no offer of this provider."),
         Err(error) => anyhow::bail!(
-            "the pause is saved, but the offer may still stand on the chain: {error}. An Agent \
-             running in verify or pull mode withdraws it by itself; otherwise run `pause` again"
+            "the pause is saved, but the offer may still stand on the chain: {error}. A running \
+             Agent in verify or pull mode withdraws it on its own loop; if no Agent runs, run `pause` again"
         ),
     }
     Ok(())
