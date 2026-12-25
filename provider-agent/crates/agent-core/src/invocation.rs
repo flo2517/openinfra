@@ -37,7 +37,7 @@ pub enum MeterError {
     DurationTooLong(u64),
     #[error("memory {0} MB exceeds the {MAX_MEMORY_MB} MB cap")]
     MemoryTooLarge(u32),
-    /// G5: the same nonce is billed once.
+    /// The same nonce is billed once.
     #[error("invocation nonce was already recorded")]
     Duplicate,
 }
