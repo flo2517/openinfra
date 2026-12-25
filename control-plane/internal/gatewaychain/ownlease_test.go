@@ -221,3 +221,48 @@ func TestTheCursorReachesEveryOwnLeaseInTurn(t *testing.T) {
 		t.Fatalf("after 5 refreshes of 8 the cursor reached %d of 40 leases", len(seen))
 	}
 }
+
+// Silent records spread over the leases cannot cut the honest ones : 256 leases, 32 of
+// them silent and spread out. Within two refreshes every honest lease is served.
+func TestSilentRecordsSpreadOverTheLeasesDoNotCutTheHonestOnes(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	genesis := [32]byte{0x6e}
+	provider := [32]byte{0x40}
+	customer := [32]byte{0x41}
+	var present [32]byte
+	copy(present[:], pub)
+	now := time.Unix(1_798_000_100, 0)
+	facts := map[uint64]blockchainbridge.LeaseFacts{}
+	recs := fakeRecords{wire: map[uint64][]byte{}}
+	want := map[uint64][32]byte{}
+	silent := map[uint64]bool{}
+	honest := 0
+	for l := uint64(1); l <= 256; l++ {
+		facts[l] = blockchainbridge.LeaseFacts{Provider: provider, Consumer: customer, Active: true, End: 2000}
+		recs.wire[l] = signedRecord(t, priv, genesis, provider, l, "8.8.8.8:8443", 1_798_000_000)
+		want[l] = customer
+		if l%8 == 0 {
+			silent[l] = true
+		} else {
+			honest++
+		}
+	}
+	chain := &fakeRouteChain{number: 1000, found: true, facts: facts, present: map[[32]byte][32]byte{provider: present}}
+	src := RouteSource{Chain: chain, Records: silentRecords{fakeRecords: recs, silent: silent}, Genesis: genesis, Now: func() time.Time { return now }}
+	own := &OwnRouteSource{Base: &src, Want: func() map[uint64][32]byte { return want }}
+	served := map[uint64]bool{}
+	for i := 0; i < 2; i++ {
+		view, _, err := own.FinalizedView(pinnedHead(), [32]byte{}, [32]byte{})
+		if err != nil {
+			t.Fatalf("own view %d: %v", i, err)
+		}
+		for l := range view.Targets {
+			served[l] = true
+		}
+	}
+	for l := uint64(1); l <= 256; l++ {
+		if !silent[l] && !served[l] {
+			t.Fatalf("honest lease %d was never served in two refreshes (%d honest of %d)", l, len(served), honest)
+		}
+	}
+}
