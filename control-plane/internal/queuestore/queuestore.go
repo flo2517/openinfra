@@ -493,10 +493,10 @@ func (s *Store) activeSegment(c *chain, qh string, producer [32]byte, n int64) (
 	return seg, nil
 }
 
-// segmentLimit is the most bytes one segment of a queue holds. A segment is a sixteenth of the queue's own size,
-// at most the configured maximum and at least minSegmentBytes. A queue smaller than one configured segment would
+// segmentLimit is the most bytes one segment of a queue holds. A segment is a quarter of the queue's size per
+// producer (ADR-060 Amendment 8), at most the configured maximum and at least minSegmentBytes. A queue smaller than one configured segment would
 // otherwise keep its only segment for ever, and an acked queue would stay full. The newest segment of each
-// producer's chain is never freed, so the bytes it keeps are at most a sixteenth of the queue per producer.
+// producer's chain is never freed, so the bytes it keeps are at most a quarter of the queue per producer.
 func (s *Store) segmentLimit(qh string) int64 {
 	max := s.cfg.MaxSegmentBytes
 	if lim := s.limits[qh]; lim > 0 {
