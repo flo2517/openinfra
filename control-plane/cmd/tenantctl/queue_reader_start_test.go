@@ -268,3 +268,64 @@ func TestTwoAnswersAreNotAQuorumToStart(t *testing.T) {
 		t.Fatalf("no record may be created, stat err %v", statErr)
 	}
 }
+
+// ack acknowledges one sequence through the quorum path.
+func (s *readerStart) ack(t *testing.T, seq uint64) {
+	t.Helper()
+	prev := recoverPolicyLoader
+	recoverPolicyLoader = func(string, string, string, []byte) (recoverPolicy, error) { return s.pol, nil }
+	defer func() { recoverPolicyLoader = prev }()
+	var out bytes.Buffer
+	if err := ackQuorum(&out, &s.w.flags, []byte("orders"), [32]byte(s.w.req.ProducerKey), seq, s.src); err != nil {
+		t.Fatalf("ack %d: %v", seq, err)
+	}
+}
+
+// A reader that lost its record looks new: nothing was freed, and the replicas
+// skip the entries it acknowledged itself. It goes on after them, and the notice
+// names the missing record, so it does not only say that entries were freed.
+func TestAReaderThatLostItsRecordIsToldSo(t *testing.T) {
+	p := quorumProducer(t)
+	e, sk := sealedEntries(t, p, 1, 2, 3)
+	all := freedReplica{held: pick(e, 1, 2, 3)}
+	s := newReaderStart(t, newFreedWorld(t, p, all, all, all, all, all), p, sk)
+	for seq := uint64(1); seq <= 2; seq++ {
+		if _, notice, err := s.read(t); err != nil || notice != "" {
+			t.Fatalf("read %d: notice %q err %v", seq, notice, err)
+		}
+		s.ack(t, seq)
+	}
+	if err := os.Remove(s.recPath); err != nil {
+		t.Fatal(err)
+	}
+	out, notice, err := s.read(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, openedText(3)) {
+		t.Fatalf("the reader must go on at entry 3, got %q", out)
+	}
+	for _, want := range []string{s.recPath, "starts at sequence 3", "record is LOST"} {
+		if !strings.Contains(notice, want) {
+			t.Fatalf("the notice must contain %q, got %q", want, notice)
+		}
+	}
+}
+
+// After its start the reader goes on through the usual chain check, with one
+// replica still behind and one missing, and the notice is not repeated.
+func TestAStartedReaderReadsTheNextEntryWithNoSecondNotice(t *testing.T) {
+	p := quorumProducer(t)
+	e, sk := sealedEntries(t, p, 1, 2, 3, 4, 5, 6)
+	freedHere := freedReplica{held: pick(e, 1, 2, 3, 4, 5, 6), freed: []uint64{1, 2, 3, 4}}
+	s := newReaderStart(t, newFreedWorld(t, p, freedHere, freedHere, freedHere,
+		freedReplica{held: pick(e, 1, 2, 3, 4, 5, 6)}, freedReplica{}), p, sk)
+	if _, _, err := s.read(t); err != nil {
+		t.Fatal(err)
+	}
+	s.ack(t, 5)
+	out, notice, err := s.read(t)
+	if err != nil || notice != "" || !strings.Contains(out, openedText(6)) {
+		t.Fatalf("out %q notice %q err %v", out, notice, err)
+	}
+}
