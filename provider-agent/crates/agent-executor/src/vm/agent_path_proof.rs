@@ -1118,3 +1118,101 @@ async fn the_isolation_probe_is_refused_without_its_rule_and_reached_with_it() {
     );
     eprintln!("proof: the probe is refused, reached and refused again: the rule is what stops it");
 }
+
+/// Whether `nft` lists the named table (the table is loaded).
+fn table_is_loaded(name: &str) -> bool {
+    succeeds("nft", &["list", "table", "inet", name])
+}
+
+/// A flush of the rules while a VM runs (a firewall reload does this): the Agent loads the table
+/// and the VM's guard tables again on the next lease pass, the VM keeps running, and no VM is shut
+/// down. Reachability of the provider's network is the probe's row, which the flush does not change.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, KVM, cloud-hypervisor, firmware, an isolation table and the proof image: run by the boot-proof workflow"]
+async fn a_flushed_table_is_loaded_again_while_the_vm_runs() {
+    let sockets = PathBuf::from(required("OPENINFRA_VM_PROOF_SOCKETS_DIR"));
+    let subnet_text = required("OPENINFRA_AGENT_VM_SUBNET");
+    let subnet = network::VmSubnet::parse(&subnet_text, 2).expect("the subnet");
+    let sha256 = required("OPENINFRA_VM_PROOF_IMAGE_SHA256");
+    let id_range_text = required("OPENINFRA_AGENT_VM_ID_RANGE");
+    let (uid_first, uid_last) = id_range_text
+        .split_once('-')
+        .and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)))
+        .expect("the uid range");
+    let ids = ids::IdRange {
+        start: uid_first,
+        end: uid_last,
+    };
+
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let state = Arc::new(LocalState::open(state_dir.path()).expect("state"));
+    let mut executor = VmExecutor::connect(state, proof_settings(&sockets))
+        .await
+        .expect("the VM backend starts");
+    executor.image_fetcher = Arc::new(LocalImage {
+        path: PathBuf::from(required("OPENINFRA_VM_PROOF_IMAGE")),
+        sha256: sha256.clone(),
+    });
+
+    // The table as `network-policy apply` loads it, and the list it saved.
+    let allow: Vec<crate::isolation::Cidr> = Vec::new();
+    load_isolation_table(&allow, (uid_first, uid_last));
+    let allow_dir = tempfile::tempdir().expect("allow dir");
+    let allow_file = allow_dir.path().join("isolation-allow.json");
+    crate::isolation::save_allow(&allow_file, &allow).expect("save the list");
+    executor.isolation = Some(IsolationWatch {
+        runner: Arc::new(crate::rate_limit::SystemCommandRunner),
+        ids,
+        subnet,
+        allow_file,
+        allow_owner: None,
+        missing_passes: std::sync::atomic::AtomicU32::new(0),
+        unanswered_passes: std::sync::atomic::AtomicU32::new(0),
+    });
+
+    let id = "5f0c2a10-0000-4000-8000-000000000010";
+    executor
+        .deploy(request(id, &sha256))
+        .await
+        .expect("deploy the VM");
+    let slot = slot_of(&sockets, id);
+    let (vm_table, _) = super::firewall::guard_tables(slot);
+    wait_until("the VMM runs", BOOT_TIMEOUT, || {
+        vmm_pid(&sockets, id).is_some()
+    });
+    let vmm = vmm_pid(&sockets, id).expect("the VMM process");
+    assert!(table_is_loaded(crate::isolation::TABLE_NAME));
+    assert!(
+        table_is_loaded(&vm_table),
+        "the VM's guard table is loaded before the flush"
+    );
+
+    // The flush, as a firewall reload does it: every table goes, the VM's guard too.
+    assert!(succeeds("nft", &["flush", "ruleset"]), "the flush");
+    assert!(!table_is_loaded(crate::isolation::TABLE_NAME));
+    assert!(!table_is_loaded(&vm_table));
+
+    // One lease pass later: both are back, the VMM is the same process, and nothing was stopped.
+    executor
+        .watch_isolation()
+        .await
+        .expect("the lease pass looks at the table");
+    assert!(
+        table_is_loaded(crate::isolation::TABLE_NAME),
+        "the table is loaded again in the same pass"
+    );
+    assert!(
+        table_is_loaded(&vm_table),
+        "the VM's guard table is loaded again in the same pass"
+    );
+    assert_eq!(
+        vmm_pid(&sockets, id),
+        Some(vmm),
+        "the VM still runs under the same VMM"
+    );
+    eprintln!("proof: after a flush, the table and VM {vm_table} are back; VMM {vmm} still runs");
+
+    executor.stop(id).await.expect("stop the VM");
+    let left = traces_left(&sockets, id, slot, &key_of(id));
+    assert!(left.is_empty(), "after the stop: {left:?}");
+}
