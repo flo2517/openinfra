@@ -105,6 +105,13 @@ pub fn clear_no_free_port(lease: u64) {
     }
 }
 
+/// Keeps the notes of the leases in `visited` (sorted) only: the others have ended.
+pub fn keep_no_free_port(visited: &[u64]) {
+    if let Ok(mut m) = NO_FREE_PORT.lock() {
+        m.retain(|lease, _| visited.binary_search(lease).is_ok());
+    }
+}
+
 fn no_free_port_range(lease: u64) -> Option<String> {
     NO_FREE_PORT
         .lock()
@@ -398,6 +405,20 @@ mod tests {
 
     fn view(provider: [u8; 32], state: LeaseViewState) -> Option<LeaseView> {
         Some(LeaseView::new(provider, [9u8; 32], state))
+    }
+
+    #[test]
+    fn a_note_of_no_free_port_goes_with_its_lease() {
+        note_no_free_port(9_000_001, "20000-20001");
+        note_no_free_port(9_000_002, "20000-20001");
+        keep_no_free_port(&[9_000_002]);
+        assert_eq!(no_free_port_range(9_000_001), None);
+        assert_eq!(
+            no_free_port_range(9_000_002).as_deref(),
+            Some("20000-20001")
+        );
+        clear_no_free_port(9_000_002);
+        assert_eq!(no_free_port_range(9_000_002), None);
     }
 
     #[test]
