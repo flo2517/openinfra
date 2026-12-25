@@ -248,6 +248,12 @@ func finishOwed(recPath string, rec *consumerRecord, replicas []replicaRef,
 	if err := retryOwed(rec, replicas, ack); err != nil {
 		return err
 	}
+	if rec.holdsNothing() {
+		// QG243: an empty record is not written; a missing one stays missing until a real read.
+		if _, err := os.Stat(recPath); errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+	}
 	return saveConsumerRecord(recPath, *rec)
 }
 
@@ -364,6 +370,9 @@ func receiveQuorum(out io.Writer, f *queueFlags, queueBytes []byte, req *queuev1
 		return fmt.Errorf("refusing: %w", err)
 	}
 	recPath := consumerRecordPath(f.wallet, queueBytes)
+	if err := requireRecordAfterRotation(f.wallet, recPath, f.firstRead, rotatedOnChainCheck(f)); err != nil {
+		return err
+	}
 	rec, err := loadConsumerRecord(recPath, queueBytes, producer)
 	if err != nil {
 		return fmt.Errorf("refused: %w", err)

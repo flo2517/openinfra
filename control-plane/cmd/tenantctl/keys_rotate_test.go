@@ -390,6 +390,9 @@ func TestRotationMovesAReaderRecord(t *testing.T) {
 		!strings.Contains(out.String(), "must be stopped first") {
 		t.Fatalf("the output must name both paths and say a running reader must be stopped first:\n%s", out.String())
 	}
+	if !strings.Contains(out.String(), "OTHER machines") {
+		t.Fatalf("the output must always say that records on other machines are moved by hand:\n%s", out.String())
+	}
 	if !strings.Contains(out.String(), "message key file") {
 		t.Fatalf("the output must say the message key file is not replaced:\n%s", out.String())
 	}
@@ -485,5 +488,72 @@ func TestRerunFinishesAnInterruptedReaderMove(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(newRec); string(got) != "kept" {
 		t.Fatal("the existing record must not be overwritten")
+	}
+}
+
+// QG243: a keystore a rotation made refuses a read with no record, naming the file; --first-read (firstRead) allows it,
+// a record present allows it, and a keystore with no rotation marker is an ordinary first read.
+func TestReadWithARotatedKeystoreNeedsItsRecord(t *testing.T) {
+	dir := t.TempDir()
+	wallet := filepath.Join(dir, "n1.seed")
+	recPath := readerRecordName(wallet, strings.Repeat("de", 32))
+	if err := requireRecordAfterRotation(wallet, recPath, false, nil); err != nil {
+		t.Fatalf("a keystore with no rotation marker is a first read: %v", err)
+	}
+	if err := writeRotationMarker(wallet, rotationMarker{NewAccount: "00", Identity: "00", SubmittedAt: 1}); err != nil {
+		t.Fatal(err)
+	}
+	err := requireRecordAfterRotation(wallet, recPath, false, nil)
+	if err == nil || !strings.Contains(err.Error(), recPath) || !strings.Contains(err.Error(), "--first-read") {
+		t.Fatalf("a rotated keystore with no record must refuse, naming the file and the option: %v", err)
+	}
+	if err := requireRecordAfterRotation(wallet, recPath, true, nil); err != nil {
+		t.Fatalf("--first-read allows the first read: %v", err)
+	}
+	if err := os.WriteFile(recPath, []byte(`{"queue_id":"x"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := requireRecordAfterRotation(wallet, recPath, false, nil); err != nil {
+		t.Fatalf("a record present allows the read: %v", err)
+	}
+}
+
+// QG243: a record that names only its queue and producer holds nothing; any acknowledgement, delivery or quorum flag
+// makes it hold something.
+func TestAnEmptyRecordHoldsNothing(t *testing.T) {
+	if !(consumerRecord{QueueID: "q", ProducerKey: "p"}).holdsNothing() {
+		t.Fatal("a record with only its queue and producer holds nothing")
+	}
+	if (consumerRecord{QueueID: "q", ProducerKey: "p", AckedSequence: 1}).holdsNothing() {
+		t.Fatal("an acknowledged record holds something")
+	}
+	if (consumerRecord{QueueID: "q", ProducerKey: "p", Quorum: true}).holdsNothing() {
+		t.Fatal("a record with the quorum flag holds something")
+	}
+}
+
+// QG245, QG247: with no rotation marker, the chain's answer decides. A key the chain says was rotated in is refused
+// without a record; a chain that cannot answer refuses; an answer that it was not rotated lets the read go ahead. This
+// test fails if the check never asks the chain: the first case would then pass.
+func TestMissingRecordAsksTheChainWhenThereIsNoMarker(t *testing.T) {
+	dir := t.TempDir()
+	wallet := filepath.Join(dir, "copied.seed")
+	recPath := readerRecordName(wallet, strings.Repeat("ef", 32))
+	asked := 0
+	rotated := func() (bool, error) { asked++; return true, nil }
+	err := requireRecordAfterRotation(wallet, recPath, false, rotated)
+	if err == nil || !strings.Contains(err.Error(), recPath) {
+		t.Fatalf("the chain says the key was rotated in: the read must be refused, naming the file: %v", err)
+	}
+	if asked != 1 {
+		t.Fatalf("the chain must be asked once before the read: asked %d times", asked)
+	}
+	unreadable := func() (bool, error) { return false, errors.New("chain down") }
+	if err := requireRecordAfterRotation(wallet, recPath, false, unreadable); err == nil {
+		t.Fatal("a chain that cannot answer must refuse the read")
+	}
+	notRotated := func() (bool, error) { return false, nil }
+	if err := requireRecordAfterRotation(wallet, recPath, false, notRotated); err != nil {
+		t.Fatalf("a key the chain says was not rotated in is an ordinary first read: %v", err)
 	}
 }
