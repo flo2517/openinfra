@@ -7,11 +7,14 @@
 //! wire it in (PR #273 review, N2 convergence):
 //!
 //! - `agent-cli`'s `mtls.rs`: the mTLS gRPC server (`ServerConfig`), tonic's
-//!   outbound Control-Plane connection and `reqwest`'s qcow2 fetches (all via
-//!   the process-default install), re-exporting [`openinfra_crypto_provider`]
+//!   outbound Control-Plane connection (via the process-default install),
+//!   re-exporting [`openinfra_crypto_provider`]
 //!   and [`install_default_crypto_provider`];
 //! - `agent-chain`'s `source_operator.rs`: the operator-node source's
 //!   `https://` client config.
+//!
+//! One exception: `agent-executor`'s VM image client takes
+//! [`image_client_crypto_provider`] (ADR-048 Amendment 1), and nothing else does.
 //!
 //! # Why a dedicated crate (the dependency-graph choice, documented)
 //!
@@ -112,7 +115,7 @@ pub fn image_client_crypto_provider() -> rustls::crypto::CryptoProvider {
 /// preference order, which `retain` preserves) closes that gap for every
 /// endpoint resolving through this provider: agent-cli's mTLS
 /// `ServerConfig`, tonic's `ClientTlsConfig` (the Agent's outbound
-/// connection to the Control Plane), `reqwest`'s qcow2 image fetches, and
+/// connection to the Control Plane), and
 /// agent-chain's operator-node client.
 ///
 /// ADR-048 §1/§2 (issue #242 owner review, #260 item 2) restricts
@@ -299,24 +302,25 @@ mod image_client_tests {
     #[test]
     fn image_provider_adds_only_the_amendment_1_rsa_algorithms() {
         let provider = image_client_crypto_provider();
-        let schemes = provider
-            .signature_verification_algorithms
-            .supported_schemes();
-        assert!(schemes.contains(&rustls::SignatureScheme::ED25519));
-        assert!(schemes.contains(&rustls::SignatureScheme::RSA_PSS_SHA256));
-        // No SHA-1, no ECDSA, and no RSA-PSS with SHA-384 or SHA-512 (ADR-048 Amendment 1).
-        for refused in [
-            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-            rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
-            rustls::SignatureScheme::RSA_PKCS1_SHA1,
-            rustls::SignatureScheme::RSA_PSS_SHA384,
-            rustls::SignatureScheme::RSA_PSS_SHA512,
-        ] {
-            assert!(
-                !schemes.contains(&refused),
-                "{refused:?} must not be offered"
-            );
-        }
+        let algorithms = provider.signature_verification_algorithms;
+        // The whole list, so that anything added is seen: no SHA-1, no NIST curve, no other hash.
+        assert_eq!(
+            algorithms.supported_schemes(),
+            vec![
+                rustls::SignatureScheme::ED25519,
+                rustls::SignatureScheme::RSA_PSS_SHA256
+            ]
+        );
+        assert_eq!(
+            format!("{:?}", algorithms.all),
+            format!(
+                "{:?}",
+                [
+                    webpki::aws_lc_rs::ED25519,
+                    webpki::aws_lc_rs::RSA_PKCS1_2048_8192_SHA256
+                ]
+            )
+        );
     }
 
     #[test]

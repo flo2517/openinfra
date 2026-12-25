@@ -940,7 +940,24 @@ mod tls_tests {
         assert!(status.success(), "openssl {args:?} failed");
     }
 
-    /// Builds a CA and a leaf for `san`. `key` is the leaf's key type (`rsa:2048`, `ec`), `digest`
+    /// The two curves ADR-048 prohibits and the image hosts' certificates use, by the names `openssl
+    /// genpkey` knows: these tests prove that they are refused.
+    const NIST_CURVES: [(&str, &str); 2] = [("P-256", "sha256"), ("P-384", "sha384")];
+
+    fn ec_key(curve: &str, out: &str) {
+        let option = format!("ec_paramgen_curve:{curve}");
+        openssl(&[
+            "genpkey",
+            "-algorithm",
+            "EC",
+            "-pkeyopt",
+            &option,
+            "-out",
+            out,
+        ]);
+    }
+
+    /// Builds a CA and a leaf for `san`. `key` is the leaf's key type (`rsa:2048`, or a name of `NIST_CURVES`), `digest`
     /// is what the CA signs with, and `ca_is_other` makes the leaf's issuer a CA no client trusts.
     fn make_leaf(dir: &Path, key: &str, digest: &str, san: &str, ca_is_other: bool) -> Leaf {
         let d = |name: &str| dir.join(name).to_string_lossy().into_owned();
@@ -970,16 +987,8 @@ mod tls_tests {
             ]);
         }
         let leaf_key = d("leaf.key");
-        if key == "ec" {
-            openssl(&[
-                "ecparam",
-                "-name",
-                "prime256v1",
-                "-genkey",
-                "-noout",
-                "-out",
-                &leaf_key,
-            ]);
+        if !key.starts_with("rsa:") {
+            ec_key(key, &leaf_key);
         } else {
             let bits = key.trim_start_matches("rsa:");
             openssl(&["genrsa", "-out", &leaf_key, bits]);
@@ -1213,13 +1222,43 @@ mod tls_tests {
     }
 
     #[tokio::test]
-    async fn an_ecdsa_p256_leaf_is_refused_by_the_image_client() {
-        let dir = tempfile::tempdir().unwrap();
-        let leaf = make_leaf(dir.path(), "ec", "sha256", "localhost", false);
-        let port = serve(server_config(&leaf, TLS13)).await;
-        assert!(fetch(port, &leaf.ca, "localhost", dir.path())
-            .await
-            .is_err());
+    async fn a_nist_curve_as_the_sites_key_is_refused_by_the_image_client() {
+        for (curve, digest) in NIST_CURVES {
+            let dir = tempfile::tempdir().unwrap();
+            let leaf = make_leaf(dir.path(), curve, digest, "localhost", false);
+            let port = serve(server_config(&leaf, TLS13)).await;
+            let result = fetch(port, &leaf.ca, "localhost", dir.path()).await;
+            assert!(result.is_err(), "{curve} was accepted");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_nist_curve_as_the_issuers_key_is_refused_by_the_image_client() {
+        for (curve, digest) in NIST_CURVES {
+            let dir = tempfile::tempdir().unwrap();
+            let d = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+            // `make_leaf` uses the CA it finds: this one has a NIST key, and the site's key is RSA.
+            ec_key(curve, &d("ca.key"));
+            openssl(&[
+                "req",
+                "-x509",
+                "-key",
+                &d("ca.key"),
+                "-out",
+                &d("ca.pem"),
+                "-subj",
+                "/CN=openinfra-test-ca",
+                "-days",
+                "2",
+                "-sha256",
+                "-addext",
+                "basicConstraints=critical,CA:TRUE",
+            ]);
+            let leaf = make_leaf(dir.path(), "rsa:2048", digest, "localhost", false);
+            let port = serve(server_config(&leaf, TLS13)).await;
+            let result = fetch(port, &leaf.ca, "localhost", dir.path()).await;
+            assert!(result.is_err(), "an issuer on {curve} was accepted");
+        }
     }
 
     #[tokio::test]
