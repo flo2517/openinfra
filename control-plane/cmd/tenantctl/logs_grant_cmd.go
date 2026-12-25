@@ -35,6 +35,7 @@ type logsGrantOptions struct {
 	wallet, key, chain, mailboxes, copyPath string
 	lease, dayBytes, totalBytes             uint64
 	renew, trustRPC, allowHTTP              bool
+	mailboxCA                               string
 }
 
 // logsGrantLimits requires both byte limits above zero: a grant is never unlimited.
@@ -84,6 +85,7 @@ func runLogsGrant(args []string, stdout, stderr io.Writer) error {
 	flags.BoolVar(&o.trustRPC, "trust-rpc", false, "accept a non-loopback --chain endpoint (prints a warning)")
 	flags.Uint64Var(&o.lease, "lease", 0, "the lease id")
 	flags.StringVar(&o.mailboxes, "mailboxes", "", "mailbox base URLs to PUT the grant to, comma-separated")
+	flags.StringVar(&o.mailboxCA, "mailbox-ca", "", "with https:// mailboxes: the PEM certificate of each mailbox, one file or one per mailbox in order")
 	flags.BoolVar(&o.allowHTTP, "allow-http-mailboxes", false, "development only: accept plain http mailboxes (off by default)")
 	flags.Uint64Var(&o.dayBytes, "log-day-bytes", 0, "the most bytes the logs may write per day (required, above zero)")
 	flags.Uint64Var(&o.totalBytes, "log-total-bytes", 0, "the most bytes the logs may write in total (required, above zero)")
@@ -185,7 +187,7 @@ func issueLeaseLogGrant(ctx context.Context, o logsGrantOptions, pin genesisOpti
 		return err
 	}
 
-	directory, err := directoryFor(ctx, rpc, objectFlags{mailboxes: o.mailboxes, allowHTTP: o.allowHTTP}, pin)
+	directory, err := directoryFor(ctx, rpc, objectFlags{mailboxes: o.mailboxes, mailboxCA: o.mailboxCA, allowHTTP: o.allowHTTP}, pin)
 	if err != nil {
 		return err
 	}

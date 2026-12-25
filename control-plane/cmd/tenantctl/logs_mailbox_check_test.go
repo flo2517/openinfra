@@ -86,3 +86,81 @@ func TestABadMailboxIsRefusedBeforePaying(t *testing.T) {
 		t.Fatal("a refused submit wrote its logs record")
 	}
 }
+
+// Each check of the log grant that needs no chain answer refuses before anything is paid: no call that pays is
+// sent, and the refusal says so.
+func TestTheLogGrantChecksRefuseBeforePaying(t *testing.T) {
+	t.Setenv(logsSwitchVar, "true")
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, dir string) (chain, mailboxes string, extra []string)
+	}{
+		{"https without a certificate", func(t *testing.T, dir string) (string, string, []string) {
+			return "", "https://mailbox.example.net", nil
+		}},
+		{"a chain away from this machine without --trust-rpc", func(t *testing.T, dir string) (string, string, []string) {
+			return "http://203.0.113.7:9944", "http://127.0.0.1:50195", []string{"--allow-http-mailboxes"}
+		}},
+		{"a log key with no grant key", func(t *testing.T, dir string) (string, string, []string) {
+			return "", "http://127.0.0.1:50195", []string{"--allow-http-mailboxes", "--log-key-missing"}
+		}},
+		{"a copy in a folder that does not exist", func(t *testing.T, dir string) (string, string, []string) {
+			return "", "http://127.0.0.1:50195", []string{"--allow-http-mailboxes", "--log-copy", filepath.Join(dir, "missing", "copy.json")}
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var methods []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				var q struct {
+					ID     any    `json:"id"`
+					Method string `json:"method"`
+				}
+				_ = json.Unmarshal(raw, &q)
+				mu.Lock()
+				methods = append(methods, q.Method)
+				mu.Unlock()
+				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%v,"error":{"code":1,"message":"stub chain stops"}}`, q.ID)
+			}))
+			defer srv.Close()
+			dir := t.TempDir()
+			wallet := filepath.Join(dir, "w.key")
+			if err := os.WriteFile(wallet, make([]byte, 32), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			logKey := filepath.Join(dir, "storage.key")
+			if err := os.WriteFile(logKey, make([]byte, 32), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			chain, mailboxes, extra := c.setup(t, dir)
+			if chain == "" {
+				chain = srv.URL
+			}
+			var clean []string
+			for _, arg := range extra {
+				if arg != "--log-key-missing" {
+					clean = append(clean, arg)
+				}
+			}
+			args := []string{"submit", "--wallet", wallet, "--chain", chain, "--mailboxes", mailboxes,
+				"--image", "r.example/a@sha256:" + strings.Repeat("a", 64),
+				"--workload-id", "11111111-1111-4111-8111-111111111111", "--salt-hex", strings.Repeat("07", 32),
+				"--cpu-millicores", "250", "--ram-mb", "64", "--storage-gb", "1", "--duration-blocks", "100",
+				"--logs", "--log-key", logKey, "--log-day-bytes", "1000", "--log-total-bytes", "10000"}
+			args = append(args, clean...)
+			err := run(args)
+			if err == nil || !strings.Contains(err.Error(), "refused before paying") {
+				t.Fatalf("got %v, want a refusal before paying", err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			for _, method := range methods {
+				if strings.HasPrefix(method, "author_") {
+					t.Fatalf("a call that pays (%s) was sent before the refusal", method)
+				}
+			}
+		})
+	}
+}
