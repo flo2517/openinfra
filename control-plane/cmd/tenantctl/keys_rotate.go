@@ -120,6 +120,73 @@ func runKeys(args []string) error {
 	return runKeysRotate(args[1:], stdinReader, os.Stdout)
 }
 
+// rotationChain is what a rotation reads from the chain and sends to it. The live one is the chain; the tests use a fake
+// that keeps the same rules.
+type rotationChain interface {
+	Genesis(ctx context.Context) ([32]byte, error)
+	// IdentityOf is the account a key was rotated in for, and whether it was.
+	IdentityOf(ctx context.Context, key [32]byte) ([32]byte, bool, error)
+	// PresentKey is the key in force for an account.
+	PresentKey(ctx context.Context, account [32]byte) ([32]byte, error)
+	FreeBalance(ctx context.Context, account [32]byte) (uint64, error)
+	// Rotate sends the rotation signed by the key in oldSeed, to the key in newSeed, and returns once it is finalized.
+	Rotate(ctx context.Context, oldSeed, newSeed []byte) error
+}
+
+// liveRotationChain is the rotation's chain: the finalized head for reads, and the same call the provider's rotate-key sends.
+type liveRotationChain struct {
+	rpc *blockchainbridge.RPCClient
+	reg *blockchainbridge.Registrar
+}
+
+func (c liveRotationChain) Genesis(ctx context.Context) ([32]byte, error) {
+	return c.rpc.GenesisHash(ctx)
+}
+
+func (c liveRotationChain) IdentityOf(ctx context.Context, key [32]byte) ([32]byte, bool, error) {
+	head, err := c.rpc.FinalizedHead(ctx)
+	if err != nil {
+		return [32]byte{}, false, err
+	}
+	return c.reg.IdentityOfKeyAt(ctx, head, key)
+}
+
+func (c liveRotationChain) PresentKey(ctx context.Context, account [32]byte) ([32]byte, error) {
+	head, err := c.rpc.FinalizedHead(ctx)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return c.reg.PresentKeyAt(ctx, head, account)
+}
+
+func (c liveRotationChain) FreeBalance(ctx context.Context, account [32]byte) (uint64, error) {
+	return blockchainbridge.FinalizedFreeBalance(ctx, c.rpc, account)
+}
+
+func (c liveRotationChain) Rotate(ctx context.Context, oldSeed, newSeed []byte) error {
+	signer, err := blockchainbridge.NewRegistrarFromSeed(c.rpc, oldSeed)
+	if err != nil {
+		return err
+	}
+	// A key made by an earlier rotation acts for its account through act_as; without this the call is signed for the key.
+	if err := signer.ResolveIdentity(ctx); err != nil {
+		return fmt.Errorf("read which account this key acts for; not rotating: %w", err)
+	}
+	next, err := blockchainbridge.NewRegistrarFromSeed(c.rpc, newSeed)
+	if err != nil {
+		return err
+	}
+	return signer.RotateKey(ctx, next)
+}
+
+// keysRotateOptions are the command's inputs.
+type keysRotateOptions struct {
+	walletPath string
+	newPath    string
+	yes        bool
+	genesis    *genesisOptions
+}
+
 func runKeysRotate(args []string, in *bufio.Reader, out io.Writer) error {
 	flags := flag.NewFlagSet("tenantctl keys rotate", flag.ContinueOnError)
 	walletPath := flags.String("wallet", "", "the current keystore (or legacy seed file)")
@@ -133,10 +200,25 @@ func runKeysRotate(args []string, in *bufio.Reader, out io.Writer) error {
 	if *walletPath == "" || *newPath == "" || *chain == "" {
 		return errors.New("missing required flag: --wallet, --new-keystore and --chain are needed")
 	}
+	rpc, err := blockchainbridge.NewRPCClient(*chain, &http.Client{Timeout: 30 * time.Second})
+	if err != nil {
+		return err
+	}
+	reg, err := blockchainbridge.NewReadOnlyRegistrar(rpc)
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
+	return rotateWith(ctx, liveRotationChain{rpc: rpc, reg: reg}, keysRotateOptions{
+		walletPath: *walletPath, newPath: *newPath, yes: *yes, genesis: genesisOpts,
+	}, in, out)
+}
 
-	oldSeed, err := loadWalletSeed(*walletPath)
+// rotateWith runs the rotation against a chain. It decides from the chain and the records what to do, and sends at most
+// one rotation.
+func rotateWith(ctx context.Context, chain rotationChain, opts keysRotateOptions, in *bufio.Reader, out io.Writer) error {
+	oldSeed, err := loadWalletSeed(opts.walletPath)
 	if err != nil {
 		return err
 	}
@@ -146,32 +228,25 @@ func runKeysRotate(args []string, in *bufio.Reader, out io.Writer) error {
 		return err
 	}
 	// The wallet signs for one chain only: its genesis must match the pin, as every signing command checks.
-	client, err := tenantclient.NewClient(*chain, oldSeed, &http.Client{Timeout: 30 * time.Second})
+	genesis, err := chain.Genesis(ctx)
 	if err != nil {
+		return fmt.Errorf("read the chain's genesis: %w", err)
+	}
+	if explicit, err := opts.genesis.explicitGenesis(); err != nil {
+		return err
+	} else if explicit != nil && *explicit != genesis {
+		return fmt.Errorf("the node reports genesis %x, but the command names %x: refusing to sign", genesis, *explicit)
+	}
+	if err := checkStoredGenesis(opts.walletPath, genesis, opts.genesis.Accept); err != nil {
 		return err
 	}
-	genesis, err := resolveSigningGenesis(ctx, client, *walletPath, *genesisOpts, out)
-	if err != nil {
-		return err
-	}
-	rpc, err := blockchainbridge.NewRPCClient(*chain, &http.Client{Timeout: 30 * time.Second})
-	if err != nil {
-		return err
-	}
-	reg, err := blockchainbridge.NewReadOnlyRegistrar(rpc)
-	if err != nil {
-		return err
-	}
-	head, err := rpc.FinalizedHead(ctx)
-	if err != nil {
-		return fmt.Errorf("read the finalized head: %w", err)
-	}
+
 	// The account is the one this key acts for; the key in force is what the chain accepts for it now.
-	walletRecord, err := readRotationMarker(*walletPath)
+	walletRecord, err := readRotationMarker(opts.walletPath)
 	if err != nil {
 		return err
 	}
-	chainIdentity, found, err := reg.IdentityOfKeyAt(ctx, head, walletKey)
+	chainIdentity, found, err := chain.IdentityOf(ctx, walletKey)
 	if err != nil {
 		return fmt.Errorf("the chain cannot say which account this key signs for; not rotating: %w", err)
 	}
@@ -179,11 +254,11 @@ func runKeysRotate(args []string, in *bufio.Reader, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	inForce, err := reg.PresentKeyAt(ctx, head, account)
+	inForce, err := chain.PresentKey(ctx, account)
 	if err != nil {
 		return fmt.Errorf("the key in force cannot be read; not rotating: %w", err)
 	}
-	marker, err := readRotationMarker(*newPath)
+	marker, err := readRotationMarker(opts.newPath)
 	if err != nil {
 		return err
 	}
@@ -199,18 +274,18 @@ func runKeysRotate(args []string, in *bufio.Reader, out io.Writer) error {
 		return nil
 	}
 
-	balance, err := blockchainbridge.FinalizedFreeBalance(ctx, rpc, account)
+	balance, err := chain.FreeBalance(ctx, account)
 	if err != nil {
 		return fmt.Errorf("read the free balance: %w", err)
 	}
 	fmt.Fprint(out, rotationCostText(balance))
-	if !*yes && !confirm(in, out) {
+	if !opts.yes && !confirm(in, out) {
 		fmt.Fprintln(out, "not rotated.")
 		return nil
 	}
 
 	// The new key is written and read back before any call is sent. An existing file is used as it is.
-	newSeed, err := newOrExistingKeystore(*newPath, genesis, out)
+	newSeed, err := newOrExistingKeystore(opts.newPath, genesis, out)
 	if err != nil {
 		return err
 	}
@@ -222,28 +297,16 @@ func runKeysRotate(args []string, in *bufio.Reader, out io.Writer) error {
 	if err := refuseSameKey(walletKey, newAccount); err != nil {
 		return err
 	}
-	signer, err := blockchainbridge.NewRegistrarFromSeed(rpc, oldSeed)
-	if err != nil {
-		return err
-	}
-	// A key made by an earlier rotation acts for its account through act_as; without this the call is signed for the key.
-	if err := signer.ResolveIdentity(ctx); err != nil {
-		return fmt.Errorf("read which account this key acts for; not rotating: %w", err)
-	}
-	next, err := blockchainbridge.NewRegistrarFromSeed(rpc, newSeed)
-	if err != nil {
-		return err
-	}
 	record := rotationMarker{NewAccount: hex.EncodeToString(newAccount[:]), Identity: hex.EncodeToString(account[:]), SubmittedAt: time.Now().Unix()}
-	if err := writeRotationMarker(*newPath, record); err != nil {
+	if err := writeRotationMarker(opts.newPath, record); err != nil {
 		return err
 	}
-	if err := signer.RotateKey(ctx, next); err != nil {
+	if err := chain.Rotate(ctx, oldSeed, newSeed); err != nil {
 		return fmt.Errorf("the rotation was not finalized: %w (run this command again; the new keystore stays)", err)
 	}
 	fmt.Fprintf(out, "rotated: the account %x now acts with the new key %x, finalized.\n", account, newAccount)
 	fmt.Fprintln(out, "the old key stops working for good: a call signed with it is refused from now on, including calls from scripts.")
-	fmt.Fprintf(out, "places that may still hold the old key: the Agent's key file and its settings, scripts and CI secrets, the Terraform provider's wallet setting, and any plain copy of the old keystore. Point them at %s.\n", *newPath)
+	fmt.Fprintf(out, "places that may still hold the old key: the Agent's key file and its settings, scripts and CI secrets, the Terraform provider's wallet setting, and any plain copy of the old keystore. Point them at %s.\n", opts.newPath)
 	fmt.Fprintln(out, "the old keystore is kept, not deleted.")
 	fmt.Fprintln(out, "if you hold own domain names, sign them again with the new key: tenantctl own-domain resign. Without it they close after 24 hours (ADR-082).")
 	return nil
