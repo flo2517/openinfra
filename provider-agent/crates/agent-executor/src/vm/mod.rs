@@ -238,52 +238,153 @@ pub struct VmExecutor {
     isolation: Option<IsolationWatch>,
 }
 
-/// What a lease pass needs to look at the isolation table again, and how many passes in a row
-/// it has been missing or unanswered.
+/// What a lease pass needs to look at the isolation table again, and how many passes in a row it has
+/// been missing or unanswered.
 pub struct IsolationWatch {
     runner: Arc<dyn crate::rate_limit::CommandRunner>,
     ids: ids::IdRange,
+    subnet: network::VmSubnet,
+    /// The list the table was last applied with, saved by `network-policy apply`.
+    allow_file: PathBuf,
+    /// The owner the saved list must have (root in production; None in tests).
+    allow_owner: Option<u32>,
     missing_passes: std::sync::atomic::AtomicU32,
     unanswered_passes: std::sync::atomic::AtomicU32,
 }
 
-/// A table missing on this many passes in a row shuts the VMs down (disks kept).
+/// A table missing on this many passes in a row, with no reload that took, shuts the VMs down.
 const MISSING_PASSES_BEFORE_SHUTDOWN: u32 = 2;
 /// An nft that gives no answer on this many passes in a row (about a minute) shuts them down too.
 const UNANSWERED_PASSES_BEFORE_SHUTDOWN: u32 = 4;
 
 impl VmExecutor {
-    /// Looks at the isolation table again on a lease pass. A VM left running without it is
-    /// shut down with its disk kept, and the look is repeated on each pass after that.
+    /// Looks at the isolation table again on a lease pass. A flushed table is loaded again from
+    /// the saved list, and the guard tables of each VM are loaded again in the same pass. A VM is
+    /// shut down, with its disk kept, only when that cannot be done on two passes in a row.
     pub async fn watch_isolation(&self) -> Result<(), ExecutorError> {
         use std::sync::atomic::Ordering::SeqCst;
         let Some(watch) = self.isolation.as_ref() else {
             return Ok(());
         };
-        let state = firewall::isolation_state(watch.runner.as_ref(), watch.ids);
-        let shut_down = match &state {
+        let mut missing: Option<String> = None;
+        match firewall::isolation_state(watch.runner.as_ref(), watch.ids) {
             firewall::IsolationState::Loaded => {
-                watch.missing_passes.store(0, SeqCst);
                 watch.unanswered_passes.store(0, SeqCst);
-                false
             }
             firewall::IsolationState::Missing(reason) => {
                 watch.unanswered_passes.store(0, SeqCst);
-                let passes = watch.missing_passes.fetch_add(1, SeqCst) + 1;
-                warn!(%reason, passes, "the isolation table is missing on a lease pass");
-                passes >= MISSING_PASSES_BEFORE_SHUTDOWN
+                match self.reload_table(watch) {
+                    Ok(()) => match firewall::isolation_state(watch.runner.as_ref(), watch.ids) {
+                        firewall::IsolationState::Loaded => {
+                            info!("the isolation table was loaded again from the saved list");
+                        }
+                        _ => missing = Some(reason),
+                    },
+                    Err(error) => missing = Some(format!("{reason}; not loaded again: {error}")),
+                }
             }
             firewall::IsolationState::NoAnswer(reason) => {
-                watch.missing_passes.store(0, SeqCst);
                 let passes = watch.unanswered_passes.fetch_add(1, SeqCst) + 1;
                 error!(%reason, passes, "the isolation table cannot be read on a lease pass");
-                passes >= UNANSWERED_PASSES_BEFORE_SHUTDOWN
+                if passes < UNANSWERED_PASSES_BEFORE_SHUTDOWN {
+                    return Ok(());
+                }
+                return self.shut_down_unconfined(&reason).await;
             }
-        };
-        if !shut_down {
+        }
+        if missing.is_none() {
+            if let Err(error) = self.reload_guards(watch) {
+                missing = Some(format!("a VM guard is not loaded again: {error}"));
+            }
+        }
+        match missing {
+            None => {
+                watch.missing_passes.store(0, SeqCst);
+                Ok(())
+            }
+            Some(reason) => {
+                let passes = watch.missing_passes.fetch_add(1, SeqCst) + 1;
+                warn!(%reason, passes, "the isolation is missing on a lease pass");
+                if passes < MISSING_PASSES_BEFORE_SHUTDOWN {
+                    return Ok(());
+                }
+                self.shut_down_unconfined(&reason).await
+            }
+        }
+    }
+
+    /// Loads the table again from the saved list, with the ruleset `network-policy apply` builds
+    /// from it. A list that cannot be read is no reload.
+    fn reload_table(&self, watch: &IsolationWatch) -> Result<(), String> {
+        let allow = crate::isolation::load_allow(&watch.allow_file, watch.allow_owner)?;
+        let resolv = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+        let script = crate::isolation::ruleset_for_vms(
+            &allow,
+            &crate::isolation::resolvers(&resolv),
+            Some((watch.ids.start, watch.ids.end)),
+        );
+        let path = self.settings.vm_sockets_dir.join("isolation-reload.nft");
+        firewall::load_guard(watch.runner.as_ref(), &path, &script)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Loads again the guard tables of each VM that holds one and has lost it. The tap is the VM's
+    /// key, and the guest address comes from its slot.
+    fn reload_guards(&self, watch: &IsolationWatch) -> Result<(), String> {
+        let root = self.settings.vm_sockets_dir.as_path();
+        let held = vms_holding_capacity(&self.state, root).map_err(|error| error.to_string())?;
+        for workload_id in held {
+            let record = self
+                .state
+                .workload(&workload_id)
+                .map_err(|error| error.to_string())?;
+            let Some(key) = record.vm_handle.clone() else {
+                continue;
+            };
+            let Ok(text) = std::fs::read_to_string(network::slot_file(root, &key)) else {
+                continue;
+            };
+            let Ok(slot) = text.trim().parse::<u32>() else {
+                continue;
+            };
+            let (table, _) = firewall::guard_tables(slot);
+            let listed = watch
+                .runner
+                .run(
+                    "nft",
+                    &[
+                        "list".to_string(),
+                        "table".to_string(),
+                        "inet".to_string(),
+                        table,
+                    ],
+                )
+                .map_err(|error| error.to_string())?;
+            if listed.status.success() {
+                continue;
+            }
+            let addresses = watch
+                .subnet
+                .addresses_for(slot)
+                .map_err(|error| error.to_string())?;
+            let script = firewall::guard_script(slot, &key, addresses.guest);
+            firewall::load_guard(
+                watch.runner.as_ref(),
+                &root.join(format!("{key}.guard-reload.nft")),
+                &script,
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Shuts down every VM that holds capacity, with its disk kept, until its lease ends.
+    async fn shut_down_unconfined(&self, reason: &str) -> Result<(), ExecutorError> {
+        let held = vms_holding_capacity(&self.state, &self.settings.vm_sockets_dir)?;
+        if held.is_empty() {
             return Ok(());
         }
-        let held = vms_holding_capacity(&self.state, &self.settings.vm_sockets_dir)?;
+        warn!(%reason, ?held, "VMs are left without isolation: they are shut down, their disks kept; run network-policy apply to restore the table");
         for workload_id in &held {
             if let Err(error) = self.stop_keeping_volumes(workload_id).await {
                 error!(%error, %workload_id, "a VM without isolation could not be shut down; it is tried again on the next pass");
@@ -291,7 +392,9 @@ impl VmExecutor {
         }
         Ok(())
     }
+}
 
+impl VmExecutor {
     /// VH43: with the VM option off but VMs left, the executor only stops them and ends their
     /// leases; it refuses any new VM.
     pub async fn connect_stop_only(
@@ -444,6 +547,9 @@ impl VmExecutor {
         executor.isolation = Some(IsolationWatch {
             runner: watch_runner,
             ids,
+            subnet,
+            allow_file: crate::isolation::allow_file(),
+            allow_owner: Some(0),
             missing_passes: std::sync::atomic::AtomicU32::new(0),
             unanswered_passes: std::sync::atomic::AtomicU32::new(0),
         });
@@ -3440,6 +3546,173 @@ mod tests {
         })
     }
 
+    fn table_listing_with_rule() -> std::io::Result<std::process::Output> {
+        use std::os::unix::process::ExitStatusExt;
+        Ok(std::process::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: b"table inet openinfra_isolation {\n  meta skuid 61000-61007 reject\n}\n"
+                .to_vec(),
+            stderr: Vec::new(),
+        })
+    }
+
+    /// A watch on `answers`, with a saved allow list in `dir` (owner not checked in tests).
+    fn test_watch(
+        answers: Vec<std::io::Result<std::process::Output>>,
+        executor: &VmExecutor,
+        dir: &std::path::Path,
+    ) -> IsolationWatch {
+        let allow_file = dir.join("allow.json");
+        if !allow_file.exists() {
+            let allow: Vec<crate::isolation::Cidr> = vec!["10.1.0.0/16".parse().expect("cidr")];
+            crate::isolation::save_allow(&allow_file, &allow).expect("save the allow list");
+        }
+        IsolationWatch {
+            runner: Arc::new(NftAnswers(std::sync::Mutex::new(answers))),
+            ids: ids::IdRange {
+                start: 61000,
+                end: 61007,
+            },
+            subnet: network::VmSubnet::parse("10.203.0.0/24", executor.settings.max_vm_workloads)
+                .expect("subnet"),
+            allow_file,
+            allow_owner: None,
+            missing_passes: std::sync::atomic::AtomicU32::new(0),
+            unanswered_passes: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    /// A flush of the table is loaded again from the saved list in the same pass: the VM keeps
+    /// running and nothing is shut down.
+    #[tokio::test]
+    async fn a_flushed_table_is_loaded_again_in_the_same_pass() {
+        let directory = tempfile::tempdir().expect("dir");
+        let cache = directory.path().join("cache");
+        let (bytes, digest) = image_fixture();
+        let engine = Arc::new(FakeVmEngine::default());
+        let mut vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
+        let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        vm_executor.deploy(request.clone()).await.expect("deploy");
+        vm_executor.isolation = Some(test_watch(
+            vec![
+                nft_output(1),             // the table is listed: gone after the flush
+                nft_output(0),             // the tables are listed: nft answers
+                nft_output(0),             // the saved list is loaded again
+                table_listing_with_rule(), // and the table is there, with this Agent's rule
+            ],
+            &vm_executor,
+            directory.path(),
+        ));
+
+        vm_executor.watch_isolation().await.expect("pass");
+
+        assert_eq!(
+            vm_executor
+                .state
+                .workload(&request.workload_id)
+                .expect("record")
+                .phase,
+            WorkloadPhase::Running,
+            "a flushed table is loaded again; the VM is not shut down"
+        );
+        assert_eq!(
+            vm_executor
+                .isolation
+                .as_ref()
+                .expect("watch")
+                .missing_passes
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    /// A load that fails on two passes in a row shuts the VM down, with its disk kept.
+    #[tokio::test]
+    async fn a_load_that_fails_twice_shuts_the_vm_down_with_its_disk_kept() {
+        let directory = tempfile::tempdir().expect("dir");
+        let cache = directory.path().join("cache");
+        let (bytes, digest) = image_fixture();
+        let engine = Arc::new(FakeVmEngine::default());
+        let mut vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
+        let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        vm_executor.deploy(request.clone()).await.expect("deploy");
+        let pass = || vec![nft_output(1), nft_output(0), nft_output(1)];
+        vm_executor.isolation = Some(test_watch(
+            {
+                let mut both = pass();
+                both.extend(pass());
+                both
+            },
+            &vm_executor,
+            directory.path(),
+        ));
+
+        vm_executor.watch_isolation().await.expect("first pass");
+        assert_eq!(
+            vm_executor
+                .state
+                .workload(&request.workload_id)
+                .expect("record")
+                .phase,
+            WorkloadPhase::Running
+        );
+        vm_executor.watch_isolation().await.expect("second pass");
+        assert_ne!(
+            vm_executor
+                .state
+                .workload(&request.workload_id)
+                .expect("record")
+                .phase,
+            WorkloadPhase::Running
+        );
+        assert_eq!(
+            vms_holding_capacity(&vm_executor.state, &vm_executor.settings.vm_sockets_dir)
+                .expect("room"),
+            vec![request.workload_id.clone()],
+            "the disk is kept"
+        );
+    }
+
+    /// A saved list that is not safe to use is no reload: the VM is shut down after two passes.
+    #[tokio::test]
+    async fn an_unsafe_saved_list_is_no_reload() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempfile::tempdir().expect("dir");
+        let cache = directory.path().join("cache");
+        let (bytes, digest) = image_fixture();
+        let engine = Arc::new(FakeVmEngine::default());
+        let mut vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
+        let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        vm_executor.deploy(request.clone()).await.expect("deploy");
+        let allow_file = directory.path().join("unsafe-allow.json");
+        crate::isolation::save_allow(&allow_file, &[]).expect("save");
+        std::fs::set_permissions(&allow_file, std::fs::Permissions::from_mode(0o666))
+            .expect("chmod");
+        let pass = || vec![nft_output(1), nft_output(0)];
+        let mut watch = test_watch(
+            {
+                let mut both = pass();
+                both.extend(pass());
+                both
+            },
+            &vm_executor,
+            directory.path(),
+        );
+        watch.allow_file = allow_file;
+        vm_executor.isolation = Some(watch);
+
+        vm_executor.watch_isolation().await.expect("first pass");
+        vm_executor.watch_isolation().await.expect("second pass");
+        assert_ne!(
+            vm_executor
+                .state
+                .workload(&request.workload_id)
+                .expect("record")
+                .phase,
+            WorkloadPhase::Running
+        );
+    }
+
     /// A table missing on two lease passes in a row shuts the running VM down, and the
     /// first missing pass does nothing on its own.
     #[tokio::test]
@@ -3452,20 +3725,11 @@ mod tests {
         let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
         vm_executor.deploy(request.clone()).await.expect("deploy");
         // Each pass: the table listing fails, and the tables listing answers without it.
-        vm_executor.isolation = Some(IsolationWatch {
-            runner: Arc::new(NftAnswers(std::sync::Mutex::new(vec![
-                nft_output(1),
-                nft_output(0),
-                nft_output(1),
-                nft_output(0),
-            ]))),
-            ids: ids::IdRange {
-                start: 61000,
-                end: 61007,
-            },
-            missing_passes: std::sync::atomic::AtomicU32::new(0),
-            unanswered_passes: std::sync::atomic::AtomicU32::new(0),
-        });
+        vm_executor.isolation = Some(test_watch(
+            vec![nft_output(1), nft_output(0), nft_output(1), nft_output(0)],
+            &vm_executor,
+            directory.path(),
+        ));
         let state = &vm_executor.state;
         assert_eq!(
             state.workload(&request.workload_id).expect("record").phase,

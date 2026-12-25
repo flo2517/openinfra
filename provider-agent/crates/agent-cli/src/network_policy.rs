@@ -98,6 +98,9 @@ pub async fn run(command: NetworkPolicyCommand) -> Result<()> {
         NetworkPolicyCommand::Apply { allow, watch } => {
             let allow = allowed(allow, env)?;
             load(&allow)?;
+            // The list is saved, so the Agent can load the table again after a flush (VH58).
+            agent_executor::isolation::save_allow(&agent_executor::isolation::allow_file(), &allow)
+                .context("saving the list the table was loaded with")?;
             println!("Workload network policy loaded ({} opened)", allow.len());
             if let Some(seconds) = watch {
                 loop {
