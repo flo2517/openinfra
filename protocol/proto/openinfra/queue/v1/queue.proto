@@ -24,6 +24,46 @@ service QueueService {
   rpc RepairAnswer(RepairAnswerRequest) returns (RepairAnswerResponse);
   // QG56: bodies of a run of entries for a repair, bounded by count and bytes. Same callers as RepairAnswer.
   rpc RepairRead(RepairReadRequest) returns (RepairReadResponse);
+  // ADR-084 Amendment 3 (proposed): a replica's signed statement of which listed consumers settled each
+  // sequence of a range. Same callers and gate as RepairAnswer. An older node answers Unimplemented.
+  rpc SettledState(SettledStateRequest) returns (SettledStateResponse);
+}
+
+// The asker names up to 64 sequences from from_sequence. It holds some of them; entry_hashes lists, in order,
+// the hash it holds for each sequence it names, 32 bytes each, and may be shorter (no hash for the rest).
+message SettledStateRequest {
+  bytes queue_id = 1;
+  bytes producer_key = 2;             // 32 bytes
+  uint64 from_sequence = 3;
+  uint32 count = 4;                   // 1 to 64
+  bytes challenge = 5;                // 32 bytes
+  repeated bytes replica_set = 6;     // as RepairAnswerRequest
+  bytes replica_certificate = 7;      // as RepairAnswerRequest
+  repeated bytes entry_hashes = 8;    // the asker's own hashes, in sequence order, 32 bytes each
+}
+
+// The state of one listed consumer for one sequence, as this replica holds it.
+message SettledConsumer {
+  bytes consumer = 1;                 // 32 bytes, the account on the policy's consumer list
+  uint32 state = 2;                   // 0 open, 1 acked, 2 dead-lettered
+}
+
+// One sequence in the answer. held is false when this replica does not hold it; then no hash or consumers.
+message SettledEntry {
+  uint64 sequence = 1;
+  bool held = 2;
+  bytes entry_hash = 3;               // 32 bytes, when held
+  repeated SettledConsumer consumers = 4; // in order of consumer account bytes, every listed consumer
+}
+
+message SettledStateResponse {
+  bytes replica_key = 1;              // 32 bytes, the node key that signs
+  bytes provider = 2;                 // 32 bytes
+  uint64 height = 3;                  // finalized height the answer was read at
+  uint64 first_retained = 4;          // the first sequence this replica still holds or has not yet removed
+  bytes replica_certificate = 5;      // the node's certificate (as RepairAnswerResponse)
+  bytes signature = 6;                // 64 bytes over SettledStateMessage
+  repeated SettledEntry entries = 7;  // one per sequence asked, in order
 }
 
 // QG56: a behind replica asks one healthy replica about one sequence. The challenge is the

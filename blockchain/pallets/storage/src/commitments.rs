@@ -205,8 +205,7 @@ impl DayRecord {
         let index = round % DAY_ROUNDS;
         set(&mut self.challenged, window_of(index), true);
         if submissions >= MIN_SUBMISSIONS {
-            set(&mut self.passed, index, score_bps > PASS_SCORE_BPS);
-            set(&mut self.failed, index, score_bps < PASS_SCORE_BPS);
+            self.judge(index, score_bps);
         }
     }
 
@@ -214,14 +213,19 @@ impl DayRecord {
         set(&mut self.disputed, round % DAY_ROUNDS, true);
     }
 
-    /// The dispute is over. An overturned round counts for nothing; its window
-    /// stays a challenge window.
-    pub fn settle(&mut self, round: u64, overturned: bool) {
+    /// The dispute is over. An overturned round is judged again on the score
+    /// the ruling gave it, and counts for nothing without one; its window stays
+    /// a challenge window.
+    pub fn settle(&mut self, round: u64, overturned: bool, corrected_score_bps: Option<u16>) {
         let index = round % DAY_ROUNDS;
         set(&mut self.disputed, index, false);
         if overturned {
-            set(&mut self.passed, index, false);
-            set(&mut self.failed, index, false);
+            self.judge(index, corrected_score_bps.unwrap_or(PASS_SCORE_BPS));
         }
+    }
+
+    fn judge(&mut self, index: u64, score_bps: u16) {
+        set(&mut self.passed, index, score_bps > PASS_SCORE_BPS);
+        set(&mut self.failed, index, score_bps < PASS_SCORE_BPS);
     }
 }
