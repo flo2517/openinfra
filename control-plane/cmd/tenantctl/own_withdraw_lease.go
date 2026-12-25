@@ -17,6 +17,7 @@ import (
 	"io"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/openinfra/network/internal/compositesig"
@@ -85,7 +86,7 @@ func runOwnWithdrawLease(args []string, out io.Writer) error {
 	cf := ingressChainFlags{wallet: f.wallet, chainRPC: f.chain, trustRPC: f.trust, genesis: &genesisOptions{Explicit: *f.genesis}}
 	plan, err := planIngressSend(ctx, cf, ingressSend{
 		mailbox: *f.mailbox, statePath: *f.ingressState, lease: *f.lease, slot: -1,
-		validFor: withdrawHorizon, withdraw: true, gateway: gatewayB, sent: &sent,
+		validFor: withdrawHorizon, withdraw: true, pairWithdraw: true, gateway: gatewayB, sent: &sent,
 	})
 	if err != nil {
 		return err
@@ -111,8 +112,8 @@ func runOwnWithdrawLease(args []string, out io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(out, "lease %d: gateway answered %d to the version 1 withdrawal (name %s): %s\n", *f.lease, status, first, reply)
-	if !ownAnswerOK(status) {
-		return fmt.Errorf("lease %d: the gateway did not accept the version 1 withdrawal (%d); the slot is not withdrawn", *f.lease, status)
+	if !ownAnswerOK(status) || !strings.Contains(reply, "withdrawn") {
+		return fmt.Errorf("lease %d: the gateway did not withdraw the lease (%d: %q); the slot is not withdrawn", *f.lease, status, strings.TrimSpace(reply))
 	}
 	if !plan.done {
 		if err := commitIngressSend(ctx, plan); err != nil {

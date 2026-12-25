@@ -426,6 +426,9 @@ type ingressSend struct {
 	label   string
 	port    uint16
 	expiry  uint64
+	// pairWithdraw: the version 1 withdrawal of a lease's names (own-domain). Its expiry is 1, so the
+	// gateway reads it as a withdrawal at any head and not as an opening one block ahead.
+	pairWithdraw bool
 	// sent, when set, receives the signed declaration the mailbox slot carries. The caller
 	// sends the same declaration to the gateway's intake, so the two places never disagree.
 	sent *gateway.IngressDeclaration
@@ -559,6 +562,9 @@ func planIngressSend(ctx context.Context, cf ingressChainFlags, s ingressSend) (
 			return ingressPlan{}, fmt.Errorf("the state file's declaration for slot %d: %w", slot, err)
 		}
 		d = withdrawalOf(prev, revision, chain.head)
+		if s.pairWithdraw {
+			d.Expiry = 1
+		}
 		gatewayHex = record.Gateway
 	} else {
 		d = gateway.IngressDeclaration{
