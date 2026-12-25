@@ -1136,6 +1136,18 @@ fn image_layers_switch_for_start(
 /// layers (and refuses to start if they cannot run), false keeps them off. Without a setting they
 /// turn on only when a layer source, the Docker disk probe and a disk limit are all configured;
 /// otherwise they stay off and the state line says what to set.
+/// IL58: whether the Docker disk probe folder can be read right now (the same free-space read the
+/// layers use). No folder set is not an answer.
+pub(crate) fn probe_answers_at_start(probe: Option<&std::path::Path>) -> bool {
+    probe.is_some_and(|path| agent_core::layer_fetch::filesystem_space(path).is_ok())
+}
+
+/// IL58: a start is refused for layers that cannot read Docker's disk only when the owner turned
+/// them on. An unset switch never stops the Agent: its layers stay refused at each deploy.
+pub(crate) fn refuse_start_for_layers(explicit_on: bool) -> bool {
+    explicit_on
+}
+
 pub(crate) fn layers_mirror_default(
     setting: Option<bool>,
     source: bool,
@@ -1241,6 +1253,24 @@ mod image_layers_start_tests {
         let started =
             image_layers_switch_for_start(true, true, "127.0.0.1:5055", true, None, Some(1 << 30));
         assert!(matches!(started, Ok(Some(_))), "{started:?}");
+    }
+
+    #[test]
+    fn an_unset_switch_never_stops_the_agent_for_a_probe_that_does_not_answer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // No probe, or a probe folder that does not exist: not an answer.
+        assert!(!probe_answers_at_start(None));
+        assert!(!probe_answers_at_start(Some(&dir.path().join("missing"))));
+        // A readable folder answers.
+        assert!(probe_answers_at_start(Some(dir.path())));
+        // Unset and not answering: the layers stay off and the Agent starts.
+        let (on, _) = layers_mirror_default(None, true, false, Some(1 << 30));
+        assert!(!on);
+        assert!(!refuse_start_for_layers(false));
+        // Explicitly on: the start is refused, with the reason.
+        let (on, _) = layers_mirror_default(Some(true), true, false, Some(1 << 30));
+        assert!(on);
+        assert!(refuse_start_for_layers(true));
     }
 
     #[test]
@@ -1454,11 +1484,19 @@ async fn start_image_layers_mirror(
     let mirror_setting = parse_env::<bool>("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR")?;
     let disk_limit_setting = parse_env::<u64>("OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES")?;
     let source_setting = storage_source_on() || dev_dir_source().is_some();
-    let probe_set = env::var_os("OPENINFRA_AGENT_DOCKER_DISK_PROBE").is_some();
+    // IL58: an unset switch turns on only if the disk probe answers now. A probe that does not
+    // answer leaves the layers off, with a warning, and the Agent starts. An explicit "on" is
+    // checked again below and refuses to start with the reason.
+    let probe_path = env::var_os("OPENINFRA_AGENT_DOCKER_DISK_PROBE").map(PathBuf::from);
+    let probe_set = probe_path.is_some();
+    let probe_answers = probe_answers_at_start(probe_path.as_deref());
+    if mirror_setting.is_none() && source_setting && probe_set && !probe_answers {
+        warn!("image layers stay off: the Docker disk probe does not answer at start; set OPENINFRA_AGENT_DOCKER_DISK_PROBE to a folder on Docker's disk to turn them on");
+    }
     let (enabled, state) = layers_mirror_default(
         mirror_setting,
         source_setting,
-        probe_set,
+        probe_set && probe_answers,
         disk_limit_setting,
     );
     info!(state, "image layers");
@@ -2201,7 +2239,11 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         };
         // IL42: with the layers on, Docker's data root must be readable: otherwise the room of the
         // layers would be checked on the wrong disk. Refuse to start, and say what to mount.
-        if image_layers.is_some() && !executor.publish_docker_root().await {
+        let layers_explicit = env::var_os("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR").is_some();
+        if image_layers.is_some()
+            && !executor.publish_docker_root().await
+            && refuse_start_for_layers(layers_explicit)
+        {
             anyhow::bail!(
                 "image layers are on, but this Agent cannot read Docker's data root or its free space: mount Docker's data root folder (usually /var/lib/docker) into this Agent read-only, or turn the layers off"
             );
