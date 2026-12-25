@@ -174,6 +174,9 @@ diagnose_inactive() {
 
 submit_lease() { # provider index, workload id, output file
   local i="$1" wid="$2" out="$3"
+  # Each escrow reserves its max charge from the tenant, so the tenant is funded for this lease first (as suite 112 does).
+  SUBSTRATE_RPC_URL="$chain" "$repo_root/deployments/scripts/fund-dev-providers.sh" "$owner:tenant-110-lease-$i" >/dev/null \
+    || fail "could not fund the tenant for lease $i"
   "$tenantctl" submit --wallet "$tenant_seed" --chain "$chain" --mailboxes "http://127.0.0.1:${mailbox_port}" \
     --image "$image_ref" --workload-id "$wid" --cpu-millicores 250 --ram-mb 64 --storage-gb 1 \
     --zone "${zones[$i]}" --duration-blocks 20000 --wait-secs 120 >"$out" 2>&1 \
