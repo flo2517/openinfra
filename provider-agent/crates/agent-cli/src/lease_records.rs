@@ -200,6 +200,8 @@ async fn run(
     let mut publisher = LeaseRecordPublisher::new(SignedAtStore::new(inputs.store_path.clone()));
     let mut ticker = tokio::time::interval(Duration::from_secs(TICK_SECS));
     let mut skipped: BTreeMap<u64, String> = BTreeMap::new();
+    // The skip warning is written once per lease and reason, not on every pass.
+    let mut logged_skip: BTreeMap<u64, String> = BTreeMap::new();
     info!(
         mailboxes = settings.mailboxes.len(),
         "lease record publisher started"
@@ -239,19 +241,24 @@ async fn run(
                 port,
             )
         });
+        let mut skipped_now: Vec<(u64, String)> = Vec::new();
         let leases = leases.map(|mut specs| {
-            let skipped = apply_relay_endpoints(&mut specs, |lease| {
+            skipped_now = apply_relay_endpoints(&mut specs, |lease| {
                 RELAY_ENDPOINTS.get().and_then(|source| source(lease))
             });
-            for (lease, endpoint) in skipped {
-                warn!(
-                    lease,
-                    endpoint = %endpoint,
-                    "lease record: skipped this pass: the lease has no relay endpoint and the advertised endpoint is not a literal address:port, so no record can name it; the record is not renewed"
-                );
-            }
             specs
         });
+        for (lease, endpoint) in &skipped_now {
+            if logged_skip.get(lease) != Some(endpoint) {
+                warn!(
+                    lease = *lease,
+                    endpoint = %endpoint,
+                    "lease record: skipped: the lease has no relay endpoint and the advertised endpoint is not a literal address:port, so no record can name it; the record is not renewed (logged once until it changes)"
+                );
+                logged_skip.insert(*lease, endpoint.clone());
+            }
+        }
+        logged_skip.retain(|lease, _| skipped_now.iter().any(|(l, _)| l == lease));
         let seed = inputs.seed;
         let mailboxes = settings.mailboxes.clone();
         let tls = Arc::clone(&settings.tls);

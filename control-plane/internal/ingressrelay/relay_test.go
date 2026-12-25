@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -189,6 +190,7 @@ type harness struct {
 	genesis  [32]byte
 	digest   [32]byte
 	cont     *container
+	port     int // the port the harness's own listener has: the line of lease 1 is published on it
 }
 
 func newHarness(t *testing.T, checker Checker) *harness {
@@ -209,6 +211,7 @@ func newHarness(t *testing.T, checker Checker) *harness {
 		t.Fatal(err)
 	}
 	h.addr = ln.Addr().String()
+	h.port = ln.Addr().(*net.TCPAddr).Port
 	go h.relay.Serve(context.Background(), ln)
 	t.Cleanup(func() { ln.Close(); h.relay.CloseAll() })
 	if err := h.relay.SetLine(h.line(1)); err != nil {
@@ -217,9 +220,14 @@ func newHarness(t *testing.T, checker Checker) *harness {
 	return h
 }
 
+// hostPort is the published address of the harness's own listener, as its line names it.
+func (h *harness) hostPort() string {
+	return fmt.Sprintf("127.0.0.1:%d", h.port)
+}
+
 func (h *harness) line(lease uint64) Line {
 	return Line{
-		Lease: lease, HostPort: "192.0.2.10:40001", Container: h.cont.ln.Addr().String(), ContainerID: "c1",
+		Lease: lease, HostPort: fmt.Sprintf("127.0.0.1:%d", h.port), Container: h.cont.ln.Addr().String(), ContainerID: "c1",
 		ContainerPort: 8080, Genesis: h.genesis, Provider: h.provider, Gateway: h.gateway,
 		GatewayKey: h.pub, Digest: h.digest, Expires: time.Now().Unix() + 3600,
 	}
@@ -288,7 +296,7 @@ func isTimeout(err error) bool {
 
 func TestAVerifiedOpeningForwardsTheBytesOnce(t *testing.T) {
 	h := newHarness(t, allow{ok: true})
-	c, err := h.dialAndHandshake(t, 1, "192.0.2.10:40001", 8080)
+	c, err := h.dialAndHandshake(t, 1, h.hostPort(), 8080)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -334,7 +342,7 @@ func TestAWrongSignatureForwardsNothing(t *testing.T) {
 
 func TestAFailedContainerCheckForwardsNothing(t *testing.T) {
 	h := newHarness(t, allow{ok: false})
-	c, err := h.dialAndHandshake(t, 1, "192.0.2.10:40001", 8080)
+	c, err := h.dialAndHandshake(t, 1, h.hostPort(), 8080)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -362,7 +370,7 @@ func TestAProofIsClosedBecauseTheRelayDoesNotAnswerProofsYet(t *testing.T) {
 
 func TestRemovingALineClosesItsOpenConnections(t *testing.T) {
 	h := newHarness(t, allow{ok: true})
-	c, err := h.dialAndHandshake(t, 1, "192.0.2.10:40001", 8080)
+	c, err := h.dialAndHandshake(t, 1, h.hostPort(), 8080)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,14 +391,14 @@ func TestOneGatewayCannotTakeEveryPlaceOfALease(t *testing.T) {
 		}
 	}()
 	for i := 0; i < 16; i++ {
-		c, err := h.dialAndHandshake(t, 1, "192.0.2.10:40001", 8080)
+		c, err := h.dialAndHandshake(t, 1, h.hostPort(), 8080)
 		if err != nil {
 			t.Fatal(err)
 		}
 		open = append(open, c)
 		echoRoundTrip(t, c, "x")
 	}
-	extra, err := h.dialAndHandshake(t, 1, "192.0.2.10:40001", 8080)
+	extra, err := h.dialAndHandshake(t, 1, h.hostPort(), 8080)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -425,7 +433,7 @@ func TestTheAgentLinkSetsTheLineAndAnswersTheCheck(t *testing.T) {
 	rand.Read(prov[:])
 	rand.Read(gen[:])
 	rand.Read(dig[:])
-	line := Line{Lease: 9, HostPort: "192.0.2.10:40009", Container: cont.ln.Addr().String(), ContainerID: "cX",
+	line := Line{Lease: 9, HostPort: fmt.Sprintf("127.0.0.1:%d", ln.Addr().(*net.TCPAddr).Port), Container: cont.ln.Addr().String(), ContainerID: "cX",
 		ContainerPort: 8080, Genesis: gen, Provider: prov, Gateway: gw, GatewayKey: pub, Digest: dig, Expires: time.Now().Unix() + 3600}
 	go func() {
 		WriteSet(agentSide, line)
@@ -442,7 +450,7 @@ func TestTheAgentLinkSetsTheLineAndAnswersTheCheck(t *testing.T) {
 	var c net.Conn
 	var err error
 	for i := 0; i < 50; i++ {
-		c, err = dialWith(ln.Addr().String(), gw, dig, 9, gen, prov, "192.0.2.10:40009", 8080, priv)
+		c, err = dialWith(ln.Addr().String(), gw, dig, 9, gen, prov, fmt.Sprintf("127.0.0.1:%d", ln.Addr().(*net.TCPAddr).Port), 8080, priv)
 		if err == nil {
 			break
 		}
@@ -606,5 +614,50 @@ func TestTheLostSignalFiresWhenTheAgentIsLost(t *testing.T) {
 	case <-h.relay.Lost():
 	case <-time.After(time.Second):
 		t.Fatal("Lost did not fire")
+	}
+}
+
+// Two leases on two ports of one relay: a connection reaches only the lease published on its port,
+// including a frame that names the other lease, and a port that no line publishes is closed at once.
+func TestAConnectionReachesOnlyTheLeaseOfItsPort(t *testing.T) {
+	h := newHarness(t, allow{ok: true})
+	ln2, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln2.Close() })
+	go h.relay.Serve(context.Background(), ln2)
+	two := h.line(2)
+	two.HostPort = fmt.Sprintf("127.0.0.1:%d", ln2.Addr().(*net.TCPAddr).Port)
+	if err := h.relay.SetLine(two); err != nil {
+		t.Fatal(err)
+	}
+	ln3, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln3.Close() })
+	go h.relay.Serve(context.Background(), ln3)
+
+	// closedAt reports whether the relay closed the connection before any byte came back.
+	closedAt := func(addr string, lease uint64) bool {
+		c, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		c.Write(h.opening(lease, h.gateway, h.digest))
+		c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, err = c.Read(make([]byte, 1))
+		return err != nil && !isTimeout(err)
+	}
+	if !closedAt(h.addr, 2) {
+		t.Fatal("a frame naming lease 2 on lease 1's port was not closed")
+	}
+	if closedAt(ln2.Addr().String(), 2) {
+		t.Fatal("lease 2 on its own port was closed")
+	}
+	if !closedAt(ln3.Addr().String(), 1) {
+		t.Fatal("a port that no line publishes was not closed at once")
 	}
 }

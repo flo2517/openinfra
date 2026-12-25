@@ -118,7 +118,7 @@ func future() uint64 { return uint64(time.Now().Add(30 * time.Second).Unix()) }
 func TestAValidChallengeGetsTheAgentsAnswerAndNoContainerCheck(t *testing.T) {
 	agent := &challengeAgent{}
 	h := challengeHarness(t, agent, DefaultLimits())
-	ans, ok := askChallenge(t, h.addr, h.challengeBytes(t, "192.0.2.10:40001", future(), nil))
+	ans, ok := askChallenge(t, h.addr, h.challengeBytes(t, h.hostPort(), future(), nil))
 	if !ok || len(ans) == 0 {
 		t.Fatal("a valid challenge got no answer")
 	}
@@ -131,15 +131,15 @@ func TestChallengesThatDoNotMatchTheLineGetNoAnswer(t *testing.T) {
 	cases := map[string]func(*harness) []byte{
 		"wrong address": func(h *harness) []byte { return h.challengeBytes(t, "192.0.2.99:40001", future(), nil) },
 		"expired": func(h *harness) []byte {
-			return h.challengeBytes(t, "192.0.2.10:40001", uint64(time.Now().Add(-time.Minute).Unix()), nil)
+			return h.challengeBytes(t, h.hostPort(), uint64(time.Now().Add(-time.Minute).Unix()), nil)
 		},
 		"bad signature": func(h *harness) []byte {
-			b := h.challengeBytes(t, "192.0.2.10:40001", future(), nil)
+			b := h.challengeBytes(t, h.hostPort(), future(), nil)
 			b[len(b)-1] ^= 1
 			return b
 		},
 		"unknown lease": func(h *harness) []byte {
-			return h.challengeBytes(t, "192.0.2.10:40001", future(), func(m []byte) { m[103] = 9 })
+			return h.challengeBytes(t, h.hostPort(), future(), func(m []byte) { m[103] = 9 })
 		},
 	}
 	for name, mk := range cases {
@@ -169,10 +169,10 @@ func TestChallengesAreRateLimitedPerSource(t *testing.T) {
 	lim := DefaultLimits()
 	lim.ChallengePerSource = 1
 	h := challengeHarness(t, agent, lim)
-	if _, ok := askChallenge(t, h.addr, h.challengeBytes(t, "192.0.2.10:40001", future(), nil)); !ok {
+	if _, ok := askChallenge(t, h.addr, h.challengeBytes(t, h.hostPort(), future(), nil)); !ok {
 		t.Fatal("the first challenge got no answer")
 	}
-	if _, ok := askChallenge(t, h.addr, h.challengeBytes(t, "192.0.2.10:40001", future(), nil)); ok {
+	if _, ok := askChallenge(t, h.addr, h.challengeBytes(t, h.hostPort(), future(), nil)); ok {
 		t.Fatal("the second challenge from the same source was answered")
 	}
 	if agent.answers.Load() != 1 {

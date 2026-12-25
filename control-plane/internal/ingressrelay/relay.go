@@ -7,7 +7,9 @@ import (
 	"errors"
 	"github.com/openinfra/network/internal/challengeframe"
 	"io"
+	"log"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -267,7 +269,50 @@ func prefixOf(addr net.Addr) string {
 // Handle runs one connection: the opening, the proof of the signature, the container check, and
 // the forwarding. Every refusal closes the connection, and no byte reaches the container before
 // the checks have passed.
+// hostPortNumber is the port of a published host:port, or -1 when it is not one.
+func hostPortNumber(hostPort string) int {
+	_, text, err := net.SplitHostPort(hostPort)
+	if err != nil {
+		return -1
+	}
+	n, err := strconv.Atoi(text)
+	if err != nil || n < 1 || n > 65535 {
+		return -1
+	}
+	return n
+}
+
+// localTCPPort is the port a connection arrived on, or -1 when it did not arrive on TCP.
+func localTCPPort(c net.Conn) int {
+	addr, ok := c.LocalAddr().(*net.TCPAddr)
+	if !ok {
+		return -1
+	}
+	return addr.Port
+}
+
+// routeLog keeps one refusal line per port per minute, so a scanner cannot fill the log.
+var routeLog = struct {
+	sync.Mutex
+	at map[int]time.Time
+}{at: map[int]time.Time{}}
+
+func logRoute(port int, why string) {
+	routeLog.Lock()
+	defer routeLog.Unlock()
+	now := time.Now()
+	if last, ok := routeLog.at[port]; ok && now.Sub(last) < time.Minute {
+		return
+	}
+	routeLog.at[port] = now
+	log.Printf("ingressrelay: port %d: %s; the connection is closed before any byte reaches a container", port, why)
+}
+
+// Handle serves one connection. A connection reaches a container only when its port is the port
+// a line publishes and the opening names a line that is published on that same port: one port
+// serves one lease, and a frame that names another lease is refused on the port it came to.
 func (r *Relay) Handle(c net.Conn) {
+	localPort := localTCPPort(c)
 	prefix := prefixOf(c.RemoteAddr())
 	if !r.takePending(prefix) {
 		c.Close()
@@ -298,6 +343,22 @@ func (r *Relay) Handle(c net.Conn) {
 		r.answerStatement(c, prefix)
 		return
 	case OpeningKind:
+		// A tenant's opening is served only on a port that a line publishes (the gateway's own
+		// challenge and statement requests are not tenant traffic and need no line).
+		r.mu.Lock()
+		mapped := false
+		for _, e := range r.entries {
+			if hostPortNumber(e.line.HostPort) == localPort {
+				mapped = true
+				break
+			}
+		}
+		r.mu.Unlock()
+		if !mapped {
+			logRoute(localPort, "no line publishes this port")
+			c.Close()
+			return
+		}
 	default:
 		// An unknown first byte closes with no answer, as before.
 		c.Close()
@@ -321,6 +382,11 @@ func (r *Relay) Handle(c net.Conn) {
 		line = e.line
 	}
 	r.mu.Unlock()
+	if ok && hostPortNumber(line.HostPort) != localPort {
+		logRoute(localPort, "the opening names a lease published on another port")
+		c.Close()
+		return
+	}
 	if !ok || line.Digest != op.Digest || line.Gateway != op.Gateway {
 		c.Close()
 		return
