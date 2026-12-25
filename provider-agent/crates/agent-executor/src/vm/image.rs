@@ -62,7 +62,26 @@ impl HttpsImageFetcher {
     /// The production fetcher, with the operator's extra trust roots when a file is named.
     pub fn with_trust_root(path: Option<&Path>) -> Result<Self, ExecutorError> {
         let extra_roots = match path {
-            Some(path) => load_trust_root(path)?,
+            Some(path) => load_trust_root_below(path, Path::new("/"), 0)?,
+            None => Vec::new(),
+        };
+        Ok(Self {
+            max_bytes: MAX_IMAGE_BYTES,
+            allow_internal: false,
+            extra_roots,
+        })
+    }
+
+    /// The same as `with_trust_root`, with the folder's base and owner named: a test runs as its own
+    /// user, so it checks its own folders the way root checks the Agent's.
+    #[cfg(test)]
+    fn with_trust_root_below(
+        path: Option<&Path>,
+        from: &Path,
+        folder_owner: u32,
+    ) -> Result<Self, ExecutorError> {
+        let extra_roots = match path {
+            Some(path) => load_trust_root_below(path, from, folder_owner)?,
             None => Vec::new(),
         };
         Ok(Self {
@@ -305,7 +324,11 @@ const MAX_TRUST_ROOT_BYTES: u64 = 1024 * 1024;
 /// Reads the operator's trust root file. Refused unless it is a plain file that the Agent's user or
 /// root owns, that nobody else can write, that sits in a folder checked the same way, and that holds
 /// at least one PEM certificate. Only certificates are read; a private key in it is refused.
-fn load_trust_root(path: &Path) -> Result<Vec<reqwest::Certificate>, ExecutorError> {
+fn load_trust_root_below(
+    path: &Path,
+    from: &Path,
+    folder_owner: u32,
+) -> Result<Vec<reqwest::Certificate>, ExecutorError> {
     use std::os::unix::fs::MetadataExt;
     let refused = |reason: String| {
         ExecutorError::InvalidRequest(format!("the VM image trust root is refused: {reason}"))
@@ -316,7 +339,7 @@ fn load_trust_root(path: &Path) -> Result<Vec<reqwest::Certificate>, ExecutorErr
         return Err(refused(format!("{} is not a plain file", path.display())));
     }
     let owner = metadata.uid();
-    if owner != 0 && owner != super::unsafe_effective_uid() {
+    if owner != 0 && owner != crate::vm::unsafe_effective_uid() {
         return Err(refused(format!(
             "{} is owned by another user",
             path.display()
@@ -334,7 +357,8 @@ fn load_trust_root(path: &Path) -> Result<Vec<reqwest::Certificate>, ExecutorErr
     let parent = path
         .parent()
         .ok_or_else(|| refused(format!("{} has no folder", path.display())))?;
-    super::check_vm_folder(parent).map_err(|error| refused(error.to_string()))?;
+    super::check_vm_folder_below(parent, from, folder_owner)
+        .map_err(|error| refused(error.to_string()))?;
     let bytes =
         std::fs::read(path).map_err(|error| refused(format!("{}: {error}", path.display())))?;
     if bytes
@@ -647,6 +671,14 @@ mod tests {
     /// A self-signed Ed25519 certificate with no key: the fixture for a trust root file.
     const TRUST_ROOT_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBazCCAR2gAwIBAgIUKhfqGEPisuIrKMGFipCdaOXQcAkwBQYDK2VwMCoxKDAm\nBgNVBAMMH29wZW5pbmZyYSBpbWFnZSB0cnVzdCByb290IHRlc3QwIBcNMjYxMjI1\nMTc0MTEwWhgPMjEyNjEyMDExNzQxMTBaMCoxKDAmBgNVBAMMH29wZW5pbmZyYSBp\nbWFnZSB0cnVzdCByb290IHRlc3QwKjAFBgMrZXADIQDz7MiEvus/VsEOZic4HfeH\nOIuq6AFdqr3Abb6azHD7WaNTMFEwHQYDVR0OBBYEFFG+OM8IEkZb/7zEfgvpeIXe\n3LXjMB8GA1UdIwQYMBaAFFG+OM8IEkZb/7zEfgvpeIXe3LXjMA8GA1UdEwEB/wQF\nMAMBAf8wBQYDK2VwA0EAbDMdZhUohiaZ62D9TRR3xjOdFkDsMp7wySAU6JD32LIB\nzQVurwqSJokO2idlvoIu3BHFge78awp+aE+lw7RXAA==\n-----END CERTIFICATE-----\n";
 
+    /// The trust root read as this test's own user: the folder's base is the test's directory.
+    fn trust_root_in(
+        directory: &Path,
+        path: &Path,
+    ) -> Result<Vec<reqwest::Certificate>, ExecutorError> {
+        load_trust_root_below(path, directory, crate::vm::unsafe_effective_uid())
+    }
+
     #[test]
     fn a_trust_root_file_is_read_only_when_it_is_a_checked_certificate_file() {
         use std::os::unix::fs::PermissionsExt;
@@ -656,13 +688,26 @@ mod tests {
         let root = directory.path().join("roots.pem");
         std::fs::write(&root, TRUST_ROOT_PEM).expect("write");
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o644)).expect("mode");
-        assert_eq!(load_trust_root(&root).expect("read").len(), 1);
-        assert!(HttpsImageFetcher::with_trust_root(Some(root.as_path())).is_ok());
-        assert!(HttpsImageFetcher::with_trust_root(None).is_ok());
+        assert_eq!(
+            trust_root_in(directory.path(), &root).expect("read").len(),
+            1
+        );
+        assert!(HttpsImageFetcher::with_trust_root_below(
+            Some(root.as_path()),
+            directory.path(),
+            crate::vm::unsafe_effective_uid()
+        )
+        .is_ok());
+        assert!(HttpsImageFetcher::with_trust_root_below(
+            None,
+            directory.path(),
+            crate::vm::unsafe_effective_uid()
+        )
+        .is_ok());
 
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o666)).expect("mode");
         assert!(
-            load_trust_root(&root).is_err(),
+            trust_root_in(directory.path(), &root).is_err(),
             "a file others can write is refused"
         );
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o644)).expect("mode");
@@ -670,7 +715,7 @@ mod tests {
         let link = directory.path().join("link.pem");
         std::os::unix::fs::symlink(&root, &link).expect("link");
         assert!(
-            load_trust_root(&link).is_err(),
+            trust_root_in(directory.path(), &link).is_err(),
             "a link is not a plain file"
         );
 
@@ -683,14 +728,14 @@ mod tests {
         )
         .expect("write");
         assert!(
-            load_trust_root(&key).is_err(),
+            trust_root_in(directory.path(), &key).is_err(),
             "a file with a private key is refused"
         );
 
         let text = directory.path().join("text.pem");
         std::fs::write(&text, "not a certificate\n").expect("write");
         assert!(
-            load_trust_root(&text).is_err(),
+            trust_root_in(directory.path(), &text).is_err(),
             "text that is not PEM certificates is refused"
         );
     }
@@ -707,7 +752,12 @@ mod tests {
         std::fs::write(&root, TRUST_ROOT_PEM).expect("write");
         std::fs::set_permissions(&root, std::os::unix::fs::PermissionsExt::from_mode(0o644))
             .expect("mode");
-        let fetcher = HttpsImageFetcher::with_trust_root(Some(root.as_path())).expect("fetcher");
+        let fetcher = HttpsImageFetcher::with_trust_root_below(
+            Some(root.as_path()),
+            directory.path(),
+            crate::vm::unsafe_effective_uid(),
+        )
+        .expect("fetcher");
         assert_eq!(fetcher.extra_roots.len(), 1);
         let address: std::net::SocketAddr = "192.0.2.1:443".parse().expect("address");
         assert!(fetcher.client_for("images.test", &[address]).is_ok());
