@@ -57,15 +57,32 @@ const defaultSNIMaxLifetime = 15 * time.Minute
 type sniRoute struct {
 	gw    *Gateway
 	conns map[*sniConn]struct{}
+	// own marks a route made for an own-domain name: its targets are the name's
+	// proven leases, chosen per connection, and the route is dropped when idle.
+	own bool
 }
 
 type sniConn struct {
 	src    string
 	rt     *sniRoute
 	client net.Conn
-	// backend and closed are guarded by SNIListener.mu.
+	// backend, closed, lease and leased are guarded by SNIListener.mu. lease is set
+	// before the dial, so a cut of that lease can close the connection at once.
 	backend net.Conn
 	closed  bool
+	lease   uint64
+	leased  bool
+}
+
+// OwnRoutes gives the live own-domain leases of a name, proven and not revoked,
+// in order. The own-domain table implements it. An empty answer refuses the name.
+type OwnRoutes interface {
+	ServeAll(name string) []uint64
+	// OwnDeclaration is the declaration digest, declared port and expiry block of an open name
+	// on a lease.
+	OwnDeclaration(name string, lease uint64) ([32]byte, uint16, uint64, bool)
+	// HeadNumber is the finalized block of the last good refresh.
+	HeadNumber() uint64
 }
 
 // SNIListener routes connections by exact server name.
@@ -82,6 +99,8 @@ type SNIListener struct {
 	hellosBySrc map[string]int
 	helloQ      []*helloSlot // unfinished hellos, oldest first
 	serving     bool
+	own         OwnRoutes // nil: no own-domain names
+	ownGW       *Gateway  // the group gateway that holds the own targets
 }
 
 // helloSlot is one connection that has not finished its hello.
@@ -121,6 +140,43 @@ func NewSNIListener(cfg SNIConfig) (*SNIListener, error) {
 		liveBySrc:   map[string]int{},
 		hellosBySrc: map[string]int{},
 	}, nil
+}
+
+// SetOwnRoutes serves own-domain names: a name with a live proven lease gets a
+// route on gw, which must hold the own targets. Without it, own names are refused.
+func (l *SNIListener) SetOwnRoutes(src OwnRoutes, gw *Gateway) error {
+	if src == nil || gw == nil || !gw.fromNew {
+		return ErrGatewayNotBuilt
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.own = src
+	l.ownGW = gw
+	return nil
+}
+
+// CutLease closes the live connections of a name that use one lease, at once, both
+// ends. It returns how many it closed. A name with no lease left is dropped when
+// its last connection ends.
+func (l *SNIListener) CutLease(name string, lease uint64) int {
+	l.mu.Lock()
+	rt := l.routes[name]
+	if rt == nil {
+		l.mu.Unlock()
+		return 0
+	}
+	var conns []*sniConn
+	for sc := range rt.conns {
+		if sc.leased && sc.lease == lease {
+			sc.closed = true
+			conns = append(conns, sc)
+		}
+	}
+	l.mu.Unlock()
+	for _, sc := range conns {
+		l.closeConn(sc)
+	}
+	return len(conns)
 }
 
 // SetRoute sends connections for an exact name to gw. The name must be a plain
@@ -327,13 +383,25 @@ func (l *SNIListener) releaseHello(h *helloSlot) {
 // withdrawal has begun.
 func (l *SNIListener) admitRoute(name, src string, client net.Conn) (*sniConn, *Gateway, bool) {
 	l.mu.Lock()
+	own, ownGW := l.own, l.ownGW
+	_, plain := l.routes[name]
+	l.mu.Unlock()
+	// The own-domain table is read outside the listener's lock (its callbacks take it).
+	if !plain && own != nil && len(own.ServeAll(name)) == 0 {
+		return nil, nil, false
+	}
+	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.stopped {
 		return nil, nil, false
 	}
 	rt := l.routes[name]
 	if rt == nil {
-		return nil, nil, false
+		if own == nil || ownGW == nil || plain {
+			return nil, nil, false
+		}
+		rt = &sniRoute{gw: ownGW, conns: map[*sniConn]struct{}{}, own: true}
+		l.routes[name] = rt
 	}
 	if l.live >= l.cfg.MaxConns || l.liveBySrc[src] >= l.cfg.MaxConnsPerSource {
 		return nil, nil, false
@@ -349,6 +417,13 @@ func (l *SNIListener) release(sc *sniConn) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	delete(sc.rt.conns, sc)
+	if sc.rt.own && len(sc.rt.conns) == 0 {
+		for name, rt := range l.routes {
+			if rt == sc.rt {
+				delete(l.routes, name)
+			}
+		}
+	}
 	l.live--
 	if l.liveBySrc[sc.src]--; l.liveBySrc[sc.src] == 0 {
 		delete(l.liveBySrc, sc.src)
@@ -389,8 +464,30 @@ func (l *SNIListener) handle(client net.Conn) {
 	defer l.release(sc)
 	_ = client.SetReadDeadline(time.Now().Add(gw.cfg.MaxLifetime))
 
-	lease, target, gen, err := gw.pickTarget()
+	var lease uint64
+	var target Target
+	var gen uint64
+	if sc.rt.own {
+		cands := l.ownCandidates(name)
+		lease, target, gen, err = gw.pickOwnAmong(cands)
+		if err != nil {
+			return
+		}
+		// The opening names the declaration the tenant signed, and the declared port must be
+		// the lease record's container port. Anything else opens nothing.
+		d, port, expiry, ok := l.ownDeclaration(name, lease)
+		// A declaration ends at its expiry block: from that block the route is closed.
+		if !ok || port != target.ContainerPort || expiry <= l.ownHead() {
+			return
+		}
+		target.Digest = d
+	} else {
+		lease, target, gen, err = gw.pickTarget()
+	}
 	if err != nil {
+		return
+	}
+	if !l.setLease(sc, name, lease) {
 		return
 	}
 	own, err := buildOwn(gw.cfg, readInterfaces)
@@ -440,4 +537,63 @@ func (l *SNIListener) splice(gw *Gateway, client, backend net.Conn) {
 	<-done
 	<-done
 	close(stop)
+}
+
+// ownDeclaration reads the declaration of an own name on a lease from the own source.
+func (l *SNIListener) ownDeclaration(name string, lease uint64) ([32]byte, uint16, uint64, bool) {
+	l.mu.Lock()
+	own := l.own
+	l.mu.Unlock()
+	if own == nil {
+		return [32]byte{}, 0, 0, false
+	}
+	return own.OwnDeclaration(name, lease)
+}
+
+// ownHead is the finalized block of the last good refresh. With no own source it is zero,
+// so nothing opens.
+func (l *SNIListener) ownHead() uint64 {
+	l.mu.Lock()
+	own := l.own
+	l.mu.Unlock()
+	if own == nil {
+		return 0
+	}
+	return own.HeadNumber()
+}
+
+// ownCandidates returns the live proven leases of an own-domain name, or none when
+// no own-domain table is set.
+func (l *SNIListener) ownCandidates(name string) []uint64 {
+	l.mu.Lock()
+	own := l.own
+	l.mu.Unlock()
+	if own == nil {
+		return nil
+	}
+	return own.ServeAll(name)
+}
+
+// setLease records the lease a connection uses before its dial. An own-domain
+// connection then checks the name's live leases again: a revocation that ran before
+// the record is caught there, one that ran after it closes the connection.
+func (l *SNIListener) setLease(sc *sniConn, name string, lease uint64) bool {
+	l.mu.Lock()
+	if sc.closed {
+		l.mu.Unlock()
+		return false
+	}
+	sc.lease = lease
+	sc.leased = true
+	own := sc.rt.own
+	l.mu.Unlock()
+	if !own {
+		return true
+	}
+	for _, c := range l.ownCandidates(name) {
+		if c == lease {
+			return true
+		}
+	}
+	return false
 }

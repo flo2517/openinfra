@@ -71,7 +71,7 @@ type Table struct {
 	limitMark int
 	suffix    string // the gateway's own suffix: no own-domain name may be under it
 	live      func(lease uint64) bool
-	cut       func(name string)
+	cut       func(name string, lease uint64)
 	names     map[string]*held
 	marks     map[string]uint64 // lease route names, each with the lease that marked it
 	perTenant map[string]int
@@ -81,7 +81,7 @@ type Table struct {
 // NewTable returns an empty table. Nothing is served until the checks have run again
 // after a start: the table starts empty by construction. limitMarks bounds the lease
 // marks; suffix is the gateway's own suffix, without a leading dot.
-func NewTable(limitAll, limitPerTenant, limitMarks int, suffix string, live func(uint64) bool, cut func(string)) *Table {
+func NewTable(limitAll, limitPerTenant, limitMarks int, suffix string, live func(uint64) bool, cut func(string, uint64)) *Table {
 	return &Table{
 		limitAll:  limitAll,
 		limitTen:  limitPerTenant,
@@ -245,6 +245,27 @@ func (t *Table) Serve(name string) (uint64, error) {
 	return 0, ErrNotLive
 }
 
+// ServeAll returns every live lease that holds the name, sorted. A name reaches each of them in
+// turn (the same customer's replicas), and no other lease. A name with no live lease gives none.
+func (t *Table) ServeAll(name string) []uint64 {
+	t.mu.Lock()
+	h, ok := t.names[name]
+	if !ok {
+		t.mu.Unlock()
+		return nil
+	}
+	leases := leasesOf(h)
+	t.mu.Unlock()
+	sort.Slice(leases, func(i, j int) bool { return leases[i] < leases[j] })
+	live := leases[:0]
+	for _, l := range leases {
+		if t.live(l) {
+			live = append(live, l)
+		}
+	}
+	return live
+}
+
 // StateOf returns the state of name: its tenant and every record hash held for it.
 func (t *Table) StateOf(name string) HolderState {
 	t.mu.Lock()
@@ -284,15 +305,18 @@ func (t *Table) CloseName(name string) {
 // caller's log; every reason closes the same way.
 func (t *Table) LeaseDown(lease uint64, reason string) int {
 	t.mu.Lock()
-	var cuts []string
+	var cuts []cutOf
+	closed := 0
 	for name, h := range t.names {
 		if !leaseIn(h, lease) {
 			continue
 		}
 		dropLease(h, lease)
 		t.releaseLease(lease)
+		cuts = append(cuts, cutOf{name, lease}) // the lease's connections, even when the name stays
 		if len(h.recs) == 0 {
-			cuts = append(cuts, t.removeLocked(name)...)
+			t.removeLocked(name)
+			closed++
 		}
 	}
 	for name, l := range t.marks {
@@ -302,7 +326,7 @@ func (t *Table) LeaseDown(lease uint64, reason string) int {
 	}
 	t.mu.Unlock()
 	t.runCuts(cuts)
-	return len(cuts)
+	return closed
 }
 
 // dropLease removes lease from every record of h, and drops the records left empty.
@@ -315,8 +339,9 @@ func dropLease(h *held, lease uint64) {
 	}
 }
 
-// removeLocked deletes a name and returns the cut list for it. Callers hold t.mu.
-func (t *Table) removeLocked(name string) []string {
+// removeLocked deletes a name and returns the cut list for it: one cut per lease that held it.
+// Callers hold t.mu.
+func (t *Table) removeLocked(name string) []cutOf {
 	h, ok := t.names[name]
 	if !ok {
 		return nil
@@ -326,10 +351,12 @@ func (t *Table) removeLocked(name string) []string {
 	if t.perTenant[h.tenant] <= 0 {
 		delete(t.perTenant, h.tenant)
 	}
+	var cuts []cutOf
 	for _, l := range leasesOf(h) {
 		t.releaseLease(l)
+		cuts = append(cuts, cutOf{name, l})
 	}
-	return []string{name}
+	return cuts
 }
 
 // releaseLease frees one slot of a lease's name count. Callers hold t.mu.
@@ -340,10 +367,16 @@ func (t *Table) releaseLease(lease uint64) {
 	}
 }
 
-// runCuts calls cut for each name, outside the lock (DN25).
-func (t *Table) runCuts(names []string) {
-	for _, n := range names {
-		t.cut(n)
+// cutOf is one connection set to close: a lease's route on a name.
+type cutOf struct {
+	name  string
+	lease uint64
+}
+
+// runCuts calls cut for each lease of each name, outside the lock.
+func (t *Table) runCuts(cuts []cutOf) {
+	for _, c := range cuts {
+		t.cut(c.name, c.lease)
 	}
 }
 
@@ -386,7 +419,7 @@ func (t *Table) Replace(name string, expect HolderState, e Entry) error {
 		return ErrGatewayName
 	}
 	t.mu.Lock()
-	var cuts []string
+	var cuts []cutOf
 	err := func() error {
 		cur, isHeld := t.names[name]
 		var now HolderState
@@ -441,11 +474,10 @@ func (t *Table) RemoveLease(name string, lease uint64) bool {
 	}
 	dropLease(cur, lease)
 	t.releaseLease(lease)
-	var cuts []string
+	// The lease's connections are cut, whether or not the name stays.
+	cuts := []cutOf{{name, lease}}
 	if len(cur.recs) == 0 {
-		cuts = t.removeLocked(name)
-	} else {
-		cuts = []string{name}
+		t.removeLocked(name)
 	}
 	t.mu.Unlock()
 	t.runCuts(cuts)
@@ -474,11 +506,10 @@ func (t *Table) RemoveEntry(name, declaration string, lease uint64) bool {
 	if !leaseIn(cur, lease) {
 		t.releaseLease(lease)
 	}
-	var cuts []string
+	// The lease's connections are cut, whether or not the name stays.
+	cuts := []cutOf{{name, lease}}
 	if len(cur.recs) == 0 {
-		cuts = t.removeLocked(name)
-	} else {
-		cuts = []string{name}
+		t.removeLocked(name)
 	}
 	t.mu.Unlock()
 	t.runCuts(cuts)
@@ -500,4 +531,29 @@ func (t *Table) HoldsLease(name, tenant string, lease uint64) bool {
 	defer t.mu.Unlock()
 	cur, ok := t.names[name]
 	return ok && cur.tenant == tenant && leaseIn(cur, lease)
+}
+
+// LeaseAccounts maps every lease that holds a name to the account that declared it (hex).
+// The builder reads the own-domain leases of these accounts; a lease with no name is absent.
+func (t *Table) LeaseAccounts() map[uint64]string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := map[uint64]string{}
+	for _, h := range t.names {
+		for l := range leasesOfSet(h) {
+			out[l] = h.tenant
+		}
+	}
+	return out
+}
+
+// leasesOfSet is the set of leases a name holds.
+func leasesOfSet(h *held) map[uint64]bool {
+	seen := map[uint64]bool{}
+	for _, set := range h.recs {
+		for l := range set {
+			seen[l] = true
+		}
+	}
+	return seen
 }

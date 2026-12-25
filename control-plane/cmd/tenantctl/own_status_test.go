@@ -35,17 +35,17 @@ func TestStatusSaysOpenWaitingOrClosedPerLease(t *testing.T) {
 		t.Fatalf("a declared and routed name is open:\n%s", out.String())
 	}
 
-	// A string the gateway has not seen: the lease is waiting.
+	// A string the gateway has not seen is not kept: closed, with the reason.
 	r.noRecordAgreement = true
-	if err := runOwnDeclare(r.args("wallet", "--name", "waiting.example.org", "--lease", "7", "--port", "8080"), &out); err != nil {
-		t.Fatalf("declare waiting: %v\n%s", err, out.String())
+	if err := runOwnDeclare(r.args("wallet", "--name", "unseen.example.org", "--lease", "7", "--port", "8080"), &out); err != nil {
+		t.Fatalf("declare unseen: %v\n%s", err, out.String())
 	}
 	out.Reset()
-	if err := runOwnGatewayStatus(parseStatusFlags(t, statusArgs(r, "wallet", "waiting.example.org", "7")), &out); err != nil {
-		t.Fatalf("status waiting: %v", err)
+	if err := runOwnGatewayStatus(parseStatusFlags(t, statusArgs(r, "wallet", "unseen.example.org", "7")), &out); err != nil {
+		t.Fatalf("status unseen: %v", err)
 	}
-	if !strings.Contains(out.String(), "waiting") {
-		t.Fatalf("an unseen string is waiting:\n%s", out.String())
+	if !strings.Contains(out.String(), "lease 7: closed") || !strings.Contains(out.String(), "nothing kept") {
+		t.Fatalf("an unseen string is closed, with the reason:\n%s", out.String())
 	}
 
 	// No declaration of lease 8: closed, with the reason.
@@ -53,7 +53,7 @@ func TestStatusSaysOpenWaitingOrClosedPerLease(t *testing.T) {
 	if err := runOwnGatewayStatus(parseStatusFlags(t, statusArgs(r, "wallet", "tenant.example.org", "8")), &out); err != nil {
 		t.Fatalf("status closed: %v", err)
 	}
-	if !strings.Contains(out.String(), "closed") || !strings.Contains(out.String(), "no declaration") {
+	if !strings.Contains(out.String(), "closed") || !strings.Contains(out.String(), "nothing kept") {
 		t.Fatalf("a lease without declaration is closed, with the reason:\n%s", out.String())
 	}
 }

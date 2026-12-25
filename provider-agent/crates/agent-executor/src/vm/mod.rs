@@ -218,7 +218,7 @@ impl VmExecutor {
         state: Arc<LocalState>,
         settings: ExecutorSettings,
     ) -> Result<Self, ExecutorError> {
-        let mut executor = Self::connect(state, settings).await?;
+        let mut executor = Self::connect_with(state, settings, true).await?;
         executor.accepts_new = false;
         Ok(executor)
     }
@@ -226,6 +226,14 @@ impl VmExecutor {
     pub async fn connect(
         state: Arc<LocalState>,
         settings: ExecutorSettings,
+    ) -> Result<Self, ExecutorError> {
+        Self::connect_with(state, settings, false).await
+    }
+
+    async fn connect_with(
+        state: Arc<LocalState>,
+        settings: ExecutorSettings,
+        stop_only: bool,
     ) -> Result<Self, ExecutorError> {
         // VH2: hands each VM's files to the VMM account, which only root can do.
         check_agent_privilege(unsafe_effective_uid())?;
@@ -262,12 +270,18 @@ impl VmExecutor {
         ids.check_holds(subnet.slot_capacity())?;
         ids::check_free_on_host(&ids)?;
         // The firmware every VM boots: required, and it must be a file.
-        let firmware = settings.vm_firmware.clone().ok_or_else(|| {
-            ExecutorError::InvalidRequest(
-                "the VM backend is refused: OPENINFRA_AGENT_VM_FIRMWARE is not set".to_string(),
-            )
-        })?;
-        if !firmware.is_file() {
+        // VH48: a VM being stopped needs none of the start checks: firmware, forwarding, the isolation
+        // table, landlock and the VMM version. Those are asked only when a VM may be started.
+        let firmware = match settings.vm_firmware.clone() {
+            Some(path) => path,
+            None if stop_only => PathBuf::new(),
+            None => {
+                return Err(ExecutorError::InvalidRequest(
+                    "the VM backend is refused: OPENINFRA_AGENT_VM_FIRMWARE is not set".to_string(),
+                ))
+            }
+        };
+        if !stop_only && !firmware.is_file() {
             return Err(ExecutorError::InvalidRequest(format!(
                 "the VM backend is refused: the firmware {} is not a file",
                 firmware.display()
@@ -275,7 +289,7 @@ impl VmExecutor {
         }
         let forwarding =
             std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward").unwrap_or_default();
-        if !firewall::ip_forwarding_enabled(&forwarding) {
+        if !stop_only && !firewall::ip_forwarding_enabled(&forwarding) {
             return Err(ExecutorError::Engine(
                 "the VM backend is refused: IPv4 forwarding is off (net.ipv4.ip_forward must be 1)"
                     .to_string(),
@@ -283,8 +297,10 @@ impl VmExecutor {
         }
         let runner: Arc<dyn crate::rate_limit::CommandRunner> =
             Arc::new(crate::rate_limit::SystemCommandRunner);
-        firewall::check_isolation_loaded(runner.as_ref(), ids)?;
-        cloud_hypervisor::check_landlock_support(&settings.cloud_hypervisor_binary).await?;
+        if !stop_only {
+            firewall::check_isolation_loaded(runner.as_ref(), ids)?;
+            cloud_hypervisor::check_landlock_support(&settings.cloud_hypervisor_binary).await?;
+        }
         let engine = Arc::new(
             cloud_hypervisor::CloudHypervisorEngine::connect(
                 settings.cloud_hypervisor_binary.clone(),
@@ -313,7 +329,10 @@ impl VmExecutor {
                 disk::MAX_VM_DISK_BYTES
             )));
         }
-        cloud_hypervisor::check_cloud_hypervisor_version(&settings.cloud_hypervisor_binary).await?;
+        if !stop_only {
+            cloud_hypervisor::check_cloud_hypervisor_version(&settings.cloud_hypervisor_binary)
+                .await?;
+        }
         let executor = Self::with_parts(
             engine,
             state,
