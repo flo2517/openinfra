@@ -119,6 +119,8 @@ agent_port=50316
 zone_116="e2e-116-$(date +%s)-$RANDOM"
 unset OPENINFRA_AGENT_IMAGE_SIGNATURE_REPORT
 export OPENINFRA_AGENT_IMAGE_SIGNATURE_ENFORCE=true
+# The Agent publishes its signer statement to the mailboxes named here (the same variables suite 95 sets).
+export AGENT_ENDPOINT_MAILBOXES="$mailbox_csv" AGENT_ALLOW_HTTP_MAILBOXES=true
 provider_id="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_MIN_FUNDED_SECS=1 E2E_AGENT_ZONE="$zone_116" E2E_AGENT_ALLOW_NON_PUBLIC_LOCATORS=1 \
   start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" \
   "$mailbox_csv")" || fail "enforcing pull agent failed to join/start"
@@ -130,9 +132,11 @@ agent_account="$(cd "$agent_dir" && "$E2E_BIN_DIR/agent-cli" account | tr -d '[:
 wait_until 180 5 "the pull Agent's on-chain resource offer" \
   "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$agent_account" \
   || fail "the pull Agent has no on-chain offer for account $agent_account"
-wait_until 240 5 "the signer statement to be published" \
-  grep -q "signer statements: published while this provider enforces image signers" "$agent_dir/start.log" \
-  || fail "the enforcing Agent never published its signer statement (see $agent_dir/start.log)"
+if ! wait_until 240 5 "the signer statement to be published" \
+  grep -q "signer statements: published while this provider enforces image signers" "$agent_dir/start.log"; then
+  grep -iE "signer|endpoint|mailbox|ERROR|WARN" "$agent_dir/start.log" | tail -40 >&2
+  fail "the enforcing Agent never published its signer statement (see $agent_dir/start.log)"
+fi
 log "the enforcing pull Agent is up with account $agent_account"
 
 # --- tenantctl submit with a signer policy; prints the lease, or refuses before payment ----------
