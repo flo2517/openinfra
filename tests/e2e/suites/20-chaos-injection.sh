@@ -252,6 +252,31 @@ scenario_postgres_recovery() {
   log "PASS: PostgreSQL recovery -- control-plane survived the outage and a post-recovery workload reached RUNNING"
 }
 
+# dump_lease_state <wid> <disposable_provider_id>
+# Diagnostic only, printed when a workload never reaches DEPLOYING: the
+# workload row (state, provider, lease), every provider row, and the on-chain
+# Offers entry of each provider the Control Plane knows, so a lease placed on
+# another provider (or an offer that has not landed yet) shows in the log.
+dump_lease_state() {
+  local wid="$1" disposable="$2"
+  ensure_chainverify_tool || log "lease state: chainverify could not be built, offers not read"
+  log "lease state: workload row"
+  psql_exec "SELECT state, provider_id, lease_id, updated_at FROM workloads WHERE workload_id='$wid';" || true
+  log "lease state: providers (status 2 = ACTIVE, 3 = OFFLINE)"
+  psql_exec "SELECT provider_id, status FROM providers ORDER BY provider_id;" || true
+  local chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)}" p
+  local -a accounts=("$disposable")
+  while IFS= read -r p; do
+    p="$(tr -d '[:space:]' <<<"$p")"
+    [[ -n "$p" && "$p" != "$disposable" ]] && accounts+=("$p")
+  done < <(psql_exec "SELECT provider_id FROM providers;" 2>/dev/null || true)
+  for p in "${accounts[@]}"; do
+    [[ "$p" =~ ^[0-9a-f]{64}$ ]] || continue
+    log "lease state: on-chain offer of provider $p"
+    "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$p" 2>&1 | head -5 || true
+  done
+}
+
 # --- E: Agent timeout -- an unresponsive Agent process ----------------------
 scenario_agent_timeout() {
   log "=== scenario: Agent timeout ==="
@@ -274,7 +299,7 @@ scenario_agent_timeout() {
 
   wait_until 60 2 "workload $wid reaches DEPLOYING against provider $provider_id" \
     workload_state_is "$wid" DEPLOYING \
-    || fail "workload $wid never reached DEPLOYING before the agent was killed"
+    || { dump_lease_state "$wid" "$provider_id"; fail "workload $wid never reached DEPLOYING before the agent was killed"; }
 
   # start_provider_agent always runs the same shared binary
   # ($E2E_BIN_DIR/agent-cli start); this scenario is the only one in this
