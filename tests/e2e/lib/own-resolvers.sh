@@ -76,6 +76,13 @@ NSD
   nsd -c "$dir/nsd/nsd.conf" -d >"$dir/nsd/stdout.log" 2>&1 &
   own_nsd_pid=$!
 
+  # The Ubuntu unbound package ships an AppArmor profile for /usr/sbin/unbound that allows only its
+  # own folders, so a config under $dir gives "Permission denied" whoever owns it. The profile follows
+  # the program's path, so the instances run a copy of the binary from $dir/bin, with no profile.
+  own_log_unbound_state "$dir" "before"
+  mkdir -p "$dir/bin"
+  cp "$(command -v unbound)" "$dir/bin/unbound" || return 1
+  chmod 0755 "$dir/bin/unbound"
   for i in 0 1 2; do
     addr="${own_dot_addrs[$i]%:*}"
     cat >"$dir/unbound/r$i.conf" <<UB
@@ -95,7 +102,10 @@ forward-zone:
   name: "$zone."
   forward-addr: 127.0.0.4@5353
 UB
-    unbound -c "$dir/unbound/r$i.conf" || return 1
+    if ! "$dir/bin/unbound" -c "$dir/unbound/r$i.conf"; then
+      own_log_unbound_state "$dir" "after"
+      return 1
+    fi
   done
   # DNS over TLS: one stunnel with a service per resolver, each TLS port in front of its plain port.
   {
@@ -113,6 +123,20 @@ UB
   } >"$dir/stunnel.conf"
   stunnel4 "$dir/stunnel.conf" || return 1
   return 0
+}
+
+# own_log_unbound_state prints what decides whether unbound may read its config: the user, the
+# directory's mode, the AppArmor profile and state, and the kernel's denied lines (if any).
+own_log_unbound_state() {
+  local dir="$1" when="$2"
+  echo "unbound state ($when): id=$(id -un) uid=$(id -u)"
+  echo "unbound state ($when): $(ls -ld "$dir" 2>&1)"
+  echo "unbound state ($when): $(ls -l "$dir/unbound" 2>&1 | head -4)"
+  echo "unbound state ($when): profile $(ls -l /etc/apparmor.d/usr.sbin.unbound 2>&1)"
+  echo "unbound state ($when): aa-status for unbound:"
+  sudo aa-status 2>/dev/null | grep -i unbound || echo "  (no unbound line, or aa-status unavailable)"
+  echo "unbound state ($when): kernel denied lines for unbound:"
+  { sudo dmesg 2>/dev/null || dmesg 2>/dev/null; } | grep -i 'apparmor.*denied.*unbound' | tail -5 || true
 }
 
 own_resolvers_stop() {
