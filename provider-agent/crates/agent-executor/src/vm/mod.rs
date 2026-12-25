@@ -312,6 +312,9 @@ pub struct VmExecutor {
     /// The VMM start time last read for each workload: a different start time is a new process,
     /// so its CPU counter starts again and its meter starts a new baseline.
     vmm_starts: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    /// One sample at a time per workload, as the container path: two readings applied out of order
+    /// would count the same time twice.
+    sampling: std::sync::Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>,
 }
 
 /// What a lease pass needs to look at the isolation table again, and how many passes in a row it has
@@ -727,6 +730,7 @@ impl VmExecutor {
             usage_meters: Default::default(),
             network_meters: Default::default(),
             vmm_starts: Default::default(),
+            sampling: Default::default(),
         })
     }
 
@@ -1985,29 +1989,69 @@ impl Executor for VmExecutor {
         })
     }
 
-    /// Mirrors `DockerExecutor::usage_summary`'s own honesty: `lease_id`
-    /// and the sequence/period bounds are real and durable
-    /// (`LocalState::next_metering_period`, shared verbatim with the
-    /// Docker path); the five usage counters are honest zero stubs --
-    /// there is no per-VM CPU/RAM/storage/network metric source in this
-    /// codebase yet, matching agent-api's `UsageSample` doc comment.
+    /// The VM form of `DockerExecutor::usage_summary`, with the same rules: one sample at a time per
+    /// workload, nothing counted for a failed or lost workload, and a new baseline when it comes
+    /// back. CPU and egress are measured from the host. Memory and storage are still zero.
     async fn usage_summary(
         &self,
         workload_id: &str,
         now: u64,
         max_period_seconds: u64,
     ) -> anyhow::Result<UsageSample> {
+        self.state.workload(workload_id)?;
+        let sampling = Arc::clone(
+            self.sampling
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entry(workload_id.to_string())
+                .or_default(),
+        );
+        let _one_at_a_time = sampling.lock().await;
         let record = self.state.workload(workload_id)?;
         let period = self
             .state
             .next_metering_period(workload_id, now, max_period_seconds)?;
+        // Usage counts up to the last real sample, never for time after a failure. Without its
+        // meters, a workload that recovers starts from a new baseline and the gap is not billed.
+        let measured = !matches!(
+            record.phase,
+            WorkloadPhase::Failed | WorkloadPhase::Lost | WorkloadPhase::Stopped
+        );
+        if !measured {
+            self.usage_meters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(workload_id);
+            self.network_meters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(workload_id);
+        }
+        // A key that holds another workload's name is another VM: its usage is not ours.
+        let handle = match record.vm_handle.as_deref().filter(|_| measured) {
+            Some(handle) => match self.handle_is_ours(workload_id, handle) {
+                Ok(true) => Some(handle),
+                Ok(false) => None,
+                Err(error) => {
+                    warn!(workload_id, error = %error, "VM key not checked; billing deferred to the next sample");
+                    None
+                }
+            },
+            None => None,
+        };
         // Host-side readings only (never the guest's own report): the VMM process's CPU time and
         // the tap's counters, the same egress the container path bills. A reading that fails or
         // is ambiguous is left out, so nothing is billed for it and the next reading catches up.
-        let (reading, egress_bytes) = match record.vm_handle.as_deref() {
+        let (reading, egress_bytes) = match handle {
             Some(handle) => {
                 let reading = match self.engine.vmm_reading(handle).await {
-                    Ok(reading) => reading,
+                    Ok(Some(reading)) => Some(reading),
+                    Ok(None) => {
+                        if record.phase == WorkloadPhase::Running {
+                            warn!(workload_id, "NOT PAID: no single VMM process fits this running VM, so its CPU is not charged");
+                        }
+                        None
+                    }
                     Err(error) => {
                         warn!(workload_id, error = %error, "VM CPU sample failed; billing deferred to the next sample");
                         None
@@ -2208,6 +2252,112 @@ mod tests {
             assert_eq!(samples[2].cpu_core_seconds, 3);
             assert_eq!(samples[3].cpu_core_seconds, 5);
         }
+
+        // The escrow watch, the partial statements and the Control Plane can ask at the same time.
+        #[tokio::test]
+        async fn two_samples_at_once_do_not_bill_the_same_time_twice() {
+            let hz = usage::clock_ticks_per_second().expect("clock ticks");
+            let (_directory, _cache, engine, vm_executor, _key, request) =
+                stale_key_record(WorkloadPhase::Running, true).await;
+            own_handle(&vm_executor, &request.workload_id);
+            let id = request.workload_id.as_str();
+            engine.vmm_readings.lock().unwrap().extend([
+                reading(hz, 10, 2),
+                reading(hz, 10, 3),
+                reading(hz, 10, 5),
+                reading(hz, 10, 5),
+            ]);
+            engine.egress_totals.lock().unwrap().extend([0; 4]);
+            // The older reading of the two answers last.
+            engine.vmm_reading_delays.lock().unwrap().extend([
+                std::time::Duration::ZERO,
+                std::time::Duration::from_millis(100),
+            ]);
+            vm_executor
+                .usage_summary(id, 1_000, 3600)
+                .await
+                .expect("baseline");
+            let (first, second) = tokio::join!(
+                vm_executor.usage_summary(id, 1_060, 3600),
+                vm_executor.usage_summary(id, 1_061, 3600)
+            );
+            first.expect("first");
+            second.expect("second");
+            let last = vm_executor
+                .usage_summary(id, 1_120, 3600)
+                .await
+                .expect("last");
+            assert_eq!(last.cpu_core_seconds, 3, "seconds 2 to 5, once");
+        }
+
+        #[tokio::test]
+        async fn a_lost_vm_is_not_billed_and_starts_again_from_a_new_baseline() {
+            let hz = usage::clock_ticks_per_second().expect("clock ticks");
+            let (_directory, _cache, engine, vm_executor, _key, request) =
+                stale_key_record(WorkloadPhase::Running, true).await;
+            own_handle(&vm_executor, &request.workload_id);
+            let id = request.workload_id.as_str();
+            engine.vmm_readings.lock().unwrap().extend([
+                reading(hz, 10, 2),
+                reading(hz, 10, 9),
+                reading(hz, 10, 10),
+            ]);
+            engine
+                .egress_totals
+                .lock()
+                .unwrap()
+                .extend([0, 5 * MB, 6 * MB]);
+            vm_executor
+                .usage_summary(id, 1_000, 3600)
+                .await
+                .expect("baseline");
+            set_phase(&vm_executor, id, WorkloadPhase::Lost);
+            let lost = vm_executor
+                .usage_summary(id, 1_060, 3600)
+                .await
+                .expect("lost");
+            assert_eq!((lost.cpu_core_seconds, lost.network_egress_mb), (0, 0));
+            set_phase(&vm_executor, id, WorkloadPhase::Running);
+            let back = vm_executor
+                .usage_summary(id, 1_120, 3600)
+                .await
+                .expect("back");
+            assert_eq!((back.cpu_core_seconds, back.network_egress_mb), (0, 0));
+            let next = vm_executor
+                .usage_summary(id, 1_180, 3600)
+                .await
+                .expect("next");
+            assert_eq!((next.cpu_core_seconds, next.network_egress_mb), (1, 1));
+        }
+
+        #[tokio::test]
+        async fn the_usage_of_another_workloads_vm_is_never_read() {
+            let hz = usage::clock_ticks_per_second().expect("clock ticks");
+            let (_directory, _cache, engine, vm_executor, _key, request) =
+                stale_key_record(WorkloadPhase::Running, true).await;
+            let id = request.workload_id.as_str();
+            engine
+                .vmm_readings
+                .lock()
+                .unwrap()
+                .extend([reading(hz, 10, 2), reading(hz, 10, 9)]);
+            engine.egress_totals.lock().unwrap().extend([0, 5 * MB]);
+            for now in [1_000, 1_060] {
+                let sample = vm_executor
+                    .usage_summary(id, now, 3600)
+                    .await
+                    .expect("statement");
+                assert_eq!((sample.cpu_core_seconds, sample.network_egress_mb), (0, 0));
+            }
+            assert_eq!(engine.vmm_readings.lock().unwrap().len(), 2, "never asked");
+        }
+
+        /// Gives the record a key that no other workload's name holds.
+        fn own_handle(vm_executor: &VmExecutor, workload_id: &str) {
+            let mut record = vm_executor.state.workload(workload_id).expect("record");
+            record.vm_handle = Some(handle_for_workload(workload_id));
+            vm_executor.state.store_workload(&record).expect("store");
+        }
     }
 
     use super::*;
@@ -2238,6 +2388,8 @@ mod tests {
         // VM usage readings handed out in order: one per usage_summary call.
         vmm_readings: StdMutex<std::collections::VecDeque<Option<usage::VmmReading>>>,
         egress_totals: StdMutex<std::collections::VecDeque<u64>>,
+        // How long each vmm_reading() call takes to answer, in order; absent means at once.
+        vmm_reading_delays: StdMutex<std::collections::VecDeque<std::time::Duration>>,
         // Set to make create() / stop() fail.
         fail_create: std::sync::atomic::AtomicBool,
         fail_stop: std::sync::atomic::AtomicBool,
@@ -2373,7 +2525,12 @@ mod tests {
             &self,
             _handle: &str,
         ) -> Result<Option<usage::VmmReading>, ExecutorError> {
-            Ok(self.vmm_readings.lock().unwrap().pop_front().flatten())
+            let reading = self.vmm_readings.lock().unwrap().pop_front().flatten();
+            let delay = self.vmm_reading_delays.lock().unwrap().pop_front();
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
+            Ok(reading)
         }
 
         async fn rate_limit(&self, handle: &str, egress_mbps: i32) -> Result<(), ExecutorError> {
