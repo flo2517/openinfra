@@ -22,6 +22,8 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 export E2E_REPO_ROOT="$repo_root"
 # shellcheck source=tests/e2e/lib/common.sh
 . "$repo_root/tests/e2e/lib/common.sh"
+# shellcheck source=tests/e2e/lib/line_sequence.sh
+. "$repo_root/tests/e2e/lib/line_sequence.sh"
 
 ensure_shared_binaries
 require_stack_up postgres redis blockchain-node control-plane docker-socket-proxy provider-agent
@@ -113,9 +115,21 @@ log_provider="$(OPENINFRA_TENANT_LOGS_ENABLED=true AGENT_ALLOW_HTTP_MAILBOXES=tr
   || fail "the log Agent did not join and start (see $log_dir/start.log)"
 log "log Agent joined as $log_provider"
 
-# The image of the workload: the same pinned pause image as suite 104.
-docker pull -q registry.k8s.io/pause:3.9 >/dev/null
-image="$(docker inspect --format='{{index .RepoDigests 0}}' registry.k8s.io/pause:3.9)"
+# The image of the workload writes numbered lines ("line 1", "line 2", ...), one every half second, so the rows can
+# check what the reader read: none missing, none twice. Built on busybox 1.36 and pushed to a throwaway registry on
+# this runner's loopback, then referenced by digest (as suite 98 does).
+writer_registry=e2e-107-line-registry
+docker run -d --rm --name "$writer_registry" -p 127.0.0.1:5057:5000 registry:2 >/dev/null \
+  || fail "suite 107: could not start the throwaway registry for the line writer"
+register_cleanup "docker stop $writer_registry >/dev/null 2>&1 || true"
+writer_dir="$test_dir/line-writer"
+mkdir -p "$writer_dir"
+printf '%s\n' 'FROM busybox:1.36' 'ENTRYPOINT ["/bin/sh","-c","i=0; while true; do i=$((i+1)); echo \"line $i\"; sleep 0.5 || sleep 1; done"]' >"$writer_dir/Dockerfile"
+docker build -q -t 127.0.0.1:5057/e2e-line-writer:local "$writer_dir" >/dev/null \
+  || fail "suite 107: could not build the line writer image"
+docker push -q 127.0.0.1:5057/e2e-line-writer:local >/dev/null \
+  || fail "suite 107: could not push the line writer image"
+image="$(docker inspect --format='{{index .RepoDigests 0}}' 127.0.0.1:5057/e2e-line-writer:local)"
 
 # --- rows ------------------------------------------------------------------------
 passed=()
@@ -203,7 +217,8 @@ row2_read_logs() {
   # Needs row 1's lease. A read that is complete reads the container's stdout and exits 0.
   prepare_read_inputs || { log "row 2: could not prepare the statement and the observation keystore"; return 1; }
   read_logs "$test_dir/row2.out" || { cat "$test_dir/row2.out" >&2; return 1; }
-  grep -q "stdout" "$test_dir/row2.out"
+  grep -q "stdout" "$test_dir/row2.out" || return 1
+  check_sequence "$test_dir/row2.out" 3 || { log "row 2: the lines read are not complete"; return 1; }
 }
 
 row3_storage_node_down() {
@@ -231,6 +246,8 @@ row4_agent_restart() {
     log "row 4: the read after the restart reports a loss"
     return 1
   fi
+  check_sequence "$test_dir/row4.out" 3 || { log "row 4: the lines read after the restart are not complete"; return 1; }
+  check_prefix "$test_dir/row2.out" "$test_dir/row4.out" || { log "row 4: the read lost or repeated lines read before the restart"; return 1; }
 }
 
 row5_key_rotation() {
@@ -259,6 +276,8 @@ row5_key_rotation() {
   read_logs "$test_dir/row5.out" --accept-changed-key --old-statement "$test_dir/statement-old" \
     || { cat "$test_dir/row5.out" >&2; log "row 5: the read after the rotation failed"; return 1; }
   grep -q "stdout" "$test_dir/row5.out" || { cat "$test_dir/row5.out" >&2; log "row 5: no stdout after the rotation"; return 1; }
+  check_sequence "$test_dir/row5.out" 3 || { log "row 5: the lines read after the rotation are not complete"; return 1; }
+  check_prefix "$test_dir/row4.out" "$test_dir/row5.out" || { log "row 5: the read lost or repeated lines read before the rotation"; return 1; }
 }
 
 row "row 1" row1_submit_with_logs
