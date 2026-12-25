@@ -56,6 +56,9 @@ impl EpochReader for EpochSnapshot {
 #[derive(Default)]
 pub struct EpochBoard {
     per_workload: Mutex<std::collections::HashMap<String, std::sync::Arc<EpochSnapshot>>>,
+    /// The databases whose fence refused writes at its last look. It holds a database stopped even when the
+    /// stop record on disk could not be written.
+    refused: Mutex<std::collections::HashSet<String>>,
 }
 
 impl EpochBoard {
@@ -71,6 +74,24 @@ impl EpochBoard {
             .entry(workload_id.to_string())
             .or_insert_with(|| std::sync::Arc::new(EpochSnapshot::new()))
             .clone()
+    }
+
+    /// The write fence says, under the operation lock, whether this database may write.
+    pub fn note_fence(&self, workload_id: &str, allows_writes: bool) {
+        let mut refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        if allows_writes {
+            refused.remove(workload_id);
+        } else {
+            refused.insert(workload_id.to_string());
+        }
+    }
+
+    /// Whether the write fence refused writes at its last look.
+    pub fn fence_refused(&self, workload_id: &str) -> bool {
+        self.refused
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(workload_id)
     }
 
     /// The finalized read the gate uses for `workload_id`. A database the board does not know has no read.
@@ -489,8 +510,10 @@ impl PgDatabaseAdmission {
                     continue;
                 }
             }
-            // the write fence must allow writes now.
-            if !crate::caller::gate_allows_writes(gate, &id, now_ms) {
+            // the write fence must allow writes now: at its last look, and by its copied state.
+            if self.board.fence_refused(&id)
+                || !crate::caller::gate_allows_writes(gate, &id, now_ms)
+            {
                 pass.refused.push((
                     id.clone(),
                     "the write fence does not allow writes yet".to_string(),
@@ -1141,6 +1164,29 @@ mod prerequisite_tests {
             missing_database_prerequisites(false, true, false, true),
             vec!["the chain reader", "the disk quota"]
         );
+    }
+}
+
+/// The chain's genesis hash, asked until the chain answers. The light client answers only once it is synced,
+/// which is after the Agent's start: without the retry no epoch would ever be read, and the write fence
+/// would keep every database stopped.
+pub async fn genesis_when_ready<F, R, E>(mut read: F, period: std::time::Duration) -> [u8; 32]
+where
+    F: FnMut() -> R,
+    R: std::future::Future<Output = Result<[u8; 32], E>>,
+    E: std::fmt::Display,
+{
+    let mut told = false;
+    loop {
+        match read().await {
+            Ok(genesis) => return genesis,
+            Err(error) if !told => {
+                told = true;
+                tracing::warn!(%error, "the managed database epoch timer waits for the chain's genesis hash");
+            }
+            Err(_) => {}
+        }
+        tokio::time::sleep(period).await;
     }
 }
 

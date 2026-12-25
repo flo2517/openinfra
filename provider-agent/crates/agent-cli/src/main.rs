@@ -1860,22 +1860,21 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         // ADR-058: the maintenance also runs for a held database with the switch off.
         let held = database_records_held(&local_state);
         if agent_pgdb::epoch_source::database_maintenance_runs(switch, held) {
-            match verifier.signing_genesis_hash().await {
-                Ok(genesis) => {
-                    let _timer = agent_pgdb::epoch_source::start_epoch_timer(
-                        true,
-                        verifier,
-                        genesis,
-                        Arc::clone(&epoch_board),
-                        local_state.clone(),
-                        std::time::Duration::from_secs(5),
-                    );
-                    info!("the managed database epoch timer is on");
-                }
-                Err(error) => {
-                    warn!(%error, "the managed database epoch timer could not read the genesis hash")
-                }
-            }
+            // The light client gives the genesis hash only once it is synced, so the read is repeated.
+            let board = Arc::clone(&epoch_board);
+            let state = local_state.clone();
+            let period = std::time::Duration::from_secs(5);
+            tokio::spawn(async move {
+                let genesis = agent_pgdb::epoch_source::genesis_when_ready(
+                    || verifier.signing_genesis_hash(),
+                    period,
+                )
+                .await;
+                let _timer = agent_pgdb::epoch_source::start_epoch_timer(
+                    true, verifier, genesis, board, state, period,
+                );
+                info!("the managed database epoch timer is on");
+            });
         }
     }
     // Every provider-signed write is for this account, the one the provider
@@ -7672,29 +7671,6 @@ async fn managed_database_admission(
         );
     }
     let gate = Arc::new(agent_pgdb::epoch_source::PrerequisiteGate::new(missing));
-    // The check is repeated, so new databases open by themselves once what is missing is back.
-    {
-        let gate = Arc::clone(&gate);
-        let secrets_dir = settings.secrets_dir.clone();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
-            ticker.tick().await;
-            loop {
-                ticker.tick().await;
-                let missing = database_prerequisites_missing(&secrets_dir).await;
-                match gate.update(missing) {
-                    Some(agent_pgdb::epoch_source::GateChange::Closed(names)) => warn!(
-                        "new managed databases are refused: {} missing",
-                        names.join(", ")
-                    ),
-                    Some(agent_pgdb::epoch_source::GateChange::Opened) => {
-                        info!("new managed databases are accepted again")
-                    }
-                    None => {}
-                }
-            }
-        });
-    }
     let genesis = verifier.signing_genesis_hash().await.map_err(|error| {
         anyhow::anyhow!("managed databases need the chain's genesis hash: {error}")
     })?;
@@ -7752,6 +7728,30 @@ async fn managed_database_admission(
         disk_capacity_bytes: settings.max_volume_disk_mb * MIB * settings.max_workloads as i64,
         lease_chain: Some(Arc::clone(verifier)),
     });
+    // The check is repeated, so new databases open by themselves once what is missing is back.
+    // Started after every step that can fail: this function is tried again, and one loop is enough.
+    {
+        let gate = Arc::clone(&gate);
+        let secrets_dir = settings.secrets_dir.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let missing = database_prerequisites_missing(&secrets_dir).await;
+                match gate.update(missing) {
+                    Some(agent_pgdb::epoch_source::GateChange::Closed(names)) => warn!(
+                        "new managed databases are refused: {} missing",
+                        names.join(", ")
+                    ),
+                    Some(agent_pgdb::epoch_source::GateChange::Opened) => {
+                        info!("new managed databases are accepted again")
+                    }
+                    None => {}
+                }
+            }
+        });
+    }
     // DP50: the write fence and the start loop are separate tasks, so a slow or silent chain read in the start
     // pass cannot delay the fence. The fence publishes its state after each pass; the start pass reads a copy
     // and, before any start, the fence's own record under the operation lock (A), which is authoritative.

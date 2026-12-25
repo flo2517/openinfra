@@ -823,7 +823,7 @@ pub async fn recheck_write_gate_with_clock(
         .into_iter()
         .filter(|record| agent_core::local_state::is_database_record_id(&record.workload_id))
         .collect();
-    let stopped_by_gate: std::collections::HashSet<String> = path
+    let mut stopped_by_gate: std::collections::HashSet<String> = path
         .state
         .gate_stopped_ids()
         .map_err(|error| PgError::Refused(format!("the gate record is not read: {error}")))?
@@ -875,8 +875,37 @@ pub async fn recheck_write_gate_with_clock(
             // No new observation: the fence keeps its last one and only the staleness bound can stop it.
             Err(_) => state.fence.check_write(now_ms).is_ok(),
         };
+        if let Some(board) = path.board {
+            board.note_fence(&record.workload_id, still_writer);
+        }
         let now_s = path.wall_unix;
+        // A pause is always the gate's own, so one without its record (the write failed) is recorded now:
+        // otherwise nothing would ever start this database again.
+        if record.phase == WorkloadPhase::Fenced && !stopped_by_gate.contains(&record.workload_id) {
+            match path.state.mark_gate_stop(&record.workload_id) {
+                Ok(()) => {
+                    stopped_by_gate.insert(record.workload_id.clone());
+                }
+                Err(error) => failures.push(format!(
+                    "{}: stop not recorded: {error}",
+                    record.workload_id
+                )),
+            }
+        }
         match (record.phase, still_writer) {
+            // The stop was recorded but not finished (the engine refused it, or the Agent died in between), and
+            // a finalized read says this node is the writer: the record goes, or the start loop would leave the
+            // database down for ever once its container stops.
+            (WorkloadPhase::Starting | WorkloadPhase::Running, true)
+                if read.is_ok() && stopped_by_gate.contains(&record.workload_id) =>
+            {
+                if let Err(error) = path.state.clear_gate_stop(&record.workload_id) {
+                    failures.push(format!(
+                        "{}: the old stop record is not cleared: {error}",
+                        record.workload_id
+                    ));
+                }
+            }
             (WorkloadPhase::Starting | WorkloadPhase::Running, false) => {
                 // decide on the record as it is now, under the lock.
                 if !matches!(
