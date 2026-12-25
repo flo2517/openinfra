@@ -48,7 +48,7 @@ pallet-reputation = { path = "../reputation", default-features = false }
 pallet-resource-market = { path = "../resource-market", default-features = false }
 pallet-scheduling = { path = "../scheduling", default-features = false }
 pallet-timestamp = { version = "48.0.0", default-features = false }
-sp-core = { version = "43.0.0", default-features = false }
+sp-core = { version = "44.0.0", default-features = false }
 sp-io = { version = "48.0.0", default-features = false }
 pallet-gateway = { path = "../gateway", default-features = false }
 pallet-storage = { path = "../storage", default-features = false }

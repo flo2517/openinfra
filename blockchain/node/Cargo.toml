@@ -11,7 +11,7 @@ build = "build.rs"
 [dependencies]
 clap = { version = "4.5.13", features = ["derive"] }
 hex = "0.4.3"
-jsonrpsee = { version = "0.24.11", features = ["server"] }
+jsonrpsee = { version = "0.26.2", features = ["server"] }
 openinfra-runtime = { path = "../runtime" }
 # Issue #253: the `benchmark pallet` subcommand (cli.rs/command.rs) drives
 # frame-benchmarking-cli, which the metacrate's "node" feature already
