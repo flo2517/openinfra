@@ -738,6 +738,18 @@ pub async fn recheck_write_gate(
     now_ms: u64,
     memory: &mut GateMemory,
 ) -> Result<GatePass, PgError> {
+    recheck_write_gate_with_clock(engine, store, path, &move || now_ms, memory).await
+}
+
+/// The gate pass with the clock given by the caller. The clock is read again after each record's lock,
+/// so the age of an observation counts the wait for the operation lock (DP37).
+pub async fn recheck_write_gate_with_clock(
+    engine: &dyn ContainerEngine,
+    store: &agent_executor::SecretStore,
+    path: &DatabasePath<'_>,
+    clock: &(dyn Fn() -> u64 + Sync),
+    memory: &mut GateMemory,
+) -> Result<GatePass, PgError> {
     use agent_core::local_state::WorkloadPhase;
     let records: Vec<_> = path
         .state
@@ -761,6 +773,8 @@ pub async fn recheck_write_gate(
             Some(lock) => Some(lock.lock().await),
             None => None,
         };
+        // read after the lock: the wait for it is part of the observation's age.
+        let now_ms = clock();
         let mut record = match path.state.workload(&listed.workload_id) {
             Ok(record) => record,
             Err(_) => continue,

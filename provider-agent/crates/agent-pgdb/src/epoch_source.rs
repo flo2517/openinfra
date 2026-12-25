@@ -550,12 +550,18 @@ impl PgDatabaseAdmission {
     pub async fn gate_pass(
         &self,
         memory: &mut crate::caller::GateMemory,
-        now_ms: u64,
+        clock: &(dyn Fn() -> u64 + Sync),
     ) -> Result<crate::caller::GatePass, crate::PgError> {
         let unused = EpochSnapshot::new();
         let path = self.path(&unused);
-        crate::caller::recheck_write_gate(self.engine.as_ref(), &self.store, &path, now_ms, memory)
-            .await
+        crate::caller::recheck_write_gate_with_clock(
+            self.engine.as_ref(),
+            &self.store,
+            &path,
+            clock,
+            memory,
+        )
+        .await
     }
 
     fn path<'a>(&'a self, epochs: &'a EpochSnapshot) -> crate::caller::DatabasePath<'a> {
