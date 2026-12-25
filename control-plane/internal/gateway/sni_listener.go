@@ -473,7 +473,7 @@ func (l *SNIListener) handle(client net.Conn) {
 	}
 	dialer := net.Dialer{Timeout: gw.cfg.DialTimeout, Control: dialControl(gw.cfg.AllowLoopbackEndpoints, own)}
 	// An own name may have several leases. When one refuses the opening, or no longer serves the
-	// name, the next lease is tried, so one lease cannot cut a visitor off from the others (DN98).
+	// name, the next lease is tried, so one lease cannot cut a visitor off from the others.
 	var cands []uint64
 	if sc.rt.own {
 		cands = l.ownCandidates(name)
