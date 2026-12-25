@@ -350,7 +350,7 @@ Further precision:
 ## Amendment 5: settled state across replicas (accepted 2026-12-25)
 
 Status: Accepted on 2026-12-25 by the owner (Florian), through the coordinator. Acceptance authorizes the design only: the code
-follows in its own PR, and nothing in it opens a listener to the internet. It adds a route and a rule for entries a replica holds but missed the consumer's
+stays off by default, and nothing in it opens a listener to the internet. It adds a route and a rule for entries a replica holds but missed the consumer's
 acknowledgement of, and for entries the other replicas have already removed.
 
 **Problem.** An acknowledgement reaches a replica only with a repair answer for a missing entry. A replica that holds
@@ -380,12 +380,11 @@ rotation makes an old ack unverifiable. A replica that removed an entry answers 
    for it.
    **Against ADR-060 Amendment 5, "Space".** That amendment frees a segment only when every entry in it is acked by every
    consumer on the policy's list. Rule 4 frees an entry with no ack from any consumer, once three providers say it is
-   gone. The two cannot both stand. This amendment is Proposed: if it is accepted, ADR-060 Amendment 5 needs a matching
-   sentence, and that change is for Florian to accept. ADR-060 is not edited here.
+   gone. This amendment is the exception, and "Space" names it since the acceptance.
    **A consumer added later.** An entry freed under rule 4 is not kept for a consumer added to the policy after the mark,
    and this replica cannot restore it for that consumer. Decided 2026-12-25 by the owner (Florian): the owner may add such a
-   consumer, with a notice. The command that adds it states from which sequence the consumer starts, and the freed entries
-   before that sequence are not delivered to it.
+   consumer, with a notice. The command that adds it states, for each producer, from which sequence the consumer starts, and
+   the freed entries before that sequence are not delivered to it.
    **Providers that are only late.** A provider that has not caught up shows the entry as not held, but its first
    retained sequence is not above it, so it is not counted. Only a provider that has freed the entry counts.
 5. **Walk and limits.** The asker walks the whole queue, a window at a time, not the same oldest sequences each round
