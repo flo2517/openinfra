@@ -22,6 +22,10 @@ chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
 go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/tenantctl" ./cmd/tenantctl
 go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/mailbox" ./cmd/mailbox
 tenantctl="$E2E_BIN_DIR/tenantctl"
+# killchain reads a lease's escrow on the finalized head (as suite 112 builds it).
+if [[ ! -x "$E2E_BIN_DIR/killchain" ]]; then
+  ( cd "$repo_root/control-plane" && go build -o "$E2E_BIN_DIR/killchain" ./cmd/killchain ) || fail "could not build cmd/killchain"
+fi
 test_dir="$(mktemp -d)"
 register_cleanup "rm -rf \"$test_dir\""
 
@@ -79,7 +83,7 @@ peer_id="$(blockchain_node_peer_id)" || fail "row 1: cannot discover blockchain-
 chain_spec_path="$test_dir/chain-spec-dev.json"
 export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/$(e2e_port BLOCKCHAIN_P2P_PORT 30333)/p2p/$peer_id" \
   || fail "row 1: chain spec export failed"
-provider_id="$(E2E_AGENT_CHAIN_MODE=pull E2E_AGENT_CHAIN_SPEC="$chain_spec_path" E2E_AGENT_MAILBOXES="http://127.0.0.1:${mailbox_port}" \
+provider_id="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_MIN_FUNDED_SECS=1 E2E_AGENT_CHAIN_MODE=pull E2E_AGENT_CHAIN_SPEC="$chain_spec_path" E2E_AGENT_MAILBOXES="http://127.0.0.1:${mailbox_port}" \
   start_provider_agent "$agent_dir" 18108)" \
   || { tail -60 "$agent_dir/start.log" >&2 2>/dev/null || true; fail "row 1: the host Agent did not join"; }
 log "row 1: the host Agent joined as provider $provider_id with the VM option on"
@@ -119,6 +123,13 @@ fi
 lease="$(sed -n 's/^lease: *//p' "$submit_out" | head -1)"
 [[ "$lease" =~ ^[0-9]+$ ]] || fail "row 2: tenantctl did not report a lease id (see $submit_out)"
 log "row 2: the VM is submitted on lease $lease"
+# The escrow reserves the max charge from the tenant, so the tenant is funded for it first (as suite 110 does).
+"$repo_root/deployments/scripts/fund-dev-providers.sh" "$tenant_account:suite108-tenant-escrow" >"$test_dir/fund-escrow.out" 2>&1 \
+  || { cat "$test_dir/fund-escrow.out" >&2; fail "row 2: could not fund the tenant for the escrow"; }
+"$tenantctl" escrow fund --wallet "$tenant_seed" --chain "$chain_rpc" --lease "$lease" --provider "$agent_account" \
+  --max-charge 600 --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 --schema 1 \
+  --cpu-millicores 1000 --ram-mb 512 --storage-gb 1 --network-mb-per-second 0 --yes >"$test_dir/escrow.out" 2>&1 \
+  || { cat "$test_dir/escrow.out" >&2; fail "row 2: the escrow of lease $lease could not be funded"; }
 
 vm_running() {
   sudo pgrep -f 'cloud-h[y]pervisor' >/dev/null 2>&1
@@ -158,6 +169,17 @@ real_nft="$(command -v nft)"
 printf '#!/bin/bash\nif [[ "$1" == "list" ]]; then exit 1; fi\nexec %s "$@"\n' "$real_nft" >"$nft_shim/nft"
 chmod +x "$nft_shim/nft"
 watch_keeps_the_rule "list-fails" 20 OPENINFRA_AGENT_VM_ID_RANGE=61000-61063 "PATH=$nft_shim:$PATH"
+
+# --- row 2c: the VM's usage reached the chain as a charge above zero ----------------------------
+# "<state> <charged>" of the lease's escrow on the finalized head; the escrow is Funded and charged.
+escrow_charged_above_zero() {
+  local state charged
+  read -r state charged < <("$E2E_BIN_DIR/killchain" escrow-charged -rpc "$chain_rpc" -lease "$lease" 2>/dev/null) || return 1
+  [[ "$state" == "Funded" && "$charged" -gt 0 ]]
+}
+wait_until 300 10 "the escrow of lease $lease to be charged above zero" escrow_charged_above_zero \
+  || { tail -40 "$agent_dir/start.log" >&2 || true; fail "row 2c: lease $lease was never charged on chain"; }
+log "row 2c: lease $lease was charged on chain: $("$E2E_BIN_DIR/killchain" escrow-charged -rpc "$chain_rpc" -lease "$lease")"
 
 # --- row 3: the tenant's signed stop; no VMM is left --------------------------------------------
 stop_out="$test_dir/tenant-stop.out"
