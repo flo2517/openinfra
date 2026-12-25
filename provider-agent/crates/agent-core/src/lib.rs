@@ -1285,8 +1285,9 @@ pub struct ExecutorSettings {
     pub vm_serial_log: bool,
     /// A PEM file of extra trust roots for the VM image client only, such as a provider's own
     /// image mirror. None by default: the image client trusts the built-in roots alone. The file
-    /// must be a plain file, owned by root or by the Agent's user, in a folder checked the same
-    /// way, and not writable by others. The ADR-048 §2 rule still applies to every chain it checks.
+    /// must be a plain file, owned by root or by the Agent's user and not writable by others, in a
+    /// folder that root owns up to `/`. The mirror must have a public address: the rule against the
+    /// host's own networks stays. The ADR-048 §2 rule (Ed25519) still applies to every chain.
     #[serde(default)]
     pub vm_image_trust_root: Option<PathBuf>,
     /// The supplementary group granting `/dev/kvm` access (conventionally

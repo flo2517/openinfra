@@ -376,6 +376,18 @@ fn load_trust_root_below(
     if roots.is_empty() {
         return Err(refused(format!("{} holds no certificate", path.display())));
     }
+    // The PEM reader does not look inside a block: only building a client does. A bad file is refused at the
+    // start, not at every customer's download.
+    let mut builder = reqwest::Client::builder().no_proxy();
+    for root in &roots {
+        builder = builder.add_root_certificate(root.clone());
+    }
+    builder.build().map_err(|_| {
+        refused(format!(
+            "{} holds something that is not a certificate",
+            path.display()
+        ))
+    })?;
     Ok(roots)
 }
 
@@ -737,6 +749,17 @@ mod tests {
         assert!(
             trust_root_in(directory.path(), &text).is_err(),
             "text that is not PEM certificates is refused"
+        );
+
+        let garbage = directory.path().join("garbage.pem");
+        std::fs::write(
+            &garbage,
+            "-----BEGIN CERTIFICATE-----\naGVsbG8gd29ybGQ=\n-----END CERTIFICATE-----\n",
+        )
+        .expect("write");
+        assert!(
+            trust_root_in(directory.path(), &garbage).is_err(),
+            "a PEM block that holds no certificate is refused at the start"
         );
     }
 
