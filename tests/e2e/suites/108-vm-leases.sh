@@ -192,6 +192,7 @@ start_watcher() {
 shared_loaded() { sudo -n nft list table inet openinfra_isolation >/dev/null 2>&1; }
 own_loaded() { sudo -n nft list table inet "$vm_table" >/dev/null 2>&1; }
 vmm_gone() { ! sudo pgrep -f 'cloud-h[y]pervisor' >/dev/null 2>&1; }
+refused_since() { [[ "$(grep -c "not loaded" "$agent_dir/start.log" || true)" -gt "$1" ]]; }
 disk_files() { sudo -n find "$agent_dir" -type f -size +100M 2>/dev/null | wc -l; }
 
 log "row 2d: the watcher is stopped with the VM running: the rules stay and the VM goes on"
@@ -238,6 +239,52 @@ wait_until 300 10 "no VMM is left after lease $lease" no_vmm \
   || { tail -80 "$agent_dir/start.log" >&2 || true; fail "row 3: a VMM is still running after the stop"; }
 log "row 3: the stop completed and no VMM is left"
 log "suite 108 first run: rows 0 to 3 passed"
+
+# --- row 3b (VH84 case A): the watcher is late at startup; a VM is refused, then started by the retry --
+# The watcher is stopped and the rules are erased; a new VM lease is submitted and funded. The Agent
+# refuses its start and names the missing table in its log. The watcher is started again, and the
+# Agent's retry starts the VM.
+log "row 3b: the watcher is late: a VM is submitted with no rules, refused, then started by the retry"
+"${compose[@]}" stop workload-network-policy >"$test_dir/watcher-stop3.out" 2>&1 \
+  || { cat "$test_dir/watcher-stop3.out" >&2; fail "row 3b: could not stop the watcher"; }
+sudo -n nft flush ruleset || fail "row 3b: nft flush ruleset failed"
+refusals_before="$(grep -c "not loaded" "$agent_dir/start.log" || true)"
+workload2="$(uuidgen)"
+set +e
+"$tenantctl" submit \
+  --wallet "$tenant_seed" \
+  --chain "$chain_rpc" \
+  --mailboxes "http://127.0.0.1:${mailbox_port}" \
+  --vm-image-url "$vm_url" --vm-image-sha256 "$vm_sha" --requires-vm \
+  --workload-id "$workload2" \
+  --cpu-millicores 1000 --ram-mb 512 --storage-gb 1 \
+  --duration-blocks 20000 \
+  --wait-secs 60 >"$test_dir/tenant-submit-3b.out" 2>&1
+set -e
+lease2="$(sed -n 's/^lease: *//p' "$test_dir/tenant-submit-3b.out" | head -1)"
+[[ "$lease2" =~ ^[0-9]+$ ]] || { cat "$test_dir/tenant-submit-3b.out" >&2; fail "row 3b: no lease id for the late-watcher VM"; }
+"$repo_root/deployments/scripts/fund-dev-providers.sh" "$tenant_account:suite108-tenant-3b" >"$test_dir/fund-3b.out" 2>&1 \
+  || { cat "$test_dir/fund-3b.out" >&2; fail "row 3b: could not fund the tenant for the escrow"; }
+"$tenantctl" escrow fund --wallet "$tenant_seed" --chain "$chain_rpc" --lease "$lease2" --provider "$agent_account" \
+  --max-charge 600 --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 --schema 1 \
+  --cpu-millicores 1000 --ram-mb 512 --storage-gb 1 --network-mb-per-second 0 --yes >"$test_dir/escrow-3b.out" 2>&1 \
+  || { cat "$test_dir/escrow-3b.out" >&2; fail "row 3b: the escrow of lease $lease2 could not be funded"; }
+wait_until 120 5 "the Agent refuses the VM of lease $lease2 and names the missing table" \
+  refused_since "$refusals_before" \
+  || { tail -60 "$agent_dir/start.log" >&2 || true; fail "row 3b: the Agent did not refuse the VM with the missing table named"; }
+vmm_gone || fail "row 3b: a VMM runs while the rules are missing"
+log "row 3b: the VM is refused and the log names the missing table"
+start_watcher
+wait_until 60 5 "the shared table is loaded again" shared_loaded || fail "row 3b: the watcher did not load the table again"
+wait_until 240 10 "the retry starts the VM of lease $lease2" vm_running \
+  || { tail -60 "$agent_dir/start.log" >&2 || true; fail "row 3b: the retry did not start the VM of lease $lease2"; }
+log "row 3b: the retry started the VM of lease $lease2"
+set +e
+"$E2E_BIN_DIR/tenantctl" stop --wallet "$tenant_seed" --chain "$chain_rpc" --lease-id "$lease2" --wait-secs 300 >"$test_dir/tenant-stop-3b.out" 2>&1
+stop3b_rc=$?
+set -e
+[[ "$stop3b_rc" == "0" ]] || { cat "$test_dir/tenant-stop-3b.out" >&2; fail "row 3b: the stop of lease $lease2 did not complete"; }
+wait_until 300 10 "no VMM is left after lease $lease2" vmm_gone || fail "row 3b: a VMM is still running after the stop"
 
 # --- row 4: with VMs off and no VMM running, a start removes this host's VM tables -------------
 sudo -n pkill -f "agent-cl[i] start" || true
