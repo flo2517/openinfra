@@ -352,7 +352,9 @@ metric_samples() {
 }
 
 row7_metrics_with_control_plane_stopped() {
-  # Needs the metrics reader and the streams option (#1631), and row 2's inputs. A second workload gets metrics in its
+  # Needs the metrics reader and the streams option (#1631), and row 2's inputs. Metrics write about 13 MB a day on each node,
+  # and a grant with metrics whose limits that would use up is refused before payment: so this row's limits are 20 MB a day
+  # and 40 MB in total (rows 1 to 6 carry no metrics and keep 1 MB a day and 10 MB in total). A second workload gets metrics in its
   # grant, the log Agent restarts with the metrics switch on, and the read with the Control Plane stopped must print
   # samples whose sequences only go up, and must not refuse or report a silent stream.
   local dir="$test_dir/row7" workload_id salt out lease cp_id read_rc=0
@@ -366,7 +368,7 @@ row7_metrics_with_control_plane_stopped() {
     OPENINFRA_TENANT_LOGS_ENABLED=true "$tenantctl" submit --wallet "$test_dir/wallet.key" --chain "$chain" \
       --mailboxes "$mailbox" --image "$image" --workload-id "$workload_id" --salt-hex "$salt" \
       --cpu-millicores 100 --ram-mb 32 --storage-gb 1 --duration-blocks 300 --wait-secs 120 \
-      --logs --log-key "$test_dir/storage.key" --log-day-bytes 1000000 --log-total-bytes 10000000 \
+      --logs --log-key "$test_dir/storage.key" --log-day-bytes 20000000 --log-total-bytes 40000000 \
       --log-streams stdout,stderr,metrics --log-copy "$dir/logs-grant.json" --allow-http-mailboxes >"$out" 2>&1
   ) || { cat "$out" >&2; log "row 7: submit with metrics exited non-zero"; return 1; }
   lease="$(sed -n 's/^lease: *//p' "$out" | head -n 1)"
