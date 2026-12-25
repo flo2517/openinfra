@@ -618,6 +618,7 @@ impl agent_api::specdelivery::DatabaseAdmission for PgDatabaseAdmission {
             &path,
             Some(block),
             &lease.lease_id,
+            Some(&lease.workload_id),
             lease.lease_end_unix,
             lease.resource_hash,
             lease.tenant,
