@@ -2,6 +2,7 @@ package queuenode
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -38,6 +39,11 @@ func TestHungReplicaIsSkippedForTheRound(t *testing.T) {
 		t.Skip("waits one peer timeout")
 	}
 	w := newRepairWorld(t, 3)
+	// The round keys a slow peer by its name; in a real network each name is an address, so the test gives
+	// each peer its own.
+	for i, p := range w.peers {
+		p.name = fmt.Sprintf("peer-%d", i)
+	}
 	store := newBehindStore(t)
 	r := w.behind(t, store)
 	hung := &hungPeer{RepairPeer: r.Peers[0]}
