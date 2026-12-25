@@ -717,3 +717,21 @@ This replaces "today's behaviour" as the meaning of `off` in §8, and required t
   nothing when there is no offer.
 - An Agent in `off` reports nothing free and unchanged totals.
 - `make dev-up` moves its Agent from `off` to `pull`, and the offer is then published.
+
+## Amendment 9 — reading a customer's current key on chain (Proposed)
+
+Status: Proposed. Not accepted until the repository owner accepts it after the security review.
+
+Context: a customer may rotate the key that signs their requests. The Agent checks a customer's signature against the
+key the chain holds for that customer. Without this amendment, a customer who rotated their key cannot call the
+functions they deployed, and the old key keeps working until the Agent is told otherwise.
+
+Decision:
+
+- The Agent may read a customer's current key from the chain. The read is read-only. It is made at a finalized head.
+- The read answers only for the customer named in the request. The Agent never writes to the chain for this.
+- Once the chain shows a rotated key, the old key is refused for new requests. A request already in flight keeps the
+  answer it was given.
+- When the chain cannot be read (no connection, no finalized head, or an unreadable record), the Agent refuses the
+  request. It never falls back to a key it has seen before.
+- The read adds no new key format. Signatures stay Ed25519 as in ADR-048.
