@@ -2284,12 +2284,13 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                         let vm = Arc::new(vm);
                         let full = vm_option_on;
                         bind(vm);
+                        // VH55: with the option off, the stop-only executor is bound once and the task ends;
+                        // looping would bind a new one every pass beside the lease pass.
                         if full {
                             VM_BACKEND_UP.store(true, std::sync::atomic::Ordering::SeqCst);
                             info!("the VM backend is up");
-                            // The full executor is bound: the stop-only one, if any, is replaced.
-                            return;
                         }
+                        return;
                     }
                     Err(error) => {
                         error!(

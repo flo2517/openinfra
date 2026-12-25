@@ -341,10 +341,10 @@ impl VmExecutor {
             firewall::check_isolation_loaded(runner.as_ref(), ids)?;
             cloud_hypervisor::check_landlock_support(&settings.cloud_hypervisor_binary).await?;
         }
-        let isolation_missing = if stop_only {
-            firewall::check_isolation_loaded(runner.as_ref(), ids).err()
+        let isolation = if stop_only {
+            firewall::isolation_state(runner.as_ref(), ids)
         } else {
-            None
+            firewall::IsolationState::Loaded
         };
         let engine = Arc::new(
             cloud_hypervisor::CloudHypervisorEngine::connect(
@@ -385,17 +385,25 @@ impl VmExecutor {
             Arc::new(image::HttpsImageFetcher::new()),
         )?;
         executor.recover().await?;
-        // A VM left running without the isolation table is not confined: it is stopped, since the
-        // table is not restored here. With no VM left, the missing table is only a warning.
-        if let Some(error) = isolation_missing {
-            let left = vms_holding_capacity(&executor.state, &executor.settings.vm_sockets_dir)?;
-            if left.is_empty() {
-                warn!(%error, "the isolation table is missing; no VM is left to confine");
-            } else {
-                warn!(%error, ?left, "the isolation table is missing while VMs are left: they are stopped");
-                for workload_id in &left {
-                    if let Err(stop_error) = executor.stop(workload_id).await {
-                        error!(%stop_error, %workload_id, "a VM without the isolation table could not be stopped; it stays unconfined and the stop is retried at the next start");
+        // VH56: a VM left running with no isolation table is not confined, so it is shut down
+        // with its disk kept, until its lease ends. Only a table that nft says is missing counts:
+        // an nft that did not answer stops nothing, and the next pass asks again.
+        match &isolation {
+            firewall::IsolationState::Loaded => {}
+            firewall::IsolationState::NoAnswer(reason) => {
+                error!(%reason, "the isolation table cannot be read; no VM is stopped on this answer");
+            }
+            firewall::IsolationState::Missing(reason) => {
+                let left =
+                    vms_holding_capacity(&executor.state, &executor.settings.vm_sockets_dir)?;
+                if left.is_empty() {
+                    warn!(%reason, "the isolation table is missing; no VM is left to confine");
+                } else {
+                    warn!(%reason, ?left, "the isolation table is missing while VMs are left: they are shut down, their disks kept");
+                    for workload_id in &left {
+                        if let Err(stop_error) = executor.stop_keeping_volumes(workload_id).await {
+                            error!(%stop_error, %workload_id, "a VM without the isolation table could not be shut down; it is tried again at the next start");
+                        }
                     }
                 }
             }
