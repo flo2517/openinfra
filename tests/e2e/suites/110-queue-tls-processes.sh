@@ -389,14 +389,29 @@ for i in 1 2 3 4 5; do
 done
 if [[ "$drained" -ge 1 ]]; then report ok drain "the old key read and acknowledged $drained entr(y/ies) before the rotation"; else report fail drain "nothing was read before the rotation: $(shown drain-recv-1)"; fi
 
+# Row: the next message is sent before the rotation, so it is waiting for the reader after it.
+echo "third message from suite 110" >"$work/payload3.txt"
+runc next-send "$tenantctl" queue send --wallet "$tenant_seed" --genesis-hex "$genesis_hex" --queue-id-hex "$queue_id" \
+  --consumer-key-file "$consumer_key" --deadline-block 5000 --replicas-file "$work/replicas.json" \
+  --bundle-file "$work/bundle.json" --chain "$chain" --payload-file "$work/payload3.txt"
+if grep -q "confirmed by 5 of 5\|confirmed by 4 of 5" "$work/next-send.out" "$work/next-send.err"; then report ok next-sent "the next message was stored before the rotation"; else report fail next-sent "$(shown next-send)"; fi
+
 rotate_key rot1 "$tenant_seed" "$work/tenant2.key"
 if grep -q "^rotated:" "$work/rot1.out"; then report ok rotate1 "the tenant rotated its key once"; else report fail rotate1 "first rotation did not finalize: $(shown rot1)"; fi
 
-# Row: the new key cannot read what was waiting: it has no read record, so the read is refused and nothing is printed.
+# Row: the reader's record moves with the rotation (QG231), so the new key reads the NEXT message, opened, and acks it.
 runc new-recv "$tenantctl" queue receive --wallet "$work/tenant2.key" --genesis-hex "$genesis_hex" --producer-hex "$producer_short" \
   --bundle "$work/bundle.json" --chain-rpc "$chain" --replicas-file "$work/replicas.json" \
   --queue-id-hex "$queue_id" --consumer-private-file "$consumer_private" --producer-pub-file "$producer_pub"
-if [[ "$(cat "$work/new-recv.rc")" != 0 ]] && ! grep -q '"sequence"' "$work/new-recv.out"; then report ok new-key-no-read "the rotated-in key reads nothing: $(shown new-recv)"; else report fail new-key-no-read "the rotated-in key read something: $(shown new-recv)"; fi
+new_text="$(python3 -c 'import json,sys,base64; print(base64.b64decode(json.loads(sys.stdin.read())["plaintext_base64"]).decode())' <"$work/new-recv.out" 2>/dev/null || true)"
+new_seq="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read())["sequence"])' <"$work/new-recv.out" 2>/dev/null || true)"
+if [[ "$new_text" == "third message from suite 110" && -n "$new_seq" ]]; then report ok new-key-reads-next "the rotated-in key reads the next message (sequence $new_seq) opened with the sent payload"; else report fail new-key-reads-next "$(shown new-recv)"; fi
+if [[ -n "$new_seq" ]]; then
+  runc new-ack "$tenantctl" queue ack --wallet "$work/tenant2.key" --genesis-hex "$genesis_hex" --producer-hex "$producer_short" \
+    --bundle "$work/bundle.json" --chain-rpc "$chain" --replicas-file "$work/replicas.json" \
+    --queue-id-hex "$queue_id" --sequence "$new_seq"
+  if grep -q "acknowledged sequence $new_seq" "$work/new-ack.out"; then report ok new-key-acks "the rotated-in key acknowledges sequence $new_seq"; else report fail new-key-acks "$(shown new-ack)"; fi
+fi
 
 # Row: the old wallet file, after the rotation, is refused by the nodes (their check is under the key in force).
 runc old-recv "$tenantctl" queue receive --wallet "$tenant_seed" --genesis-hex "$genesis_hex" --producer-hex "$producer_short" \
