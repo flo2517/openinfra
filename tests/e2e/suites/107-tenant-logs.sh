@@ -95,8 +95,16 @@ done
 chain_spec_path="$test_dir/chain-spec-dev.json"
 export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/$(e2e_port BLOCKCHAIN_P2P_PORT 30333)/p2p/$(blockchain_node_peer_id)" \
   || fail "chain spec export failed"
+# A stopped Agent keeps its offer on chain (the pallet has no offer expiry), and run 51785662461 placed row 1 on the
+# stopped Compose Agent. So its offer is withdrawn while it still runs, with `pause`, before it is stopped. Cleanup
+# starts it and resumes it, so the rest of the stack offers again.
+if ! pause_out="$("${compose[@]}" exec -T provider-agent openinfra-agent pause 2>&1)"; then
+  echo "$pause_out" >&2
+  fail "could not withdraw the Compose Agent's offer before stopping it"
+fi
+log "the Compose Agent's offer is off the chain: $(tail -n 1 <<<"$pause_out")"
 "${compose[@]}" stop provider-agent >/dev/null 2>&1 || fail "could not stop the Compose Agent"
-register_cleanup "docker compose --env-file '$repo_root/.env' -f '$repo_root/deployments/docker-compose.yml' start provider-agent >/dev/null 2>&1 || true"
+register_cleanup "docker compose --env-file '$repo_root/.env' -f '$repo_root/deployments/docker-compose.yml' start provider-agent >/dev/null 2>&1 && docker compose --env-file '$repo_root/.env' -f '$repo_root/deployments/docker-compose.yml' exec -T provider-agent openinfra-agent resume >/dev/null 2>&1 || true"
 log_dir="$test_dir/log-agent"
 log_pid_file="$test_dir/log-agent.pid"
 register_cleanup "kill \$(cat '$log_pid_file' 2>/dev/null) >/dev/null 2>&1 || true"
