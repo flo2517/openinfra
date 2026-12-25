@@ -518,7 +518,7 @@ fetches b a || fail "source line: b cannot fetch from a"
 # The nginx image links its access log to stdout, so the line is read from `docker logs`, not from the file: the
 # last /nonce request names the peer. Each read has a time limit, and the line is waited for a few seconds (it is
 # written after the response).
-source_line() { timeout 20 dm "${on[a]}" logs "${cont[a]}" 2>&1 | grep '"GET /nonce' | tail -1; }
+source_line() { timeout 20 docker -H "unix://$(docker_socket "${on[a]}")" logs "${cont[a]}" 2>&1 | grep '"GET /nonce' | tail -1; }
 source_addr=""
 for _ in 1 2 3 4 5 6 7 8 9 10; do # at most 20 s: the line is written after the response
   source_addr="$(source_line | awk '{print $1}')" || source_addr=""
