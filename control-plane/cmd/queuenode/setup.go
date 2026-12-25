@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/queuenode"
 	"github.com/openinfra/network/internal/queueregistry"
 	"github.com/openinfra/network/internal/queuereplica"
@@ -116,6 +117,18 @@ func openNode(s nodeSetup) (*queuenode.Node, *queuestore.Store, error) {
 				return nil
 			}
 			return a.Policy.Consumers
+		},
+		// A producer that the policy no longer lists takes no entries, so its newest segment can go too (QG162).
+		Producers: func(queueID []byte) [][32]byte {
+			a, ok := s.Admissions.Admitted(queueID)
+			if !ok {
+				return nil
+			}
+			keys := make([][32]byte, 0, len(a.Policy.Producers))
+			for _, p := range a.Policy.Producers {
+				keys = append(keys, compositesig.ShortID(p))
+			}
+			return keys
 		},
 		BlockHeight: func() uint64 {
 			if h, err := s.Registry.FinalizedHeight(); err == nil {

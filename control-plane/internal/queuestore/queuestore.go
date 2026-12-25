@@ -64,6 +64,10 @@ type Config struct {
 	// segment is freed only after retention has passed AND every entry in it is
 	// acked by every one of them (Amendment 5, "Space"). Nil or empty frees nothing.
 	Consumers func(queueID []byte) [][32]byte
+	// Producers lists the producer keys the queue's policy lists (ShortID of each composite key). A chain
+	// whose producer is not listed takes no more entries, so its newest segment is freed too once it is
+	// acked and past retention (QG162). Nil treats every chain as listed.
+	Producers func(queueID []byte) [][32]byte
 	// BlockHeight returns the finalized block height. Leases are measured in
 	// blocks (ADR-060 §2), never in wall time. Lease calls fail without it.
 	BlockHeight func() uint64
@@ -353,7 +357,8 @@ func (s *Store) Sweep() (int, error) {
 		if len(consumers) == 0 {
 			continue
 		}
-		for len(c.segs) > 1 && c.segs[0].newest < cutoff && s.segmentAckedByAll(c, pk, consumers) {
+		unlisted := s.cfg.Producers != nil && !containsKey(s.cfg.Producers(qid), pk)
+		for len(c.segs) > 0 && (len(c.segs) > 1 || unlisted) && c.segs[0].newest < cutoff && s.segmentAckedByAll(c, pk, consumers) {
 			seg := c.segs[0]
 			// QG40: the first retained sequence is durable before the file goes, so a
 			// missing oldest file is seen at open as expiry, never as a lost chain.
@@ -382,6 +387,16 @@ func (s *Store) Sweep() (int, error) {
 	}
 	removed += s.sweepForkRecords(cutoff)
 	return removed, nil
+}
+
+// containsKey reports whether key is in keys.
+func containsKey(keys [][32]byte, key [32]byte) bool {
+	for _, k := range keys {
+		if k == key {
+			return true
+		}
+	}
+	return false
 }
 
 // segmentAckedByAll reports whether every entry in the oldest segment of c is
