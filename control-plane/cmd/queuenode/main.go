@@ -213,6 +213,7 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	// repair and the behind check. A queue this node already holds entries for stays open for reads and
 	// acknowledgements, and refuses new entries, when the settings were lowered.
 	for qhex, b := range bundleByQueue {
+		store.SetQueueProducers(b.QueueID, len(b.Policy.Producers))
 		closed, err := node.ReserveQueueAt(b.QueueID, b.Policy.MaxBytes)
 		if err != nil {
 			fmt.Fprintf(out, "queue %s is not served by this node: %v\n", qhex, err)

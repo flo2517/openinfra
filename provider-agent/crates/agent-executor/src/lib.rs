@@ -373,6 +373,23 @@ pub trait ContainerEngine: Send + Sync {
             "this engine has no per-tenant networks".to_string(),
         ))
     }
+    /// The one IPv4 subnet Docker gave `network`, read back from the network itself. Refused unless
+    /// there is exactly one: nothing is guessed.
+    async fn tenant_network_subnet(
+        &self,
+        _network: &TenantNetwork,
+    ) -> Result<String, ExecutorError> {
+        Err(ExecutorError::Engine(
+            "this engine cannot read a tenant network's subnet".to_string(),
+        ))
+    }
+    /// The one IPv4 subnet of the network `container_id` is on, read back from Docker at the moment of the call.
+    /// Refused unless the container is on exactly one network with exactly one IPv4 subnet.
+    async fn container_tenant_subnet(&self, _container_id: &str) -> Result<String, ExecutorError> {
+        Err(ExecutorError::Engine(
+            "this engine cannot read a container's subnet".to_string(),
+        ))
+    }
     /// Removes `tenant`'s network. Absent already is success.
     async fn remove_tenant_network(&self, _tenant: TenantAccount) -> Result<(), ExecutorError> {
         Ok(())
@@ -1937,6 +1954,34 @@ fn check_new_container(
     }
 }
 
+/// The one IPv4 subnet of the named network, read back from Docker; refused unless there is exactly one.
+async fn network_ipv4_subnet(docker: &Docker, name: &str) -> Result<String, ExecutorError> {
+    let inspected = docker
+        .inspect_network::<String>(name, None)
+        .await
+        .map_err(|error| {
+            ExecutorError::Engine(format!("cannot read the tenant's network: {error}"))
+        })?;
+    let subnets: Vec<String> = inspected
+        .ipam
+        .and_then(|ipam| ipam.config)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|config| config.subnet)
+        .filter(|subnet| !subnet.contains(':'))
+        .collect();
+    match subnets.as_slice() {
+        [only] => Ok(only.clone()),
+        [] => Err(ExecutorError::Engine(
+            "the tenant's network has no IPv4 subnet to write the access file with".to_string(),
+        )),
+        _ => Err(ExecutorError::Engine(
+            "the tenant's network has more than one IPv4 subnet: the access file cannot name one"
+                .to_string(),
+        )),
+    }
+}
+
 /// Refuses a network that carries a tenant's name without being the one the
 /// Agent would have created for them.
 fn check_tenant_network(
@@ -2361,6 +2406,36 @@ impl ContainerEngine for BollardEngine {
     async fn verify_isolation(&self) -> Result<(), ExecutorError> {
         Self::ensure_workload_network(&self.docker).await?;
         self.probe_network(WORKLOAD_NETWORK_NAME).await
+    }
+
+    async fn tenant_network_subnet(
+        &self,
+        network: &TenantNetwork,
+    ) -> Result<String, ExecutorError> {
+        network_ipv4_subnet(&self.docker, network.name()).await
+    }
+
+    async fn container_tenant_subnet(&self, container_id: &str) -> Result<String, ExecutorError> {
+        let inspected = self
+            .docker
+            .inspect_container(container_id, None)
+            .await
+            .map_err(|error| {
+                ExecutorError::Engine(format!("cannot read the container: {error}"))
+            })?;
+        let networks: Vec<String> = inspected
+            .network_settings
+            .and_then(|settings| settings.networks)
+            .unwrap_or_default()
+            .into_keys()
+            .collect();
+        match networks.as_slice() {
+            [only] => network_ipv4_subnet(&self.docker, only).await,
+            _ => Err(ExecutorError::Engine(
+                "the database's container is not on exactly one network: no subnet is read"
+                    .to_string(),
+            )),
+        }
     }
 
     async fn ensure_tenant_network(
@@ -7526,7 +7601,7 @@ impl Executor for DockerExecutor {
     }
 }
 
-/// VH49: the VM executor, bound once the Agent has started. Until one is set, every VM request
+/// The VM executor, bound once the Agent has started. Until one is set, every VM request
 /// is refused with `VmDisabled`, and nothing reaches the container path. The Agent's start-up
 /// retries the VM backend at each pass, and sets it here when it comes up.
 #[derive(Clone, Default)]
@@ -7689,6 +7764,34 @@ impl RoutingExecutor {
     /// idempotent no-op for one; `get_status`/`usage_summary` surface the
     /// identical `WorkloadNotFound` from either executor), so which one
     /// answers does not change the outcome.
+    /// The answer to a stop for a workload with no record. The VM side answers `VmDisabled` while
+    /// the VM option is off or its backend has not started: that is no VM here, so the Docker answer
+    /// stands. Any other VM error is passed on, and so is `VmDisabled` while the records show VMs.
+    fn no_record_answer(&self, docker: Result<()>, vm: Result<()>) -> Result<()> {
+        docker?;
+        match vm {
+            Ok(()) => Ok(()),
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<ExecutorError>(),
+                    Some(ExecutorError::VmDisabled)
+                ) && !self.vm_records_exist() =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Whether this Agent's records hold a VM workload. A records file that cannot be read counts
+    /// as yes: a VM may then be left behind.
+    fn vm_records_exist(&self) -> bool {
+        self.state
+            .workloads()
+            .map(|records| records.iter().any(|r| r.runtime == WorkloadRuntime::Vm))
+            .unwrap_or(true)
+    }
+
     fn executor_for(&self, runtime: Option<WorkloadRuntime>) -> Result<&Arc<dyn Executor>> {
         match runtime {
             Some(WorkloadRuntime::Vm) => self
@@ -7779,13 +7882,36 @@ impl Executor for RoutingExecutor {
     }
 
     async fn stop(&self, workload_id: &str) -> Result<()> {
-        let runtime = self.runtime_of(workload_id);
-        self.executor_for(runtime)?.stop(workload_id).await
+        match self.runtime_of(workload_id) {
+            Some(runtime) => self.executor_for(Some(runtime))?.stop(workload_id).await,
+            None => {
+                // No record: a VM under this workload's key may still run, so the VM executor is asked too.
+                let docker = self.docker.stop(workload_id).await;
+                let vm = match &self.vm {
+                    Some(vm) => vm.stop(workload_id).await,
+                    None => Ok(()),
+                };
+                self.no_record_answer(docker, vm)
+            }
+        }
     }
 
     async fn stop_at_term(&self, workload_id: &str) -> Result<()> {
-        let runtime = self.runtime_of(workload_id);
-        self.executor_for(runtime)?.stop_at_term(workload_id).await
+        match self.runtime_of(workload_id) {
+            Some(runtime) => {
+                self.executor_for(Some(runtime))?
+                    .stop_at_term(workload_id)
+                    .await
+            }
+            None => {
+                let docker = self.docker.stop_at_term(workload_id).await;
+                let vm = match &self.vm {
+                    Some(vm) => vm.stop_at_term(workload_id).await,
+                    None => Ok(()),
+                };
+                self.no_record_answer(docker, vm)
+            }
+        }
     }
 
     async fn stop_keeping_volumes(&self, workload_id: &str) -> Result<bool> {
@@ -10971,6 +11097,12 @@ mod tests {
         );
     }
 
+    /// The fake chain clock of the retention tests: it starts at the host's time, as a real chain's reading
+    /// does, so the host's deadline and the chain's date are on one scale. The test moves it forward.
+    fn host_time_chain_clock() -> Arc<FixedClock> {
+        FixedClock::at(Some(now_unix()))
+    }
+
     fn now_unix() -> i64 {
         std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -11055,7 +11187,7 @@ mod tests {
         assert!(retained_until(&executor, &database).is_some());
         let volume = retained_volume_name(&executor, &database);
         let deadline = retained_until(&executor, &database).expect("deadline");
-        let clock = FixedClock::at(Some(1_000));
+        let clock = host_time_chain_clock();
         executor.chain_clock = Some(clock.clone());
         assert!(executor
             .sweep_expired_database_volumes_at(deadline)
@@ -11063,7 +11195,7 @@ mod tests {
             .expect("anchor")
             .is_empty());
 
-        clock.set(Some(1_000 + retention_secs() - 1));
+        clock.set(Some(deadline - 1));
         assert!(
             executor
                 .sweep_expired_database_volumes_at(deadline - 1)
@@ -11073,7 +11205,7 @@ mod tests {
             "deleted before seven days on the chain"
         );
 
-        clock.set(Some(1_000 + retention_secs()));
+        clock.set(Some(deadline));
         assert_eq!(
             executor
                 .sweep_expired_database_volumes_at(deadline)
@@ -11142,13 +11274,14 @@ mod tests {
             entry.chain_period_secs >= retention_secs(),
             "a disputed database gets less than the full chain period"
         );
-        let host_now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let anchored = executor
+            .state
+            .anchor_volume_chain(&database, now_unix())
+            .expect("anchor")
+            .expect("entry");
         assert!(
-            entry.chain_period_secs >= deadline - host_now - 60,
-            "the chain period stops before the host's deadline"
+            anchored.chain_until.unwrap_or(0) >= deadline,
+            "the chain's date stops before the host's deadline"
         );
         assert!(
             deadline >= now_unix() + 3_600 + retention_secs() - 60,
@@ -11198,9 +11331,9 @@ mod tests {
                 .await
                 .expect("lease pass");
             let deadline = retained_until(&executor, &database).expect("deadline");
-            let clock = FixedClock::at(Some(1_000));
+            let clock = host_time_chain_clock();
             executor.chain_clock = Some(clock.clone());
-            let mut chain = 1_000i64;
+            let mut chain = now_unix();
             let mut host = deadline - retention_secs();
             // The chain reading at the first sweep after the end: the seven days count from here.
             let mut anchored: Option<i64> = None;
@@ -11359,7 +11492,7 @@ mod tests {
         executor.stop(&tenant).await.expect("tenant stop");
         let volume = retained_volume_name(&executor, &database);
         let deadline = retained_until(&executor, &database).expect("deadline");
-        let clock = FixedClock::at(Some(1_000));
+        let clock = host_time_chain_clock();
         executor.chain_clock = Some(clock.clone());
         assert!(executor
             .sweep_expired_database_volumes_at(deadline)
@@ -11367,7 +11500,7 @@ mod tests {
             .expect("anchor")
             .is_empty());
 
-        clock.set(Some(1_000 + retention_secs() - 1));
+        clock.set(Some(deadline - 1));
         assert!(
             executor
                 .sweep_expired_database_volumes_at(deadline - 1)
@@ -11377,7 +11510,7 @@ mod tests {
             "deleted before the retention"
         );
 
-        clock.set(Some(1_000 + retention_secs()));
+        clock.set(Some(deadline));
         assert_eq!(
             executor
                 .sweep_expired_database_volumes_at(deadline)
@@ -20351,7 +20484,7 @@ mod routing_tests {
     }
 
     #[tokio::test]
-    async fn stop_and_status_for_an_unknown_workload_default_to_docker() {
+    async fn stop_for_an_unknown_workload_asks_docker_and_the_vm_executor() {
         let directory = tempfile::tempdir().expect("dir");
         let state = Arc::new(LocalState::open(directory.path()).expect("state"));
         let docker = Arc::new(FakeExecutor::default());
@@ -20364,7 +20497,69 @@ mod routing_tests {
             .expect("stop of an unknown id");
 
         assert_eq!(docker.stopped.lock().expect("lock").len(), 1);
-        assert!(vm.stopped.lock().expect("lock").is_empty());
+        // A VM under the id's key may run although its record is lost, so the VM executor is asked too.
+        assert_eq!(vm.stopped.lock().expect("lock").len(), 1);
+    }
+
+    /// With the VM option off, agent-cli binds no VM executor yet: the late one answers `VmDisabled`.
+    /// A stop with no record must then answer as Docker does (as on main), not fail.
+    #[tokio::test]
+    async fn a_stop_with_no_record_succeeds_when_the_vm_option_is_off() {
+        let directory = tempfile::tempdir().expect("dir");
+        let state = Arc::new(LocalState::open(directory.path()).expect("state"));
+        let docker = Arc::new(FakeExecutor::default());
+        let late = Arc::new(LateVmExecutor::default());
+        let router = RoutingExecutor::new(docker.clone(), Some(late.clone()), state);
+
+        router
+            .stop("never-heard-of-this-workload")
+            .await
+            .expect("stop");
+        router
+            .stop_at_term("never-heard-of-this-workload")
+            .await
+            .expect("stop at term");
+        assert_eq!(docker.stopped.lock().expect("lock").len(), 2);
+    }
+
+    /// A VM backend that failed to start, while records still hold a VM, is an honest error.
+    #[tokio::test]
+    async fn a_stop_with_no_record_is_an_error_while_a_vm_record_is_left() {
+        let directory = tempfile::tempdir().expect("dir");
+        let state = Arc::new(LocalState::open(directory.path()).expect("state"));
+        let docker = Arc::new(FakeExecutor::default());
+        let late = Arc::new(LateVmExecutor::default());
+        let router = RoutingExecutor::new(docker.clone(), Some(late.clone()), state.clone());
+        let vm_record = agent_core::local_state::WorkloadRecord {
+            tenant: None,
+            tenant_network: false,
+            volume_uuid: None,
+            tenant_key: None,
+            gpu_devices: Vec::new(),
+            workload_id: Uuid::new_v4().to_string(),
+            lease_id: Uuid::new_v4().to_string(),
+            image: "registry.example/image:tag".to_string(),
+            spec_hash: [0u8; 32],
+            container_id: None,
+            vm_handle: Some("oinfra00000001".to_string()),
+            runtime: agent_core::local_state::WorkloadRuntime::Vm,
+            phase: agent_core::local_state::WorkloadPhase::Running,
+            egress_mbps: 0,
+            rate_limited: false,
+            lease_end: None,
+            first_lease_end: None,
+            volume_mounts: Vec::new(),
+            security_group_rules: None,
+            security_groups_applied: false,
+            verified_deploy: None,
+            chain: None,
+        };
+        state.reserve_workload(&vm_record, 1).expect("record");
+
+        assert!(
+            router.stop("never-heard-of-this-workload").await.is_err(),
+            "a VM record is left, and no VM backend answers for it"
+        );
     }
 }
 
@@ -20898,5 +21093,69 @@ mod docker_room_guide_tests {
             docker_room_needed(2 << 30, 1 << 30),
             (2 << 30) + 4 * one_pull + (1 << 30)
         );
+    }
+}
+
+#[cfg(test)]
+mod subnet_docker_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "needs a Docker daemon: it makes a network and a container, then removes them"]
+    async fn a_containers_subnet_is_read_back_from_docker() {
+        let engine = BollardEngine::connect().expect("the Docker daemon");
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let network = format!("oi-subnet-{tag}");
+        let container = format!("oi-subnet-{tag}-c");
+        engine
+            .docker
+            .create_network(CreateNetworkOptions {
+                name: network.clone(),
+                driver: "bridge".to_string(),
+                ipam: bollard::models::Ipam {
+                    config: Some(vec![bollard::models::IpamConfig {
+                        subnet: Some("10.250.7.0/24".to_string()),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .expect("the test network");
+        let made = engine
+            .docker
+            .create_container(
+                Some(bollard::container::CreateContainerOptions {
+                    name: container.clone(),
+                    ..Default::default()
+                }),
+                bollard::container::Config {
+                    image: Some("alpine:3.20".to_string()),
+                    cmd: Some(vec!["sleep".to_string(), "60".to_string()]),
+                    host_config: Some(bollard::models::HostConfig {
+                        network_mode: Some(network.clone()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await;
+        let subnet = match made {
+            Ok(_) => engine.container_tenant_subnet(&container).await,
+            Err(error) => Err(ExecutorError::Engine(error.to_string())),
+        };
+        let _ = engine
+            .docker
+            .remove_container(
+                &container,
+                Some(bollard::container::RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await;
+        let _ = engine.docker.remove_network(&network).await;
+        assert_eq!(subnet.expect("the subnet"), "10.250.7.0/24");
     }
 }
