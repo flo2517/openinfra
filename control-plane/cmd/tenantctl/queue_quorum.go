@@ -354,12 +354,12 @@ func firstOpenable(responses []*queuev1.ReceiveResponse, idx []int, open func(*q
 	return -1
 }
 
-// receiveQuorum runs the quorum read for the consumer. It delivers only on a
-// write quorum, records nothing and acks nothing otherwise.
 // readNoticeWriter is the command's error output: the reader-start notice goes
 // there, so it cannot be read as a message.
 var readNoticeWriter io.Writer = os.Stderr
 
+// receiveQuorum runs the quorum read for the consumer. It delivers only on a
+// write quorum, records nothing and acks nothing otherwise.
 func receiveQuorum(out io.Writer, f *queueFlags, queueBytes []byte, req *queuev1.ReceiveRequest, src quorumSource,
 	sk *hybridkem.PrivateKey, pinned []byte) error {
 	producer := [32]byte(req.ProducerKey)
@@ -591,6 +591,19 @@ func setReplicaDial(f *queueFlags, src quorumSource, replicaSet [][32]byte) erro
 	f.dial = dial
 	f.signChainURL = src.chainURL
 	return nil
+}
+
+// startNotice is what a reader with no record is told when it starts above
+// sequence 1. A replica answers its first entry that this account has not
+// settled, so the entries before start may be freed, or may be entries this
+// account acknowledged itself before its record was lost. The reader cannot tell
+// the two apart, so the notice names both and the record's path.
+func startNotice(recPath string, producer [32]byte, start uint64) string {
+	return fmt.Sprintf("notice: there was no read record for this queue at %s, so this reader starts at sequence %d of producer %x. "+
+		"The replicas no longer offer it the entries before that one, and they are not delivered to it. "+
+		"For a reader added to the queue later, those entries were freed. "+
+		"If this account has read this queue before, its read record is LOST: the entries it acknowledged are not delivered again, "+
+		"and one it opened without acknowledging is delivered a second time\n", recPath, start, producer)
 }
 
 // startSequence is where a reader with no record starts when the replicas have

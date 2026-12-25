@@ -25,8 +25,10 @@ type consumerRecord struct {
 	ProducerKey    string `json:"producer_key"`
 	AckedSequence  uint64 `json:"acked_sequence"`
 	AckedEntryHash string `json:"acked_entry_hash"`
-	// StartedAt is the first sequence this reader took when the replicas had
-	// freed the entries before it (ADR-084 Amendment 5). Zero for a reader that
+	// StartedAt is the first sequence this reader took when it had no record and
+	// the replicas no longer offered the entries before it: they were freed
+	// (ADR-084 Amendment 5), or this account settled them before its record was
+	// lost. Zero for a reader that
 	// started at the queue's first entry.
 	StartedAt uint64         `json:"started_at,omitempty"`
 	Delivered *consumerEntry `json:"delivered,omitempty"`
@@ -226,8 +228,8 @@ func receivedEntryHash(resp *queuev1.ReceiveResponse, queueID []byte, producer [
 }
 
 // startAt makes a reader with no record begin at sequence start: the first
-// sequence a quorum of replicas still holds. The entries before it were freed,
-// so no ack can be checked against them, and the record names the start.
+// sequence a quorum of replicas offers it. No ack of an entry before it is
+// recorded here, so none can be checked, and the record names the start.
 func (r *consumerRecord) startAt(start uint64) error {
 	if start < 2 || r.AckedSequence != 0 || r.Delivered != nil || r.StartedAt != 0 || r.Quorum || len(r.Owed) != 0 {
 		return errors.New("a reader that already has a record cannot start at a later sequence: refused")

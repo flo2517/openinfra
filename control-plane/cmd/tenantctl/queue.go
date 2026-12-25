@@ -269,7 +269,7 @@ func recordAndOpen(out io.Writer, recPath string, queueBytes []byte, producer [3
 	}
 	if start > 0 {
 		// Once per reader: the record now names the start, so no later read prints it again.
-		fmt.Fprintf(readNoticeWriter, "notice: the entries of this queue before sequence %d were freed by the replicas; this reader starts at sequence %d, and the freed entries are not delivered to it\n", start, start)
+		fmt.Fprint(readNoticeWriter, startNotice(recPath, producer, start))
 	}
 	return writeOpened(out, resp.Sequence, plaintext)
 }
