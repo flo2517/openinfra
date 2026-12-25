@@ -23668,6 +23668,8 @@ mod tenant_network_conflict_tests {
     #[ignore = "needs a real Docker daemon"]
     async fn dp21_every_container_state_that_may_run_keeps_the_volume() {
         let engine = BollardEngine::connect().expect("docker");
+        // The pinned probe image: the workflow fetches it as a shared image, so no pull from the tag.
+        let busybox = agent_core::default_isolation_probe_image();
         let docker = |args: &[&str]| {
             let out = std::process::Command::new("docker")
                 .args(args)
@@ -23692,7 +23694,7 @@ mod tenant_network_conflict_tests {
                     "none",
                     "-v",
                     &mount,
-                    "busybox:1.36",
+                    &busybox,
                     "sh",
                     "-c",
                     "echo customer > /data/file",
@@ -23719,7 +23721,7 @@ mod tenant_network_conflict_tests {
                     "openinfra.kind=managed-postgres",
                     "--label",
                     &workload,
-                    "busybox:1.36",
+                    &busybox,
                     "sh",
                     "-c",
                     command,
@@ -23767,7 +23769,7 @@ mod tenant_network_conflict_tests {
                     "none",
                     "-v",
                     &mount,
-                    "busybox:1.36",
+                    &busybox,
                     "cat",
                     "/data/file",
                 ]);
