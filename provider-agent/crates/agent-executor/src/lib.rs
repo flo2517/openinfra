@@ -283,6 +283,13 @@ pub trait ContainerEngine: Send + Sync {
     }
     /// Waits for a container to stop and returns its exit status; `None` when it did not stop within
     /// `timeout`. The default refuses, so an engine that cannot wait never reports a run as complete.
+    /// The network a container was made on, as Docker reports it (`none` for a run with no network). The
+    /// default refuses, so an engine that cannot say never counts as isolated.
+    async fn network_mode(&self, _container_id: &str) -> Result<String, ExecutorError> {
+        Err(ExecutorError::Engine(
+            "this engine cannot report a container's network".to_string(),
+        ))
+    }
     async fn wait_exit(
         &self,
         _container_id: &str,
@@ -2642,6 +2649,18 @@ impl ContainerEngine for BollardEngine {
         // once the init process runs, even if the program then does not.
         Ok(state.running != Some(true)
             && state.started_at.as_deref() == Some("0001-01-01T00:00:00Z"))
+    }
+
+    async fn network_mode(&self, container_id: &str) -> Result<String, ExecutorError> {
+        let response = self
+            .docker
+            .inspect_container(container_id, None)
+            .await
+            .map_err(container_error)?;
+        Ok(response
+            .host_config
+            .and_then(|host| host.network_mode)
+            .unwrap_or_default())
     }
 
     async fn wait_exit(

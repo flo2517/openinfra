@@ -4501,14 +4501,17 @@ async fn run_setup_on_a_real_daemon_keeps_the_status_and_the_time_limit() {
         cmd: cmd.iter().map(|c| c.to_string()).collect(),
     };
     let minute = std::time::Duration::from_secs(60);
+    // FS8: the run goes through the real wrapper, which has no hook: a run with no network is the only start it allows.
+    let guarded = crate::started::GuardedEngine::new(std::sync::Arc::new(engine), None);
+    let engine = &guarded;
 
     let failed = run("oi-setup-fail", &["sh", "-c", "exit 3"]);
-    let refused = run_setup(&engine, &failed, &volume, minute).await;
+    let refused = run_setup(engine, &failed, &volume, minute).await;
     assert!(refused.is_err(), "a run that exits 3 is refused");
 
     let slow = run("oi-setup-slow", &["sleep", "60"]);
     let started = std::time::Instant::now();
-    let over = run_setup(&engine, &slow, &volume, std::time::Duration::from_secs(3)).await;
+    let over = run_setup(engine, &slow, &volume, std::time::Duration::from_secs(3)).await;
     assert!(over.is_err(), "a run over its limit is refused");
     assert!(
         started.elapsed() < std::time::Duration::from_secs(30),
@@ -4517,7 +4520,7 @@ async fn run_setup_on_a_real_daemon_keeps_the_status_and_the_time_limit() {
 
     let clean = run("oi-setup-ok", &["true"]);
     assert!(
-        run_setup(&engine, &clean, &volume, minute).await.is_ok(),
+        run_setup(engine, &clean, &volume, minute).await.is_ok(),
         "a clean run is accepted"
     );
 
