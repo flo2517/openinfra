@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/hex"
 	"errors"
 	"log/slog"
 	"net"
@@ -57,6 +58,24 @@ type app struct {
 	ownTable  *ownname.Table
 	// ownStart runs the resolvers' start check before the own-domain intake serves; a failure stops it.
 	ownStart func(ctx context.Context) error
+	// ownRoute is the own-domain gateway, its builder and its source; zero when the switch is off.
+	ownRoute ownRoutes
+}
+
+// ownRoutes is the own-domain half of the app: its own gateway, builder and source.
+type ownRoutes struct {
+	gw      *gateway.Gateway
+	builder *gateway.RouteBuilder
+	src     *gatewaychain.OwnRouteSource
+}
+
+func containsLease(leases []uint64, l uint64) bool {
+	for _, x := range leases {
+		if x == l {
+			return true
+		}
+	}
+	return false
 }
 
 // proberFor builds the endpoint prober for a route. The command uses gateway.NewProberFor;
@@ -110,6 +129,9 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 	if err != nil {
 		return nil, err
 	}
+	var liveOwn *gateway.Gateway
+	var sniCut *gateway.SNIListener
+	var ownRoute ownRoutes
 	builder, err := gateway.NewRouteBuilder(gw, joined, pr, gateway.Group{Consumer: s.consumer, Commitment: s.commitment}, gateway.DefaultRouteTTL, now)
 	if err != nil {
 		return nil, err
@@ -131,7 +153,16 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 	}
 	builder.WithHead(head)
 	var own *gateway.OwnIntake
-	ownTable := ownname.NewTable(4096, 64, 4096, s.ownSuffix, func(uint64) bool { return false }, func(string, uint64) {})
+	// The own-domain table asks the builder whether a lease's route is live (60 s, fail closed
+	// until the first good refresh) and cuts a revoked lease's connections on the SNI listener.
+	// Both are set once those exist; until then nothing is live and nothing is cut.
+	ownTable := ownname.NewTable(4096, 64, 4096, s.ownSuffix,
+		func(lease uint64) bool { return liveOwn != nil && containsLease(liveOwn.LiveLeases(), lease) },
+		func(name string, lease uint64) {
+			if sniCut != nil {
+				sniCut.CutLease(name, lease)
+			}
+		})
 	if s.ownDomain {
 		if s.ownAddr == "" {
 			return nil, errors.New("--own-domain needs --own-addr")
@@ -147,6 +178,7 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 			Leases:      gatewaychain.Leases{Chain: chain},
 			Head:        readHead,
 			PresentKey:  gatewaychain.OwnPresentKey(chain),
+			Served:      func(lease uint64) bool { return liveOwn != nil && containsLease(liveOwn.LiveLeases(), lease) },
 			RecordCheck: s.ownRecordCheck,
 			CNAMECheck:  s.ownCNAMECheck,
 			// No live check is wired yet, so the table serves nothing (fail closed).
@@ -161,6 +193,47 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 			return nil, err
 		}
 		builder.WithLeaseEnd(func(lease uint64) { own.LeaseEnded(lease) })
+		// The own-domain leases have their own gateway and builder (ADR-082 Amendment 1): the
+		// group's refresh, its budget and its routes are not shared with them.
+		ownGW, err := gateway.New(gateway.Config{
+			Enabled:                true,
+			ListenAddr:             s.routeAddr,
+			AllowLoopbackEndpoints: s.dev,
+			GatewayAccount:         s.account,
+			TransportKey:           s.transportKey,
+			AllowedObservers:       []string{gateway.SelfObserver},
+			NoOwnAddresses:         true,
+			Quorum:                 1,
+			Now:                    now,
+		})
+		if err != nil {
+			return nil, err
+		}
+		ownPr, err := prober(ownGW)
+		if err != nil {
+			return nil, err
+		}
+		ownSrc := &gatewaychain.OwnRouteSource{Base: source, Want: func() map[uint64][32]byte {
+			out := map[uint64][32]byte{}
+			for l, acct := range ownTable.LeaseAccounts() {
+				var k [32]byte
+				b, err := hex.DecodeString(acct)
+				if err != nil || len(b) != 32 {
+					continue
+				}
+				copy(k[:], b)
+				out[l] = k
+			}
+			return out
+		}}
+		ownBuilder, err := gateway.NewRouteBuilder(ownGW, ownSrc, ownPr, gateway.Group{}, gateway.DefaultRouteTTL, now)
+		if err != nil {
+			return nil, err
+		}
+		ownBuilder.WithHead(head)
+		ownBuilder.WithLeaseEnd(func(lease uint64) { own.LeaseEnded(lease) })
+		liveOwn = ownGW
+		ownRoute = ownRoutes{gw: ownGW, builder: ownBuilder, src: ownSrc}
 	}
 	revisions, err := gateway.OpenRevisionStore(s.revisionsFile, now)
 	if err != nil {
@@ -183,7 +256,7 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 		_ = revisions.Close()
 		return nil, err
 	}
-	a := &app{intake: intake, intakeLn: ln, gw: gw, builder: builder, revisions: revisions, own: own, ownTable: ownTable}
+	a := &app{intake: intake, intakeLn: ln, gw: gw, builder: builder, revisions: revisions, own: own, ownTable: ownTable, ownRoute: ownRoute}
 	if own != nil && len(s.ownResolvers) == ownname.Resolvers {
 		a.ownStart = func(ctx context.Context) error {
 			return ownname.StartCheck(ctx, s.ownResolvers, s.ownStartBad, s.ownStartGood)
@@ -212,7 +285,20 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 				return nil, err
 			}
 		}
+		if s.ownDomain {
+			// Own names are served only through this listener (ADR-082 Amendment 1).
+			if err := sni.SetOwnRoutes(ownSNISource{table: ownTable, intake: own, src: ownRoute.src}, ownRoute.gw); err != nil {
+				_ = revisions.Close()
+				_ = ln.Close()
+				return nil, err
+			}
+		}
+		sniCut = sni
 		a.sni = sni
+	} else if s.ownDomain {
+		_ = revisions.Close()
+		_ = ln.Close()
+		return nil, errors.New("--own-domain needs --sni-listen: own names are served only through the SNI listener")
 	}
 	return a, nil
 }
@@ -254,7 +340,7 @@ func (a *app) serve(ctx context.Context, logger *slog.Logger) error {
 	if a.own != nil && a.ownStart != nil {
 		ownGate(ctx, logger, a.ownStart, ownStartRetry, startOwn)
 	}
-	errs := make(chan error, 4)
+	errs := make(chan error, 6)
 	go func() { errs <- a.intake.Serve(ctx, a.intakeLn) }()
 	go func() { errs <- a.gw.Serve(ctx) }()
 	go func() { errs <- a.builder.Run(ctx, gateway.DefaultRefreshInterval, randFloat) }()
@@ -263,6 +349,9 @@ func (a *app) serve(ctx context.Context, logger *slog.Logger) error {
 	}
 	if a.sni != nil {
 		go func() { errs <- a.sni.Serve(ctx) }()
+	}
+	if a.ownRoute.builder != nil {
+		go func() { errs <- a.ownRoute.builder.Run(ctx, gateway.DefaultRefreshInterval, randFloat) }()
 	}
 	logger.Info("gateway: started")
 	select {
@@ -275,3 +364,19 @@ func (a *app) serve(ctx context.Context, logger *slog.Logger) error {
 		return err
 	}
 }
+
+// ownSNISource is what the SNI listener reads for an own-domain name: the live proven leases
+// of the table, and the declaration of the name on a lease from the intake.
+type ownSNISource struct {
+	table  *ownname.Table
+	intake *gateway.OwnIntake
+	src    *gatewaychain.OwnRouteSource
+}
+
+func (o ownSNISource) ServeAll(name string) []uint64 { return o.table.ServeAll(name) }
+
+func (o ownSNISource) OwnDeclaration(name string, lease uint64) ([32]byte, uint16, uint64, bool) {
+	return o.intake.OwnDeclaration(name, lease)
+}
+
+func (o ownSNISource) HeadNumber() uint64 { return o.src.LastNumber() }

@@ -239,3 +239,13 @@ func TestAnImageAboveTheEntryLimitIsWarnedAbout(t *testing.T) {
 		t.Fatalf("an image at half the limit is not warned about, got %q", w)
 	}
 }
+
+func TestAnUncountableLayerDoesNotStopPublish(t *testing.T) {
+	dir := t.TempDir()
+	// A gzip stream of bytes that are not a tar archive (the layers of suite 96 are like this).
+	layer, _ := writeGzipLayer(t, dir, "random", []byte("not a tar archive at all, just bytes"), 1)
+	note := entriesNote([]imagelayers.Layer{layer})
+	if !strings.HasPrefix(note, "note: the tar entries were not counted") {
+		t.Fatalf("an unreadable layer must give a note, not an error, got %q", note)
+	}
+}

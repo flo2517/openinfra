@@ -92,7 +92,18 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	// QG102: a node holds the state directory's lock while it runs, so a repair cannot open the same store.
+	// QG102, QG121: a node holds the store folder's lock while it runs, whether or not it signs, so a repair
+	// cannot open the same store. A signing node also holds its state folder's lock.
+	if *storeDir != "" {
+		if err := os.MkdirAll(*storeDir, 0o700); err != nil {
+			return err
+		}
+		storeLock, err := lockStateDir(*storeDir)
+		if err != nil {
+			return err
+		}
+		defer storeLock.Close()
+	}
 	if *stateDir != "" {
 		lock, err := lockStateDir(*stateDir)
 		if err != nil {
@@ -197,7 +208,7 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 		for _, b := range bundleByQueue {
 			for _, pub := range b.Policy.Producers {
 				id := compositesig.ShortID(pub)
-				auto.Note(b.QueueID, id, store.Tip(b.QueueID, id)+queuenode.RepairRoundEntries)
+				auto.NoteOpen(b.QueueID, id, store.Tip(b.QueueID, id)+queuenode.RepairRoundEntries)
 			}
 		}
 	}

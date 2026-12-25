@@ -26,7 +26,7 @@ func TestDN31DeclarationsPerNameAndPerLeaseAreBounded(t *testing.T) {
 			t.Fatalf("lease %d of the name answered %d", lease, code)
 		}
 	}
-	if code := post(f.declaration(t, "shop.example.com", maxOwnDeclsPerName+1, 1)); code != http.StatusServiceUnavailable {
+	if code := post(f.declaration(t, "shop.example.com", maxOwnDeclsPerName+1, 1)); code != http.StatusTooManyRequests {
 		t.Fatalf("one lease too many for a name answered %d, want 503", code)
 	}
 	// Per lease: one lease cannot hold more names than the table allows.
@@ -36,7 +36,7 @@ func TestDN31DeclarationsPerNameAndPerLeaseAreBounded(t *testing.T) {
 			t.Fatalf("name %d of lease 9 answered %d", i, code)
 		}
 	}
-	if code := post(f.declaration(t, "sixth.example.com", 9, 1)); code != http.StatusServiceUnavailable {
+	if code := post(f.declaration(t, "sixth.example.com", 9, 1)); code != http.StatusTooManyRequests {
 		t.Fatalf("one name too many for a lease answered %d, want 503", code)
 	}
 }
