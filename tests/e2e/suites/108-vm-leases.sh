@@ -279,7 +279,7 @@ log "row 2: the VM is submitted on lease $lease"
 "$repo_root/deployments/scripts/fund-dev-providers.sh" "$tenant_account:suite108-tenant-escrow" >"$test_dir/fund-escrow.out" 2>&1 \
   || { cat "$test_dir/fund-escrow.out" >&2; fail "row 2: could not fund the tenant for the escrow"; }
 "$tenantctl" escrow fund --wallet "$tenant_seed" --chain "$chain_rpc" --lease "$lease" --provider "$agent_account" \
-  --max-charge 600 --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 --schema 1 \
+  --max-charge 200000 --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 --schema 1 \
   --cpu-millicores 1000 --ram-mb 512 --storage-gb 1 --network-mb-per-second 0 --yes >"$test_dir/escrow.out" 2>&1 \
   || { cat "$test_dir/escrow.out" >&2; fail "row 2: the escrow of lease $lease could not be funded"; }
 
@@ -355,8 +355,12 @@ escrow_charged_above_zero() {
   read -r state charged < <("$E2E_BIN_DIR/killchain" escrow-charged -rpc "$chain_rpc" -lease "$lease" 2>/dev/null) || return 1
   [[ "$state" == "Funded" && "$charged" -gt 0 ]]
 }
+# On failure, the state and charge as read, and the host Agent's settler and escrow lines.
+host_settler_lines() {
+  grep -E "partial statement|no partial statement|NOT PAID|cannot pay|escrow|payout|chain.payment" "$agent_dir/start.log" | tail -80 >&2 || true
+}
 wait_until 300 10 "the escrow of lease $lease to be charged above zero" escrow_charged_above_zero \
-  || { tail -40 "$agent_dir/start.log" >&2 || true; fail "row 2c: lease $lease was never charged on chain"; }
+  || { echo "row 2c: escrow as read: $("$E2E_BIN_DIR/killchain" escrow-charged -rpc "$chain_rpc" -lease "$lease" 2>&1)" >&2; host_settler_lines; fail "row 2c: lease $lease was not charged above zero in Funded state on chain"; }
 log "row 2c: lease $lease was charged on chain: $("$E2E_BIN_DIR/killchain" escrow-charged -rpc "$chain_rpc" -lease "$lease")"
 
 # --- row 2c, plausibility: the charge must match what the host measured for this VM ----------
@@ -377,13 +381,24 @@ vmm_cpu_seconds() {
   awk -v hz="$hz" '{ printf "%.2f\n", ($12 + $13) / hz }' <<< "$stat"
 }
 row2c_start="$(date +%s)"
+# The VMM's age in seconds, from ps (elapsed time since the process started).
+vmm_age_seconds() {
+  local pid
+  pid="$(ps -eo pid=,args= | awk '/cloud-hypervisor/ && !/awk/ {print $1; exit}')"
+  [[ -n "$pid" ]] || return 1
+  ps -o etimes= -p "$pid" | tr -d ' '
+}
 cpu_at_check="$(vmm_cpu_seconds)" || fail "row 2c: the VMM process of lease $lease is not found, so the charge cannot be checked"
+age_at_check="$(vmm_age_seconds)" || fail "row 2c: the VMM's age cannot be read"
 charged_now="$("$E2E_BIN_DIR/killchain" escrow-charged -rpc "$chain_rpc" -lease "$lease" 2>/dev/null | awk '{print $2}')"
-window_s="$(( $(date +%s) - row2c_start + 60 ))"
-log "row 2c plausibility: charged=$charged_now host_cpu_s=$cpu_at_check window_s=$window_s memory_mb=512"
-awk -v c="$charged_now" -v cpu="$cpu_at_check" -v mem=512 -v w="$window_s" \
-  'BEGIN { lo = cpu / 2; hi = cpu + mem * w + 10; exit !(c >= lo && c <= hi) }' \
-  || fail "row 2c: the charge $charged_now is not plausible for the host's CPU $cpu_at_check s and 512 MB over $window_s s"
+# Expected: one CPU unit a core-second plus one RAM unit a MB-second for 512 MB over the VMM's age.
+# The charge trails the host by up to one minute (statement period and finality), so the low bound
+# allows that lag; the high bound allows 10% and 10 units of slack. Too much is a fault too.
+expected="$(awk -v cpu="$cpu_at_check" -v age="$age_at_check" 'BEGIN { printf "%.0f", cpu + 512 * age }')"
+log "row 2c plausibility: charged=$charged_now expected=$expected host_cpu_s=$cpu_at_check age_s=$age_at_check memory_mb=512"
+awk -v c="$charged_now" -v e="$expected" -v lag="$((512 * 60))" \
+  'BEGIN { lo = e - lag - 0; hi = e * 1.1 + 10; exit !(c >= lo && c <= hi) }' \
+  || { host_settler_lines; fail "row 2c: the charge $charged_now is not within the expected $expected for 512 MB and one core over $age_at_check s"; }
 
 # --- row 2d and 2e (VH84): the watcher stopped while a VM runs -------------------------------------
 # The VM host needs a permanent watcher. Stopped with the rules in place, the VM goes on (2d). Stopped
@@ -535,6 +550,16 @@ wait_until 60 5 "the shared table is loaded again" shared_loaded || fail "row 3b
 wait_until 240 10 "the retry starts the VM of lease $lease2" vm_running \
   || { tail -60 "$agent_dir/start.log" >&2 || true; fail "row 3b: the retry did not start the VM of lease $lease2"; }
 log "row 3b: the retry started the VM of lease $lease2"
+# A 600 escrow is used up by the first statement: the chain caps the payout at 600 and moves the
+# escrow to Degraded. This row proves that capped case, and nothing else.
+capped_600() {
+  local st ch
+  read -r st ch < <("$E2E_BIN_DIR/killchain" escrow-charged -rpc "$chain_rpc" -lease "$lease2" 2>/dev/null) || return 1
+  [[ "$st" == "Degraded" && "$ch" == "600" ]]
+}
+wait_until 300 10 "lease $lease2 is capped at 600 and Degraded" capped_600 \
+  || { echo "row 3b: escrow as read: $("$E2E_BIN_DIR/killchain" escrow-charged -rpc "$chain_rpc" -lease "$lease2" 2>&1)" >&2; host_settler_lines; fail "row 3b: lease $lease2 was not capped at 600 in Degraded state"; }
+log "row 3b: lease $lease2 is Degraded with 600 charged, the capped case"
 set +e
 "$E2E_BIN_DIR/tenantctl" stop --wallet "$tenant_seed" --chain "$chain_rpc" --lease-id "$lease2" --wait-secs 300 >"$test_dir/tenant-stop-3b.out" 2>&1
 stop3b_rc=$?
