@@ -404,12 +404,7 @@ func receiveQuorum(out io.Writer, f *queueFlags, queueBytes []byte, req *queuev1
 			return err
 		})
 		if i < 0 {
-			// The replicas agree on this entry, so the sequence and hash can be named; a skip still needs the caller's word.
-			if h, herr := receivedEntryHash(responses[d.Chosen], queueBytes, producer); herr == nil {
-				return fmt.Errorf("refused: no agreeing replica returns an entry that opens; the replicas agree on sequence %d with entry hash %x, which does not open with this key; to settle it as unreadable: queue ack --skip-unopened --sequence %d --entry-hash %x with the same --bundle, --chain-rpc, --consumer-private-file and --producer-pub-file",
-					responses[d.Chosen].Sequence, h, responses[d.Chosen].Sequence, h)
-			}
-			return errors.New("refused: no agreeing replica returns an entry that opens")
+			return refuseUnopened(rec, d, responses, queueBytes, producer, pinned, sk)
 		}
 		if err := recordAndOpen(out, recPath, queueBytes, producer, responses[i], pinned, sk); err != nil {
 			return err
@@ -434,6 +429,13 @@ func handleOpened(out io.Writer, f *queueFlags, queueBytes []byte, producer [32]
 		limit = defaultMaxReceives
 	}
 	seq := rec.Delivered.Sequence
+	if rec.Delivered.Unopened {
+		// The consumer already asked to skip this entry, and the settle did not reach a quorum: finish it.
+		if err := settleSkip(out, recPath, rec, replicas, pol.quorum, src, ackFrom(*f, queueBytes, producer)); err != nil {
+			return fmt.Errorf("refused: %w", err)
+		}
+		return nil
+	}
 	if rec.Attempts >= uint32(limit) {
 		if err := finishAck(recPath, rec, replicas, pol.quorum, src.timeout, ackFrom(*f, queueBytes, producer), true); err != nil {
 			return fmt.Errorf("refused: %w", err)
@@ -489,6 +491,9 @@ func ackQuorum(out io.Writer, f *queueFlags, queueBytes []byte, producer [32]byt
 	}
 	if rec.Delivered == nil || rec.Delivered.Sequence != sequence {
 		return fmt.Errorf("sequence %d was not opened by this consumer; open it with --consumer-private-file and --producer-pub-file first", sequence)
+	}
+	if rec.Delivered.Unopened {
+		return errSkipNotFinished(sequence)
 	}
 	if err := finishAck(recPath, &rec, replicas, pol.quorum, src.timeout, ackFrom(*f, queueBytes, producer), false); err != nil {
 		return err

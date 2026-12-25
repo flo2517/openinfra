@@ -371,6 +371,9 @@ func runQueueAck(args []string, out io.Writer) error {
 	if rec.Delivered == nil || rec.Delivered.Sequence != *sequence {
 		return fmt.Errorf("sequence %d was not opened by this consumer; open it with --consumer-private-file and --producer-pub-file first", *sequence)
 	}
+	if rec.Delivered.Unopened {
+		return errSkipNotFinished(*sequence)
+	}
 	// QA3b: the ack carries the hash the consumer delivered; the node checks it.
 	eh, err := hex.DecodeString(rec.Delivered.EntryHash)
 	if err != nil || len(eh) != 32 {
