@@ -1168,6 +1168,7 @@ async fn a_flushed_table_is_loaded_again_while_the_vm_runs() {
         allow_owner: None,
         missing_passes: std::sync::atomic::AtomicU32::new(0),
         unanswered_passes: std::sync::atomic::AtomicU32::new(0),
+        guard_passes: std::sync::Mutex::new(std::collections::HashMap::new()),
     });
 
     let id = "5f0c2a10-0000-4000-8000-000000000010";

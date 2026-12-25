@@ -250,6 +250,8 @@ pub struct IsolationWatch {
     allow_owner: Option<u32>,
     missing_passes: std::sync::atomic::AtomicU32,
     unanswered_passes: std::sync::atomic::AtomicU32,
+    /// Passes in a row on which one VM's guard could not be loaded again, by workload id.
+    guard_passes: std::sync::Mutex<std::collections::HashMap<String, u32>>,
 }
 
 /// A table missing on this many passes in a row, with no reload that took, shuts the VMs down.
@@ -292,12 +294,14 @@ impl VmExecutor {
                 return self.shut_down_unconfined(&reason).await;
             }
         }
+        let mut guard_failed = Vec::new();
         if missing.is_none() {
-            if let Err(error) = self.reload_guards(watch) {
-                missing = Some(format!("a VM guard is not loaded again: {error}"));
+            match self.reload_guards(watch) {
+                Ok(failed) => guard_failed = failed,
+                Err(error) => missing = Some(format!("a VM guard is not loaded again: {error}")),
             }
         }
-        match missing {
+        let table_result = match missing {
             None => {
                 watch.missing_passes.store(0, SeqCst);
                 Ok(())
@@ -306,11 +310,45 @@ impl VmExecutor {
                 let passes = watch.missing_passes.fetch_add(1, SeqCst) + 1;
                 warn!(%reason, passes, "the isolation is missing on a lease pass");
                 if passes < MISSING_PASSES_BEFORE_SHUTDOWN {
-                    return Ok(());
+                    Ok(())
+                } else {
+                    self.shut_down_unconfined(&reason).await
                 }
-                self.shut_down_unconfined(&reason).await
+            }
+        };
+        table_result?;
+        self.shut_down_unguarded(watch, guard_failed).await
+    }
+
+    /// A VM whose guard cannot be loaded again is shut down, with its disk kept, only after that
+    /// on two passes in a row. Other VMs go on, and a VM whose guard is back starts counting again.
+    async fn shut_down_unguarded(
+        &self,
+        watch: &IsolationWatch,
+        failed: Vec<(String, String)>,
+    ) -> Result<(), ExecutorError> {
+        let mut to_stop = Vec::new();
+        {
+            let mut passes = watch.guard_passes.lock().expect("guard passes lock");
+            passes.retain(|id, _| failed.iter().any(|(failed_id, _)| failed_id == id));
+            for (workload_id, reason) in &failed {
+                let count = passes.entry(workload_id.clone()).or_insert(0);
+                *count += 1;
+                warn!(%reason, %workload_id, passes = *count, "a VM's guard is not loaded again on a lease pass");
+                if *count >= MISSING_PASSES_BEFORE_SHUTDOWN {
+                    to_stop.push(workload_id.clone());
+                }
+            }
+            for workload_id in &to_stop {
+                passes.remove(workload_id);
             }
         }
+        for workload_id in &to_stop {
+            if let Err(error) = self.stop_keeping_volumes(workload_id).await {
+                error!(%error, %workload_id, "a VM without its guard could not be shut down; it is tried again on the next pass");
+            }
+        }
+        Ok(())
     }
 
     /// Loads the table again from the saved list, with the ruleset `network-policy apply` builds
@@ -328,18 +366,34 @@ impl VmExecutor {
             .map_err(|error| error.to_string())
     }
 
-    /// Loads again the guard tables of each VM that holds one and has lost it. The tap is the VM's
-    /// key, and the guest address comes from its slot.
-    fn reload_guards(&self, watch: &IsolationWatch) -> Result<(), String> {
+    /// Loads again the guard tables of each VM that holds one and has lost it. Every VM is tried:
+    /// the ones that fail are returned with their reason, and the others are not held up by them.
+    fn reload_guards(&self, watch: &IsolationWatch) -> Result<Vec<(String, String)>, String> {
         let root = self.settings.vm_sockets_dir.as_path();
         let held = vms_holding_capacity(&self.state, root).map_err(|error| error.to_string())?;
+        let mut failed = Vec::new();
         for workload_id in held {
+            if let Err(reason) = self.reload_guard_of(watch, root, &workload_id) {
+                failed.push((workload_id, reason));
+            }
+        }
+        Ok(failed)
+    }
+
+    /// The guard of one VM: its tap is its key, and its guest address comes from its slot.
+    fn reload_guard_of(
+        &self,
+        watch: &IsolationWatch,
+        root: &std::path::Path,
+        workload_id: &str,
+    ) -> Result<(), String> {
+        {
             let record = self
                 .state
-                .workload(&workload_id)
+                .workload(workload_id)
                 .map_err(|error| error.to_string())?;
             let Some(key) = record.vm_handle.clone() else {
-                continue;
+                return Ok(());
             };
             let text = std::fs::read_to_string(network::slot_file(root, &key))
                 .map_err(|error| format!("the slot record of {key} cannot be read: {error}"))?;
@@ -361,7 +415,7 @@ impl VmExecutor {
                 )
                 .map_err(|error| error.to_string())?;
             if listed.status.success() {
-                continue;
+                return Ok(());
             }
             let addresses = watch
                 .subnet
@@ -547,6 +601,7 @@ impl VmExecutor {
             allow_owner: Some(0),
             missing_passes: std::sync::atomic::AtomicU32::new(0),
             unanswered_passes: std::sync::atomic::AtomicU32::new(0),
+            guard_passes: std::sync::Mutex::new(std::collections::HashMap::new()),
         });
         executor.recover().await?;
         // The isolation table is looked at again on each lease pass, which loads it again from the
@@ -3578,6 +3633,7 @@ mod tests {
             allow_owner: None,
             missing_passes: std::sync::atomic::AtomicU32::new(0),
             unanswered_passes: std::sync::atomic::AtomicU32::new(0),
+            guard_passes: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -3676,6 +3732,66 @@ mod tests {
                 .missing_passes
                 .load(std::sync::atomic::Ordering::SeqCst),
             0
+        );
+    }
+
+    /// A guard that cannot be loaded again shuts down only its own VM, and only on the
+    /// second pass in a row; the VM beside it keeps running.
+    #[tokio::test]
+    async fn a_guard_that_fails_twice_shuts_down_only_its_own_vm() {
+        let directory = tempfile::tempdir().expect("dir");
+        let cache = directory.path().join("cache");
+        let (bytes, digest) = image_fixture();
+        let engine = Arc::new(FakeVmEngine::default());
+        let mut vm_executor = executor(engine.clone(), directory.path(), bytes, 4, cache);
+        let broken = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        let healthy = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        vm_executor.deploy(broken.clone()).await.expect("deploy");
+        vm_executor.deploy(healthy.clone()).await.expect("deploy");
+        vm_executor.isolation = Some(test_watch(vec![], &vm_executor, directory.path()));
+        let watch = vm_executor.isolation.take().expect("watch");
+
+        vm_executor
+            .shut_down_unguarded(
+                &watch,
+                vec![(broken.workload_id.clone(), "no slot".to_string())],
+            )
+            .await
+            .expect("first pass");
+        assert_eq!(
+            vm_executor
+                .state
+                .workload(&broken.workload_id)
+                .expect("record")
+                .phase,
+            WorkloadPhase::Running,
+            "one pass is not yet a shutdown"
+        );
+
+        vm_executor
+            .shut_down_unguarded(
+                &watch,
+                vec![(broken.workload_id.clone(), "no slot".to_string())],
+            )
+            .await
+            .expect("second pass");
+        assert_ne!(
+            vm_executor
+                .state
+                .workload(&broken.workload_id)
+                .expect("record")
+                .phase,
+            WorkloadPhase::Running,
+            "the second pass in a row shuts the broken VM down"
+        );
+        assert_eq!(
+            vm_executor
+                .state
+                .workload(&healthy.workload_id)
+                .expect("record")
+                .phase,
+            WorkloadPhase::Running,
+            "the VM beside it keeps running"
         );
     }
 

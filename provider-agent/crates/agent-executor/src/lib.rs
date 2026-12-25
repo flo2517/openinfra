@@ -7779,13 +7779,34 @@ impl Executor for RoutingExecutor {
     }
 
     async fn stop(&self, workload_id: &str) -> Result<()> {
-        let runtime = self.runtime_of(workload_id);
-        self.executor_for(runtime)?.stop(workload_id).await
+        match self.runtime_of(workload_id) {
+            Some(runtime) => self.executor_for(Some(runtime))?.stop(workload_id).await,
+            None => {
+                // No record: a VM under this workload's key may still run, so the VM executor is asked too.
+                let docker = self.docker.stop(workload_id).await;
+                if let Some(vm) = &self.vm {
+                    vm.stop(workload_id).await?;
+                }
+                docker
+            }
+        }
     }
 
     async fn stop_at_term(&self, workload_id: &str) -> Result<()> {
-        let runtime = self.runtime_of(workload_id);
-        self.executor_for(runtime)?.stop_at_term(workload_id).await
+        match self.runtime_of(workload_id) {
+            Some(runtime) => {
+                self.executor_for(Some(runtime))?
+                    .stop_at_term(workload_id)
+                    .await
+            }
+            None => {
+                let docker = self.docker.stop_at_term(workload_id).await;
+                if let Some(vm) = &self.vm {
+                    vm.stop_at_term(workload_id).await?;
+                }
+                docker
+            }
+        }
     }
 
     async fn stop_keeping_volumes(&self, workload_id: &str) -> Result<bool> {
@@ -20351,7 +20372,7 @@ mod routing_tests {
     }
 
     #[tokio::test]
-    async fn stop_and_status_for_an_unknown_workload_default_to_docker() {
+    async fn stop_for_an_unknown_workload_asks_docker_and_the_vm_executor() {
         let directory = tempfile::tempdir().expect("dir");
         let state = Arc::new(LocalState::open(directory.path()).expect("state"));
         let docker = Arc::new(FakeExecutor::default());
@@ -20364,7 +20385,8 @@ mod routing_tests {
             .expect("stop of an unknown id");
 
         assert_eq!(docker.stopped.lock().expect("lock").len(), 1);
-        assert!(vm.stopped.lock().expect("lock").is_empty());
+        // A VM under the id's key may run although its record is lost, so the VM executor is asked too.
+        assert_eq!(vm.stopped.lock().expect("lock").len(), 1);
     }
 }
 
