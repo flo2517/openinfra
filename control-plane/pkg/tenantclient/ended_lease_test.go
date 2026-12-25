@@ -1,6 +1,9 @@
 package tenantclient
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 // A lease that has ended is refused before any envelope is sent: the mailbox would answer 409 for it.
 func TestAnEndedLeaseIsRefusedBeforeDelivery(t *testing.T) {
@@ -14,5 +17,12 @@ func TestAnEndedLeaseIsRefusedBeforeDelivery(t *testing.T) {
 	}
 	if err := refuseEndedLease(FinalizedLease{State: LeaseStateCreated}, 7); err != nil {
 		t.Fatalf("a placed lease was refused: %v", err)
+	}
+}
+
+func TestAnEndedLeaseIsReportedAsEnded(t *testing.T) {
+	err := refuseEndedLease(FinalizedLease{State: LeaseStateCompleted}, 7)
+	if !errors.Is(err, ErrLeaseEnded) {
+		t.Fatalf("an ended lease is not reported as ended: %v", err)
 	}
 }

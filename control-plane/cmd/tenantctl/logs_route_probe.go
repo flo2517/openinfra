@@ -26,8 +26,24 @@ func probeLogGrantRoute(box networkvalidator.Mailbox) error {
 		return fmt.Errorf("the mailbox %s did not answer the log-grant check: %w", box, err)
 	}
 	_ = resp.Body.Close()
+	// Only the route's own answer goes on: a 405 that names PUT in Allow. Every other status refuses, with the
+	// status in the message: a 404 (no route), a 400 (an older mailbox reads the path as a lease id), a proxy's
+	// 502 or 503, a login or a redirect. A 405 without PUT is a proxy that forbids POST everywhere.
+	if resp.StatusCode == http.StatusMethodNotAllowed && allowsPUT(resp.Header.Get("Allow")) {
+		return nil
+	}
 	if resp.StatusCode == http.StatusNotFound {
 		return fmt.Errorf("the mailbox %s has no log-grant route (it answers 404): start it with --log-grants, or the logs cannot be written", box)
 	}
-	return nil
+	return fmt.Errorf("the mailbox %s did not answer as the log-grant route does (status %d, Allow %q): the grant could not be written after payment", box, resp.StatusCode, resp.Header.Get("Allow"))
+}
+
+// allowsPUT reports whether an Allow header names PUT among its methods.
+func allowsPUT(allow string) bool {
+	for _, method := range strings.Split(allow, ",") {
+		if strings.EqualFold(strings.TrimSpace(method), http.MethodPut) {
+			return true
+		}
+	}
+	return false
 }

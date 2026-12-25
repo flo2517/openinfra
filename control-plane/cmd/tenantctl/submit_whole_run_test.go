@@ -224,6 +224,7 @@ func TestAPlainRerunAfterALogsSubmitIsCheckedAgainstTheRecord(t *testing.T) {
 	writeGrantSeedFor(t, logKey)
 	// A mailbox that serves the log-grant route: the probe answers 405 to its POST, as the route does.
 	route := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Allow", "GET, PUT")
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}))
 	t.Cleanup(route.Close)

@@ -215,6 +215,7 @@ func TestTheLogGrantPreflightPassesWhenAllIsReady(t *testing.T) {
 	copyPath := filepath.Join(dir, "copy.json")
 	// A mailbox with the route answers the probe's POST with 405, as the route does for any method but GET and PUT.
 	on := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Allow", "GET, PUT")
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}))
 	t.Cleanup(on.Close)

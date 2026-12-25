@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -175,5 +176,17 @@ func TestTheRerunIssuesTheGrantAfterDelivery(t *testing.T) {
 	})
 	if err == nil || granted != 1 {
 		t.Fatalf("the grant was not issued, or its failure was hidden: %v (granted %d)", err, granted)
+	}
+}
+
+// A lease that has ended is named with its refund, never with a rerun; any other cause is shown and a rerun advised.
+func TestAnUnmadeEnvelopeNamesItsCause(t *testing.T) {
+	ended := unmadeEnvelopeError(7, "w", fmt.Errorf("%w: lease 7", tenantclient.ErrLeaseEnded))
+	if !strings.Contains(ended.Error(), "refund") || strings.Contains(ended.Error(), "Run again") {
+		t.Fatalf("an ended lease is told to rerun: %v", ended)
+	}
+	other := unmadeEnvelopeError(7, "w", errors.New("provider has no encryption key"))
+	if !strings.Contains(other.Error(), "provider has no encryption key") || !strings.Contains(other.Error(), "Run again") {
+		t.Fatalf("the cause is hidden: %v", other)
 	}
 }

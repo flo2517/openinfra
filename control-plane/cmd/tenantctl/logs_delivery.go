@@ -167,3 +167,16 @@ func redeliverHeldLease(held heldLeaseError, pendingPath string, caFile, mailbox
 	}
 	return grant(held.lease)
 }
+
+// unmadeEnvelopeError says why a lease has no envelope. The cause comes first. A lease that has ended is never
+// delivered, so the text names the refund and not a rerun; any other cause is named and the rerun is advised.
+func unmadeEnvelopeError(leaseID uint64, workload string, cause error) error {
+	if cause != nil && errors.Is(cause, tenantclient.ErrLeaseEnded) {
+		return fmt.Errorf("lease %d is scheduled but has ended, so nothing was delivered and nothing is sent: ask for the refund (tenantctl escrow refund): %w", leaseID, cause)
+	}
+	text := "no envelope was made"
+	if cause != nil {
+		text = cause.Error()
+	}
+	return fmt.Errorf("lease %d is scheduled, but its envelope was not made (%s): nothing was delivered. Run again with the same flags and --workload-id %s to retry (nothing is paid twice)", leaseID, text, workload)
+}

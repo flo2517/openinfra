@@ -264,7 +264,7 @@ func PutEnvelope(ctx context.Context, client *http.Client, locator string, lease
 // too, so the 409 would read as delivered while nothing runs.
 func refuseEndedLease(lease FinalizedLease, leaseID uint64) error {
 	if lease.State == LeaseStateCompleted || lease.State == 3 || lease.State == 4 {
-		return fmt.Errorf("lease %d has ended (state %d): nothing is delivered to it, and nothing is sent", leaseID, lease.State)
+		return fmt.Errorf("%w: lease %d (state %d) has ended, so nothing is delivered to it and nothing is sent", ErrLeaseEnded, leaseID, lease.State)
 	}
 	return nil
 }

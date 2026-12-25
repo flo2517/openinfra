@@ -727,7 +727,7 @@ func run(args []string) error {
 			// An envelope that was never made is not kept and the lease is not marked: a rerun then goes through
 			// Submit again with the same salt, which finds the same decision and pays nothing twice.
 			if len(result.Envelope) == 0 || len(result.Signature) == 0 {
-				return fmt.Errorf("lease %d is scheduled, but its envelope was not made, so nothing was delivered: run again with the same flags and --workload-id %s to retry (nothing is paid twice)", result.LeaseID, *workloadID)
+				return unmadeEnvelopeError(result.LeaseID, *workloadID, err)
 			}
 			// The sealed envelope is kept before anything is delivered, so a failed PUT is redelivered by a rerun.
 			pending := pendingDelivery{LeaseID: result.LeaseID, Envelope: result.Envelope, Signature: result.Signature, Locators: locators}
