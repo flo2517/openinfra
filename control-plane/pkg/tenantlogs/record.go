@@ -4,9 +4,10 @@
 //
 // The lease record is a list of entries, each linked to the digest of the one before it. The file
 // only ever grows by an append whose link matches its last entry, so an entry cannot be edited or
-// removed without the link failing on load. Entries are written by the tenant's own commands: a
-// renewed grant names other nodes, a rotated provider key adds a statement (SG75). The signature is
-// opaque here; the command that writes the entry checks it.
+// removed without the link failing on load. An edit to an entry is detected that way; removing the last entry is not,
+// and the file does not protect itself from its own author. Entries are written by the tenant's own commands: a
+// renewed grant names other nodes, a rotated provider key adds a statement. No entry is signed:
+// each fact is checked at its source when it is read (the chain's lease, the provider's key in force).
 package tenantlogs
 
 import (
@@ -32,13 +33,10 @@ const (
 
 // Entry is one written fact. Body depends on the kind; the package reads it through the accessors.
 type Entry struct {
-	Seq       uint64          `json:"seq"`
-	Kind      string          `json:"kind"`
-	Height    uint64          `json:"height"`
-	Prev      string          `json:"prev"`
-	Body      json.RawMessage `json:"body"`
-	Signer    string          `json:"signer"`
-	Signature string          `json:"signature"`
+	Seq  uint64          `json:"seq"`
+	Kind string          `json:"kind"`
+	Prev string          `json:"prev"`
+	Body json.RawMessage `json:"body"`
 }
 
 // Record is the whole file.
@@ -53,6 +51,10 @@ type LeaseBody struct {
 	LeaseID    uint64 `json:"lease_id"`
 	Provider   string `json:"provider"`
 	GrantKeyID string `json:"grant_key_id"`
+	// Consumer is the tenant's account the lease binds, hex; Genesis is the chain's genesis hash the lease
+	// was read under, hex.
+	Consumer string `json:"consumer"`
+	Genesis  string `json:"genesis"`
 }
 
 // NodeItem is one storage node the grant names.
@@ -66,12 +68,15 @@ type NodesBody struct {
 	Nodes []NodeItem `json:"nodes"`
 }
 
-// StatementBody is the body of a KindStatement entry.
+// StatementBody is the body of a KindStatement entry: the statement's counter and composite public key as the
+// check verified them, and the statement's bytes, base64, exactly as they were read.
 type StatementBody struct {
+	Counter   uint64 `json:"counter"`
+	Key       string `json:"key"`
 	Statement string `json:"statement"`
 }
 
-// digest is the link a following entry carries: SHA-256 of the entry's JSON, signature included.
+// digest is the link a following entry carries: SHA-256 of the entry's JSON.
 func digest(e Entry) (string, error) {
 	blob, err := json.Marshal(e)
 	if err != nil {
@@ -211,14 +216,17 @@ func (r Record) Statement() (StatementBody, error) {
 }
 
 // Create starts a record with its first entry: the lease. It is refused when the file exists, so a
-// second submit cannot replace what a reader trusts (SG76).
-func Create(path string, lease LeaseBody, signer, signature string) error {
+// second submit cannot replace what a reader trusts.
+func Create(path string, lease LeaseBody) error {
+	if len(lease.Genesis) != 64 {
+		return errors.New("lease record: the genesis hash is not 32 bytes of hex")
+	}
 	body, err := json.Marshal(lease)
 	if err != nil {
 		return err
 	}
 	rec := Record{Format: Format, LeaseID: lease.LeaseID, Entries: []Entry{{
-		Seq: 0, Kind: KindLease, Body: body, Signer: signer, Signature: signature,
+		Seq: 0, Kind: KindLease, Body: body,
 	}}}
 	if err := rec.Validate(); err != nil {
 		return err
@@ -284,10 +292,22 @@ func write(path string, rec Record) error {
 		tmp.Close()
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), path)
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return err
+	}
+	folder, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer folder.Close()
+	return folder.Sync()
 }
 
 // NodeListing is one node's answer to the listing of a lease's objects.
@@ -297,7 +317,7 @@ type NodeListing struct {
 	Names    []string
 }
 
-// Union is the listing across the grant's nodes, as the reader prints it (SG77).
+// Union is the listing across the grant's nodes, as the reader prints it.
 type Union struct {
 	Names      []string
 	Unanswered []string
@@ -336,7 +356,7 @@ func NothingStored(union Union) string {
 
 // ValidName reports whether a listed name is one the reader may fetch: it starts with the lease's
 // prefix, and it has only letters, digits, dot, dash, underscore and slash, with no empty segment and
-// no dot segment. The grammar is checked before any local file is made (SG77).
+// no dot segment. The grammar is checked before any local file is made.
 func ValidName(name string, leaseID uint64) error {
 	prefix := fmt.Sprintf("observation/%d/", leaseID)
 	if !strings.HasPrefix(name, prefix) {
@@ -381,6 +401,22 @@ func (r Record) AllNodes() ([]NodeItem, error) {
 	return out, nil
 }
 
+// StatementBodies is every provider key statement entry in the record, oldest first.
+func (r Record) StatementBodies() ([]StatementBody, error) {
+	var out []StatementBody
+	for _, e := range r.Entries {
+		if e.Kind != KindStatement {
+			continue
+		}
+		var body StatementBody
+		if err := json.Unmarshal(e.Body, &body); err != nil {
+			return nil, fmt.Errorf("lease record: statement body: %w", err)
+		}
+		out = append(out, body)
+	}
+	return out, nil
+}
+
 // Statements is every provider key statement in the record, oldest first.
 func (r Record) Statements() ([]string, error) {
 	var out []string
@@ -411,4 +447,13 @@ func (r Record) SignerFor(verifies func(statement string) bool) (index int, late
 		}
 	}
 	return 0, false, false, nil
+}
+
+// NewEntry makes an entry of the given kind from its body. Seq and Prev are set by Append.
+func NewEntry(kind string, body any) (Entry, error) {
+	blob, err := json.Marshal(body)
+	if err != nil {
+		return Entry{}, fmt.Errorf("encode the %s entry: %w", kind, err)
+	}
+	return Entry{Kind: kind, Body: blob}, nil
 }

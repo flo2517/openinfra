@@ -1,0 +1,276 @@
+#!/usr/bin/env bash
+# Suite 107: a tenant's logs on the running stack (ADR-053 Amendment 4, ADR-068 Amendment 2, #343).
+#
+# Setup: three storage nodes (joined Agents with their storage node on, as in suite 95) and a mailbox of the
+# suite's own. A tenant with a storage client key and a wallet, funded as in suite 104.
+#
+# Every row runs and prints its own result. A failed row does not stop the rows that do not depend on it;
+# a row that needs another row's output reports that it has none.
+#
+#   row 1  a workload that logs: `tenantctl submit --logs` places the workload, then puts a write grant for its
+#          log objects on the storage nodes through the mailbox, and saves the grant copy and the lease record.
+#   row 2  reading its logs: `tenantctl logs --lease N` reads the lease's logs and exits 0. Needs row 1.
+#   row 3  one storage node down: NOT WRITTEN YET, fails on purpose.
+#   row 4  Agent restart while a container writes: NOT WRITTEN YET, fails on purpose.
+#   row 5  provider rotates its key while the tenant has logs (last): NOT WRITTEN YET, fails on purpose.
+#
+# The development switch OPENINFRA_TENANT_LOGS_ENABLED=true is set for row 1's submit command only.
+#
+# Precondition: the full Compose stack is up (`make dev-up`), with the Agent in pull mode. Not in CI.
+set -euo pipefail
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+export E2E_REPO_ROOT="$repo_root"
+# shellcheck source=tests/e2e/lib/common.sh
+. "$repo_root/tests/e2e/lib/common.sh"
+
+ensure_shared_binaries
+require_stack_up postgres redis blockchain-node control-plane docker-socket-proxy provider-agent
+
+chain="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
+test_dir="$(mktemp -d)"
+register_cleanup "rm -rf \"$test_dir\""
+
+log "building tenantctl and the mailbox"
+go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/tenantctl" ./cmd/tenantctl
+go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/mailbox" ./cmd/mailbox
+tenantctl="$E2E_BIN_DIR/tenantctl"
+
+# --- the tenant's keys --------------------------------------------------------
+# A storage client key (also the log key of the grant) and a wallet that pays.
+(umask 077 && head -c 32 /dev/urandom >"$test_dir/storage.key")
+tenant_key="$("$tenantctl" object key --key "$test_dir/storage.key" 2>/dev/null)"
+[[ "$tenant_key" =~ ^[0-9a-f]{64}$ ]] || fail "no storage public key"
+grant_key_id="$("$tenantctl" object grant-key --key "$test_dir/storage.key")"
+[[ "$grant_key_id" =~ ^[0-9a-f]{64}$ ]] || fail "no grant key id"
+"$tenantctl" secrets init --root "$test_dir/root.seed" >/dev/null
+(umask 077 && head -c 32 /dev/urandom >"$test_dir/wallet.key")
+tenant="$("$tenantctl" account --wallet "$test_dir/wallet.key" 2>/dev/null)"
+[[ "$tenant" =~ ^[0-9a-f]{64}$ ]] || fail "no wallet account"
+SUBSTRATE_RPC_URL="$chain" "$repo_root/deployments/scripts/fund-dev-providers.sh" "$tenant:suite107-tenant" \
+  >"$test_dir/fund.log" 2>&1 || fail "funding the tenant: $(cat "$test_dir/fund.log")"
+
+# --- the mailbox the grant is put to, and the storage nodes read from -----------
+mailbox=http://127.0.0.1:50195
+"$E2E_BIN_DIR/mailbox" --chain "$chain" --listen 127.0.0.1:50195 --storage-records --log-grants \
+  --endpoint-warmup 0 >"$test_dir/mailbox.log" 2>&1 &
+mailbox_pid=$!
+register_cleanup "kill $mailbox_pid >/dev/null 2>&1 || true; wait $mailbox_pid 2>/dev/null || true"
+export AGENT_ENDPOINT_MAILBOXES="$mailbox" AGENT_ALLOW_HTTP_MAILBOXES=true
+
+# --- three storage nodes (the same setup as suite 95) ----------------------------
+nodes=()
+for i in 1 2 3; do
+  cat >"$test_dir/storage-$i.yaml" <<YAML
+storage:
+  enabled: true
+  listen_address: 127.0.0.1:$((50180 + i))
+  advertised_address: 127.0.0.1:$((50180 + i))
+  allow_private_address: true
+  write_grants: true
+  quota_bytes: 1000000000
+  tenants:
+    - public_key: "$tenant_key"
+      quota_bytes: 500000000
+      grant_key_id: "$grant_key_id"
+YAML
+  provider_id="$(E2E_AGENT_CHAIN_MODE=verify start_provider_agent "$test_dir/node-$i" "$((50183 + i))" "$test_dir/storage-$i.yaml")" \
+    || fail "storage node $i did not join: $provider_id"
+  account="$(cd "$test_dir/node-$i" && "$E2E_BIN_DIR/agent-cli" account | tr -d '[:space:]')"
+  [[ "$account" =~ ^[0-9a-f]{64}$ ]] || fail "no account for node $i"
+  nodes+=("$account@127.0.0.1:$((50180 + i))")
+done
+log "three storage nodes are ACTIVE: $(IFS=,; echo "${nodes[*]}")"
+
+# The storage nodes must not take the customer's lease: each one offers its capacity on chain once it can
+# start a workload, and run 51778169643 placed row 1 on storage node 3. Pause them so their offers leave the chain
+# before the log Agent is started; the storage service keeps running. Cleanup withdraws the offers again on exit.
+for i in 1 2 3; do
+  (cd "$test_dir/node-$i" && timeout 240 "$E2E_BIN_DIR/agent-cli" pause) >/dev/null 2>&1 \
+    || fail "storage node $i could not pause, so its offer could take the lease"
+  log "storage node $i paused: no offer on chain"
+done
+
+# --- the log Agent: the customer's workload runs on it (pull mode, the log switch on at its start). The Compose
+# Agent is stopped for this suite, so the lease can only land here; cleanup starts it again.
+chain_spec_path="$test_dir/chain-spec-dev.json"
+export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/$(e2e_port BLOCKCHAIN_P2P_PORT 30333)/p2p/$(blockchain_node_peer_id)" \
+  || fail "chain spec export failed"
+# A stopped Agent keeps its offer on chain (the pallet has no offer expiry), and run 51785662461 placed row 1 on the
+# stopped Compose Agent. So its offer is withdrawn while it still runs, with `pause`, before it is stopped. Cleanup
+# starts it and resumes it, so the rest of the stack offers again.
+if ! pause_out="$("${compose[@]}" exec -T provider-agent openinfra-agent pause 2>&1)"; then
+  echo "$pause_out" >&2
+  fail "could not withdraw the Compose Agent's offer before stopping it"
+fi
+log "the Compose Agent's offer is off the chain: $(tail -n 1 <<<"$pause_out")"
+"${compose[@]}" stop provider-agent >/dev/null 2>&1 || fail "could not stop the Compose Agent"
+register_cleanup "docker compose --env-file '$repo_root/.env' -f '$repo_root/deployments/docker-compose.yml' start provider-agent >/dev/null 2>&1 && docker compose --env-file '$repo_root/.env' -f '$repo_root/deployments/docker-compose.yml' exec -T provider-agent openinfra-agent resume >/dev/null 2>&1 || true"
+log_dir="$test_dir/log-agent"
+log_pid_file="$test_dir/log-agent.pid"
+register_cleanup "kill \$(cat '$log_pid_file' 2>/dev/null) >/dev/null 2>&1 || true"
+log_provider="$(OPENINFRA_TENANT_LOGS_ENABLED=true AGENT_ALLOW_HTTP_MAILBOXES=true E2E_AGENT_PAYMENT=1 E2E_AGENT_MIN_FUNDED_SECS=1 \
+  E2E_AGENT_ENROLL=1 start_chain_mode_agent "$log_dir" 50190 "$chain_spec_path" "$log_pid_file" "pull" "$mailbox")" \
+  || fail "the log Agent did not join and start (see $log_dir/start.log)"
+log "log Agent joined as $log_provider"
+
+# The image of the workload: the same pinned pause image as suite 104.
+docker pull -q registry.k8s.io/pause:3.9 >/dev/null
+image="$(docker inspect --format='{{index .RepoDigests 0}}' registry.k8s.io/pause:3.9)"
+
+# --- rows ------------------------------------------------------------------------
+passed=()
+failed=()
+skipped=()
+row() {
+  # row <name> <function> -- runs one row in its own subshell and records its result. Never exits.
+  local name="$1" fn="$2"
+  local rc=0
+  ( "$fn" ) || rc=$?
+  if [[ "$rc" == 0 ]]; then
+    passed+=("$name")
+    log "Row $name PASSED"
+  elif [[ "$rc" == 2 ]]; then
+    skipped+=("$name")
+    log "Row $name NOT RUN"
+  else
+    failed+=("$name")
+    log "Row $name FAILED"
+  fi
+}
+
+# stop_log_agent: the log Agent exits and releases its state before anything else touches it.
+stop_log_agent() {
+  local pid
+  pid="$(cat "$log_pid_file" 2>/dev/null)" || return 1
+  kill "$pid" 2>/dev/null || true
+  wait_until 60 1 "the log Agent to exit" bash -c "! kill -0 $pid 2>/dev/null" || return 1
+}
+
+row1_submit_with_logs() {
+  # `tenantctl submit --logs` with the switch on for this command only. Its lease number is saved for row 2.
+  local dir="$test_dir/row1" workload_id salt out lease copy
+  mkdir -p "$dir"
+  workload_id="$(cat /proc/sys/kernel/random/uuid)"
+  salt="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
+  out="$dir/submit.out"
+  copy="$dir/logs-grant.json"
+  (
+    cd "$dir"
+    OPENINFRA_TENANT_LOGS_ENABLED=true "$tenantctl" submit --wallet "$test_dir/wallet.key" --chain "$chain" \
+      --mailboxes "$mailbox" --image "$image" --workload-id "$workload_id" --salt-hex "$salt" \
+      --cpu-millicores 100 --ram-mb 32 --storage-gb 1 --duration-blocks 300 --wait-secs 120 \
+      --logs --log-key "$test_dir/storage.key" --log-day-bytes 1000000 --log-total-bytes 10000000 \
+      --log-copy "$copy" --allow-http-mailboxes >"$out" 2>&1
+  ) || { cat "$out" >&2; log "row 1: submit --logs exited non-zero"; return 1; }
+  lease="$(sed -n 's/^lease: *//p' "$out" | head -n 1)"
+  [[ "$lease" =~ ^[0-9]+$ ]] || { cat "$out" >&2; log "row 1: no lease in the output"; return 1; }
+  local provider expected
+  provider="$(sed -n 's/^provider: *//p' "$out" | head -n 1)"
+  expected="$(cd "$log_dir" && "$E2E_BIN_DIR/agent-cli" account | tr -d '[:space:]')"
+  [[ "$provider" == "$expected" ]] || { cat "$out" >&2; log "row 1: the lease went to $provider, not to the log Agent $expected"; return 1; }
+  [[ -s "$copy" ]] || { log "row 1: the grant copy was not saved at $copy"; return 1; }
+  compgen -G "$test_dir/logs-lease-*-$lease.json" >/dev/null || { log "row 1: the lease record was not saved"; return 1; }
+  echo "$lease" >"$test_dir/row1.lease"
+  log "row 1: lease $lease placed, grant copy and lease record saved"
+}
+
+# read_logs <out-file> [flags...]: the reader on row 1's lease. Prints nothing; its exit code is the result.
+read_logs() {
+  local out="$1" lease
+  shift
+  lease="$(cat "$test_dir/row1.lease" 2>/dev/null)" || { log "no lease from row 1"; return 1; }
+  local record
+  record="$(compgen -G "$test_dir/logs-lease-*-$lease.json" | head -n 1)"
+  "$tenantctl" logs --lease "$lease" --record "$record" --chain "$chain" \
+    --index "$test_dir/index.json" --root "$test_dir/root.seed" --key "$test_dir/wallet.key" \
+    --statement "$test_dir/statement" --pin "$test_dir/pin" --observation-keystore "$test_dir/observation.key" \
+    "$@" >"$out" 2>&1
+}
+
+# The statement of the log Agent's key, and the observation keystore the reader checks the logs with.
+prepare_read_inputs() {
+  local genesis
+  genesis="$(curl -fsS -H 'content-type: application/json' \
+    --data '{"jsonrpc":"2.0","id":1,"method":"chain_getBlockHash","params":[0]}' "$chain" \
+    | python3 -c 'import sys,json; print(json.load(sys.stdin)["result"][2:])')" || return 1
+  (cd "$log_dir" && "$E2E_BIN_DIR/agent-cli" provider-key-statement --genesis-hex "$genesis" --out "$test_dir/statement") \
+    >/dev/null || return 1
+  printf '%s\n%s\n' suite-107-passphrase suite-107-passphrase \
+    | "$tenantctl" keystore observation -out "$test_dir/observation.key" >/dev/null || return 1
+}
+
+row2_read_logs() {
+  # Needs row 1's lease. A read that is complete reads the container's stdout and exits 0.
+  prepare_read_inputs || { log "row 2: could not prepare the statement and the observation keystore"; return 1; }
+  read_logs "$test_dir/row2.out" || { cat "$test_dir/row2.out" >&2; return 1; }
+  grep -q "stdout" "$test_dir/row2.out"
+}
+
+row3_storage_node_down() {
+  # Needs row 2. With storage node 3 stopped, the reader still reads the other nodes, names node 3 as
+  # unanswered, and under --strict exits 6 (incomplete). Node 3 is stopped only, and its cleanup stays in place.
+  local pid_file="$test_dir/node-3/agent.pid" pid out="$test_dir/row3.out" rc=0
+  [[ -s "$pid_file" ]] || { log "row 3: storage node 3 has no pid file"; return 1; }
+  pid="$(cat "$pid_file")"
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  read_logs "$out" --strict || rc=$?
+  [[ "$rc" == 6 ]] || { cat "$out" >&2; log "row 3: the strict read exited $rc, want 6"; return 1; }
+  grep -q "${nodes[2]%%@*}" "$out" || { cat "$out" >&2; log "row 3: the stopped node is not named"; return 1; }
+  log "row 3: stopped node named, strict read exits 6"
+}
+
+row4_agent_restart() {
+  # Needs row 2. The stack's Agent restarts while its container writes; the read afterwards shows no false loss.
+  stop_log_agent || { log "row 4: the log Agent did not stop"; return 1; }
+  launch_agent "$log_dir" "$log_pid_file" || { log "row 4: could not restart the log Agent"; return 1; }
+  sleep 20
+  read_logs "$test_dir/row4.out" || { cat "$test_dir/row4.out" >&2; return 1; }
+  if grep -qi "gap\|lost" "$test_dir/row4.out"; then
+    cat "$test_dir/row4.out" >&2
+    log "row 4: the read after the restart reports a loss"
+    return 1
+  fi
+}
+
+row5_key_rotation() {
+  # Needs row 2. The log Agent rotates its key with the Control Plane up (as suite 112 does). The read afterwards
+  # accepts the changed key only with the statement kept from before the rotation.
+  local rotate_out
+  cp "$test_dir/statement" "$test_dir/statement-old" || return 1
+  # provider-key-statement refuses to overwrite: row 2 wrote this file, and the new statement replaces it below.
+  rm -f "$test_dir/statement" || return 1
+  stop_log_agent || { log "row 5: the log Agent did not stop before the rotation"; return 1; }
+  # The rotation is signed by the provider account, so the account needs fees (as suite 112 does).
+  local log_account
+  log_account="$(cd "$log_dir" && "$E2E_BIN_DIR/agent-cli" account | tr -d '[:space:]')"
+  SUBSTRATE_RPC_URL="$chain" "$repo_root/deployments/scripts/fund-dev-providers.sh" \
+    "$log_account:suite107-rotation" >/dev/null || { log "row 5: could not top up the log Agent's account"; return 1; }
+  rotate_out="$(cd "$log_dir" && env -u OPENINFRA_AGENT_PORTAL_KEYS_FILE "$E2E_BIN_DIR/agent-cli" rotate-key 2>&1)" \
+    || { echo "$rotate_out" >&2; log "row 5: rotate-key failed"; return 1; }
+  grep -q "^Rotated: the provider account" <<<"$rotate_out" \
+    || { echo "$rotate_out" >&2; log "row 5: rotate-key did not report a new key"; return 1; }
+  (cd "$log_dir" && "$E2E_BIN_DIR/agent-cli" provider-key-statement \
+    --genesis-hex "$(curl -fsS -H 'content-type: application/json' \
+      --data '{"jsonrpc":"2.0","id":1,"method":"chain_getBlockHash","params":[0]}' "$chain" \
+      | python3 -c 'import sys,json; print(json.load(sys.stdin)["result"][2:])')" \
+    --out "$test_dir/statement") >/dev/null || { log "row 5: no new statement"; return 1; }
+  launch_agent "$log_dir" "$log_pid_file" || { log "row 5: the rotated log Agent did not start"; return 1; }
+  read_logs "$test_dir/row5.out" --accept-changed-key --old-statement "$test_dir/statement-old" \
+    || { cat "$test_dir/row5.out" >&2; log "row 5: the read after the rotation failed"; return 1; }
+  grep -q "stdout" "$test_dir/row5.out" || { cat "$test_dir/row5.out" >&2; log "row 5: no stdout after the rotation"; return 1; }
+}
+
+row "row 1" row1_submit_with_logs
+row "row 2" row2_read_logs
+row "row 3" row3_storage_node_down
+row "row 4" row4_agent_restart
+row "row 5" row5_key_rotation
+
+log "passed: ${passed[*]:-none}"
+log "not run: ${skipped[*]:-none}"
+log "failed: ${failed[*]:-none}"
+if (( ${#failed[@]} > 0 )); then
+  fail "suite 107: rows failed: ${failed[*]}"
+fi
+log "Suite 107 passed every row"

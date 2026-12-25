@@ -5685,6 +5685,11 @@ fn apply_executor_env_overrides(config: &mut AgentConfig) -> Result<()> {
     if let Ok(value) = std::env::var("OPENINFRA_AGENT_VM_SERIAL_LOG") {
         config.executor.vm_serial_log = matches!(value.as_str(), "1" | "true");
     }
+    // Empty is unset: compose passes a variable it was not given as an empty one.
+    if let Ok(value) = std::env::var("OPENINFRA_AGENT_VM_IMAGE_TRUST_ROOT") {
+        config.executor.vm_image_trust_root =
+            (!value.is_empty()).then(|| std::path::PathBuf::from(value));
+    }
     Ok(())
 }
 

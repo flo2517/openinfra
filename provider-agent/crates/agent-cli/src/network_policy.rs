@@ -303,8 +303,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::process::CommandExt;
         std::fs::create_dir_all(dir).expect("dir");
+        // A shell stand-in that execs the real sleep. A renamed copy of
+        // coreutils is a multicall binary that picks its program by argv[0]
+        // and exits at once ("unknown program 'cloud-hypervisor'").
         let vmm = dir.join("cloud-hypervisor");
-        std::fs::copy("/bin/sleep", &vmm).expect("copy");
+        std::fs::write(&vmm, "#!/bin/sh\nexec /bin/sleep \"$1\"\n").expect("write");
         std::fs::set_permissions(&vmm, std::fs::Permissions::from_mode(0o755)).expect("mode");
         Command::new(&vmm)
             .arg("300")
@@ -329,6 +332,10 @@ mod tests {
         // VH80: a real VMM-named process under the VM's uid is seen; a range without it is not.
         let mut vmm = spawn_vmm(&dir);
         std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            vmm.try_wait().expect("try_wait").is_none(),
+            "VH80: the stand-in VMM exited before the check"
+        );
         assert_eq!(
             vmm_running(VM_RANGE),
             Some(true),

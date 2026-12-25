@@ -252,6 +252,7 @@ func run(args []string) error {
 	if err := logsRefusal(*logsFlag, os.Getenv(logsSwitchVar)); err != nil {
 		return err
 	}
+	var heldRerun *heldLeaseError
 	if *logsFlag {
 		if err := logsGrantLimits(*logDayBytes, *logTotalBytes); err != nil {
 			return err
@@ -282,7 +283,13 @@ func run(args []string) error {
 			return err
 		}
 		if err := recordLogsSubmit(logsRecordPath(*workloadID), logsRecord{WorkloadID: *workloadID, Salt: strings.ToLower(*saltHex), Fingerprint: fingerprint}); err != nil {
-			return err
+			var held heldLeaseError
+			if !errors.As(err, &held) {
+				return err
+			}
+			// The lease is already scheduled: nothing is paid again. The rerun checks the lease on the chain and
+			// delivers the saved envelope, below, once the chain client exists.
+			heldRerun = &held
 		}
 	}
 	var function *tenantclient.FunctionInputs
@@ -500,12 +507,39 @@ func run(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// grantLogs issues the log grant of a lease that is placed and delivered. Its failure leaves the workload
+	// running; the command that issues the grant again is printed with the lease id.
+	grantLogs := func(leaseID uint64) error {
+		copyPath := *logCopy
+		if copyPath == "" {
+			copyPath = fmt.Sprintf("logs-grant-%d.json", leaseID)
+		}
+		grant := logsGrantOptions{
+			wallet: *walletPath, key: *logKey, chain: *chainRPC, mailboxes: *mailboxesRaw, copyPath: copyPath,
+			lease: leaseID, dayBytes: *logDayBytes, totalBytes: *logTotalBytes,
+			allowHTTP: *allowHTTPMailboxes, mailboxCA: *mailboxCA, trustRPC: *trustRPC,
+		}
+		if err := issueLeaseLogGrant(ctx, grant, *genesisOpts, os.Stdout, os.Stderr); err != nil {
+			fmt.Fprintf(os.Stderr, "the lease %d is placed and its workload runs, but its log grant was not issued: %v\n", leaseID, err)
+			fmt.Fprintf(os.Stderr, "issue it again with: %s\n", logsGrantRetryCommand(leaseID, logsGrantRetry{
+				logKey: *logKey, chain: *chainRPC, mailboxes: *mailboxesRaw, dayBytes: *logDayBytes, totalBytes: *logTotalBytes,
+				allowHTTP: *allowHTTPMailboxes, trustRPC: *trustRPC, mailboxCA: *mailboxCA, genesis: genesisOpts.Explicit,
+				copyPath: copyPath,
+			}))
+			return exitCodeError{code: 4, msg: fmt.Sprintf("lease %d placed without its log grant", leaseID)}
+		}
+		return nil
+	}
+
 	// The salt is derived from the tenant key, the chain's genesis and the
 	// workload id (ADR-045 Amendment 4), so a retry needs only the seed and the
 	// id. --salt-hex is an explicit override for a salt the tenant keeps.
 	genesis, err := resolveSigningGenesis(ctx, client, *walletPath, *genesisOpts, os.Stderr)
 	if err != nil {
 		return err
+	}
+	if heldRerun != nil {
+		return redeliverHeldRerun(ctx, client, *heldRerun, pendingDeliveryPath(*workloadID), *mailboxCA, *mailboxesRaw, grantLogs)
 	}
 	salt := explicitSalt
 	if salt == nil {
@@ -537,8 +571,6 @@ func run(args []string) error {
 	if err := refuseRerunWithoutImageKey(recordPath, *imageKeyPath != ""); err != nil {
 		return err
 	}
-	// --logs keeps the record too: its spec hash covers every flag, which the logs fingerprint does not.
-	needsRecord := *imageKeyPath != "" || *logsFlag
 	record = submitRecord{Salt: hex.EncodeToString(salt)}
 	// Every submit looks for the record, so a plain rerun after a --logs submit is checked too.
 	stored, storedFound, err = loadSubmitRecord(recordPath, salt)
@@ -621,7 +653,8 @@ func run(args []string) error {
 		TSIPublicKey:      tsiPublicKey,
 		ImageSignatures:   imageSignatures,
 	}
-	if needsRecord || storedFound {
+	// Every submit records its spec before it pays so a rerun with a changed option is refused.
+	{
 		specBytes, err := tenantclient.BuildSpecBytes(spec, salt)
 		if err != nil {
 			return err
@@ -650,6 +683,12 @@ func run(args []string) error {
 	if *mailboxCA != "" {
 		locatorClients, err = mailboxClients(*mailboxesRaw, *mailboxCA)
 		if err != nil {
+			return err
+		}
+	}
+	// A --logs submit checks the storage nodes before it pays: a grant needs two.
+	if *logsFlag {
+		if err := logsNodeCheck(ctx, *chainRPC, *genesisOpts, *mailboxesRaw, *mailboxCA, *allowHTTPMailboxes); err != nil {
 			return err
 		}
 	}
@@ -685,6 +724,16 @@ func run(args []string) error {
 			fmt.Println(volumeRetentionNotice)
 		}
 		if *logsFlag {
+			// An envelope that was never made is not kept and the lease is not marked: a rerun then goes through
+			// Submit again with the same salt, which finds the same decision and pays nothing twice.
+			if len(result.Envelope) == 0 || len(result.Signature) == 0 {
+				return unmadeEnvelopeError(result.LeaseID, *workloadID, err)
+			}
+			// The sealed envelope is kept before anything is delivered, so a failed PUT is redelivered by a rerun.
+			pending := pendingDelivery{LeaseID: result.LeaseID, Envelope: result.Envelope, Signature: result.Signature, Locators: locators}
+			if err := savePendingDelivery(pendingDeliveryPath(*workloadID), pending); err != nil {
+				return fmt.Errorf("lease %d is scheduled, but its envelope could not be kept, so nothing was delivered: %w", result.LeaseID, err)
+			}
 			// The lease goes into the record first, so a rerun never pays for a second lease.
 			if err := markLogsLease(logsRecordPath(*workloadID), result.LeaseID); err != nil {
 				fmt.Fprintf(os.Stderr, "warning: the lease is not in the record: %v\n", err)
@@ -723,35 +772,12 @@ func run(args []string) error {
 		return fmt.Errorf("the lease is scheduled but delivery is incomplete: re-run with --workload-id %s and the same flags to retry (the mailbox holds one envelope per lease; a 409 on re-PUT means already delivered)", workload)
 	}
 	if *logsFlag {
-		// The grant goes after placement and after the envelope. A failure here leaves the workload
-		// running: the lease id is printed with the command that issues the grant again.
-		copyPath := *logCopy
-		if copyPath == "" {
-			copyPath = fmt.Sprintf("logs-grant-%d.json", result.LeaseID)
+		if err := os.Remove(pendingDeliveryPath(*workloadID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("the envelope is delivered, but its pending copy could not be removed: %w", err)
 		}
-		grant := logsGrantOptions{
-			wallet: *walletPath, key: *logKey, chain: *chainRPC, mailboxes: *mailboxesRaw, copyPath: copyPath,
-			lease: result.LeaseID, dayBytes: *logDayBytes, totalBytes: *logTotalBytes,
-			allowHTTP: *allowHTTPMailboxes, mailboxCA: *mailboxCA, trustRPC: *trustRPC,
-		}
-		if err := issueLeaseLogGrant(ctx, grant, *genesisOpts, os.Stdout, os.Stderr); err != nil {
-			fmt.Fprintf(os.Stderr, "the lease %d is placed and its workload runs, but its log grant was not issued: %v\n", result.LeaseID, err)
-			devFlag := ""
-			if *allowHTTPMailboxes {
-				devFlag = " --allow-http-mailboxes"
-			}
-			if *trustRPC {
-				devFlag += " --trust-rpc"
-			}
-			if *mailboxCA != "" {
-				devFlag += " --mailbox-ca " + *mailboxCA
-			}
-			if genesisOpts.Explicit != "" {
-				devFlag += " --genesis " + genesisOpts.Explicit
-			}
-			fmt.Fprintf(os.Stderr, "issue it again with: tenantctl logs-grant --lease %d --wallet <seed-file> --key %s --chain %s --mailboxes %s --log-day-bytes %d --log-total-bytes %d%s\n",
-				result.LeaseID, *logKey, *chainRPC, *mailboxesRaw, *logDayBytes, *logTotalBytes, devFlag)
-			return exitCodeError{code: 4, msg: fmt.Sprintf("lease %d placed without its log grant", result.LeaseID)}
+		// The grant goes after placement and after the envelope.
+		if err := grantLogs(result.LeaseID); err != nil {
+			return err
 		}
 	}
 	fmt.Printf("delivered:    %d envelope(s), %d bytes each\n", len(result.Locators), len(result.Envelope))
