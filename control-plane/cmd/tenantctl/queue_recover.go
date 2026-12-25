@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 
@@ -176,8 +177,20 @@ func bindReplicas(policy [][32]byte, flagged replicaList) ([]replicaRef, error) 
 }
 
 // queryReplica asks one replica what it holds (ADR-060 Amendment 4).
-func queryReplica(addr string, q *queuev1.HeldEntryRequest) (*queuev1.HeldEntryResponse, error) {
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+// queryReplica asks one replica what it holds. Off loopback the question goes over TLS, checked by the dialer as the
+// resend's calls are; without a dialer an address off loopback is refused, never asked in plaintext (QG178).
+func queryReplica(addr string, provider [32]byte, dial replicaDial, q *queuev1.HeldEntryRequest) (*queuev1.HeldEntryResponse, error) {
+	var creds credentials.TransportCredentials = insecure.NewCredentials()
+	if dial != nil {
+		c, err := dial(addr, provider)
+		if err != nil {
+			return nil, err
+		}
+		creds = c
+	} else if anyRemote([]replicaRef{{addr: addr}}) {
+		return nil, errors.New("refusing to ask a replica off loopback without TLS: no --chain-rpc, so no certificate check")
+	}
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds))
 	if err != nil {
 		return nil, err
 	}
@@ -303,7 +316,7 @@ func runQueueRecover(args []string, out io.Writer) error {
 				return err
 			}
 			q.QuerySignature = sig
-			resp, err := queryReplica(r.addr, q)
+			resp, err := queryReplica(r.addr, r.provider, dial, q)
 			if err != nil {
 				fmt.Fprintf(out, "replica %s: no answer: %v\n", r.providerHex, err)
 				answers = append(answers, queuerecovery.Answer{Replica: r.providerHex, Err: err})
