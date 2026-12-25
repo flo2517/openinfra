@@ -43,7 +43,9 @@ mdb_quota_docker_start || fail "the quota disk cannot be prepared on this runner
 log "1. Enforced quota on the pinned image: writing past the limit must fail"
 docker pull "$MDB_PG18_IMAGE" >/dev/null
 # The busybox that the five-state row runs (the pinned probe image; single mode does not fetch shared images).
-docker pull -q "$(grep -oE 'busybox@sha256:[0-9a-f]{64}' "$repo_root/provider-agent/crates/agent-core/src/lib.rs" | head -n 1)" >/dev/null || fail "the busybox image for the five-state row cannot be pulled"
+busybox_digest="$(sed -n 's/.*busybox[@]sha256[:]\([0-9a-f]\{64\}\).*/\1/p' "$repo_root/provider-agent/crates/agent-core/src/lib.rs" | head -n 1)"
+[[ ${#busybox_digest} -eq 64 ]] || fail "the busybox digest is not in agent-core"
+docker pull -q "busybox@sha256:$busybox_digest" >/dev/null || fail "the busybox image for the five-state row cannot be pulled"
 mdb_expect_quota_enforced "$MDB_PG18_IMAGE" 512m "mdb93-quota" || fail "write past quota succeeded"
 
 log "2. Hybrid TLS group on the PostgreSQL 18 server (plain X25519 refused)"
