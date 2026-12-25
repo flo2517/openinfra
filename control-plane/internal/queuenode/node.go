@@ -105,6 +105,9 @@ type Config struct {
 	TLS    *tls.Config
 	Store  *queuestore.Store
 	Leases LeaseChecker
+	// AccountKey returns the key in force for an account at the finalized head: the present key when the
+	// account has rotated, the account itself otherwise. Nil checks the account bytes.
+	AccountKey func(account [32]byte) ([32]byte, error)
 	// Genesis is the chain's genesis hash (no cross-chain replay).
 	Genesis [32]byte
 	// Provider is the receiving Agent's provider account (audience).
@@ -535,7 +538,17 @@ func (n *Node) unary(path string, op func(msg []byte, caller callerauth.Request)
 		}
 		frame := frameOf(msg)
 		req.BodyHash = sha256.Sum256(frame)
-		if err := callerauth.Verify(req, n.cfg.Genesis, frame); err != nil {
+		// The signature is checked under the key in force for the account. An account whose key cannot
+		// be read is refused, not checked under the account bytes.
+		key := req.Account
+		if n.cfg.AccountKey != nil {
+			k, err := n.cfg.AccountKey(req.Account)
+			if err != nil {
+				return nil, status.Error(codes.Unavailable, "the account's key in force cannot be read; refusing")
+			}
+			key = k
+		}
+		if err := callerauth.VerifyUnder(req, n.cfg.Genesis, frame, key); err != nil {
 			return nil, status.Error(codes.PermissionDenied, err.Error())
 		}
 		// Q3: the lease is checked before any replay record is written, so a
