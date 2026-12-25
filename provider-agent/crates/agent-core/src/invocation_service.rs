@@ -162,7 +162,7 @@ impl InvocationService {
             return Err(InvokeError::LeaseNotLive);
         }
         let _permit = self.concurrency.admit(lease_id, tenant)?;
-        // The nonce is taken before the target runs: a second call with it is refused here (G5).
+        // The nonce is taken before the target runs: a second call with it is refused here.
         self.meter
             .lock()
             .unwrap_or_else(|p| p.into_inner())
