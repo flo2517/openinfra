@@ -1690,16 +1690,25 @@ impl BollardEngine {
             labels: HashMap::from([(TENANT_LABEL.to_string(), hex::encode(tenant.account()))]),
             ..Default::default()
         };
-        self.docker
-            .create_network(options)
-            .await
-            .map(|_| ())
-            .map_err(|error| {
-                ExecutorError::Engine(format!(
-                    "cannot create the tenant's network (Docker's default-address-pools may \
-                     be used up): {error}"
-                ))
-            })
+        match self.docker.create_network(options).await {
+            Ok(_) => Ok(()),
+            // Another placement created this tenant's network after our inspection: the same ownership
+            // checks decide, reuse or refuse, as for a network the inspection found.
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 409, ..
+            }) => {
+                let network = self
+                    .docker
+                    .inspect_network::<String>(&tenant_network_name(tenant), None)
+                    .await
+                    .map_err(|error| ExecutorError::Engine(error.to_string()))?;
+                check_tenant_network(&network, tenant)
+            }
+            Err(error) => Err(ExecutorError::Engine(format!(
+                "cannot create the tenant's network (Docker's default-address-pools may \
+                 be used up): {error}"
+            ))),
+        }
     }
 
     /// BR15: reads the image's `/etc/passwd` from a container that is created and never started,
@@ -22645,5 +22654,56 @@ mod subnet_docker_tests {
             .await;
         let _ = engine.docker.remove_network(&network).await;
         assert_eq!(subnet.expect("the subnet"), "10.250.7.0/24");
+    }
+}
+
+#[cfg(test)]
+mod tenant_network_conflict_tests {
+    use super::*;
+
+    fn owned_by(tenant: TenantAccount) -> bollard::models::Network {
+        bollard::models::Network {
+            labels: Some(HashMap::from([(
+                TENANT_LABEL.to_string(),
+                hex::encode(tenant.account()),
+            )])),
+            enable_ipv6: Some(false),
+            options: Some(HashMap::from([(
+                BRIDGE_NAME_OPTION.to_string(),
+                isolation::tenant_bridge(0),
+            )])),
+            ..Default::default()
+        }
+    }
+
+    /// A network already made for this tenant is reused, as the inspection would reuse it.
+    #[test]
+    fn a_network_made_for_the_same_tenant_is_reused() {
+        let tenant = TenantAccount::from_committed_lease([0xd1u8; 32]);
+        assert!(check_tenant_network(&owned_by(tenant), tenant).is_ok());
+    }
+
+    /// A network with another tenant's label is refused, not reused.
+    #[test]
+    fn a_network_of_another_tenant_is_refused_on_conflict() {
+        let tenant = TenantAccount::from_committed_lease([0xd1u8; 32]);
+        let other = TenantAccount::from_committed_lease([0xd2u8; 32]);
+        assert!(check_tenant_network(&owned_by(other), tenant).is_err());
+    }
+
+    /// Two placements for one tenant at once, on a real daemon: both succeed and one network results.
+    #[tokio::test]
+    #[ignore = "needs a real Docker daemon"]
+    async fn two_simultaneous_creations_for_one_tenant_both_succeed() {
+        let engine = BollardEngine::connect().expect("docker");
+        let tenant = TenantAccount::from_committed_lease([0xd3u8; 32]);
+        let _ = engine.remove_tenant_network(tenant).await;
+        let (first, second) = tokio::join!(
+            engine.create_tenant_network(tenant),
+            engine.create_tenant_network(tenant)
+        );
+        assert!(first.is_ok(), "first: {first:?}");
+        assert!(second.is_ok(), "second: {second:?}");
+        let _ = engine.remove_tenant_network(tenant).await;
     }
 }
