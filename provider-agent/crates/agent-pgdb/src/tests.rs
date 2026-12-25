@@ -1288,7 +1288,7 @@ mod caller_tests {
         let state = real_state();
         let tenant = TenantAccount::from_committed_lease([7u8; 32]);
         let (e, a) = (live_epoch(), policy_on());
-        let (inst, _fence) = place(
+        let (inst, _fence) = place_real(
             &engine,
             &store("real-restart"),
             &path_on(&state, &e, &a),
@@ -1349,7 +1349,7 @@ mod caller_tests {
         let path = path_on(&state, &e, &a);
         let blk = real_block();
         let (first, killed) = tokio::join!(
-            place(
+            place_real(
                 &engine,
                 &st,
                 &path,
@@ -1367,7 +1367,7 @@ mod caller_tests {
             !matches!(first, Ok(Some(_))),
             "a killed setup must not serve"
         );
-        let (inst, _fence) = place(
+        let (inst, _fence) = place_real(
             &engine,
             &st,
             &path,
@@ -4558,6 +4558,33 @@ async fn place(
         tenant,
         now_ms,
         &tenant_files(),
+    )
+    .await
+}
+
+/// `place` with the real files (a certificate and key the server can load), for the real-daemon tests.
+async fn place_real(
+    engine: &dyn ContainerEngine,
+    store: &SecretStore,
+    path: &crate::caller::DatabasePath<'_>,
+    block: Option<&agent_api::proto::DatabaseBlock>,
+    lease_id: &str,
+    lease_end: i64,
+    resource_hash: [u8; 32],
+    tenant: TenantAccount,
+    now_ms: u64,
+) -> Result<Option<(PgInstance, agent_core::epoch_fence::EpochFence<String>)>, PgError> {
+    crate::caller::place_with_material(
+        engine,
+        store,
+        path,
+        block,
+        lease_id,
+        lease_end,
+        resource_hash,
+        tenant,
+        now_ms,
+        &real_tenant_files("pw-real"),
     )
     .await
 }
