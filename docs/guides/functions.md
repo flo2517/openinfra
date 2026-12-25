@@ -58,6 +58,7 @@ same generic refusal.
 
 ## 6. Known limits
 
-- A function is not stopped when its escrow runs out. The lease keeps running until its end
-  block, as with any other lease, so top up the escrow before it ends.
+- A function is not stopped when its escrow runs out. An ordinary workload is stopped when its
+  deposit runs out. A deposit cannot be topped up, so plan it for the whole duration of the
+  function's lease.
 - A dispute releases the function's layers before the lease's end block, not at it.

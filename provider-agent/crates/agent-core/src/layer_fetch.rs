@@ -270,7 +270,7 @@ fn fetch_layer_bounded(
             // (stall, timeout, cancel, size, write error), is counted against the lease's account.
             if !helper.finished.load(Ordering::SeqCst) {
                 if let Some((registry, key)) = owner {
-                    if let Ok(mut records) = write_timed(&registry, "fetch owner ends") {
+                    if let Ok(mut records) = write_timed(registry, "fetch owner ends") {
                         records
                             .fetches()
                             .note_stuck(key, Arc::clone(&helper.finished));
