@@ -169,7 +169,9 @@ wait_until 60 1 "the Agent's relay socket" test -S "$relay_socket" || {
   fail "the Agent did not open its relay socket (folder owner, group and mode are logged above)"
 }
 # The relay is a process of its own user, on the one published port of this lease (one relay, one lease).
-( relay_as "$relay_user" "$relay_bin_dir/ingressrelay" --listen "127.0.0.1:${relay_port}" \
+# One relay serves the whole range when a suite sets one (ingress_range), else the one port.
+if [[ -n "${ingress_range:-}" ]]; then relay_listen=(--listen-range "127.0.0.1:${ingress_range}"); else relay_listen=(--listen "127.0.0.1:${relay_port}"); fi
+( relay_as "$relay_user" "$relay_bin_dir/ingressrelay" "${relay_listen[@]}" \
     --agent-socket "$relay_socket" --agent-uid "$agent_uid" ) >"$stack_dir/relay.log" 2>&1 &
 relay_pid=$!
 register_cleanup "relay_root kill $relay_pid >/dev/null 2>&1 || true; wait $relay_pid 2>/dev/null || true"

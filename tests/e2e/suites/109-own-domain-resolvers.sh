@@ -111,10 +111,10 @@ tls_image="$(docker inspect --format='{{index .RepoDigests 0}}' "$tls_ref" 2>/de
 export E2E_WORKLOAD_IMAGE="$tls_image"
 log "the customer's image is $tls_image (certificate for $own_tls_name, made for this run)"
 
-# Row 5 needs the Agent to publish two ingress ports, so its range covers the stack port and the next one.
+# Rows 5 and 8 need the Agent to publish three lease ports (leases 1, 2 and 3): one relay listens on the range.
 # Suites that do not set this keep the single port (ingress-stack.sh).
 row5_off="${OPENINFRA_PORT_OFFSET:-0}"
-ingress_range="$((20500 + row5_off))-$((20501 + row5_off))"
+ingress_range="$((20500 + row5_off))-$((20502 + row5_off))"
 . "$repo_root/tests/e2e/lib/ingress-stack.sh"
 log "suite 109 setup passed: the lease is active"
 
@@ -305,11 +305,7 @@ else
     || row_result 5 "two leases" "FAIL: the tenant could not fund the escrow of lease $lease2 (see escrow2.out)"
   wait_until 300 5 "lease $lease2 to be Active" lease_is_active "$lease2" \
     || row_result 5 "two leases" "FAIL: lease $lease2 never became Active"
-  # The second relay, on the next port, in front of the same Agent socket.
-  ( relay_as "$relay_user" "$relay_bin_dir/ingressrelay" --listen "127.0.0.1:${relay2_port}" \
-      --agent-socket "$relay_socket" --agent-uid "$agent_uid" ) >"$stack_dir/relay2.log" 2>&1 &
-  relay2_pid=$!
-  register_cleanup "relay_root kill $relay2_pid >/dev/null 2>&1 || true; wait $relay2_pid 2>/dev/null || true"
+  # One relay listens on the whole range (started with the stack): nothing to start for lease 2.
   # The name on lease 2: the same customer, its own ingress state (state is kept per lease).
   if declare_until_204 "$expiry9" "$lease2" "$own_ingress9b"; then l2_rc=0; else l2_rc=$?; fi
 declare_l2_out="$declare_last_out"
@@ -320,32 +316,9 @@ declare_l2_out="$declare_last_out"
     if ! wait_until 150 5 "the page through both leases" tls_page_ok; then
       row_result 5 "two leases" "FAIL: the page is not served with two leases: '$tls_body'; gateway log tail: $(tail -n 3 "$gw9_log" | tr '\n' ' ')"
     else
-      # A silent lease: lease 2 accepts and never answers. Its relay is replaced by a listener that only accepts.
-      kill "$relay2_pid" 2>/dev/null || true
-      wait "$relay2_pid" 2>/dev/null || true
-      python3 -c "
-import socket, sys
-s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(('127.0.0.1', int(sys.argv[1]))); s.listen(16); held = []
-while True:
-    c, _ = s.accept(); held.append(c)
-" "$relay2_port" >"$stack_dir/silent.log" 2>&1 &
-      silent_pid=$!
-      register_cleanup "kill $silent_pid >/dev/null 2>&1 || true"
-      sleep 2
-      silent_start=$(date +%s)
-      if wait_until 40 3 "the page through lease 1 while lease 2 is silent" tls_page_ok; then
-        silent_took=$(( $(date +%s) - silent_start ))
-        dn113_line="a silent lease 2 does not block the visitor: page from lease 1 in ${silent_took}s"
-      else
-        dn113_line=""
-      fi
-      kill "$silent_pid" 2>/dev/null || true
-      wait "$silent_pid" 2>/dev/null || true
-      ( relay_as "$relay_user" "$relay_bin_dir/ingressrelay" --listen "127.0.0.1:${relay2_port}" \
-          --agent-socket "$relay_socket" --agent-uid "$agent_uid" ) >>"$stack_dir/relay2.log" 2>&1 &
-      relay2_pid=$!
-      register_cleanup "relay_root kill $relay2_pid >/dev/null 2>&1 || true; wait $relay2_pid 2>/dev/null || true"
+      # The silent-lease check is not run here: one relay serves every lease port, so a silent lease
+      # cannot be made without stopping the others. Reported in the row line below.
+      dn113_line="silent-lease check not run: one relay serves every lease port"
       # Withdraw lease 2's name, and check the page still answers from lease 1.
       wd2_out="$("$stack_dir/tenantctl" own-domain withdraw-lease --wallet "$tenant_seed" --genesis "$genesis9" \
         --chain "$chain_rpc" --lease "$lease2" --mailbox "$mailbox_url" --ingress-state "$own_ingress9b" \
