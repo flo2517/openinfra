@@ -5959,6 +5959,46 @@ mod start_pass_tests {
         assert_eq!(starts(&h.engine), 0);
     }
 
+    /// DP50 / A, restart: the Agent died after the record was written and before the stop. The container is
+    /// still running when the Agent comes back. The next fence pass stops it, and the record stays.
+    #[tokio::test]
+    async fn dp50_c_a_restart_with_record_and_running_container_is_stopped_by_the_fence() {
+        let h = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+            hang: false,
+        });
+        h.state
+            .mark_gate_stop(DATABASE_ID)
+            .expect("the record is written before the stop");
+        let mut fence_memory = gate_allowing();
+        // the fence's last observation is far older than its staleness bound: it may not write any more.
+        let later = || 1_000_000u64;
+        h.admission
+            .gate_pass(&mut fence_memory, &later)
+            .await
+            .expect("the fence pass runs");
+        assert_eq!(
+            h.engine
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.as_str() == "stop")
+                .count(),
+            1,
+            "the container is stopped once"
+        );
+        assert!(
+            h.state
+                .gate_stopped_ids()
+                .expect("the record is read")
+                .contains(&DATABASE_ID.to_string()),
+            "the record still says the gate stopped it"
+        );
+    }
+
     /// a fence that refuses writes starts nothing, even with an Active lease and a down container.
     #[tokio::test]
     async fn dp49_a_refusing_write_fence_starts_nothing() {
