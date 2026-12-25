@@ -1593,32 +1593,34 @@ fn disputing_an_unknown_round_fails() {
 }
 
 #[test]
-fn upholding_a_dispute_keeps_the_rollback() {
+fn upholding_a_dispute_records_the_corrected_score() {
     new_test_ext().execute_with(|| {
         clear_recorded();
-        register_validators(6);
-        close_round_at(ScoreDimension::Compute, 9_000);
-        assert_ok!(NetworkValidator::dispute_round(
-            RuntimeOrigin::signed(PROVIDER),
-            PROVIDER,
-            ROUND,
-            ScoreDimension::Compute
-        ));
-        assert_ok!(NetworkValidator::resolve_dispute(
-            RuntimeOrigin::root(),
-            PROVIDER,
-            ROUND,
-            ScoreDimension::Compute,
-            true,
-            Some(0)
-        ));
+        disputed_round(&[9_000, 9_000, 9_000, 9_000, 9_000]);
+        assert_ok!(rule(true, Some(2_000)));
         let result =
             crate::Rounds::<Test>::get((PROVIDER, ROUND, ScoreDimension::Compute)).expect("round");
         assert_eq!(result.status, crate::RoundStatus::DisputeUpheld);
-        assert_eq!(
-            current_score(PROVIDER, ScoreDimension::Compute),
-            result.previous_score_bps
-        );
+        assert_eq!(result.score_bps, 9_000, "what the committee said stays");
+        assert_eq!(current_score(PROVIDER, ScoreDimension::Compute), 2_000);
+    });
+}
+
+/// A newer round has set the score since: the ruling leaves it.
+#[test]
+fn upholding_an_older_round_leaves_the_newer_score() {
+    new_test_ext().execute_with(|| {
+        clear_recorded();
+        disputed_round(&[9_000, 9_000, 9_000, 9_000, 9_000]);
+        crate::LatestClosedRound::<Test>::insert(PROVIDER, ScoreDimension::Compute, ROUND + 1);
+        <RecordingUpdater as crate::ReputationUpdater<u64>>::record_dimension_score(
+            &PROVIDER,
+            ScoreDimension::Compute,
+            7_000,
+        )
+        .expect("recorded");
+        assert_ok!(rule(true, Some(2_000)));
+        assert_eq!(current_score(PROVIDER, ScoreDimension::Compute), 7_000);
     });
 }
 

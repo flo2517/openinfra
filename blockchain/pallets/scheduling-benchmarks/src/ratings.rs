@@ -19,8 +19,8 @@ mod suite {
     };
     use frame_system::RawOrigin;
     use pallet_network_validator::{
-        Call, OpenDispute, RoundResult, RoundStatus, ScoreDimension, Submission, ValidatorHold,
-        ValidatorRecord, ValidatorStatus,
+        Call, OpenDispute, ReputationUpdater, RoundResult, RoundStatus, ScoreDimension, Submission,
+        ValidatorHold, ValidatorRecord, ValidatorStatus,
     };
     use pallet_storage::commitments::{day_of, first_round, window_of};
     use sp_runtime::traits::{SaturatedConversion, Saturating};
@@ -491,6 +491,13 @@ mod suite {
             Some(0),
         );
 
+        // The ruling's score was written: the round is the newest one.
+        assert_eq!(
+            <T as pallet_network_validator::Config>::ReputationUpdater::dimension_score(
+                &provider, DIMENSION
+            ),
+            0
+        );
         assert!(!pallet_network_validator::OpenDisputes::<T>::contains_key(
             &provider,
             (ROUND, DIMENSION)

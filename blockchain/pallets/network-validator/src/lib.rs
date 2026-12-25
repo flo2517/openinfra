@@ -176,7 +176,7 @@ pub trait ReputationUpdater<AccountId> {
     ) -> DispatchResult;
 
     /// The dimension's current value, in basis points. Captured before a
-    /// round is applied so an upheld dispute can restore it (ADR-011 §5).
+    /// round is applied so a dispute can restore it (ADR-011 §5).
     fn dimension_score(provider: &AccountId, dimension: ScoreDimension) -> u16;
 }
 
@@ -551,7 +551,7 @@ pub mod pallet {
         /// Trimmed-mean score in basis points.
         pub score_bps: u16,
         /// The dimension's value immediately before this round applied, so
-        /// an upheld dispute can restore it exactly.
+        /// a dispute can restore it exactly.
         pub previous_score_bps: u16,
         /// How many independent validators contributed.
         pub submissions: u32,
@@ -1353,7 +1353,7 @@ pub mod pallet {
             let accepted = Self::trimmed(&submissions);
             let committee_target = T::TargetCommitteeSize::get();
             let closed_at = frame_system::Pallet::<T>::block_number();
-            // Captured before applying, so an upheld dispute restores the
+            // Captured before applying, so a dispute restores the
             // exact prior value rather than guessing at it.
             let previous_score_bps = T::ReputationUpdater::dimension_score(&provider, dimension);
             let score_bps = Self::score(&submissions, committee.len(), previous_score_bps);
@@ -1546,7 +1546,8 @@ pub mod pallet {
 
         /// Settle a dispute. `SuspensionOrigin`-gated: full on-chain
         /// adjudication is deferred (ADR-011 §5), so a governance origin
-        /// decides. Upholding keeps the rollback, returns the bond and
+        /// decides. Upholding returns the bond, gives the provider the
+        /// corrected score if no newer round has closed, and
         /// slashes (ADR-018 Amendment 2) every submitter further than
         /// [`SLASH_TOLERANCE_BPS`] from `corrected_score_bps`, the score the
         /// round should have had; rejecting ignores it, burns the
@@ -1565,9 +1566,16 @@ pub mod pallet {
             T::SuspensionOrigin::ensure_origin(origin)?;
             // A round closed before scores were kept is slashed by the list
             // of those it counted, and needs no corrected score.
-            if uphold && RoundScores::<T>::contains_key((&provider, round, dimension)) {
-                let corrected = corrected_score_bps.ok_or(Error::<T>::CorrectedScoreRequired)?;
-                ensure!(corrected <= 10_000, Error::<T>::ScoreOutOfBounds);
+            if uphold {
+                match corrected_score_bps {
+                    Some(corrected) => {
+                        ensure!(corrected <= 10_000, Error::<T>::ScoreOutOfBounds);
+                    }
+                    None => ensure!(
+                        !RoundScores::<T>::contains_key((&provider, round, dimension)),
+                        Error::<T>::CorrectedScoreRequired
+                    ),
+                }
             }
             if let Some(dispute) = OpenDisputes::<T>::get(&provider, (round, dimension)) {
                 ensure!(
@@ -1902,22 +1910,19 @@ pub mod pallet {
             let dispute = OpenDisputes::<T>::get(&provider, (round, dimension));
             let latest = LatestClosedRound::<T>::get(&provider, dimension);
 
-            if uphold {
+            let settled_score_bps = if uphold {
                 result.status = RoundStatus::DisputeUpheld;
-                // Already rolled back by dispute_round; nothing to re-apply.
                 Self::slash_round_submitters(&provider, round, dimension, corrected_score_bps);
+                corrected_score_bps
             } else {
                 result.status = RoundStatus::DisputeRejected;
-                // Without an open-dispute entry, no recorded latest round
-                // means nothing has closed since the upgrade.
-                let newest = latest == Some(round) || (dispute.is_none() && latest.is_none());
-                if newest {
-                    T::ReputationUpdater::record_dimension_score(
-                        &provider,
-                        dimension,
-                        result.score_bps,
-                    )?;
-                }
+                Some(result.score_bps)
+            };
+            // Without an open-dispute entry, no recorded latest round means
+            // nothing has closed since the upgrade.
+            let newest = latest == Some(round) || (dispute.is_none() && latest.is_none());
+            if let (true, Some(score_bps)) = (newest, settled_score_bps) {
+                T::ReputationUpdater::record_dimension_score(&provider, dimension, score_bps)?;
             }
 
             if dimension == ScoreDimension::Storage {
