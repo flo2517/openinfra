@@ -46,6 +46,8 @@ func newOwnFixtureAt(t *testing.T, hostPort string, noGroup bool) *ownFixture {
 type ownOpts struct {
 	pair   bool
 	unseen *atomic.Bool
+	// suffix is the gateway's own suffix; empty means "gateway.test", a suffix no test name is under.
+	suffix string
 }
 
 func newOwnFixtureOpts(t *testing.T, hostPort string, noGroup bool, o ownOpts) *ownFixture {
@@ -112,7 +114,7 @@ func newOwnFixtureOpts(t *testing.T, hostPort string, noGroup bool, o ownOpts) *
 		ownDomain:        true,
 		ownAddr:          "127.0.0.1:0",
 		sniAddr:          "127.0.0.1:0",
-		ownSuffix:        "gateway.test",
+		ownSuffix:        ownSuffixOf(o),
 		ownPair:          o.pair,
 		ownGroupConsumer: group,
 		ownStateFile:     t.TempDir() + "/own.json",
