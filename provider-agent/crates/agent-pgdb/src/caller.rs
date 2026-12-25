@@ -2,8 +2,11 @@
 //! amendment 3 section 1) to a placement. Off by default: while the flag is off, a spec that sets
 //! field 19 is refused, and nothing is created.
 
+use crate::first_start::{first_start, FirstStart, MarkerRead, SetupRecord};
+use crate::marker;
 use crate::{validate_image, PgError, PgInstance, PgSpec, Placement};
 use agent_api::proto::DatabaseBlock;
+use agent_api::proto::SecretFile;
 use agent_core::epoch_fence::{EpochFence, Observation};
 use agent_core::local_state::Reservation;
 use agent_core::local_state::{
@@ -24,7 +27,7 @@ pub trait EpochReader: Send + Sync {
 /// staleness bound, the epoch reader and the tenant placement decision.
 pub struct DatabasePath<'a> {
     /// This Agent's own account, from its identity key. The write gate compares the chain's
-    /// designated writer with this value, never with the writer the record names (DP5).
+    /// designated writer with this value, never with the writer the record names.
     pub me: String,
     /// The flag (off by default). While off, any database block is refused.
     pub enabled: bool,
@@ -32,19 +35,21 @@ pub struct DatabasePath<'a> {
     pub container_bytes: i64,
     /// Staleness bound of the write fence, in milliseconds.
     pub max_staleness_ms: u64,
-    /// DP32: wall-clock seconds (Unix time) for lease ends and retention dates. The write fence uses
+    /// wall-clock seconds (Unix time) for lease ends and retention dates. The write fence uses
     /// `now_ms`, a monotonic clock, so a clock set back cannot keep an old writer writing.
     pub wall_unix: i64,
     pub epochs: &'a dyn EpochReader,
-    /// DP28: when set, the gate reads each database's own epoch from the board, not `epochs`.
+    /// The chain's genesis hash: a setup record and a marker carry it.
+    pub genesis: [u8; 32],
+    /// when set, the gate reads each database's own epoch from the board, not `epochs`.
     pub board: Option<&'a crate::epoch_source::EpochBoard>,
-    /// DP27: the executor's operation lock. A gate step holds it, so a tenant's stop or a lease end cannot
+    /// the executor's operation lock. A gate step holds it, so a tenant's stop or a lease end cannot
     /// interleave with the gate's read and write of the same record. `None` in tests with no executor.
     pub operations: Option<&'a tokio::sync::Mutex<()>>,
     /// The executor's tenant network policy: the only source of a placement (ADR-079 §6).
     pub policy: &'a TenantNetworkPolicy,
     /// The Agent's local state: a database is recorded under its lease here, so the lease-end
-    /// sweep, the capacity count and a restart see it (DP8, DP9).
+    /// sweep, the capacity count and a restart see it.
     pub state: &'a LocalState,
     /// The Docker capacity ceiling (`max_workloads`). A database takes one slot like a workload.
     pub max_workloads: usize,
@@ -113,7 +118,7 @@ pub fn spec_from_block(
     Ok(PgSpec {
         workload_id,
         image: block.image.clone(),
-        // DP81: the record id names the volume, the same name the start and the sweep use.
+        // the record id names the volume, the same name the start and the sweep use.
         volume_name: agent_core::local_state::database_volume_name(&crate::database_secret_key(
             workload_id,
         )),
@@ -126,10 +131,11 @@ pub fn spec_from_block(
         },
         username: block.username.clone(),
         database: block.database.clone(),
+        name_id: None,
     })
 }
 
-/// ADR-075 Amendment 1 (as amended for DP12): how many database volumes one tenant may hold on one
+/// ADR-075 Amendment 1 (as amended for): how many database volumes one tenant may hold on one
 /// provider, live and retained together. Counting both at placement means leases that end together
 /// cannot take the tenant past this number.
 pub const MAX_DATABASE_VOLUMES_PER_TENANT: usize = 4;
@@ -180,6 +186,7 @@ pub async fn place(
         path,
         block,
         lease_id,
+        None,
         lease_end,
         resource_hash,
         tenant,
@@ -190,6 +197,8 @@ pub async fn place(
 }
 
 /// `place` with the tenant's database files from the sealed spec (see `provision_with_material`).
+/// `customer_workload_id` is the workload id of the verified spec: it names the database on its network. `None`
+/// (tests) gives it no name.
 #[allow(clippy::too_many_arguments)]
 pub async fn place_with_material(
     engine: &dyn ContainerEngine,
@@ -197,6 +206,7 @@ pub async fn place_with_material(
     path: &DatabasePath<'_>,
     block: Option<&DatabaseBlock>,
     lease_id: &str,
+    customer_workload_id: Option<&str>,
     lease_end: i64,
     resource_hash: [u8; 32],
     tenant: TenantAccount,
@@ -206,31 +216,43 @@ pub async fn place_with_material(
     let Some(block) = block else {
         return Ok(None);
     };
-    // DP33: a placement holds the operation lock, so a gate pass cannot start a container that a
+    // a placement holds the operation lock, so a gate pass cannot start a container that a
     // withdraw or a placement is working on.
-    let _operation = match path.operations {
+    let mut guard = match path.operations {
         Some(lock) => Some(lock.lock().await),
         None => None,
     };
     gate(path, Some(block))?;
     let key = database_key(&tenant, lease_id);
-    let spec = spec_from_block(block, key, path.container_bytes)?;
+    let mut spec = spec_from_block(block, key, path.container_bytes)?;
+    if let Some(id) = customer_workload_id {
+        let name_id = crate::database_name_id(id)?;
+        if let Some(cert) = material.iter().find(|f| f.name == crate::SERVER_CERT_NAME) {
+            crate::check_server_name(&cert.value, name_id)?;
+        }
+        spec.name_id = Some(name_id);
+    }
     let observed = path.epochs.finalized()?;
     let mut fence = EpochFence::new(path.me.clone(), path.max_staleness_ms);
-    fence.observe(observed, now_ms).map_err(PgError::Fenced)?;
-    // DP5: the record must name this Agent as the writer, or nothing is created.
+    fence
+        .observe(observed.clone(), now_ms)
+        .map_err(PgError::Fenced)?;
+    // the record must name this Agent as the writer, or nothing is created.
     fence.check_write(now_ms).map_err(PgError::Fenced)?;
     let placement = Placement::for_verified_tenant(path.policy, tenant)?;
-    // DP8/DP9: the database takes its capacity slot and its lease end before anything is created.
+    // the database takes its capacity slot and its lease end before anything is created.
     // A refused reservation creates nothing.
-    // ADR-075 Amendment 1 (DP12): live and retained volumes of one tenant on this provider, together,
+    // ADR-075 Amendment 1: live and retained volumes of one tenant on this provider, together,
     // at most four. Nothing is created past the cap.
-    let held_by_tenant = path
+    // FS16: this database's own entry, left by an earlier attempt, is not counted against itself.
+    let own_id = crate::database_secret_key(spec.workload_id);
+    let retained = path
         .state
         .volume_retentions()
-        .map_err(|error| PgError::Refused(format!("the volumes are not read: {error}")))?
+        .map_err(|error| PgError::Refused(format!("the volumes are not read: {error}")))?;
+    let held_by_tenant = retained
         .iter()
-        .filter(|(_, entry)| entry.tenant == tenant.account())
+        .filter(|(id, entry)| *id != own_id && entry.tenant == tenant.account())
         .count();
     if held_by_tenant >= MAX_DATABASE_VOLUMES_PER_TENANT {
         return Err(PgError::Refused(
@@ -239,10 +261,17 @@ pub async fn place_with_material(
                 .into(),
         ));
     }
+    // FS16: the bytes this database's own entry holds are not counted against itself either.
+    let own_bytes: i64 = retained
+        .iter()
+        .filter(|(id, _)| *id == own_id)
+        .map(|(_, entry)| entry.volume_bytes.max(0))
+        .sum();
     let held = path
         .state
         .database_volume_bytes_held()
-        .map_err(|error| PgError::Refused(format!("the disk is not read: {error}")))?;
+        .map_err(|error| PgError::Refused(format!("the disk is not read: {error}")))?
+        .saturating_sub(own_bytes);
     if held.saturating_add(spec.disk_limits.volume_bytes) > path.disk_capacity_bytes {
         return Err(PgError::Refused(
             "this Agent's disk does not fit the database's volume beside the volumes it already \
@@ -267,15 +296,49 @@ pub async fn place_with_material(
             ));
         }
     }
+    // a volume that exists for a database no record names is kept; nothing is created over it.
+    if path.state.workload(&record.workload_id).is_err()
+        && engine
+            .volume_exists(&spec.volume_name)
+            .await
+            .map_err(PgError::Engine)?
+    {
+        return Err(PgError::Refused(
+            "a volume exists for this database and no record names it: kept, not wiped".into(),
+        ));
+    }
     match path
         .state
         .reserve_workload(&record, path.max_workloads)
         .map_err(|error| PgError::Refused(format!("the database is not recorded: {error}")))?
     {
         Reservation::New => {}
-        // DP14: the same spec for the same lease was placed before. Nothing new is created; the
+        // the same spec for the same lease was placed before. Nothing new is created; the
         // admission treats this as already done.
-        Reservation::Existing => return Err(PgError::AlreadyPlaced),
+        Reservation::Existing => {
+            match recover_unfinished(
+                engine,
+                store,
+                path,
+                &placement,
+                &spec,
+                &record,
+                lease_number(lease_id),
+            )
+            .await?
+            {
+                Recovered::Served(instance) => {
+                    let mut record = record;
+                    record.container_id = Some(instance.container_id.clone());
+                    record.phase = WorkloadPhase::Starting;
+                    path.state.store_workload(&record).map_err(|error| {
+                        PgError::Refused(format!("the database is not recorded: {error}"))
+                    })?;
+                    return Ok(Some((instance, fence)));
+                }
+                Recovered::Fresh => {}
+            }
+        }
     }
     // The volume is named before anything is created, so a lease-end stop can find and keep it.
     let key = record.workload_id.clone();
@@ -303,12 +366,33 @@ pub async fn place_with_material(
                 .into(),
         ));
     }
-    // DP76: the marker goes down before the container is created, so a crash in between still counts as ran.
+    // the marker goes down before the container is created, so a crash in between still counts as ran.
     path.state
         .note_container_created(&key)
         .map_err(|error| PgError::Refused(format!("the database is not recorded: {error}")))?;
-    match crate::provision_with_material(engine, store, &spec, &password, &placement, material)
-        .await
+    // the setup run is outside the operation lock; back under it, the state is read again.
+    let recheck = || recheck_under_lock(path, &key, &observed);
+    // The record and the marker carry a 64-bit lease: the first eight bytes of the lease id's SHA-256.
+    let lease_number: u64 = lease_number(lease_id);
+    let marks = CallerMarks {
+        state: path.state,
+        workload: key.to_string(),
+        genesis: path.genesis,
+        lease: lease_number,
+    };
+    match crate::provision_with_material_stepped(
+        engine,
+        store,
+        &spec,
+        &password,
+        &placement,
+        material,
+        path.operations,
+        &mut guard,
+        &recheck,
+        &marks,
+    )
+    .await
     {
         Ok(instance) => {
             let mut record = record;
@@ -322,35 +406,223 @@ pub async fn place_with_material(
         Err(error) => {
             // Nothing is kept for a failed create: its volume, if any, goes, and the record holds
             // no slot (Failed without a container).
-            // DP13: a volume that cannot be removed keeps its entry with a deadline, so it still counts
+            // a volume that cannot be removed keeps its entry with a deadline, so it still counts
             // against the cap and the disk, and the wipe pass retries it.
-            match engine.remove_volume_securely(&spec.volume_name).await {
-                Ok(()) => {
-                    let _ = path.state.end_volume_retention(&key);
-                    // DP87: the volume is gone, so the creation marker goes with it.
-                    let _ = path.state.forget_container_created(&key);
+            if crate::keeps_volume(&error) {
+                // the setup may still write to the volume, so nothing is removed or released: the
+                // volume keeps its entry with a deadline.
+                let until =
+                    path.wall_unix + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS;
+                let _ =
+                    path.state
+                        .end_database_retention(&key, Some(tenant.account()), true, until);
+            } else {
+                match engine.remove_volume_securely(&spec.volume_name).await {
+                    Ok(()) => {
+                        let _ = path.state.end_volume_retention(&key);
+                        // the volume is gone, so the creation marker goes with it.
+                        let _ = path.state.forget_container_created(&key);
+                        // the volume is gone, so the setup record goes with it.
+                        let _ = path.state.forget_setup_record(&key);
+                    }
+                    Err(_) => {
+                        let until = path.wall_unix
+                            + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS;
+                        let _ = path.state.end_database_retention(
+                            &key,
+                            Some(tenant.account()),
+                            true,
+                            until,
+                        );
+                    }
                 }
-                Err(_) => {
-                    let until =
-                        path.wall_unix + agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS;
-                    let _ = path.state.end_database_retention(
-                        &key,
-                        Some(tenant.account()),
-                        true,
-                        until,
-                    );
-                }
+                let _ = path.state.release_database_groups_of(&key);
             }
-            let _ = path.state.release_database_groups_of(&key);
             let mut record = record;
-            record.phase = WorkloadPhase::Failed;
+            // a database its tenant stopped keeps that phase.
+            record.phase = match path.state.workload(&key) {
+                Ok(current) if current.phase == WorkloadPhase::Stopped => WorkloadPhase::Stopped,
+                _ => WorkloadPhase::Failed,
+            };
             let _ = path.state.store_workload(&record);
             Err(error)
         }
     }
 }
 
-/// DP14 part 2: undoes a database placed for this lease, when the workload's own deploy under the same
+/// The lease number a record and a marker carry: the first eight bytes of the lease id's SHA-256.
+fn lease_number(lease_id: &str) -> u64 {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(lease_id.as_bytes());
+    u64::from_be_bytes(digest[..8].try_into().expect("eight bytes"))
+}
+
+/// What a re-entry for an existing database leaves to the placement.
+enum Recovered {
+    /// The setup had completed on disk: the serving container is made from the kept secrets.
+    Served(PgInstance),
+    /// The unfinished setup was undone, or left no data: the placement goes on as a new one.
+    Fresh,
+}
+
+/// Re-entry for a database whose workload record already exists. A finished setup is
+/// `AlreadyPlaced`. A setup that began and did not finish is decided by its marker, read only from a volume
+/// that exists (a helper would create an empty one): a matching marker serves the database from its kept
+/// secrets; an absent marker sets the database up again, its data wiped first and its record removed after.
+/// Anything unclear keeps the volume and refuses.
+#[allow(clippy::too_many_arguments)]
+async fn recover_unfinished(
+    engine: &dyn ContainerEngine,
+    store: &SecretStore,
+    path: &DatabasePath<'_>,
+    placement: &Placement,
+    spec: &PgSpec,
+    record: &WorkloadRecord,
+    lease: u64,
+) -> Result<Recovered, PgError> {
+    let state_error = |error: agent_core::local_state::LocalStateError| {
+        PgError::Refused(format!("the setup record is not read: {error}"))
+    };
+    let volume_present = engine
+        .volume_exists(&spec.volume_name)
+        .await
+        .map_err(PgError::Engine)?;
+    // The container id as the Agent stored it. The record passed in is the new one, with no id yet.
+    let stored = path
+        .state
+        .workload(&record.workload_id)
+        .map_err(state_error)?;
+    // A database that was stopped or withdrawn is not served or set up again by a later delivery.
+    if stored.phase == WorkloadPhase::Stopped {
+        return Err(PgError::AlreadyPlaced);
+    }
+    let stored_container = stored.container_id;
+    let setup =
+        match path
+            .state
+            .setup_record(&record.workload_id)
+            .map_err(state_error)?
+        {
+            Some(setup) => setup,
+            // FS15 (a): no setup record and no volume, and no serving container stored: nothing was
+            // created for this database, so the placement goes on as a new one. A failed placement whose
+            // data is gone is placed again the same way.
+            None if !volume_present && stored_container.is_none() => return Ok(Recovered::Fresh),
+            None if volume_present => return Err(PgError::Refused(
+                "a volume exists for this database and no setup record names it: kept, not wiped"
+                    .into(),
+            )),
+            None => return Err(PgError::AlreadyPlaced),
+        };
+    // FS15 (b): a completed setup whose serving container id was never stored goes on to the
+    // marker check and the serve below. A stored id means the database is already served.
+    if setup.complete && stored_container.is_some() {
+        return Err(PgError::AlreadyPlaced);
+    }
+    let marker_read = if volume_present {
+        let expected = marker::expected_bytes_for(&marker::expected_bytes(&path.genesis, lease));
+        let expected_dir = store
+            .materialize_with(
+                &crate::database_marker_secret_key(spec.workload_id),
+                &[SecretFile {
+                    name: marker::EXPECTED_NAME.to_string(),
+                    value: expected,
+                }],
+                &[],
+            )
+            .map_err(PgError::Engine)?;
+        let run_as = crate::database_run_as(engine, &spec.image).await?;
+        let check = marker::check_spec(
+            &spec.image,
+            &spec.volume_name,
+            expected_dir,
+            &format!("openinfra-pgmarker-check-{}", spec.workload_id),
+            &run_as,
+        );
+        let read = marker::check(engine, &check, &spec.volume_name).await;
+        let _ = store.erase(&crate::database_marker_secret_key(spec.workload_id));
+        read.map_err(PgError::Engine)?
+    } else {
+        MarkerRead::Absent
+    };
+    let decision = first_start(
+        Some(SetupRecord {
+            complete: setup.complete,
+            genesis: setup.genesis,
+            lease: setup.lease,
+        }),
+        &path.genesis,
+        lease,
+        marker_read,
+        volume_present,
+    );
+    match decision {
+        FirstStart::Refuse(reason) => Err(PgError::Refused(format!(
+            "{reason}; the database is not served"
+        ))),
+        FirstStart::Serve => {
+            let secrets_dir = store.dir_for(&crate::database_secret_key(spec.workload_id));
+            if !secrets_dir.is_dir() {
+                return Err(PgError::Refused(
+                    "the setup completed but its secrets are gone: kept, not served".into(),
+                ));
+            }
+            path.state
+                .note_setup_complete(&record.workload_id, &path.genesis, lease)
+                .map_err(state_error)?;
+            let network = engine
+                .ensure_tenant_network(&placement.grant)
+                .await
+                .map_err(PgError::Engine)?;
+            let run_as = crate::database_run_as(engine, &spec.image).await?;
+            let serving = crate::container_spec(spec, secrets_dir, &network, &run_as);
+            // FS15 (b): a serving container of this name left by an earlier serve that never stored its id
+            // would refuse the create for ever, so it is removed first.
+            for found in engine
+                .database_setup_containers()
+                .await
+                .map_err(PgError::Engine)?
+            {
+                if found.name == serving.name {
+                    engine.remove(&found.id).await.map_err(PgError::Engine)?;
+                }
+            }
+            let container_id = engine.create(&serving).await.map_err(PgError::Engine)?;
+            Ok(Recovered::Served(PgInstance {
+                container_id,
+                workload_id: spec.workload_id,
+                volume_name: spec.volume_name.clone(),
+                recovered: true,
+            }))
+        }
+        FirstStart::Setup { wipe } => {
+            // The data goes before the record: a crash between the two keeps a started record and no data,
+            // which the next re-entry decides again.
+            if wipe {
+                engine
+                    .remove_volume_securely(&spec.volume_name)
+                    .await
+                    .map_err(|error| {
+                        PgError::Refused(format!(
+                            "the data cannot be wiped, so it is kept: {error}"
+                        ))
+                    })?;
+            }
+            path.state
+                .end_volume_retention(&record.workload_id)
+                .map_err(state_error)?;
+            path.state
+                .forget_container_created(&record.workload_id)
+                .map_err(state_error)?;
+            path.state
+                .forget_setup_record(&record.workload_id)
+                .map_err(state_error)?;
+            Ok(Recovered::Fresh)
+        }
+    }
+}
+
+/// part 2: undoes a database placed for this lease, when the workload's own deploy under the same
 /// lease fails. The container is stopped, the volume is removed, the secrets are erased, and the record
 /// holds no slot. Nothing is undone silently: any step that fails returns an error, and the caller
 /// must not report the placement as undone. Returns whether a database existed to withdraw.
@@ -362,7 +634,7 @@ pub async fn withdraw(
     lease_id: &str,
 ) -> Result<bool, PgError> {
     use agent_core::local_state::WorkloadPhase;
-    // DP33: a withdraw holds the operation lock, as a gate pass does.
+    // a withdraw holds the operation lock, as a gate pass does.
     let _operation = match path.operations {
         Some(lock) => Some(lock.lock().await),
         None => None,
@@ -373,7 +645,7 @@ pub async fn withdraw(
     };
     // Item 5: a database that ever ran keeps its data until its retention deadline, also when its lease closes.
     // A container that surely never started is not a run; when in doubt, the data is kept.
-    // DP76: a missing container id is not proof of a never-started database: the marker decides first.
+    // a missing container id is not proof of a never-started database: the marker decides first.
     let ran = match record.container_id.clone() {
         Some(container) => !engine.never_started(&container).await.unwrap_or(false),
         None => path
@@ -382,7 +654,7 @@ pub async fn withdraw(
             .unwrap_or(true),
     };
     if let Some(container) = record.container_id.clone() {
-        // DP90: a container that is already gone is stopped and removed already; the withdrawal goes on.
+        // a container that is already gone is stopped and removed already; the withdrawal goes on.
         match engine.stop(&container).await {
             Ok(()) | Err(agent_executor::ExecutorError::NotFound(_)) => {}
             Err(error) => {
@@ -391,7 +663,7 @@ pub async fn withdraw(
                 )))
             }
         }
-        // DP21: a stopped container still holds its volume; it goes now, or the volume is never removable.
+        // a stopped container still holds its volume; it goes now, or the volume is never removable.
         match engine.remove(&container).await {
             Ok(()) | Err(agent_executor::ExecutorError::NotFound(_)) => {}
             Err(error) => {
@@ -428,13 +700,13 @@ pub async fn withdraw(
         path.state
             .end_volume_retention(&id)
             .map_err(|error| PgError::Refused(format!("the retention is not recorded: {error}")))?;
-        // DP87: the volume is gone, so the creation marker goes with it.
+        // the volume is gone, so the creation marker goes with it.
         path.state
             .forget_container_created(&id)
             .map_err(|error| PgError::Refused(format!("the marker is not cleared: {error}")))?;
     }
     // Item 5: a database that ran keeps its volume until the retention deadline, set now if no stop set it.
-    // BR17: the CA key goes with the database, at its withdraw.
+    // the CA key goes with the database, at its withdraw.
     store
         .erase(&crate::ca::database_ca_secret_key(database_key(
             tenant, lease_id,
@@ -454,7 +726,7 @@ pub async fn withdraw(
     Ok(true)
 }
 
-/// DP15: re-checks the write gate for every live database of this Agent, against a fresh read of the
+/// re-checks the write gate for every live database of this Agent, against a fresh read of the
 /// finalized epoch. A database whose Agent is no longer the writer, or whose epoch cannot be read, is
 /// stopped. Its volume is kept for the retention: the writer that follows may need the data. The caller
 /// runs this periodically and once after a restart. Returns the stopped database record ids.
@@ -462,12 +734,12 @@ pub async fn withdraw(
 /// (`LocalState::mark_gate_stop`), so it survives an Agent restart.
 pub struct GateState {
     pub fence: EpochFence<String>,
-    /// DP66: failed restarts after a pause, and the earliest time of the next one: the start loop's count and delays.
+    /// failed restarts after a pause, and the earliest time of the next one: the start loop's count and delays.
     pub restart_attempts: u32,
     pub next_restart_ms: u64,
 }
 
-/// DP15: one gate state per database, kept across passes.
+/// one gate state per database, kept across passes.
 pub type GateMemory = std::collections::HashMap<String, GateState>;
 
 /// What one gate pass did: the databases it stopped and the ones it started again.
@@ -477,7 +749,7 @@ pub struct GatePass {
     pub restarted: Vec<String>,
 }
 
-/// The phase of a record as it is stored now (DP27: read again after an engine call).
+/// The phase of a record as it is stored now (: read again after an engine call).
 fn phase_now(state: &LocalState, workload_id: &str) -> Option<WorkloadPhase> {
     state.workload(workload_id).ok().map(|record| record.phase)
 }
@@ -487,14 +759,14 @@ pub fn database_volume_name(workload_id: &str) -> String {
     agent_core::local_state::database_volume_name(workload_id)
 }
 
-/// DP49: whether the write fence of this database allows writes now, from the gate's own state.
+/// whether the write fence of this database allows writes now, from the gate's own state.
 pub fn gate_allows_writes(memory: &GateMemory, workload_id: &str, now_ms: u64) -> bool {
     memory
         .get(workload_id)
         .is_some_and(|state| state.fence.check_write(now_ms).is_ok())
 }
 
-/// DP15: the write gate, per database. A read that fails is retried, not treated as a stop; a
+/// the write gate, per database. A read that fails is retried, not treated as a stop; a
 /// database stops only when its fence refuses writes: a finalized read that says another writer, an
 /// epoch that went back, or the last observation older than the staleness bound. A stop is
 /// reversible: it stops the container and keeps the volume and the secrets, and it starts no
@@ -505,6 +777,18 @@ pub async fn recheck_write_gate(
     store: &agent_executor::SecretStore,
     path: &DatabasePath<'_>,
     now_ms: u64,
+    memory: &mut GateMemory,
+) -> Result<GatePass, PgError> {
+    recheck_write_gate_with_clock(engine, store, path, &move || now_ms, memory).await
+}
+
+/// The gate pass with the clock given by the caller. The clock is read again after each record's lock,
+/// so the age of an observation counts the wait for the operation lock (DP37).
+pub async fn recheck_write_gate_with_clock(
+    engine: &dyn ContainerEngine,
+    store: &agent_executor::SecretStore,
+    path: &DatabasePath<'_>,
+    clock: &(dyn Fn() -> u64 + Sync),
     memory: &mut GateMemory,
 ) -> Result<GatePass, PgError> {
     use agent_core::local_state::WorkloadPhase;
@@ -524,17 +808,19 @@ pub async fn recheck_write_gate(
     let mut pass = GatePass::default();
     let mut failures = Vec::new();
     for listed in records {
-        // DP27: one lock for this record's read, engine call and write. The record is read again under
+        // one lock for this record's read, engine call and write. The record is read again under
         // the lock; the listing made before the wait is not used for any decision or write.
         let _operation = match path.operations {
             Some(lock) => Some(lock.lock().await),
             None => None,
         };
+        // read after the lock: the wait for it is part of the observation's age.
+        let now_ms = clock();
         let mut record = match path.state.workload(&listed.workload_id) {
             Ok(record) => record,
             Err(_) => continue,
         };
-        // DP54: the gate does not write to a database of another chain until the operator confirms it.
+        // the gate does not write to a database of another chain until the operator confirms it.
         if path.state.is_from_another_chain(&record) {
             continue;
         }
@@ -545,7 +831,7 @@ pub async fn recheck_write_gate(
                 restart_attempts: 0,
                 next_restart_ms: 0,
             });
-        // DP28: this database's own epoch read.
+        // this database's own epoch read.
         let read = match path.board {
             Some(board) => board.finalized_for(&record.workload_id),
             None => path.epochs.finalized(),
@@ -553,7 +839,7 @@ pub async fn recheck_write_gate(
         let still_writer = match &read {
             // A finalized read that verifies moves the fence on; a read that says another writer or
             // an epoch that went back refuses it.
-            // DP30: a read from a node one block behind is an old answer, not another writer: it counts as
+            // a read from a node one block behind is an old answer, not another writer: it counts as
             // no new observation. Another writer or a regressed epoch still refuses.
             Ok(observed) => match state.fence.observe(observed.clone(), now_ms) {
                 Ok(()) => state.fence.check_write(now_ms).is_ok(),
@@ -568,14 +854,14 @@ pub async fn recheck_write_gate(
         let now_s = path.wall_unix;
         match (record.phase, still_writer) {
             (WorkloadPhase::Starting | WorkloadPhase::Running, false) => {
-                // DP27: decide on the record as it is now, under the lock.
+                // decide on the record as it is now, under the lock.
                 if !matches!(
                     phase_now(path.state, &record.workload_id),
                     Some(WorkloadPhase::Starting | WorkloadPhase::Running)
                 ) {
                     continue;
                 }
-                // DP31: the mark is written first, so a crash in between leaves a gate stop that is
+                // the mark is written first, so a crash in between leaves a gate stop that is
                 // known to be the gate's, never a tenant's stop that the gate would later undo.
                 if let Err(error) = path.state.mark_gate_stop(&record.workload_id) {
                     failures.push(format!(
@@ -593,13 +879,13 @@ pub async fn recheck_write_gate(
                         continue;
                     }
                 }
-                // DP27: the record is read again after the engine call. A lease end or a tenant's stop
+                // the record is read again after the engine call. A lease end or a tenant's stop
                 // that happened meanwhile is final and is not overwritten by this pause.
                 match phase_now(path.state, &record.workload_id) {
                     Some(WorkloadPhase::Starting | WorkloadPhase::Running) => {}
                     _ => continue,
                 }
-                // DP26: a pause, not a final stop. The phase says so; the lease's end and the
+                // a pause, not a final stop. The phase says so; the lease's end and the
                 // tenant's stop override it.
                 record.phase = WorkloadPhase::Fenced;
                 if let Err(error) = path.state.store_workload(&record) {
@@ -612,14 +898,14 @@ pub async fn recheck_write_gate(
                 if stopped_by_gate.contains(&record.workload_id)
                     && record.lease_end.is_none_or(|end| end > now_s) =>
             {
-                // DP27: a lease end or a tenant's stop since the listing is final; nothing is started.
+                // a lease end or a tenant's stop since the listing is final; nothing is started.
                 if phase_now(path.state, &record.workload_id) != Some(WorkloadPhase::Fenced) {
                     continue;
                 }
                 let Some(container) = record.container_id.clone() else {
                     continue;
                 };
-                // DP66: the restarts of a paused database have the start loop's count and delays; after the
+                // the restarts of a paused database have the start loop's count and delays; after the
                 // limit the gate leaves it to its owner.
                 if now_ms < state.next_restart_ms {
                     continue;
@@ -680,7 +966,7 @@ pub async fn recheck_write_gate(
                     continue;
                 }
                 state.restart_attempts = 0;
-                // DP27: only a database that is still paused is started and recorded as running.
+                // only a database that is still paused is started and recorded as running.
                 if phase_now(path.state, &record.workload_id) != Some(WorkloadPhase::Fenced) {
                     continue;
                 }
@@ -698,7 +984,7 @@ pub async fn recheck_write_gate(
                 }
                 pass.restarted.push(record.workload_id.clone());
             }
-            // DP36: a paused database whose container may still run (the Agent stopped between starting
+            // a paused database whose container may still run (the Agent stopped between starting
             // the container and writing its phase, or the write failed). The stop is repeated on every
             // pass while this node is not the writer; the engine's stop is idempotent.
             (WorkloadPhase::Fenced, false) => {
@@ -786,5 +1072,58 @@ fn database_record(
         }],
         security_group_rules: None,
         security_groups_applied: false,
+    }
+}
+
+/// after the setup run and the lock taken back, the record's phase, the finalized write fence (the
+/// writer and the epoch the placement started from) are read again. A database ended meanwhile is not served.
+fn recheck_under_lock(
+    path: &DatabasePath<'_>,
+    key: &str,
+    observed: &Observation<String>,
+) -> Result<(), PgError> {
+    use agent_core::local_state::WorkloadPhase;
+    let record = path
+        .state
+        .workload(key)
+        .map_err(|error| PgError::Refused(format!("the database is not recorded: {error}")))?;
+    if !matches!(
+        record.phase,
+        WorkloadPhase::Provisioning | WorkloadPhase::Starting
+    ) {
+        return Err(PgError::Refused(
+            "the database was ended while its setup ran: nothing is served".into(),
+        ));
+    }
+    let again = path.epochs.finalized()?;
+    if again.writer != observed.writer || again.epoch != observed.epoch {
+        return Err(PgError::Refused(
+            "the write fence moved while the setup ran: nothing is served".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The setup record of one database, in the Agent's local state.
+struct CallerMarks<'a> {
+    state: &'a agent_core::local_state::LocalState,
+    workload: String,
+    genesis: [u8; 32],
+    lease: u64,
+}
+
+impl crate::SetupMarks for CallerMarks<'_> {
+    fn begin(&self) -> Result<(), PgError> {
+        self.state
+            .note_setup_started(&self.workload, &self.genesis, self.lease)
+            .map_err(|error| PgError::Refused(format!("the setup is not recorded: {error}")))
+    }
+    fn expected_marker(&self) -> Vec<u8> {
+        crate::marker::expected_bytes(&self.genesis, self.lease)
+    }
+    fn complete(&self) -> Result<(), PgError> {
+        self.state
+            .note_setup_complete(&self.workload, &self.genesis, self.lease)
+            .map_err(|error| PgError::Refused(format!("the setup is not completed: {error}")))
     }
 }

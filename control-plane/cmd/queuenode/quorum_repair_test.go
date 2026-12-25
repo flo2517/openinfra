@@ -89,13 +89,14 @@ func (p *grpcRepairPeer) Read(ctx context.Context, q queuenode.RepairQuery) ([]q
 // others are still storing, and the repairs below count on all of them.
 func allStored(t *testing.T, env *fiveEnv, seq uint64) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	// Drain returns once every replica call the producer started has ended, so each node has
+	// answered: no sleep and no fixed deadline to tune on a slow runner.
+	if !env.sp.Drain(time.Minute) {
+		t.Fatal("replica calls still running after a minute")
+	}
 	for i, nd := range env.nodes {
-		for nd.store.Tip(env.queueID[:], producerShortOf(env)) < seq {
-			if time.Now().After(deadline) {
-				t.Fatalf("replica %d never stored entry %d", i, seq)
-			}
-			time.Sleep(time.Millisecond)
+		if tip := nd.store.Tip(env.queueID[:], producerShortOf(env)); tip < seq {
+			t.Fatalf("replica %d stores up to %d after its call ended, want %d", i, tip, seq)
 		}
 	}
 }

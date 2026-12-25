@@ -368,6 +368,7 @@ func rotateWith(ctx context.Context, chain rotationChain, opts keysRotateOptions
 	if err := moveReaderRecords(out, opts.walletPath, opts.newPath); err != nil {
 		return err
 	}
+	fmt.Fprintln(out, "read records on OTHER machines are not moved by this command: on each machine that reads a queue with the old keystore, with its reader stopped, copy <old wallet>.queue-<id>.consumer to <new wallet>.queue-<id>.consumer by hand.")
 	fmt.Fprintln(out, "if you hold own domain names, sign them again with the new key: tenantctl own-domain resign. Without it they close after 24 hours (ADR-082).")
 	return nil
 }

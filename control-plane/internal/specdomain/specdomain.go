@@ -63,6 +63,39 @@ func TopLevelFields(payload []byte) ([]protowire.Number, error) {
 	return out, nil
 }
 
+// NestedFields lists the field numbers inside every occurrence of the length-delimited field
+// outer of a proto3 payload, in order. Malformed bytes, nested or not, are an error.
+func NestedFields(payload []byte, outer protowire.Number) ([]protowire.Number, error) {
+	var out []protowire.Number
+	for len(payload) > 0 {
+		num, typ, n := protowire.ConsumeTag(payload)
+		if n < 0 {
+			return nil, protowire.ParseError(n)
+		}
+		if typ == protowire.StartGroupType || typ == protowire.EndGroupType {
+			return nil, fmt.Errorf("specdomain: group-typed field %d refused", num)
+		}
+		payload = payload[n:]
+		if num == outer && typ == protowire.BytesType {
+			body, k := protowire.ConsumeBytes(payload)
+			if k < 0 {
+				return nil, protowire.ParseError(k)
+			}
+			inner, err := TopLevelFields(body)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, inner...)
+		}
+		m := protowire.ConsumeFieldValue(num, typ, payload)
+		if m < 0 {
+			return nil, protowire.ParseError(m)
+		}
+		payload = payload[m:]
+	}
+	return out, nil
+}
+
 // Commitment returns sha256(domain || specBytes) for the domain the spec's own fields
 // select. The scan starts after the fixed SaltBytes prefix. A payload that does not scan
 // has no commitment.

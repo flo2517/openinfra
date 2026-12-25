@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 
 	"github.com/openinfra/network/internal/queueentry"
 	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
@@ -56,6 +57,46 @@ type owedAck struct {
 type consumerEntry struct {
 	Sequence  uint64 `json:"sequence"`
 	EntryHash string `json:"entry_hash"`
+}
+
+// holdsNothing reports a record that names only its queue and producer: nothing acknowledged, nothing delivered, nothing
+// owed, no quorum flag (QG243).
+func (r consumerRecord) holdsNothing() bool {
+	c := r
+	c.QueueID, c.ProducerKey, c.Owed = "", "", nil
+	return reflect.DeepEqual(c, consumerRecord{})
+}
+
+// requireRecordAfterRotation refuses a read or an ack with a keystore that a rotation made when that keystore has no
+// read record: a new record would forget what was acknowledged and the quorum. The refusal names the missing file.
+// The rotation marker beside the keystore is the first answer; when it is missing (a keystore copied without it), the
+// chain's answer is asked, before any node is (QG245). --first-read says this queue has never been read by this
+// account, with any earlier key (QG243, QG246).
+func requireRecordAfterRotation(walletPath, recPath string, firstRead bool, rotatedOnChain func() (bool, error)) error {
+	if firstRead {
+		return nil
+	}
+	_, err := os.Stat(recPath)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	marker, err := readRotationMarker(walletPath)
+	if err != nil {
+		return err
+	}
+	rotated := marker != nil
+	if !rotated && rotatedOnChain != nil {
+		if rotated, err = rotatedOnChain(); err != nil {
+			return fmt.Errorf("refused: cannot tell whether this keystore came from a rotation, so the read record cannot be checked: %w", err)
+		}
+	}
+	if !rotated {
+		return nil
+	}
+	return fmt.Errorf("refused: there is no read record for this queue at %s, and this keystore came from a rotation. Move the record from the old keystore (keys rotate names it), or pass --first-read if this queue has never been read by this account, with any earlier key", recPath)
 }
 
 // consumerRecordPath names the record beside the wallet, per queue, as the

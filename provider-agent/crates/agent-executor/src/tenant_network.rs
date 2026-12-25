@@ -118,6 +118,12 @@ impl TenantNetworkGrant {
 }
 
 impl TenantNetwork {
+    /// A network of this name, for tests inside the crate.
+    #[cfg(test)]
+    pub(crate) fn named(name: &str) -> Self {
+        Self(name.to_string())
+    }
+
     pub fn name(&self) -> &str {
         &self.0
     }

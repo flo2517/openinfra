@@ -38,6 +38,36 @@ func signingAccount(ctx context.Context, chain rotationReads, head string, walle
 	return account, inForce, nil
 }
 
+// rotatedOnChainCheck returns the chain's answer to "was the wallet's key rotated in for an account?", for a command
+// that has a chain (--replicas-file). Without a chain it returns nil: the rotation marker is then the only answer.
+func rotatedOnChainCheck(f *queueFlags) func() (bool, error) {
+	if f.signChainURL == "" {
+		return nil
+	}
+	return func() (bool, error) {
+		seed, err := loadWalletSeed(f.wallet)
+		if err != nil {
+			return false, fmt.Errorf("wallet: %w", err)
+		}
+		defer zeroBytes(seed)
+		key := ed25519.NewKeyFromSeed(seed)
+		genesis, err := queueHex32("--genesis-hex", f.genesisHex)
+		if err != nil {
+			return false, err
+		}
+		if err := checkStoredGenesis(f.wallet, genesis, f.acceptGenesis); err != nil {
+			return false, err
+		}
+		acct, _, err := chainSigningAccount(f.signChainURL, genesis, key)
+		if err != nil {
+			return false, err
+		}
+		var walletPub [32]byte
+		copy(walletPub[:], key.Public().(ed25519.PublicKey))
+		return acct != walletPub, nil
+	}
+}
+
 // chainSigningAccount reads the finalized chain at --chain-rpc and returns the account and the key in force for the
 // wallet key. It checks the chain's genesis first, as the other commands do, and refuses when the chain cannot be read.
 func chainSigningAccount(chainURL string, genesis [32]byte, key ed25519.PrivateKey) (account, inForce [32]byte, err error) {
