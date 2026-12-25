@@ -21,6 +21,15 @@ const RENEWAL_NONCE_KEY: &[u8] = b"renewal_nonce";
 // continuing on whatever certificate they authenticated with, not about
 // this Agent process needing to remember more than one.
 const LEAF_CERTIFICATE_KEY: &[u8] = b"leaf_certificate";
+
+fn leaf_key(portal: Option<[u8; 32]>) -> Vec<u8> {
+    let mut key = LEAF_CERTIFICATE_KEY.to_vec();
+    if let Some(account) = portal {
+        key.push(b':');
+        key.extend_from_slice(&account);
+    }
+    key
+}
 // Owner directive 2026-12-09 (ADR-044 Amendment 1, PR #306): the durable
 // "a bond satisfying MinProviderStake was observed at least once" marker.
 // Its PRESENCE is the fact (the value is a placeholder) -- see
@@ -2139,8 +2148,18 @@ impl LocalState {
         &self,
         certificate: &LeafCertificate,
     ) -> Result<(), LocalStateError> {
+        self.store_leaf_certificate_of(None, certificate)
+    }
+
+    /// [`Self::store_leaf_certificate`] for the Portal of an account (ADR-064
+    /// Amendment 2): each Portal issues its own.
+    pub fn store_leaf_certificate_of(
+        &self,
+        portal: Option<[u8; 32]>,
+        certificate: &LeafCertificate,
+    ) -> Result<(), LocalStateError> {
         self.database.insert(
-            LEAF_CERTIFICATE_KEY,
+            leaf_key(portal),
             serde_json::to_vec(certificate)?.as_slice(),
         )?;
         self.database.flush()?;
@@ -2152,7 +2171,14 @@ impl LocalState {
     /// the pre-ADR-027 static-cert path, or one that hasn't run `join`
     /// with mTLS enrollment enabled yet).
     pub fn leaf_certificate(&self) -> Result<Option<LeafCertificate>, LocalStateError> {
-        match self.database.get(LEAF_CERTIFICATE_KEY)? {
+        self.leaf_certificate_of(None)
+    }
+
+    pub fn leaf_certificate_of(
+        &self,
+        portal: Option<[u8; 32]>,
+    ) -> Result<Option<LeafCertificate>, LocalStateError> {
+        match self.database.get(leaf_key(portal))? {
             Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
             None => Ok(None),
         }
@@ -3304,6 +3330,31 @@ mod tests {
             .expect("read after reopen")
             .expect("leaf certificate persisted across reopen");
         assert_eq!(reloaded.serial, "123456789012345678901234567890");
+    }
+
+    #[test]
+    fn each_portal_keeps_its_own_leaf_certificate() {
+        let directory = tempfile::tempdir().expect("directory");
+        let state = LocalState::open(directory.path()).expect("state");
+        let leaf = |serial: &str| LeafCertificate {
+            private_key_pem: "key".to_string(),
+            certificate_pem: "cert".to_string(),
+            serial: serial.to_string(),
+            expires_at_unix: 1,
+        };
+        state.store_leaf_certificate(&leaf("1")).expect("store");
+        state
+            .store_leaf_certificate_of(Some([2; 32]), &leaf("2"))
+            .expect("store");
+        let serial = |portal| {
+            state
+                .leaf_certificate_of(portal)
+                .expect("read")
+                .map(|leaf| leaf.serial)
+        };
+        assert_eq!(serial(None).as_deref(), Some("1"));
+        assert_eq!(serial(Some([2; 32])).as_deref(), Some("2"));
+        assert_eq!(serial(Some([3; 32])), None);
     }
 
     #[test]

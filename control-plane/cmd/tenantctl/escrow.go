@@ -58,7 +58,7 @@ type escrowFundRequest struct {
 
 func runEscrow(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: tenantctl escrow <fund|status> ...")
+		return errors.New("usage: tenantctl escrow <fund|status|refund> ...")
 	}
 	switch args[0] {
 	case "fund":
@@ -67,6 +67,12 @@ func runEscrow(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 			return err
 		}
 		return runEscrowFund(context.Background(), req, stdin, stdout)
+	case "refund":
+		req, err := parseEscrowRefund(args[1:], stderr)
+		if err != nil {
+			return err
+		}
+		return runEscrowRefund(context.Background(), req, stdin, stdout)
 	case "status":
 		chain, lease, err := parseEscrowStatus(args[1:], stderr)
 		if err != nil {

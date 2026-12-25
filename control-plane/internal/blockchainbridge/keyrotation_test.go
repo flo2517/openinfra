@@ -165,3 +165,18 @@ func TestDecodeRotationsReadsFourBytesLittleEndian(t *testing.T) {
 		t.Fatal("a value of the wrong length must be an error")
 	}
 }
+
+// A key rotated in acts for its identity once resolved, so the next rotation is signed for the account and not the key.
+func TestAKeyRotatedInResolvesToItsIdentityForTheNextRotation(t *testing.T) {
+	identity, first := [32]byte{1}, [32]byte{3}
+	client := storageNode(t, map[string][]byte{
+		MapStorageKey("Keys", "IdentityOfKey", first[:]): identity[:],
+	})
+	signer := &Registrar{rpc: client, account: first}
+	if err := signer.ResolveIdentity(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if signer.Account() != identity {
+		t.Fatalf("the rotated key acts for %x, want its identity %x", signer.Account(), identity)
+	}
+}

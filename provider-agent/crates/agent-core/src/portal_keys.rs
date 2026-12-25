@@ -6,7 +6,7 @@
 use crate::trusted_file::{read_trusted, TrustedFileError};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Upper bound on pinned keys, so the set stays small: the ADR-064 endpoint
 /// list is bounded too, and rotation needs only a few spare entries.
@@ -38,6 +38,13 @@ pub struct PortalGroup {
     /// an address only what concerns its account's workloads.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub endpoints: Vec<String>,
+    /// The name these addresses' certificate must carry. Needed with
+    /// `endpoints`, and different from every other group's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+    /// The CA that signs it, in place of `TLS_CA_FILE`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<PathBuf>,
 }
 
 pub(crate) fn parse_account(value: &str) -> Option<[u8; 32]> {
@@ -190,6 +197,8 @@ mod tests {
             account: hex::encode([account; 32]),
             keys: keys.iter().map(|key| hex::encode([*key; 32])).collect(),
             endpoints: Vec::new(),
+            server_name: None,
+            ca_file: None,
         }
     }
 

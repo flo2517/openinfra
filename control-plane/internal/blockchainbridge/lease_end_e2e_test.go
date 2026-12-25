@@ -78,12 +78,14 @@ func TestE2EEndLease(t *testing.T) {
 	}
 	// The provider's Agent signs on the same account: a submission that lost
 	// the race for a nonce is made again.
+	var resourceHash [32]byte
 	for attempt := 0; ; attempt++ {
 		found, ok, err := provider.finalizedLease(ctx, lease)
 		if err != nil || !ok {
 			t.Fatalf("lease %d: %v", lease, err)
 		}
 		if found.State == leaseStateActive {
+			resourceHash = found.ResourceHash
 			break
 		}
 		if attempt%20 == 0 {
@@ -102,7 +104,7 @@ func TestE2EEndLease(t *testing.T) {
 		case <-time.After(time.Second):
 		}
 	}
-	if _, err := bridge.EnsureLeaseCompleted(ctx, lease); err != nil {
+	if _, err := bridge.EnsureLeaseCompleted(ctx, lease, resourceHash); err != nil {
 		t.Fatal(err)
 	}
 }

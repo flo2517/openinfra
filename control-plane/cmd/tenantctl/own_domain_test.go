@@ -215,6 +215,12 @@ type ownTestRig struct {
 
 func newOwnTestRig(t *testing.T) *ownTestRig {
 	t.Helper()
+	return newOwnTestRigWith(t, false)
+}
+
+// newOwnTestRigWith builds the rig; pairs turns on the pair route, where a name opens only by a pair.
+func newOwnTestRigWith(t *testing.T, pairs bool) *ownTestRig {
+	t.Helper()
 	ps := compositesig.Composite65
 	key1, err := compositesig.GenerateKey(ps)
 	if err != nil {
@@ -232,13 +238,16 @@ func newOwnTestRig(t *testing.T) *ownTestRig {
 	var live = func(uint64) bool { return true }
 	table := ownname.NewTable(100, 100, 100, "gateway.test", live, func(string, uint64) {})
 	in, err := gateway.NewOwnIntake(gateway.OwnIntakeConfig{
-		Enabled:    true,
-		Gateway:    r.gateway,
-		OwnGenesis: r.genesis,
-		Leases:     leaseReader{r.chain},
-		Head:       func(context.Context) (string, uint64, error) { return "0xhead", r.chain.number, nil },
-		PresentKey: func(context.Context, [32]byte) ([32]byte, error) { return r.chain.present, nil },
-		CNAMECheck: func(context.Context, string) (bool, bool) { return false, true },
+		Enabled:     true,
+		PairEnabled: pairs,
+		// The group's account is another one: a pair for a lease of this group is refused.
+		GroupConsumer: [32]byte{0x99},
+		Gateway:       r.gateway,
+		OwnGenesis:    r.genesis,
+		Leases:        leaseReader{r.chain},
+		Head:          func(context.Context) (string, uint64, error) { return "0xhead", r.chain.number, nil },
+		PresentKey:    func(context.Context, [32]byte) ([32]byte, error) { return r.chain.present, nil },
+		CNAMECheck:    func(context.Context, string) (bool, bool) { return false, true },
 		// The record check agrees: a declaration is then 204, done. Without it the gateway says 202.
 		RecordCheck: func(_ context.Context, _ string, wants [][32]byte) []ownname.Outcome {
 			out := make([]ownname.Outcome, len(wants))
