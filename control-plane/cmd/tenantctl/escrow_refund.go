@@ -82,13 +82,23 @@ func escrowRefundDecision(state blockchainbridge.EscrowRefundState, lease refund
 	if state.State == "Refunded" {
 		return true, nil
 	}
-	if state.State != "Funded" {
-		return false, fmt.Errorf("the escrow for lease %d is %s; a refund applies to a Funded escrow only", leaseID, state.State)
-	}
 	if state.Payer != payer {
 		return false, fmt.Errorf("this wallet is not the payer of lease %d's escrow (payer %x)", leaseID, state.Payer)
 	}
 	stop := fmt.Sprintf("tenantctl stop --wallet <seed> --chain <rpc> --lease-id %d", leaseID)
+	ended := lease.Found && (lease.State == 2 || lease.State == 3)
+	switch state.State {
+	case "Funded":
+	case "Disputed":
+		// A dispute before the lease's end is refused like a running lease. After the end, the
+		// dispute lapses when no ruling comes within 7 days, and refund_escrow applies that itself
+		// before its date check; this command only checks the date.
+		if !ended {
+			return false, fmt.Errorf("lease %d is in dispute before its end: refund_escrow is refused; stop the lease instead (%s)", leaseID, stop)
+		}
+	default:
+		return false, fmt.Errorf("the escrow for lease %d is %s; a refund applies to a Funded escrow only", leaseID, state.State)
+	}
 	if lease.Found && lease.State == 1 {
 		return false, fmt.Errorf("lease %d is running, so refund_escrow is refused: stop the lease instead (%s)", leaseID, stop)
 	}
@@ -99,7 +109,7 @@ func escrowRefundDecision(state blockchainbridge.EscrowRefundState, lease refund
 	if lease.Found && lease.State == 0 && lease.Unstart.Found && lease.Unstart.Confirmed {
 		return false, fmt.Errorf("lease %d has a deployment confirmed by its provider, so it is running: stop the lease instead (%s)", leaseID, stop)
 	}
-	if lease.Found && (lease.State == 2 || lease.State == 3) {
+	if ended {
 		state.LeaseEnded = true
 		state.LeaseEnd = uint64(lease.End)
 	}

@@ -3,6 +3,8 @@ package blockchainbridge
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
+	"strconv"
 )
 
 // escrowRefundWindowBlocks mirrors pallet-escrow's RefundWindow, which the runtime sets to
@@ -24,6 +26,10 @@ type EscrowRefundState struct {
 	LastStreamedAt *uint64
 	LeaseEnded     bool
 	LeaseEnd       uint64
+	// HasTerminal and TerminalBlock are the block the lease really stopped, from pallet-scheduling's
+	// TerminalLeaseBlocks at the same head. The chain counts the refund window from that block.
+	HasTerminal   bool
+	TerminalBlock uint64
 }
 
 // ReadEscrowRefund reads the escrow record and the head it is read at. It changes nothing.
@@ -50,6 +56,18 @@ func ReadEscrowRefund(ctx context.Context, rpc *RPCClient, leaseID uint64) (Escr
 	}
 	state.State = escrow.stateName()
 	state.Payer = escrow.Payer
+	terminal, err := rpc.terminalBlockAt(ctx, leaseID, headHash)
+	if err != nil {
+		return EscrowRefundState{}, err
+	}
+	if terminal != "none" {
+		block, err := strconv.ParseUint(terminal, 10, 64)
+		if err != nil {
+			return EscrowRefundState{}, fmt.Errorf("terminal block of lease %d: %w", leaseID, err)
+		}
+		state.HasTerminal = true
+		state.TerminalBlock = block
+	}
 	state.Head = head
 	state.FundedAt = uint64(escrow.FundedAt)
 	if escrow.LastStreamedAt != nil {
@@ -60,12 +78,15 @@ func ReadEscrowRefund(ctx context.Context, rpc *RPCClient, leaseID uint64) (Escr
 }
 
 // EscrowRefundUnlockBlock is the first block at which refund_escrow may be signed, as an estimate.
-// For an escrow whose lease ran and ended, the window counts from the lease's end block (the chain
-// counts from the end of the lease, not from the last payment). Otherwise it counts from the last
+// For an escrow whose lease ran and ended, the window counts from the block the lease really stopped
+// (TerminalLeaseBlocks), or from its planned end when no stop was recorded, not from the last payment. Otherwise it counts from the last
 // streamed block, or from funding when nothing has streamed. Pauses are not added back. A call
 // before the real unlock is refused by the chain, and the fee is lost.
 func EscrowRefundUnlockBlock(state EscrowRefundState) uint64 {
 	if state.LeaseEnded {
+		if state.HasTerminal {
+			return state.TerminalBlock + escrowRefundWindowBlocks
+		}
 		return uint64(state.LeaseEnd) + escrowRefundWindowBlocks
 	}
 	anchor := state.FundedAt
