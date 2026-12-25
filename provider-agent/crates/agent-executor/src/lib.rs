@@ -1039,7 +1039,9 @@ fn parse_security_group_rule(
 // which this dispatches to `connect_with_http_defaults()`
 // (bollard.rs's own doc comment: "sourced from the DOCKER_HOST
 // environment variable") instead.
-fn connect_docker() -> Result<Docker, bollard::errors::Error> {
+/// The Docker client the executor uses. The log path uses the same one: bollard's local defaults
+/// ignore a DOCKER_HOST that names a socket proxy (SG80).
+pub fn connect_docker() -> Result<Docker, bollard::errors::Error> {
     let uses_tcp = std::env::var("DOCKER_HOST")
         .map(|host| host.starts_with("tcp://") || host.starts_with("http://"))
         .unwrap_or(false);
@@ -1548,6 +1550,11 @@ pub(crate) fn check_env(env: &[String]) -> Result<(), ExecutorError> {
         }
     }
     Ok(())
+}
+
+/// The sysctls of a customer container. A customer container never routes packets.
+fn forwarding_sysctls() -> HashMap<String, String> {
+    HashMap::from([("net.ipv4.ip_forward".to_string(), "0".to_string())])
 }
 
 impl BollardEngine {
@@ -2250,6 +2257,8 @@ impl ContainerEngine for BollardEngine {
             }
         }
         let host_config = HostConfig {
+            // A customer container never routes packets.
+            sysctls: Some(forwarding_sysctls()),
             log_config: Some(bollard::models::HostConfigLogConfig {
                 typ: Some("json-file".to_string()),
                 config: Some(HashMap::from([
@@ -7454,6 +7463,123 @@ impl Executor for DockerExecutor {
     }
 }
 
+/// VH49: the VM executor, bound once the Agent has started. Until one is set, every VM request
+/// is refused with `VmDisabled`, and nothing reaches the container path. The Agent's start-up
+/// retries the VM backend at each pass, and sets it here when it comes up.
+#[derive(Clone, Default)]
+pub struct LateVmExecutor {
+    slot: Arc<std::sync::RwLock<Option<Arc<dyn Executor>>>>,
+}
+
+impl LateVmExecutor {
+    /// Binds the VM executor; from now on VM requests reach it.
+    pub fn set(&self, vm: Arc<dyn Executor>) {
+        if let Ok(mut slot) = self.slot.write() {
+            *slot = Some(vm);
+        }
+    }
+
+    /// Whether a VM executor is bound (the VM backend has started).
+    pub fn is_up(&self) -> bool {
+        self.slot.read().map(|slot| slot.is_some()).unwrap_or(false)
+    }
+
+    fn inner(&self) -> Result<Arc<dyn Executor>> {
+        self.slot
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .ok_or_else(|| ExecutorError::VmDisabled.into())
+    }
+}
+
+#[async_trait]
+impl Executor for LateVmExecutor {
+    async fn begin_deploy(self: Arc<Self>, req: DeployRequest) -> DeployFinish {
+        match self.inner() {
+            Ok(vm) => vm.begin_deploy(req).await,
+            Err(error) => {
+                let refused: DeployFinish =
+                    Box::pin(async move { Err::<String, anyhow::Error>(error) });
+                refused
+            }
+        }
+    }
+
+    async fn deploy(&self, req: DeployRequest) -> Result<String> {
+        self.inner()?.deploy(req).await
+    }
+
+    async fn deploy_for_tenant(&self, req: DeployRequest, tenant: TenantAccount) -> Result<String> {
+        self.inner()?.deploy_for_tenant(req, tenant).await
+    }
+
+    async fn attach_managed_container(
+        &self,
+        req: &DeployRequest,
+        tenant: TenantAccount,
+        container_id: &str,
+    ) -> Result<()> {
+        self.inner()?
+            .attach_managed_container(req, tenant, container_id)
+            .await
+    }
+
+    async fn check_deploy(&self, req: &DeployRequest) -> Result<()> {
+        self.inner()?.check_deploy(req).await
+    }
+
+    fn refused_for_good(&self, error: &anyhow::Error) -> bool {
+        match self.inner() {
+            Ok(vm) => vm.refused_for_good(error),
+            Err(_) => true,
+        }
+    }
+
+    async fn restart_kept(&self, workload_id: &str, consumer: [u8; 32]) -> Result<bool> {
+        self.inner()?.restart_kept(workload_id, consumer).await
+    }
+
+    async fn stop(&self, workload_id: &str) -> Result<()> {
+        self.inner()?.stop(workload_id).await
+    }
+
+    async fn stop_at_term(&self, workload_id: &str) -> Result<()> {
+        self.inner()?.stop_at_term(workload_id).await
+    }
+
+    async fn get_status(&self, workload_id: &str) -> Result<WorkloadStatus> {
+        self.inner()?.get_status(workload_id).await
+    }
+
+    async fn usage_summary(
+        &self,
+        workload_id: &str,
+        now: u64,
+        max_period_seconds: u64,
+    ) -> Result<UsageSample> {
+        self.inner()?
+            .usage_summary(workload_id, now, max_period_seconds)
+            .await
+    }
+
+    async fn delete_volume(&self, volume_id: &str) -> Result<()> {
+        self.inner()?.delete_volume(volume_id).await
+    }
+
+    async fn stop_keeping_volumes(&self, workload_id: &str) -> Result<bool> {
+        self.inner()?.stop_keeping_volumes(workload_id).await
+    }
+
+    async fn retire(&self, workload_id: &str) -> Result<bool> {
+        self.inner()?.retire(workload_id).await
+    }
+
+    async fn remove_retired(&self, workload_id: &str) -> Result<()> {
+        self.inner()?.remove_retired(workload_id).await
+    }
+}
+
 /// ADR-033 §9 / issue #168 point 3: routes a `DeployRequest` to
 /// `DockerExecutor` or `VmExecutor` based on its `runtime` field, and
 /// routes `stop`/`get_status`/`usage_summary` (which carry only a
@@ -7530,12 +7656,24 @@ impl Executor for RoutingExecutor {
 
     async fn check_deploy(&self, req: &DeployRequest) -> anyhow::Result<()> {
         match agent_api::proto::Runtime::try_from(req.runtime) {
-            Ok(agent_api::proto::Runtime::Vm) => Ok(()),
+            // With the VM option off, a signed VM is refused with its reason and is never tried as a
+            // container.
+            Ok(agent_api::proto::Runtime::Vm) => match self.vm {
+                Some(_) => Ok(()),
+                None => Err(ExecutorError::VmDisabled.into()),
+            },
             _ => self.docker.check_deploy(req).await,
         }
     }
 
     fn refused_for_good(&self, error: &anyhow::Error) -> bool {
+        // VmDisabled is the answer while the VM option is off or the backend has not started.
+        if matches!(
+            error.downcast_ref::<ExecutorError>(),
+            Some(ExecutorError::VmDisabled)
+        ) {
+            return true;
+        }
         self.docker.refused_for_good(error)
     }
 
@@ -7692,6 +7830,16 @@ fn passwd_uid(archive: &[u8], user: &str) -> Result<Option<u32>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_customer_container_has_forwarding_off() {
+        let sysctls = super::forwarding_sysctls();
+        assert_eq!(
+            sysctls.get("net.ipv4.ip_forward").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(sysctls.len(), 1);
+    }
+
     use super::*;
     use agent_api::proto::ResourceLimits;
     use std::fs;
@@ -12692,6 +12840,30 @@ mod tests {
             "{log:?}"
         );
         assert_eq!(log[1], format!("ended {workload}"));
+    }
+
+    #[tokio::test]
+    async fn a_container_running_before_the_observer_is_installed_is_told_once_on_resume() {
+        // SG78: a container already running when the Agent starts was deployed before the log
+        // observer existed. Installing it and resuming tells it once, and resuming again tells nothing new.
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let plain = executor(engine.clone(), directory.path(), 2);
+        let request = numbered_request("45");
+        let workload = request.workload_id.clone();
+        plain.deploy(request).await.expect("deploy");
+        // The state is locked by one executor at a time: the restart is a new executor on the same state.
+        drop(plain);
+
+        let told = Arc::new(Told::default());
+        let installed = executor(engine.clone(), directory.path(), 2).with_observer(told.clone());
+        installed.resume_observer().expect("resume");
+        let log = told.0.lock().expect("told").clone();
+        assert_eq!(log.len(), 1, "the running container is told once: {log:?}");
+        assert!(
+            log[0].starts_with(&format!("running {workload} 45 ")),
+            "{log:?}"
+        );
     }
 
     #[tokio::test]
@@ -19872,6 +20044,38 @@ mod routing_tests {
         }
         assert_eq!(docker.deployed.lock().expect("lock").len(), 2);
         assert!(vm.deployed.lock().expect("lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_vm_with_the_vm_option_off_is_refused_at_check_and_never_a_container() {
+        // A signed VM on an Agent with the VM option off is refused at the check with VmDisabled,
+        // and no container path runs it. The Agent still retries the deploy as it did before.
+        let directory = tempfile::tempdir().expect("dir");
+        let state = Arc::new(LocalState::open(directory.path()).expect("state"));
+        let docker = Arc::new(FakeExecutor::default());
+        let router = Arc::new(RoutingExecutor::new(docker.clone(), None, state));
+        let request = vm_request(&Uuid::new_v4().to_string());
+
+        let checked = router.check_deploy(&request).await;
+        let error = checked.expect_err("the check refuses a VM with the option off");
+        assert!(matches!(
+            error.downcast_ref::<ExecutorError>(),
+            Some(ExecutorError::VmDisabled)
+        ));
+
+        let finish = Arc::clone(&router).begin_deploy(request).await;
+        let refused = finish.await;
+        assert!(matches!(
+            refused
+                .err()
+                .as_ref()
+                .and_then(|e| e.downcast_ref::<ExecutorError>()),
+            Some(ExecutorError::VmDisabled)
+        ));
+        assert!(
+            docker.deployed.lock().expect("lock").is_empty(),
+            "never tried as a container"
+        );
     }
 
     #[tokio::test]

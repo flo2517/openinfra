@@ -74,7 +74,7 @@ The gateway is a separate binary. It starts only with its flags, and listens on 
 | Switch | Set by | Default | What it turns on | Must be true first | Proof |
 |---|---|---|---|---|---|
 | `OnChainSchedulingEnabled` | `set_on_chain_scheduling` (pallet-scheduling, call index 3), behind the scheduling origin | `false` | See the Control Plane table above. | The Control Plane flag is also on. | See above. |
-| Metering epoch (ADR-078) | The owner, through its chain configuration | unset | Starts the pricing of collected usage. Until it is set, collected usage is recorded at zero. | The owner sets it. **Needs a security review before use.** | No suite on main. |
+| Metering epoch (ADR-078) | `OPENINFRA_METERING_EPOCH`, Control Plane environment | unset | Starts the pricing of collected usage from that date. Until it is set, collected usage is recorded at zero. A date is accepted only before it arrives, is stored, and cannot then be changed or removed. A statement is billed at most the workload's reservation over the time it ran since the last statement; network is billed only where bandwidth is reserved. | The owner sets it. **Needs a security review before use.** | No suite on main. |
 
 ## Build-time switches
 

@@ -24,7 +24,7 @@
 # The validators reach the Agents at host.docker.internal, so this host must
 # resolve it (`127.0.0.1 host.docker.internal` in /etc/hosts). Takes about half
 # an hour. Skips cleanly (exit 0, a SKIPPED line) on a chain without
-# `fast-challenges`. Not in CI.
+# `fast-challenges`. In CI: the manual E2E workflow, alone on its stack.
 set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 export E2E_REPO_ROOT="$repo_root"

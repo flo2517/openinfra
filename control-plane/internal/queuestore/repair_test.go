@@ -137,10 +137,14 @@ func TestRepairRejectsAnswerOutsideTheWindow(t *testing.T) {
 	if _, err := CheckRepairEntry(f.check(0, []RepairAnswer{edge, f.answer(t, 2, h, 1000), f.answer(t, 3, h, 1000)})); err != nil {
 		t.Fatalf("answer at the window edge refused: %v", err)
 	}
-	// An answer from the future does not count.
-	future := f.answer(t, 1, h, f.head+1)
+	// QG86: an answer up to RepairAheadBlocks above the head counts; one further above does not.
+	ahead := f.answer(t, 1, h, f.head+RepairAheadBlocks)
+	if _, err := CheckRepairEntry(f.check(0, []RepairAnswer{ahead, f.answer(t, 2, h, 1000), f.answer(t, 3, h, 1000)})); err != nil {
+		t.Fatalf("answer %d blocks ahead refused: %v", RepairAheadBlocks, err)
+	}
+	future := f.answer(t, 1, h, f.head+RepairAheadBlocks+1)
 	if _, err := CheckRepairEntry(f.check(0, []RepairAnswer{future, f.answer(t, 2, h, 1000), f.answer(t, 3, h, 1000)})); err == nil {
-		t.Fatal("answer from a height above the head was accepted")
+		t.Fatal("answer more than RepairAheadBlocks above the head was accepted")
 	}
 }
 

@@ -5,7 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
+	"sync"
 	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/queueentry"
@@ -68,8 +73,12 @@ type Repairer struct {
 	// Producers are the producer's composite public keys from the policy. The body's signature
 	// is checked against the one whose short id is the producer.
 	Producers [][]byte
-	// Head returns the checker's finalized height.
+	// Head returns the checker's finalized height. It is read after the answers arrive (QG86): a peer
+	// one block ahead of this replica is then judged by the height the replica reads at that point.
 	Head func() (uint64, error)
+	// slow holds the peers that timed out in this round. A round asks them no more (QG108); the round
+	// is per Repairer, since AutoRepair builds one for each round.
+	slow map[string]bool
 }
 
 // RepairReport says how far the repair got.
@@ -161,10 +170,6 @@ func (r *Repairer) fetch(ctx context.Context, queueID []byte, producer [32]byte,
 	if err != nil {
 		return queuestore.AcceptedRepair{}, err
 	}
-	head, err := r.Head()
-	if err != nil {
-		return queuestore.AcceptedRepair{}, fmt.Errorf("repair: finalized height: %w", err)
-	}
 	// QG99: the members of the set are the node keys that the answers prove. An answer is signed by a
 	// node key, and that key is named by the replica certificate the provider's present key signed.
 	// A provider whose answer has no such certificate counts for nothing (QG88 and QG99).
@@ -174,16 +179,46 @@ func (r *Repairer) fetch(ctx context.Context, queueID []byte, producer [32]byte,
 	notHeld := 0 // peers that answered, and said they hold no such entry
 	var bodies []RepairBody
 	var bodyPeers []RepairPeer
-	for _, p := range r.Peers {
-		pctx, pcancel := context.WithTimeout(ctx, RepairPeerTimeout) // QG90: a slow peer costs its own timeout only
-		a, found, err := p.Answer(pctx, q)
-		pcancel()
-		if err == nil && !found {
-			notHeld++
-		}
-		if err != nil || !found {
+	// QG108: all peers are asked at once, so one that hangs costs one timeout for the sequence, not one
+	// after another. A peer that timed out is skipped for the rest of the round.
+	type reply struct {
+		a     queuestore.RepairAnswer
+		found bool
+		err   error
+	}
+	replies := make([]reply, len(r.Peers))
+	var wg sync.WaitGroup
+	for i, p := range r.Peers {
+		if r.slow[p.Name()] {
+			replies[i] = reply{err: errSkipped}
 			continue
 		}
+		wg.Add(1)
+		go func(i int, p RepairPeer) {
+			defer wg.Done()
+			pctx, pcancel := context.WithTimeout(ctx, RepairPeerTimeout) // QG90: a slow peer costs its own timeout only
+			defer pcancel()
+			a, found, err := p.Answer(pctx, q)
+			replies[i] = reply{a: a, found: found, err: err}
+		}(i, p)
+	}
+	wg.Wait()
+	for i, p := range r.Peers {
+		rp := replies[i]
+		// QG108: a peer that timed out is skipped for the round. gRPC reports its own deadline, not context's.
+		if errors.Is(rp.err, context.DeadlineExceeded) || status.Code(rp.err) == codes.DeadlineExceeded {
+			if r.slow == nil {
+				r.slow = map[string]bool{}
+			}
+			r.slow[p.Name()] = true
+		}
+		if rp.err == nil && !rp.found {
+			notHeld++
+		}
+		if rp.err != nil || !rp.found {
+			continue
+		}
+		a := rp.a
 		member, err := r.verifyAnswer(a, p.Provider())
 		if err != nil {
 			continue
@@ -198,13 +233,44 @@ func (r *Repairer) fetch(ctx context.Context, queueID []byte, producer [32]byte,
 		}
 		return queuestore.AcceptedRepair{}, fmt.Errorf("repair: %d answers for sequence %d, need %d", len(answers), seq, r.W)
 	}
+	// QG86: the head is read now, after the answers, so the checker's height is never behind an answer
+	// that a peer gave at a later block.
+	head, err := r.Head()
+	if err != nil {
+		return queuestore.AcceptedRepair{}, fmt.Errorf("repair: finalized height: %w", err)
+	}
+	// An answer may name a block this replica's own node has not read yet. Wait for the own head to reach the
+	// W-th lowest answer height among the answers for the same entry, for at most RepairHeadWait; the checker
+	// then accepts answers up to two blocks ahead. One replica that signs a height far ahead cannot make every
+	// entry wait, and one that answers another entry or a very old height does not move the wait.
+	target := waitTarget(answers, r.W, head)
+	for deadline := time.Now().Add(RepairHeadWait); head+queuestore.RepairAheadBlocks < target && time.Now().Before(deadline); {
+		select {
+		case <-ctx.Done():
+			return queuestore.AcceptedRepair{}, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+		if head, err = r.Head(); err != nil {
+			return queuestore.AcceptedRepair{}, fmt.Errorf("repair: finalized height: %w", err)
+		}
+	}
 	var lastErr error
 	for _, p := range bodyPeers {
+		if r.slow[p.Name()] {
+			continue
+		}
 		bq := q
 		bq.MaxEntries = 1
 		bctx, bcancel := context.WithTimeout(ctx, RepairPeerTimeout)
 		bs, err := p.Read(bctx, bq)
 		bcancel()
+		// QG108: a peer that answered and then hangs on the body is skipped for the rest of the round too.
+		if err != nil && (errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded) {
+			if r.slow == nil {
+				r.slow = map[string]bool{}
+			}
+			r.slow[p.Name()] = true
+		}
 		if err != nil || len(bs) == 0 || bs[0].Entry.Sequence != seq {
 			lastErr = fmt.Errorf("peer %s gave no body for sequence %d: %v", p.Name(), seq, err)
 			continue
@@ -244,6 +310,12 @@ func (r *Repairer) verifyBody(e queueentry.Entry, signature, _ []byte) error {
 	return errors.New("no listed producer key matches this entry")
 }
 
+// RepairHeadWait bounds the wait for the own head to reach the wait target.
+const RepairHeadWait = 6 * time.Second
+
+// errSkipped marks a peer that the round no longer asks (QG108).
+var errSkipped = errors.New("peer skipped in this round after a timeout")
+
 // maxRepairCertBytes bounds an answer's certificate before it is parsed (QG99).
 const maxRepairCertBytes = 4096
 
@@ -281,4 +353,31 @@ func (r *Repairer) verifyAnswer(a queuestore.RepairAnswer, asked [32]byte) (queu
 		return queuestore.ReplicaRef{}, err
 	}
 	return queuestore.ReplicaRef{Key: a.Key, Provider: asked}, nil
+}
+
+// waitTarget is the height this replica's own head must reach before the answers are judged: the W-th lowest
+// answer height among the answers that can still count together, that is, that name the same entry and are not
+// too old for this head. Zero when no entry has W such answers: waiting would not change the result.
+func waitTarget(answers []queuestore.RepairAnswer, w int, head uint64) uint64 {
+	if w <= 0 {
+		return 0
+	}
+	byHash := map[[32]byte][]uint64{}
+	for _, a := range answers {
+		if a.Height < head && head-a.Height > queuestore.RepairWindowBlocks {
+			continue
+		}
+		byHash[a.EntryHash] = append(byHash[a.EntryHash], a.Height)
+	}
+	var target uint64
+	for _, heights := range byHash {
+		if len(heights) < w {
+			continue
+		}
+		sort.Slice(heights, func(i, j int) bool { return heights[i] < heights[j] })
+		if target == 0 || heights[w-1] < target {
+			target = heights[w-1]
+		}
+	}
+	return target
 }

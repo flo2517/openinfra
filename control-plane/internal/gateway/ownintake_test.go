@@ -43,6 +43,8 @@ type ownFixture struct {
 	live       map[uint64]bool
 	leasePort  OwnLeasePort
 	overHooks  []uint64
+	pairOn     bool
+	statePath  string
 }
 
 func newOwnFixture(t *testing.T) *ownFixture {
@@ -61,17 +63,20 @@ func newOwnFixture(t *testing.T) *ownFixture {
 	f.cname = func(string) (bool, bool) { return false, true }
 	f.recordOK = true
 	f.leasePort = func(context.Context, uint64) (uint16, bool, error) { return 8443, true, nil }
-	f.table = ownname.NewTable(100, 100, 100, "gateway.test", func(l uint64) bool { return f.live[l] }, func(string) {})
+	f.table = ownname.NewTable(100, 100, 100, "gateway.test", func(l uint64) bool { return f.live[l] }, func(string, uint64) {})
 	return f
 }
 
 func (f *ownFixture) intake(t *testing.T, enabled bool) *OwnIntake {
 	t.Helper()
 	cfg := OwnIntakeConfig{
-		Enabled:    enabled,
-		Gateway:    f.gateway,
-		OwnGenesis: f.genesis,
-		Leases:     f.leases,
+		Enabled:       enabled,
+		PairEnabled:   f.pairOn,
+		GroupConsumer: [32]byte{0x99},
+		StatePath:     f.statePath,
+		Gateway:       f.gateway,
+		OwnGenesis:    f.genesis,
+		Leases:        f.leases,
 		Head: func(context.Context) (string, uint64, error) {
 			return "0xhead", 100, nil
 		},
@@ -241,7 +246,7 @@ func TestOwnIntakeRefusesAnOlderRevision(t *testing.T) {
 
 func TestOwnIntakeFullTableRefusesWithoutTouchingOthers(t *testing.T) {
 	f := newOwnFixture(t)
-	f.table = ownname.NewTable(1, 100, 100, "gateway.test", func(l uint64) bool { return f.live[l] }, func(string) {})
+	f.table = ownname.NewTable(1, 100, 100, "gateway.test", func(l uint64) bool { return f.live[l] }, func(string, uint64) {})
 	in := f.intake(t, true)
 	if code := ownPost(t, in.Handler(), f.declaration(t, "a.example.com", 7, 1)); code != http.StatusNoContent {
 		t.Fatalf("first name answered %d", code)
@@ -330,7 +335,7 @@ func TestOwnIntakeHandsOverOnlyWhenTheOldRecordIsGone(t *testing.T) {
 func TestALeaseRouteDropClosesItsNames(t *testing.T) {
 	f := newOwnFixture(t)
 	var cut []string
-	f.table = ownname.NewTable(100, 100, 100, "gateway.test", func(l uint64) bool { return f.live[l] }, func(n string) { cut = append(cut, n) })
+	f.table = ownname.NewTable(100, 100, 100, "gateway.test", func(l uint64) bool { return f.live[l] }, func(n string, _ uint64) { cut = append(cut, n) })
 	in := f.intake(t, true)
 	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusNoContent {
 		t.Fatalf("declaration answered %d", code)
@@ -789,7 +794,7 @@ func TestOwnIntakeRestartRestoresRoutedNames(t *testing.T) {
 		t.Fatalf("setup answered %d", code)
 	}
 	cfg := in.cfg
-	cfg.Table = ownname.NewTable(100, 100, 100, "gateway.test", func(uint64) bool { return true }, func(string) {})
+	cfg.Table = ownname.NewTable(100, 100, 100, "gateway.test", func(uint64) bool { return true }, func(string, uint64) {})
 	again, err := NewOwnIntake(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -1147,7 +1152,7 @@ func TestOwnIntakeMoveSurvivesARestart(t *testing.T) {
 
 	// A restart reads the saved state back into a fresh table.
 	restart := cfg
-	restart.Table = ownname.NewTable(100, 100, 100, "gateway.test", func(uint64) bool { return true }, func(string) {})
+	restart.Table = ownname.NewTable(100, 100, 100, "gateway.test", func(uint64) bool { return true }, func(string, uint64) {})
 	again, err := NewOwnIntake(restart)
 	if err != nil {
 		t.Fatal(err)
