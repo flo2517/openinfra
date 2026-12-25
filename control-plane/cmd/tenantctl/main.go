@@ -391,18 +391,6 @@ func run(args []string) error {
 		}
 	}
 
-	var imageSignatures []*agentv1.ImageSignature
-	if *imageKeyPath != "" {
-		imageKey, err := tenantclient.LoadImageSigningKey(*imageKeyPath)
-		if err != nil {
-			return err
-		}
-		signature, err := tenantclient.SignImageDigest(imageKey, *image)
-		if err != nil {
-			return err
-		}
-		imageSignatures = append(imageSignatures, signature)
-	}
 	volumes, err := parseVolumeFlags(volumeFlags)
 	if err != nil {
 		return err
@@ -510,6 +498,42 @@ func run(args []string) error {
 		return fmt.Errorf("the spec salt must be %d bytes", tenantclient.SaltLen)
 	}
 
+	// The image signature is randomised, so a rerun reuses the one this salt saved. The record keeps the
+	// spec hash too, and a rerun whose spec differs is refused before anything is paid.
+	var imageSignatures []*agentv1.ImageSignature
+	var record submitRecord
+	var recordPath string
+	var stored submitRecord
+	var storedFound bool
+	if *imageKeyPath != "" {
+		recordPath = submitRecordPath(salt)
+		stored, storedFound, err = loadSubmitRecord(recordPath)
+		if err != nil {
+			return err
+		}
+		var signature *agentv1.ImageSignature
+		if storedFound && stored.ImageSignature != "" {
+			signature, err = decodeImageSignature(stored.ImageSignature)
+		} else {
+			imageKey, keyErr := tenantclient.LoadImageSigningKey(*imageKeyPath)
+			if keyErr != nil {
+				return keyErr
+			}
+			signature, err = tenantclient.SignImageDigest(imageKey, *image)
+		}
+		if err != nil {
+			return err
+		}
+		encoded, err := encodeImageSignature(signature)
+		if err != nil {
+			return err
+		}
+		record = submitRecord{Salt: hex.EncodeToString(salt), ImageSignature: encoded}
+		imageSignatures = append(imageSignatures, signature)
+	} else if _, statErr := os.Stat(submitRecordPath(salt)); statErr == nil {
+		return fmt.Errorf("%w: this salt was submitted with --image-key: pass the same --image-key", errSubmitSpecChanged)
+	}
+
 	// Each value is checked against the width the wire carries it in, so an
 	// out-of-range flag is refused here and never truncated into another value.
 	cpu, err := checkedUint("--cpu-millicores", uint64(*cpuMillicores), 1<<32-1)
@@ -547,24 +571,45 @@ func run(args []string) error {
 	if database != nil {
 		declaredCPU, declaredRAM, specRAM = declaredCPU+1, declaredRAM+1, 1
 	}
+	spec := tenantclient.SpecInputs{
+		WorkloadID:        workload,
+		Image:             *image,
+		Volumes:           volumes,
+		VM:                vm,
+		ImageLayersDigest: *imageLayers,
+		Function:          function,
+		Database:          database,
+		CPUCores:          specCPU,
+		MemoryMB:          specRAM,
+		EgressMbps:        int32(egress),
+		GPUCount:          int32(gpus),
+		Runtime:           runtimeOf(vm),
+		Secrets:           secrets,
+		TSIPublicKey:      tsiPublicKey,
+		ImageSignatures:   imageSignatures,
+	}
+	if recordPath != "" {
+		specBytes, err := tenantclient.BuildSpecBytes(spec, salt)
+		if err != nil {
+			return err
+		}
+		specHash, err := tenantclient.SpecHash(specBytes)
+		if err != nil {
+			return err
+		}
+		if storedFound {
+			if err := checkSubmitRecord(stored, specHash); err != nil {
+				return err
+			}
+		} else {
+			record.SpecHash = hexOf32(specHash)
+			if err := saveSubmitRecord(recordPath, record); err != nil {
+				return err
+			}
+		}
+	}
 	result, err := tenantclient.Submit(ctx, client, tenantclient.SubmitOptions{
-		Spec: tenantclient.SpecInputs{
-			WorkloadID:        workload,
-			Image:             *image,
-			Volumes:           volumes,
-			VM:                vm,
-			ImageLayersDigest: *imageLayers,
-			Function:          function,
-			Database:          database,
-			CPUCores:          specCPU,
-			MemoryMB:          specRAM,
-			EgressMbps:        int32(egress),
-			GPUCount:          int32(gpus),
-			Runtime:           runtimeOf(vm),
-			Secrets:           secrets,
-			TSIPublicKey:      tsiPublicKey,
-			ImageSignatures:   imageSignatures,
-		},
+		Spec: spec,
 		Salt: salt,
 		Params: tenantclient.ScheduleParams{
 			Profile:          uint8(profileV),
