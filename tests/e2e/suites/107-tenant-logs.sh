@@ -10,9 +10,10 @@
 #   row 1  a workload that logs: `tenantctl submit --logs` places the workload, then puts a write grant for its
 #          log objects on the storage nodes through the mailbox, and saves the grant copy and the lease record.
 #   row 2  reading its logs: `tenantctl logs --lease N` reads the lease's logs and exits 0. Needs row 1.
-#   row 3  one storage node down: NOT WRITTEN YET, fails on purpose.
-#   row 4  Agent restart while a container writes: NOT WRITTEN YET, fails on purpose.
-#   row 5  provider rotates its key while the tenant has logs (last): NOT WRITTEN YET, fails on purpose.
+#   row 3  one storage node down: the reader still reads from the other nodes and names the one that is down.
+#   row 4  the log Agent restarts while its container writes: the read afterwards shows no loss, and keeps row 2's lines.
+#   row 5  the log Agent rotates its key with the Control Plane up (as suite 112 does): the read accepts the changed
+#          key only with the statement kept from before the rotation, and keeps row 4's lines.
 #
 # The development switch OPENINFRA_TENANT_LOGS_ENABLED=true is set for row 1's submit command only.
 #
@@ -84,11 +85,12 @@ done
 log "three storage nodes are ACTIVE: $(IFS=,; echo "${nodes[*]}")"
 
 # The storage nodes must not take the customer's lease: each one offers its capacity on chain once it can
-# start a workload, and run 51778169643 placed row 1 on storage node 3. Pause them so their offers leave the chain
-# before the log Agent is started; the storage service keeps running. Cleanup withdraws the offers again on exit.
+# start a workload, and an earlier run placed row 1 on storage node 3. Pause them so their offers leave the chain
+# before the log Agent is started; the storage service keeps running. Cleanup resumes them (best effort) on exit.
 for i in 1 2 3; do
   (cd "$test_dir/node-$i" && timeout 240 "$E2E_BIN_DIR/agent-cli" pause) >/dev/null 2>&1 \
     || fail "storage node $i could not pause, so its offer could take the lease"
+  register_cleanup "(cd '$test_dir/node-$i' && timeout 240 '$E2E_BIN_DIR/agent-cli' resume) >/dev/null 2>&1 || true"
   log "storage node $i paused: no offer on chain"
 done
 
@@ -273,6 +275,9 @@ row5_key_rotation() {
       | python3 -c 'import sys,json; print(json.load(sys.stdin)["result"][2:])')" \
     --out "$test_dir/statement") >/dev/null || { log "row 5: no new statement"; return 1; }
   launch_agent "$log_dir" "$log_pid_file" || { log "row 5: the rotated log Agent did not start"; return 1; }
+  wait_until 300 3 "the rotated log Agent to join again and have its heartbeat accepted" \
+    bash -c "grep -q 'joining again' '$log_dir/start.log' && grep -q 'heartbeat accepted' '$log_dir/start.log'" \
+    || { tail -n 120 "$log_dir/start.log" >&2 || true; log "row 5: the rotated log Agent did not join again (see $log_dir/start.log)"; return 1; }
   read_logs "$test_dir/row5.out" --accept-changed-key --old-statement "$test_dir/statement-old" \
     || { cat "$test_dir/row5.out" >&2; log "row 5: the read after the rotation failed"; return 1; }
   grep -q "stdout" "$test_dir/row5.out" || { cat "$test_dir/row5.out" >&2; log "row 5: no stdout after the rotation"; return 1; }
