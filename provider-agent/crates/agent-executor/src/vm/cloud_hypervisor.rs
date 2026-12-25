@@ -1542,6 +1542,32 @@ impl VmEngine for CloudHypervisorEngine {
         self.rate_limiter
             .apply_to_interface(&attachment.name, egress_mbps)
     }
+
+    /// The VMM process of this VM, read from `/proc`: found by its full API socket path and the
+    /// VM's uid (from its slot record), and read only when exactly one process fits.
+    async fn vmm_reading(
+        &self,
+        handle: &str,
+    ) -> Result<Option<super::usage::VmmReading>, ExecutorError> {
+        let socket = self.socket_for_handle(handle)?;
+        let Some(socket) = socket.to_str() else {
+            return Ok(None);
+        };
+        let slot = std::fs::read_to_string(super::network::slot_file(&self.sockets_dir, handle))
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok());
+        let Some(slot) = slot else {
+            return Ok(None);
+        };
+        let Some((uid, _)) = self.owner_for(Some(slot))? else {
+            return Ok(None);
+        };
+        let proc_root = std::path::Path::new("/proc");
+        let Some(pid) = super::usage::find_vmm(proc_root, socket, uid) else {
+            return Ok(None);
+        };
+        Ok(super::usage::read_vmm(proc_root, pid))
+    }
 }
 
 #[cfg(test)]

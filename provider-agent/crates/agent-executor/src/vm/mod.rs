@@ -117,6 +117,7 @@ pub mod seed;
 pub mod tap;
 pub mod usage;
 
+use crate::usage_meter;
 use crate::ExecutorError;
 use crate::WorkloadBandwidth;
 use agent_api::proto::{get_workload_status_response::State, DeployRequest};
@@ -183,6 +184,12 @@ pub trait VmEngine: Send + Sync {
     /// `ContainerEngine::bandwidth`. See
     /// `bandwidth::read_bandwidth_for_interface` for the exact mechanism.
     async fn bandwidth(&self, handle: &str) -> Result<WorkloadBandwidth, ExecutorError>;
+    /// The host-side reading of this VM's VMM process (CPU ticks and start time), for metering.
+    /// `None` when the process cannot be found, or more than one fits: the counter is then left
+    /// out, never shown as zero. See `usage::find_vmm`.
+    async fn vmm_reading(&self, _handle: &str) -> Result<Option<usage::VmmReading>, ExecutorError> {
+        Ok(None)
+    }
     /// ADR-033 §5: applies this workload's reserved egress rate as a
     /// host-side `tc` ceiling against its tap device -- the VM equivalent
     /// of `ContainerEngine::rate_limit`. Callers must only invoke this
@@ -299,6 +306,12 @@ pub struct VmExecutor {
     /// The isolation table is looked at on every lease pass, with the runner and the range
     /// this executor was started with. None in tests that build an executor directly.
     isolation: Option<IsolationWatch>,
+    /// Per-workload meters for the VM's CPU and egress (ADR-078), as the container path keeps them.
+    usage_meters: std::sync::Mutex<std::collections::HashMap<String, usage_meter::UsageMeter>>,
+    network_meters: std::sync::Mutex<std::collections::HashMap<String, usage_meter::NetworkMeter>>,
+    /// The VMM start time last read for each workload: a different start time is a new process,
+    /// so its CPU counter starts again and its meter starts a new baseline.
+    vmm_starts: std::sync::Mutex<std::collections::HashMap<String, u64>>,
 }
 
 /// What a lease pass needs to look at the isolation table again, and how many passes in a row it has
@@ -714,6 +727,9 @@ impl VmExecutor {
             test_reservation: None,
             accepts_new: true,
             isolation: None,
+            usage_meters: Default::default(),
+            network_meters: Default::default(),
+            vmm_starts: Default::default(),
         })
     }
 
@@ -1988,10 +2004,92 @@ impl Executor for VmExecutor {
         let period = self
             .state
             .next_metering_period(workload_id, now, max_period_seconds)?;
-        // Nothing is added for a VM yet; the lease's totals still go out.
-        let totals =
-            self.state
-                .add_metering_usage(workload_id, &record.lease_id, Default::default())?;
+        // Host-side readings only (never the guest's own report): the VMM process's CPU time and
+        // the tap's counters, the same egress the container path bills. A reading that fails or
+        // is ambiguous is left out, so nothing is billed for it and the next reading catches up.
+        let (reading, egress_bytes) = match record.vm_handle.as_deref() {
+            Some(handle) => {
+                let reading = match self.engine.vmm_reading(handle).await {
+                    Ok(reading) => reading,
+                    Err(error) => {
+                        warn!(workload_id, error = %error, "VM CPU sample failed; billing deferred to the next sample");
+                        None
+                    }
+                };
+                let egress = match self.engine.bandwidth(handle).await {
+                    Ok(bandwidth) => Some(bandwidth.egress_bytes_total),
+                    Err(error) => {
+                        warn!(workload_id, error = %error, "VM egress sample failed; billing deferred to the next sample");
+                        None
+                    }
+                };
+                (reading, egress)
+            }
+            None => (None, None),
+        };
+        let hz = usage::clock_ticks_per_second();
+        let totals = {
+            let mut meters = self
+                .usage_meters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut network_meters = self
+                .network_meters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut starts = self
+                .vmm_starts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // A different start time is a new VMM process after a restart: its counter starts
+            // again, so the meter starts a new baseline and bills nothing for the gap.
+            if let Some(reading) = reading {
+                if starts
+                    .get(workload_id)
+                    .is_some_and(|previous| *previous != reading.start_ticks)
+                {
+                    meters.remove(workload_id);
+                }
+            }
+            let observed = match (reading, hz) {
+                (Some(reading), Some(hz)) => {
+                    let cpu_ns = u64::try_from(usage::ticks_to_nanos(reading.cpu_ticks, hz))
+                        .unwrap_or(u64::MAX);
+                    // Memory is not billed for a VM yet: the owner's answer on RAM is pending.
+                    Some(usage_meter::observe(
+                        meters.get(workload_id).copied(),
+                        now,
+                        cpu_ns,
+                        None,
+                    ))
+                }
+                _ => None,
+            };
+            let egress = egress_bytes.map(|bytes| {
+                usage_meter::observe_egress(network_meters.get(workload_id).copied(), bytes)
+            });
+            let usage = observed.map_or_else(Default::default, |(_, usage)| usage);
+            // The meters move only once the usage is in the totals, as the container path does.
+            let totals = self.state.add_metering_usage(
+                workload_id,
+                &record.lease_id,
+                agent_core::local_state::UsageTotals {
+                    cpu_core_seconds: usage.cpu_core_seconds,
+                    network_egress_mb: egress.map_or(0, |(_, mb)| mb),
+                    ..Default::default()
+                },
+            )?;
+            if let Some((meter, _)) = observed {
+                meters.insert(workload_id.to_string(), meter);
+            }
+            if let Some((meter, _)) = egress {
+                network_meters.insert(workload_id.to_string(), meter);
+            }
+            if let Some(reading) = reading {
+                starts.insert(workload_id.to_string(), reading.start_ticks);
+            }
+            totals
+        };
         Ok(UsageSample {
             lease_id: record.lease_id,
             sequence: period.sequence,
@@ -2013,6 +2111,108 @@ mod agent_path_proof;
 
 #[cfg(test)]
 mod tests {
+    #[cfg(test)]
+    mod vm_usage_tests {
+        use super::*;
+
+        const MB: u64 = 1024 * 1024;
+
+        /// Deploys one VM, then asks for a usage statement once per step, with each step's readings.
+        async fn usage_samples(
+            readings: Vec<Option<usage::VmmReading>>,
+            egress: Vec<u64>,
+        ) -> Vec<UsageSample> {
+            let directory = tempfile::tempdir().expect("directory");
+            let cache = tempfile::tempdir().expect("cache");
+            let engine = Arc::new(FakeVmEngine::default());
+            let (bytes, digest) = image_fixture();
+            let vm_executor = executor(
+                engine.clone(),
+                directory.path(),
+                bytes,
+                4,
+                cache.path().to_path_buf(),
+            );
+            let workload = Uuid::new_v4();
+            vm_executor
+                .deploy(request(workload, Uuid::new_v4(), &digest))
+                .await
+                .expect("deploy");
+            let steps = readings.len();
+            assert_eq!(egress.len(), steps);
+            engine.vmm_readings.lock().unwrap().extend(readings);
+            engine.egress_totals.lock().unwrap().extend(egress);
+            let mut samples = Vec::new();
+            for step in 0..steps {
+                let now = 1_000 + 60 * step as u64;
+                samples.push(
+                    vm_executor
+                        .usage_summary(&workload.to_string(), now, 3600)
+                        .await
+                        .expect("usage statement"),
+                );
+            }
+            samples
+        }
+
+        fn reading(hz: u64, start_ticks: u64, seconds: u64) -> Option<usage::VmmReading> {
+            Some(usage::VmmReading {
+                pid: 4242,
+                start_ticks,
+                cpu_ticks: hz * seconds,
+            })
+        }
+
+        #[tokio::test]
+        async fn vm_cpu_and_egress_are_billed_from_host_readings_through_the_statement() {
+            let hz = usage::clock_ticks_per_second().expect("clock ticks");
+            let samples = usage_samples(
+                vec![reading(hz, 10, 2), reading(hz, 10, 5)],
+                vec![0, 5 * MB],
+            )
+            .await;
+            // The first reading only sets the baseline; the second bills the 3 s and 5 MB since.
+            assert_eq!(samples[0].cpu_core_seconds, 0);
+            assert_eq!(samples[1].cpu_core_seconds, 3);
+            assert_eq!(samples[1].network_egress_mb, 5);
+            // Memory and storage are not billed for a VM yet, and nothing else is claimed.
+            assert_eq!(samples[1].ram_mb_seconds, 0);
+        }
+
+        #[tokio::test]
+        async fn a_vm_gone_between_readings_is_billed_once_not_twice() {
+            let hz = usage::clock_ticks_per_second().expect("clock ticks");
+            let samples = usage_samples(
+                vec![reading(hz, 10, 2), None, reading(hz, 10, 4)],
+                vec![0, 0, 0],
+            )
+            .await;
+            assert_eq!(samples[1].cpu_core_seconds, 0, "no reading, nothing billed");
+            // Seconds 2 to 4 are billed once when the VM is seen again; the gap is not counted twice.
+            assert_eq!(samples[2].cpu_core_seconds, 2);
+        }
+
+        #[tokio::test]
+        async fn a_restarted_vmm_starts_a_new_baseline_and_bills_no_gap() {
+            let hz = usage::clock_ticks_per_second().expect("clock ticks");
+            let samples = usage_samples(
+                vec![
+                    reading(hz, 10, 2),
+                    reading(hz, 10, 5),
+                    // A new process (a new start time) whose CPU counter starts again.
+                    reading(hz, 11, 1),
+                    reading(hz, 11, 3),
+                ],
+                vec![0, 0, 0, 0],
+            )
+            .await;
+            assert_eq!(samples[1].cpu_core_seconds, 3);
+            // The restart sets a baseline at 1 s and bills nothing for the gap before it.
+            assert_eq!(samples[2].cpu_core_seconds, 3);
+            assert_eq!(samples[3].cpu_core_seconds, 5);
+        }
+    }
+
     use super::*;
     use sha2::Sha256 as ShaHasher;
     use std::collections::HashMap;
@@ -2038,6 +2238,9 @@ mod tests {
         rate_limit_failures: StdMutex<HashMap<String, String>>,
         // per-handle configured failure for remove(); absent means succeed.
         remove_failures: StdMutex<HashMap<String, String>>,
+        // VM usage readings handed out in order: one per usage_summary call.
+        vmm_readings: StdMutex<std::collections::VecDeque<Option<usage::VmmReading>>>,
+        egress_totals: StdMutex<std::collections::VecDeque<u64>>,
         // Set to make create() / stop() fail.
         fail_create: std::sync::atomic::AtomicBool,
         fail_stop: std::sync::atomic::AtomicBool,
@@ -2157,14 +2360,23 @@ mod tests {
         }
 
         async fn bandwidth(&self, _handle: &str) -> Result<WorkloadBandwidth, ExecutorError> {
-            // No test in this module exercises VmExecutor's own bandwidth
-            // collection today (there is no VM analog of
-            // collect_workload_bandwidth wired yet -- see the PR
-            // description); this stub exists only so FakeVmEngine
-            // satisfies the trait.
-            Err(ExecutorError::Engine(
-                "bandwidth not configured in this test".to_string(),
-            ))
+            match self.egress_totals.lock().unwrap().pop_front() {
+                Some(egress_bytes_total) => Ok(WorkloadBandwidth {
+                    ingress_bytes_total: 0,
+                    egress_bytes_total,
+                    window_started_at: SystemTime::now(),
+                }),
+                None => Err(ExecutorError::Engine(
+                    "bandwidth not configured in this test".to_string(),
+                )),
+            }
+        }
+
+        async fn vmm_reading(
+            &self,
+            _handle: &str,
+        ) -> Result<Option<usage::VmmReading>, ExecutorError> {
+            Ok(self.vmm_readings.lock().unwrap().pop_front().flatten())
         }
 
         async fn rate_limit(&self, handle: &str, egress_mbps: i32) -> Result<(), ExecutorError> {
