@@ -806,16 +806,8 @@ async fn handle_rotate_key() -> Result<()> {
     let config = load_config()?;
     // Held for the whole rotation: a running Agent has this lock, and would go
     // on signing with the key the chain is about to refuse.
-    let state = LocalState::open(&config.executor.state_path)
+    let _state = LocalState::open(&config.executor.state_path)
         .context("open the Agent's state: stop the Agent before rotating its key")?;
-    anyhow::ensure!(
-        config.agent.id.is_none()
-            && config.control_plane.portal_keys.is_empty()
-            && config.control_plane.portal_keys_file.is_none()
-            && state.leaf_certificate()?.is_none(),
-        "this Agent is set up with a Control Plane, which would not know the new key yet: \
-         rotation is not supported there (ADR-049 Amendment 6)"
-    );
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     let verifier = agent_chain::build_verifier_any_mode(&config.chain).await?;
     // RA14 (#793): a rotation stopped part way is finished, and this run ends there: a second rotation would be
@@ -3560,11 +3552,6 @@ async fn join_with_state(
     // registers, bonds or activates the provider, and it leaves the offer to the
     // daemon's own loop: those are the operator's steps.
     let certificate_only = open_state.is_some();
-    anyhow::ensure!(
-        identity.acts_for().await?.is_none(),
-        "this Agent's key was rotated: joining a Control Plane with a rotated key is not supported \
-         yet (ADR-049 Amendment 6)"
-    );
     let public_key = hex::decode(identity.get_public_key().await?)?;
     // ADR-050 stage 1: the composite Ed25519 + ML-DSA-65 identity built on
     // the same Ed25519 key (provider id unchanged). A Control Plane that
