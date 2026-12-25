@@ -1405,6 +1405,16 @@ mod image_layers_start_tests {
     }
 
     #[test]
+    fn only_an_explicit_off_frees_the_kept_layers() {
+        // IL65: an empty setting leaves them alone (another Agent may use the same images).
+        assert!(!frees_kept_layers_at_start(false, None));
+        assert!(frees_kept_layers_at_start(false, Some(false)));
+        // On never frees them, and an explicit on never does either.
+        assert!(!frees_kept_layers_at_start(true, Some(false)));
+        assert!(!frees_kept_layers_at_start(false, Some(true)));
+    }
+
+    #[test]
     fn with_the_switch_off_nothing_is_read_or_refused() {
         let ok = image_layers_switch_for_start(
             false,
@@ -1659,6 +1669,13 @@ async fn start_image_layers_mirror(
         liveness,
     };
     Ok(Some((task, records)))
+}
+
+/// IL65: a start frees the layers kept while the switch was on only when the owner turned the
+/// switch off explicitly. With the setting empty another Agent on this machine may use the same
+/// images, so nothing is removed.
+pub(crate) fn frees_kept_layers_at_start(layers_on: bool, setting: Option<bool>) -> bool {
+    !layers_on && setting == Some(false)
 }
 
 async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
@@ -2363,8 +2380,13 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         if let Err(error) = executor.reconcile_image_layers().await {
             warn!(%error, "image layers: start-up cleanup failed");
         }
-        // ADR-077 switch off: the layers this Agent kept while the switch was on are freed.
-        if image_layers.is_none() {
+        // ADR-077 switch off: the layers this Agent kept while the switch was on are freed. IL65:
+        // only an explicit off does it. With the setting empty a second Agent on this machine may
+        // use the same images, so nothing is removed.
+        let setting = parse_env::<bool>("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR")
+            .ok()
+            .flatten();
+        if frees_kept_layers_at_start(image_layers.is_some(), setting) {
             let freed = executor
                 .free_layers_left_by_switch_off(&image_layers_folder)
                 .await;
