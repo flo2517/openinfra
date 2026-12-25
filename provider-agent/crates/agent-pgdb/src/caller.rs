@@ -476,11 +476,15 @@ async fn recover_unfinished(
         .await
         .map_err(PgError::Engine)?;
     // The container id as the Agent stored it. The record passed in is the new one, with no id yet.
-    let stored_container = path
+    let stored = path
         .state
         .workload(&record.workload_id)
-        .map_err(state_error)?
-        .container_id;
+        .map_err(state_error)?;
+    // A database that was stopped or withdrawn is not served or set up again by a later delivery.
+    if stored.phase == WorkloadPhase::Stopped {
+        return Err(PgError::AlreadyPlaced);
+    }
+    let stored_container = stored.container_id;
     let setup =
         match path
             .state
@@ -576,6 +580,7 @@ async fn recover_unfinished(
                 container_id,
                 workload_id: spec.workload_id,
                 volume_name: spec.volume_name.clone(),
+                recovered: true,
             }))
         }
         FirstStart::Setup { wipe } => {
