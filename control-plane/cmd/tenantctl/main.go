@@ -53,6 +53,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"syscall"
@@ -395,18 +396,6 @@ func run(args []string) error {
 		}
 	}
 
-	var imageSignatures []*agentv1.ImageSignature
-	if *imageKeyPath != "" {
-		imageKey, err := tenantclient.LoadImageSigningKey(*imageKeyPath)
-		if err != nil {
-			return err
-		}
-		signature, err := tenantclient.SignImageDigest(imageKey, *image)
-		if err != nil {
-			return err
-		}
-		imageSignatures = append(imageSignatures, signature)
-	}
 	volumes, err := parseVolumeFlags(volumeFlags)
 	if err != nil {
 		return err
@@ -514,6 +503,51 @@ func run(args []string) error {
 		return fmt.Errorf("the spec salt must be %d bytes", tenantclient.SaltLen)
 	}
 
+	// The workload id is printed before anything is sent: without it a rerun is not the same request.
+	fmt.Printf("workload_id:  %s\n", workload)
+
+	// The image signature is randomised, so a rerun reuses the one this salt saved. The record keeps the
+	// spec hash too, and a rerun whose spec differs is refused before anything is paid.
+	var imageSignatures []*agentv1.ImageSignature
+	var record submitRecord
+	var recordPath string
+	var stored submitRecord
+	var storedFound bool
+	// The record sits beside the wallet's real file, so a symlink or another path to the same wallet finds it.
+	resolvedWallet, err := filepath.EvalSymlinks(*walletPath)
+	if err != nil {
+		return fmt.Errorf("resolve the wallet path: %w", err)
+	}
+	recordPath = submitRecordPath(resolvedWallet, salt)
+	if err := refuseRerunWithoutImageKey(recordPath, *imageKeyPath != ""); err != nil {
+		return err
+	}
+	if *imageKeyPath != "" {
+		stored, storedFound, err = loadSubmitRecord(recordPath, salt)
+		if err != nil {
+			return err
+		}
+		var signature *agentv1.ImageSignature
+		if storedFound && stored.ImageSignature != "" {
+			signature, err = decodeImageSignature(stored.ImageSignature)
+		} else {
+			imageKey, keyErr := tenantclient.LoadImageSigningKey(*imageKeyPath)
+			if keyErr != nil {
+				return keyErr
+			}
+			signature, err = tenantclient.SignImageDigest(imageKey, *image)
+		}
+		if err != nil {
+			return err
+		}
+		encoded, err := encodeImageSignature(signature)
+		if err != nil {
+			return err
+		}
+		record = submitRecord{Salt: hex.EncodeToString(salt), ImageSignature: encoded}
+		imageSignatures = append(imageSignatures, signature)
+	}
+
 	// Each value is checked against the width the wire carries it in, so an
 	// out-of-range flag is refused here and never truncated into another value.
 	cpu, err := checkedUint("--cpu-millicores", uint64(*cpuMillicores), 1<<32-1)
@@ -551,24 +585,49 @@ func run(args []string) error {
 	if database != nil {
 		declaredCPU, declaredRAM, specRAM = declaredCPU+1, declaredRAM+1, 1
 	}
+	spec := tenantclient.SpecInputs{
+		WorkloadID:        workload,
+		Image:             *image,
+		Volumes:           volumes,
+		VM:                vm,
+		ImageLayersDigest: *imageLayers,
+		Function:          function,
+		Database:          database,
+		CPUCores:          specCPU,
+		MemoryMB:          specRAM,
+		EgressMbps:        int32(egress),
+		GPUCount:          int32(gpus),
+		Runtime:           runtimeOf(vm),
+		Secrets:           secrets,
+		TSIPublicKey:      tsiPublicKey,
+		ImageSignatures:   imageSignatures,
+	}
+	if *imageKeyPath != "" {
+		specBytes, err := tenantclient.BuildSpecBytes(spec, salt)
+		if err != nil {
+			return err
+		}
+		specHash, err := tenantclient.SpecHash(specBytes)
+		if err != nil {
+			return err
+		}
+		if storedFound {
+			if err := checkSubmitRecord(stored, specHash); err != nil {
+				return err
+			}
+		} else {
+			record.SpecHash = hexOf32(specHash)
+			won, err := publishSubmitRecord(recordPath, record)
+			if err != nil {
+				return err
+			}
+			if !won {
+				return errors.New("another submit with these flags saved its record at the same moment: nothing was paid by this run; run again with the same flags and --workload-id " + workload)
+			}
+		}
+	}
 	result, err := tenantclient.Submit(ctx, client, tenantclient.SubmitOptions{
-		Spec: tenantclient.SpecInputs{
-			WorkloadID:        workload,
-			Image:             *image,
-			Volumes:           volumes,
-			VM:                vm,
-			ImageLayersDigest: *imageLayers,
-			Function:          function,
-			Database:          database,
-			CPUCores:          specCPU,
-			MemoryMB:          specRAM,
-			EgressMbps:        int32(egress),
-			GPUCount:          int32(gpus),
-			Runtime:           runtimeOf(vm),
-			Secrets:           secrets,
-			TSIPublicKey:      tsiPublicKey,
-			ImageSignatures:   imageSignatures,
-		},
+		Spec: spec,
 		Salt: salt,
 		Params: tenantclient.ScheduleParams{
 			Profile:          uint8(profileV),
@@ -612,7 +671,7 @@ func run(args []string) error {
 		fmt.Printf("spec_hash:    %x\n", result.SpecHash)
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("%w (re-run with --workload-id %s and the same flags: nothing is paid twice)", err, workload)
 	}
 	for _, locator := range result.Locators {
 		if locator.Err != nil {
@@ -629,7 +688,7 @@ func run(args []string) error {
 		return nil
 	}
 	if !result.DeliveryComplete() {
-		return fmt.Errorf("the lease is scheduled but delivery is incomplete: re-run with the SAME --salt-hex to retry (the mailbox holds one envelope per lease; a 409 on re-PUT means already delivered)")
+		return fmt.Errorf("the lease is scheduled but delivery is incomplete: re-run with --workload-id %s and the same flags to retry (the mailbox holds one envelope per lease; a 409 on re-PUT means already delivered)", workload)
 	}
 	if *logsFlag {
 		// The grant goes after placement and after the envelope. A failure here leaves the workload

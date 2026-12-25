@@ -339,6 +339,18 @@ func (s *Store) Tip(queueID []byte, producer [32]byte) uint64 {
 	return 0
 }
 
+// FirstHeld returns the lowest sequence still stored for a chain (0 if none). Sequences below it were erased by
+// retention or by the sweep.
+func (s *Store) FirstHeld(queueID []byte, producer [32]byte) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, key := chainKey(queueID, producer)
+	if c := s.chains[key]; c != nil && c.tipSeq > 0 {
+		return c.firstSeq
+	}
+	return 0
+}
+
 // Sweep deletes whole sealed segments whose newest record is older than the
 // retention window. The newest segment of each chain is never deleted, so the
 // chain keeps its tip hash and stays appendable. It returns the number of
