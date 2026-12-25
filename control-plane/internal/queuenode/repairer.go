@@ -3,6 +3,7 @@ package queuenode
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"sort"
@@ -408,16 +409,32 @@ func (r *Repairer) Holders(ctx context.Context, queueID []byte, producer [32]byt
 		}(i, p)
 	}
 	wg.Wait()
-	held := 0
+	// QG138: an answer counts only when its certificate, its signature over this challenge and its entry
+	// check out, and the peers are counted per entry: the most that agree on one entry is the count.
+	votes := map[[32]byte]map[[32]byte]bool{} // entry hash -> provider accounts that answered it
 	for i, p := range r.Peers {
 		rp := replies[i]
 		if rp.err != nil || !rp.found {
 			continue
 		}
-		if _, err := r.verifyAnswer(rp.a, p.Provider()); err != nil {
+		a := rp.a
+		if _, err := r.verifyAnswer(a, p.Provider()); err != nil {
 			continue
 		}
-		held++
+		msg := queuestore.RepairAnswerMessage(r.Genesis, a.Provider, queueID, challenge, a.EntryHash, seq, a.Height)
+		if !ed25519.Verify(ed25519.PublicKey(a.Key[:]), msg, a.Signature) {
+			continue
+		}
+		if votes[a.EntryHash] == nil {
+			votes[a.EntryHash] = map[[32]byte]bool{}
+		}
+		votes[a.EntryHash][a.Provider] = true
+	}
+	held := 0
+	for _, who := range votes {
+		if len(who) > held {
+			held = len(who)
+		}
 	}
 	return held, nil
 }

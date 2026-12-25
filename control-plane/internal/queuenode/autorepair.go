@@ -100,6 +100,13 @@ func (a *AutoRepair) NoteOpen(queueID []byte, producer [32]byte, seq uint64) {
 	}
 }
 
+// NoteBehind records that a quorum holds the entry after a replica's tip. The repair then walks the chain
+// from there in rounds of RepairRoundEntries until a sequence nobody holds (QG135): one probe is enough to
+// catch up a long gap, not one entry per period.
+func (a *AutoRepair) NoteBehind(queueID []byte, producer [32]byte, tip uint64) {
+	a.NoteOpen(queueID, producer, tip+RepairRoundEntries)
+}
+
 // Pending reports how many chains are waiting for a repair.
 func (a *AutoRepair) Pending() int {
 	a.mu.Lock()

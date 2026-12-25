@@ -80,5 +80,17 @@ func probeBehind(auto *queuenode.AutoRepair, store *queuestore.Store, wiring *re
 		return
 	}
 	fmt.Fprintf(out, "queue repair: a quorum is ahead of this replica (sequence %d held by %d peers); repair starts\n", tip+1, held)
-	auto.Note(queueID, producer, tip+1)
+	auto.NoteBehind(queueID, producer, tip)
+}
+
+// behindEnabled reads --behind-check-every: 0 turns the check off (as --sweep-every does), a negative value is
+// refused (QG137: a non-positive period would panic in the random offset and the ticker).
+func behindEnabled(every time.Duration) (bool, error) {
+	switch {
+	case every < 0:
+		return false, fmt.Errorf("must not be negative, got %s", every)
+	case every == 0:
+		return false, nil
+	}
+	return true, nil
 }

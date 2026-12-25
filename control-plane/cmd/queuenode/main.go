@@ -209,11 +209,15 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	}
 	defer node.Close()
 	fmt.Fprintf(out, "queue node serving on %s (leases read from the finalized chain)\n", node.Addr())
+	behindOn, err := behindEnabled(*behindEvery)
+	if err != nil {
+		return fmt.Errorf("--behind-check-every: %w", err)
+	}
 	if auto != nil {
 		auto.Store = store
 		fmt.Fprintf(out, "self-started repair on: %d peer(s), replica sets from the bundles\n", len(peers))
 		go repairLoop(auto, stop)
-		if wiring != nil {
+		if wiring != nil && behindOn {
 			go behindCheck(auto, store, wiring, bundleByQueue, *behindEvery, out, stop)
 		}
 		// A restarted replica may be behind with no append to refuse. Ask for one round of sequences past
