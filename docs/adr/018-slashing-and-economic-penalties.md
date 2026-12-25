@@ -185,7 +185,18 @@ waits for that answer.
 
 - Upholding a dispute records `corrected_score_bps` as the provider's score in
   that dimension, if no newer round has closed for it.
-- If a newer round has closed, its score stays.
+- If a newer round has closed, its score stays. On a real network that is the
+  usual case: a ruling waits one day after its vote, and a provider can be
+  rated in a new round every five minutes. The ruled score then takes effect
+  only for a provider that nobody has rated in that dimension since. What
+  corrects a wrong score is the next honest round, and what answers for it is
+  the slash.
+- What the provider has lost in the meantime outside the rounds, by losing an
+  escrow dispute, is taken off the score that a dispute restores and the one a
+  ruling sets.
+- A `Storage` challenge round is judged again on `corrected_score_bps`, however
+  many validators had submitted: above 5000 it is passed, below 5000 it is
+  failed, and at 5000 it does not count (ADR-080 §4).
 - Governance reaches a score only through a dispute that someone opened, and
   only for the round in dispute. `Rounds` keeps the committee's score, and
   `DisputeResolved` says the score in force afterwards.

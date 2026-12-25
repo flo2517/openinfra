@@ -237,14 +237,19 @@ pub trait StorageRounds<AccountId> {
     fn disputed(provider: &AccountId, round: u64);
 
     /// The dispute is over, by a ruling or for lack of one. `overturned`: it
-    /// was upheld.
-    fn settled(provider: &AccountId, round: u64, overturned: bool);
+    /// was upheld, with the score the ruling gave the round, if it gave one.
+    fn settled(
+        provider: &AccountId,
+        round: u64,
+        overturned: bool,
+        corrected_score_bps: Option<u16>,
+    );
 }
 
 impl<AccountId> StorageRounds<AccountId> for () {
     fn closed(_: &AccountId, _: u64, _: u16, _: u32) {}
     fn disputed(_: &AccountId, _: u64) {}
-    fn settled(_: &AccountId, _: u64, _: bool) {}
+    fn settled(_: &AccountId, _: u64, _: bool, _: Option<u16>) {}
 }
 
 /// Narrow interface for pallets that only need to know whether an account is
@@ -1521,9 +1526,10 @@ pub mod pallet {
             }
 
             if LatestClosedRound::<T>::get(&provider, dimension) == Some(round) {
-                T::ReputationUpdater::record_dimension_score(
+                Self::replace_score(
                     &provider,
                     dimension,
+                    result.score_bps,
                     result.previous_score_bps,
                 )?;
             }
@@ -1890,6 +1896,24 @@ pub mod pallet {
             )
         }
 
+        /// Records `new_bps` in place of `old_bps`. What the provider has lost
+        /// since `old_bps` was recorded is taken off: a penalty outside the
+        /// rounds, such as a lost escrow dispute, stays.
+        fn replace_score(
+            provider: &T::AccountId,
+            dimension: ScoreDimension,
+            old_bps: u16,
+            new_bps: u16,
+        ) -> DispatchResult {
+            let lost_since =
+                old_bps.saturating_sub(T::ReputationUpdater::dimension_score(provider, dimension));
+            T::ReputationUpdater::record_dimension_score(
+                provider,
+                dimension,
+                new_bps.saturating_sub(lost_since),
+            )
+        }
+
         /// The common end of `resolve_dispute` and `expire_dispute`. A
         /// round disputed before disputes carried a bond has no
         /// [`OpenDisputes`] entry: it settles with no bond and no hold.
@@ -1922,11 +1946,11 @@ pub mod pallet {
             // nothing has closed since the upgrade.
             let newest = latest == Some(round) || (dispute.is_none() && latest.is_none());
             if let (true, Some(score_bps)) = (newest, settled_score_bps) {
-                T::ReputationUpdater::record_dimension_score(&provider, dimension, score_bps)?;
+                Self::replace_score(&provider, dimension, result.previous_score_bps, score_bps)?;
             }
 
             if dimension == ScoreDimension::Storage {
-                T::StorageRounds::settled(&provider, round, uphold);
+                T::StorageRounds::settled(&provider, round, uphold, corrected_score_bps);
             }
 
             if let Some(dispute) = dispute {

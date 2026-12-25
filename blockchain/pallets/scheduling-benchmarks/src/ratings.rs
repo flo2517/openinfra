@@ -478,6 +478,11 @@ mod suite {
         set_round::<T>(ROUND + 1);
         closed_round::<T>(&provider, &set, RoundStatus::Disputed, 1);
         dispute::<T>(&provider);
+        // What the dispute put back.
+        <T as pallet_network_validator::Config>::ReputationUpdater::record_dimension_score(
+            &provider, DIMENSION, 5_000,
+        )
+        .expect("recorded");
 
         let origin = <T as crate::Config>::governance_origin();
 
@@ -491,7 +496,7 @@ mod suite {
             Some(0),
         );
 
-        // The ruling's score was written: the round is the newest one.
+        // The ruling's score replaced it: the round is the newest one.
         assert_eq!(
             <T as pallet_network_validator::Config>::ReputationUpdater::dimension_score(
                 &provider, DIMENSION

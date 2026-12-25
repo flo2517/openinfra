@@ -501,8 +501,8 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // says why (ADR-045 Amendment 10), in new storage. A lease of create_lease
     // that never started can be closed (ADR-045 Amendment 11). No migration.
     // 45 -> 46, transaction_version stays 29: a ruling that upholds a dispute
-    // sets the provider's score (ADR-018 Amendment 3). No call, event or
-    // storage changes.
+    // sets the provider's score and judges a storage challenge round again
+    // (ADR-018 Amendment 3). No call, event or storage changes.
     spec_version: 46,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
@@ -2596,13 +2596,13 @@ impl pallet_network_validator::WeightInfo for NetworkValidatorWeightInfo {
 
     // One read above the measured 47, for a caller that is exiting.
     fn dispute_round() -> Weight {
-        measured(525_200_000, 19_026, 49, 40)
+        measured(525_200_000, 19_062, 49, 40)
     }
 
     // One write per counted validator (30) above the measured 106: each may be
     // exiting and lose the last of its bond.
     fn resolve_dispute() -> Weight {
-        measured(2_300_000_000, 29_217, 112, 136)
+        measured(2_300_000_000, 29_277, 112, 136)
     }
 
     fn expire_dispute() -> Weight {
@@ -2904,8 +2904,13 @@ impl pallet_network_validator::StorageRounds<interface::AccountId> for StorageRo
         BucketStorage::round_disputed(provider, round);
     }
 
-    fn settled(provider: &interface::AccountId, round: u64, overturned: bool) {
-        BucketStorage::round_settled(provider, round, overturned);
+    fn settled(
+        provider: &interface::AccountId,
+        round: u64,
+        overturned: bool,
+        corrected_score_bps: Option<u16>,
+    ) {
+        BucketStorage::round_settled(provider, round, overturned, corrected_score_bps);
     }
 }
 

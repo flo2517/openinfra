@@ -216,7 +216,7 @@ parameter_types! {
 enum Told {
     Closed(u64, u64, u16, u32),
     Disputed(u64, u64),
-    Settled(u64, u64, bool),
+    Settled(u64, u64, bool, Option<u16>),
 }
 
 thread_local! {
@@ -236,8 +236,13 @@ impl crate::StorageRounds<u64> for RecordingStorageRounds {
     fn disputed(provider: &u64, round: u64) {
         tell(Told::Disputed(*provider, round));
     }
-    fn settled(provider: &u64, round: u64, overturned: bool) {
-        tell(Told::Settled(*provider, round, overturned));
+    fn settled(provider: &u64, round: u64, overturned: bool, corrected_score_bps: Option<u16>) {
+        tell(Told::Settled(
+            *provider,
+            round,
+            overturned,
+            corrected_score_bps,
+        ));
     }
 }
 
@@ -1604,6 +1609,62 @@ fn upholding_a_dispute_records_the_corrected_score() {
         assert_eq!(result.score_bps, 9_000, "what the committee said stays");
         assert_eq!(current_score(PROVIDER, ScoreDimension::Compute), 2_000);
     });
+}
+
+/// A penalty from outside the rounds stays through a dispute and its end.
+#[test]
+fn a_dispute_keeps_a_penalty_applied_meanwhile() {
+    let penalise = || {
+        let score = current_score(PROVIDER, ScoreDimension::Compute);
+        assert_ok!(
+            <RecordingUpdater as crate::ReputationUpdater<u64>>::record_dimension_score(
+                &PROVIDER,
+                ScoreDimension::Compute,
+                score - 500,
+            )
+        );
+    };
+    for (ruling, settled) in [(Some(true), 2_000), (Some(false), 9_000), (None, 9_000)] {
+        new_test_ext().execute_with(|| {
+            clear_recorded();
+            register_validators(6);
+            assert_ok!(
+                <RecordingUpdater as crate::ReputationUpdater<u64>>::record_dimension_score(
+                    &PROVIDER,
+                    ScoreDimension::Compute,
+                    6_000,
+                )
+            );
+            close_round_at(ScoreDimension::Compute, 9_000);
+            penalise();
+            assert_ok!(NetworkValidator::dispute_round(
+                RuntimeOrigin::signed(PROVIDER),
+                PROVIDER,
+                ROUND,
+                ScoreDimension::Compute
+            ));
+            assert_eq!(current_score(PROVIDER, ScoreDimension::Compute), 5_500);
+            penalise();
+            assert_ok!(match ruling {
+                Some(uphold) => rule(uphold, uphold.then_some(settled)),
+                None => {
+                    System::set_block_number(
+                        System::block_number() + DisputeResolutionPeriod::get(),
+                    );
+                    NetworkValidator::expire_dispute(
+                        RuntimeOrigin::signed(77),
+                        PROVIDER,
+                        ROUND,
+                        ScoreDimension::Compute,
+                    )
+                }
+            });
+            assert_eq!(
+                current_score(PROVIDER, ScoreDimension::Compute),
+                settled - 1_000
+            );
+        });
+    }
 }
 
 /// A newer round has set the score since: the ruling leaves it.
@@ -3283,7 +3344,7 @@ fn storage_rounds_are_reported_from_closing_to_settlement() {
                     ROUND,
                     ScoreDimension::Storage,
                     uphold,
-                    uphold.then_some(0)
+                    uphold.then_some(300)
                 ),
                 None => {
                     System::set_block_number(
@@ -3299,7 +3360,12 @@ fn storage_rounds_are_reported_from_closing_to_settlement() {
             });
             assert_eq!(
                 storage_rounds(),
-                [Told::Settled(PROVIDER, ROUND, ruling == Some(true))]
+                [Told::Settled(
+                    PROVIDER,
+                    ROUND,
+                    ruling == Some(true),
+                    (ruling == Some(true)).then_some(300)
+                )]
             );
         });
     }
