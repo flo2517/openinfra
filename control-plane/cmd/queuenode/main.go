@@ -265,6 +265,9 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 		rl := &certReloader{path: *certFile, signer: signerAll, node: node, wiring: wiring, tls: tlsSt,
 			logf:   func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) },
 			verify: verify}
+		if err := rl.markLoaded(); err != nil {
+			return err
+		}
 		go certReloadLoop(rl, certReloadEvery, stop)
 	}
 	<-stop

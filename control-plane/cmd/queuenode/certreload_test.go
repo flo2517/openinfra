@@ -255,7 +255,7 @@ func TestCertReloaderTakesTheSameFileOnceTheKeyMatches(t *testing.T) {
 	_, rotated, _ := ed25519.GenerateKey(rand.Reader)
 	copy(presentKey[:], rotated.Public().(ed25519.PublicKey))
 	var logs []string
-	r := &certReloader{path: certPath, signer: signer, node: renewer, wiring: &repairWiring{certRaw: oldRaw}, tls: st,
+	r := &certReloader{path: certPath, signer: signer, node: renewer, wiring: &repairWiring{certRaw: oldRaw}, tls: st, loaded: true,
 		logf: func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }}
 	r.verify = func(c queuereplica.Certificate) error {
 		return queuereplica.Verify(c, genesis, provider, presentKey, time.Now())
