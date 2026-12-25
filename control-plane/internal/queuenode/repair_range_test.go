@@ -21,7 +21,7 @@ func (m missingBelow) Answer(ctx context.Context, q RepairQuery) (queuestore.Rep
 	return m.RepairPeer.Answer(ctx, q)
 }
 
-// notHeldToAll is a peer that answers "not held" to every question (QG148 test case).
+// notHeldToAll is a peer that answers "not held" to every question.
 type notHeldToAll struct{ RepairPeer }
 
 func (notHeldToAll) Answer(context.Context, RepairQuery) (queuestore.RepairAnswer, bool, error) {

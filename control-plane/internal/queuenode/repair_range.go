@@ -16,12 +16,15 @@ import (
 )
 
 // ErrRepairGap reports that the sequence after this replica's tip is held by no quorum while a later one is held:
-// the entries were removed by retention at the peers. It is reported; nothing is skipped (QG147).
+// the entries were removed by retention at the peers. It is reported; nothing is skipped.
 var ErrRepairGap = errors.New("repair: the sequence after this replica's tip is held by no quorum, but a later one is: removed by retention at the peers; not skipped")
 
 // ErrRepairUndecided reports that a probe got neither W holds nor W not-held answers, so the top of the chain is not
-// known and the round must not conclude that the replica is up to date (QG148).
+// known and the round must not conclude that the replica is up to date.
 var ErrRepairUndecided = errors.New("repair: no quorum answered for the top of the chain; not concluded up to date")
+
+// RepairProbeBudget bounds the probes one round may send. Each probe asks every peer once.
+const RepairProbeBudget = 32
 
 type probeVerdict int
 
@@ -31,8 +34,8 @@ const (
 	probeAbsent                      // at least W peers answered that they do not hold it
 )
 
-// probe asks every peer for its answer to one sequence, under a fresh challenge. It reads no body (QG148c). A
-// "neither" result is unknown, and it moves a search down rather than ending it (QG148a).
+// probe asks every peer for its answer to one sequence, under a fresh challenge. It reads no body. A
+// "neither" result is unknown, and it moves a search down rather than ending it.
 func (r *Repairer) probe(ctx context.Context, queueID []byte, producer [32]byte, seq uint64) (probeVerdict, error) {
 	challenge, err := r.Book.Issue()
 	if err != nil {
@@ -99,29 +102,37 @@ func (r *Repairer) probe(ctx context.Context, queueID []byte, producer [32]byte,
 
 // FindTop finds the top of the chain for one round, at most `far` (the round's cap or the raised target).
 //
-// The far end is probed first (QG148b): if a quorum holds it, the round goes to it. Otherwise the search gallops up
+// The far end is probed first: if a quorum holds it, the round goes to it. Otherwise the search gallops up
 // from tip+1 (tip+1, tip+2, tip+4, ...) and binary-searches the last held sequence before the first one not held.
-// When tip+1 is not held, the doublings are still probed: a later held one means a gap (QG147), and the chain is
+// When tip+1 is not held, the doublings are still probed: a later held one means a gap, and the chain is
 // reported as caught up only when tip+1 and the far end are both answered "not held" by W peers.
 func (r *Repairer) FindTop(ctx context.Context, queueID []byte, producer [32]byte, tip, far uint64) (uint64, error) {
 	if far <= tip {
 		return tip, nil
 	}
-	farV, err := r.probe(ctx, queueID, producer, far)
+	n := 0
+	probeAt := func(seq uint64) (probeVerdict, error) {
+		n++
+		if n > RepairProbeBudget {
+			return probeUnknown, fmt.Errorf("%w: more than %d probes in one round", ErrRepairUndecided, RepairProbeBudget)
+		}
+		return r.probe(ctx, queueID, producer, seq)
+	}
+	farV, err := probeAt(far)
 	if err != nil {
 		return tip, err
 	}
 	if farV == probeHeld {
 		return far, nil
 	}
-	nextV, err := r.probe(ctx, queueID, producer, tip+1)
+	nextV, err := probeAt(tip + 1)
 	if err != nil {
 		return tip, err
 	}
 	if nextV != probeHeld {
 		// tip+1 is not held: a later held sequence means a gap; otherwise the chain has ended here.
 		for off := uint64(2); tip+off < far; off *= 2 {
-			v, err := r.probe(ctx, queueID, producer, tip+off)
+			v, err := probeAt(tip + off)
 			if err != nil {
 				return tip, err
 			}
@@ -137,7 +148,7 @@ func (r *Repairer) FindTop(ctx context.Context, queueID []byte, producer [32]byt
 	lo, hi := tip+1, far
 	for off := uint64(2); tip+off < far; off *= 2 {
 		seq := tip + off
-		v, err := r.probe(ctx, queueID, producer, seq)
+		v, err := probeAt(seq)
 		if err != nil {
 			return lo, err
 		}
@@ -149,7 +160,7 @@ func (r *Repairer) FindTop(ctx context.Context, queueID []byte, producer [32]byt
 	}
 	for hi-lo > 1 {
 		mid := lo + (hi-lo)/2
-		v, err := r.probe(ctx, queueID, producer, mid)
+		v, err := probeAt(mid)
 		if err != nil {
 			return lo, err
 		}
@@ -165,7 +176,7 @@ func (r *Repairer) FindTop(ctx context.Context, queueID []byte, producer [32]byt
 // RepairRange takes the entries from `from` to `to` (inclusive). A quorum is asked for the sequence `to` only, and
 // the entries below it come from one peer at a time. Every entry must link by its hash chain down from the agreed
 // top, carry its producer's signature and match its ciphertext hash. Nothing is written until the whole range has
-// passed, so a peer that gives a bad or short range costs one try and the next peer is asked (QG143, QG144, QG146).
+// passed, so a peer that gives a bad or short range costs one try and the next peer is asked.
 func (r *Repairer) RepairRange(ctx context.Context, queueID []byte, producer [32]byte, from, to uint64) (RepairReport, error) {
 	rep := RepairReport{From: from, To: to}
 	if from == 0 || to < from {
