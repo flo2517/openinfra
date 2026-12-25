@@ -10,8 +10,16 @@
 #   4. the Agent starts again, joins again by itself, and its heartbeat is accepted;
 #   5. workload A is still running: its lease is still followed;
 #   6. a new workload B is accepted and runs from its sealed spec;
-#   7. the old state folder is refused: its join with the old key fails, and it is
-#      never accepted by a heartbeat.
+#   7. the old states are refused, each for its own reason:
+#      - the folder as it was before the rotation (the old key and the old certificate)
+#        is refused by the Control Plane for its certificate ("issued before a key
+#        rotation"), and its join with the old key fails with the chain's refusal;
+#      - the old key with the certificate the Agent stored after the rotation is refused
+#        for its heartbeat: the Control Plane checks the certificate first, which it
+#        accepts here, then the signature, which the replaced key fails ("invalid
+#        heartbeat signature").
+#      Each copy reads only its own folder: the copy's state_path is rewritten to the
+#      copy, and nothing in its configuration names the live folder.
 #
 #   8. usage is billed after the rotation: the old lease's escrow is charged again, the
 #      new lease is charged, and the Agent's signed usage for the new workload is worth
@@ -183,6 +191,21 @@ wait_until 60 1 "the Agent to exit" bash -c "! kill -0 $old_pid 2>/dev/null || g
 old_dir="$test_dir/agent-before-rotation"
 cp -a "$agent_dir" "$old_dir" || fail "could not keep the state folder from before the rotation"
 cp "$agent_dir/start.log" "$agent_dir/start-before-rotation.log"
+
+# point_copy_at_itself <folder>: a copied folder reads its own state. The Agent's config.yaml names state_path as an absolute
+# path into the live folder, so a copy left as it is would read the live state (and its new certificate). The sed is checked,
+# and the copy's configuration must name no path in the live folder. Other absolute paths there (the chain spec, the dev
+# certificates) are shared read-only inputs outside the folder, and the rest are relative to the folder the Agent runs in.
+point_copy_at_itself() {
+  local dir="$1"
+  sed -i "s|^  state_path: .*|  state_path: ${dir}/.openinfra-state|" "$dir/config.yaml"
+  grep -q "^  state_path: ${dir}/.openinfra-state\$" "$dir/config.yaml" \
+    || fail "the copy $dir: its state_path was not set to its own folder"
+  if grep -qF "$agent_dir" "$dir/config.yaml"; then
+    fail "the copy $dir: its config.yaml still names the live folder: $(grep -F "$agent_dir" "$dir/config.yaml")"
+  fi
+}
+point_copy_at_itself "$old_dir"
 # The library exports the shared dev client identity at its top level, and the enrolling join unset it only in its own
 # subshell. So every later start and join here would present that identity, and an enrolled Agent with TLS_CERT_FILE set
 # presents its old stored leaf and never rejoins (run 51719716014). The restarts below run as the first join did: no
@@ -262,11 +285,20 @@ wait_until 240 5 "the Agent's signed usage for $wid_b to be worth 20" usage_b_re
        fail "the Agent's signed usage for $wid_b, after the rotation, never reached 20"; }
 log "after the rotation: the Agent signed a usage worth $(summary_charge "$test_dir/usage-b.json") for $wid_b"
 
-# -- 7. the old state is refused --------------------------------------------------
+# -- 7. the old states are refused ------------------------------------------------
 
 kill "$(cat "$agent_dir/agent.pid")" 2>/dev/null || true
 wait_until 60 1 "the rotated Agent to exit" bash -c "! kill -0 \$(cat '$agent_dir/agent.pid') 2>/dev/null" \
   || fail "the rotated Agent did not exit before the old state is tried"
+
+# The second old state: the old key with the certificate the Agent stored after the rotation (the live state). Copied now,
+# while the live folder is stopped and before the old folder has run anything.
+mixed_dir="$test_dir/agent-old-key-new-certificate"
+cp -a "$old_dir" "$mixed_dir" || fail "could not copy the old folder for the old key with the new certificate"
+rm -rf "$mixed_dir/.openinfra-state"
+cp -a "$agent_dir/.openinfra-state" "$mixed_dir/.openinfra-state" \
+  || fail "could not copy the live state for the old key with the new certificate"
+point_copy_at_itself "$mixed_dir"
 
 if (cd "$old_dir" && timeout 150 "$E2E_BIN_DIR/agent-cli" join >"$test_dir/old-join.out" 2>&1); then
   fail "a join with the old key was accepted after the rotation: $(cat "$test_dir/old-join.out")"
@@ -281,18 +313,37 @@ if ! grep -q "$old_join_refusal" "$test_dir/old-join.out"; then
 fi
 log "a join with the old key is refused after the rotation: $(grep -m1 "$old_join_refusal" "$test_dir/old-join.out" | cut -c1-200)"
 
-launch_agent "$old_dir" "$old_dir/agent.pid" || fail "the old state did not start for the refusal check"
-# Only the Control Plane's refusal of the old key counts: its heartbeat, signed by the replaced key, is refused with this text
-# (the Control Plane checks a heartbeat against the key in force).
-old_heartbeat_refusal="invalid heartbeat signature"
-wait_until 150 3 "the old state to be refused by its heartbeat" \
-  grep -q "$old_heartbeat_refusal" "$old_dir/start.log" \
-  || { echo "the old state's log, last 60 lines:" >&2; tail -n 60 "$old_dir/start.log" >&2 || true
-       fail "the old state's heartbeat was not refused with the rotation's refusal (see $old_dir/start.log)"; }
+launch_agent "$old_dir" "$old_dir/agent.pid" || fail "the old folder did not start for the refusal check"
+# The folder as it was before the rotation holds the old certificate. The Control Plane refuses a certificate issued before
+# a key rotation (its recorded counter is not the provider's present one) and asks the Agent to join again, so this text
+# comes from the certificate check. The check runs before the signature check.
+old_certificate_refusal="this certificate was issued before a key rotation"
+wait_until 150 3 "the old folder's certificate to be refused" \
+  grep -q "$old_certificate_refusal" "$old_dir/start.log" \
+  || { echo "the old folder's log, last 60 lines:" >&2; tail -n 60 "$old_dir/start.log" >&2 || true
+       fail "the old folder's certificate was not refused as issued before the rotation (see $old_dir/start.log)"; }
 if grep -q "heartbeat accepted" "$old_dir/start.log"; then
-  fail "the old state's heartbeat was accepted after the rotation (see $old_dir/start.log)"
+  fail "the old folder's heartbeat was accepted after the rotation (see $old_dir/start.log)"
 fi
 kill "$(cat "$old_dir/agent.pid")" 2>/dev/null || true
-log "the old state's certificate is refused after the rotation"
+log "the old folder's certificate is refused after the rotation: $old_certificate_refusal"
 
-log "suite 112 passed: the rotation with the Control Plane up, the join again, the lease followed, a new deploy, usage billed after the rotation, and the old key and certificate refused"
+launch_agent "$mixed_dir" "$mixed_dir/agent.pid" || fail "the old key with the new certificate did not start for the refusal check"
+# Here the certificate is the new one, so the certificate check passes, and the heartbeat, signed by the replaced key, fails
+# the signature check: "invalid heartbeat signature". The certificate refusal must not appear, or the signature is not what
+# is being tested.
+old_key_refusal="invalid heartbeat signature"
+wait_until 150 3 "the old key with the new certificate to be refused by its heartbeat" \
+  grep -q "$old_key_refusal" "$mixed_dir/start.log" \
+  || { echo "the old key with the new certificate, log, last 60 lines:" >&2; tail -n 60 "$mixed_dir/start.log" >&2 || true
+       fail "the old key with the new certificate was not refused by its heartbeat (see $mixed_dir/start.log)"; }
+if grep -q "$old_certificate_refusal" "$mixed_dir/start.log"; then
+  fail "the new certificate was refused as issued before the rotation, so this case does not test the signature (see $mixed_dir/start.log)"
+fi
+if grep -q "heartbeat accepted" "$mixed_dir/start.log"; then
+  fail "the old key with the new certificate had its heartbeat accepted after the rotation (see $mixed_dir/start.log)"
+fi
+kill "$(cat "$mixed_dir/agent.pid")" 2>/dev/null || true
+log "the old key with the new certificate is refused by its heartbeat: $old_key_refusal"
+
+log "suite 112 passed: the rotation with the Control Plane up, the join again, the lease followed, a new deploy, usage billed after the rotation, and the old key and the old certificate refused"
