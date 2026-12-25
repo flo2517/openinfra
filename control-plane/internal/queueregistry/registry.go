@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/openinfra/network/pkg/tenantclient"
 )
@@ -48,6 +49,8 @@ type Admitted struct {
 	// lapsed is set for good when the admission is refused for a reason that
 	// cannot recover on its own.
 	lapsed error
+	// lapseMu guards lapsed: the sweep reads it while requests renew the admission.
+	lapseMu sync.Mutex
 }
 
 // RenewEvery is how old, in finalized blocks, an admission gets before the
@@ -115,8 +118,8 @@ func Admit(chain Chain, queueID []byte, policy tenantclient.QueuePolicy, replica
 //     lapses for good;
 //   - an unreadable head refuses this call, since the age cannot be checked.
 func (a *Admitted) Current(chain Chain) error {
-	if a.lapsed != nil {
-		return a.lapsed
+	if err := a.lapsedErr(); err != nil {
+		return err
 	}
 	height, err := chain.FinalizedHeight()
 	if err != nil {
@@ -128,13 +131,11 @@ func (a *Admitted) Current(chain Chain) error {
 	if err := a.renew(chain, height); err != nil {
 		if errors.Is(err, ErrChainUnreadable) {
 			if height >= a.AdmittedAt+LapseAfter {
-				a.lapsed = fmt.Errorf("%w: no successful check since block %d", ErrLapsed, a.AdmittedAt)
-				return a.lapsed
+				return a.setLapsed(fmt.Errorf("%w: no successful check since block %d", ErrLapsed, a.AdmittedAt))
 			}
 			return nil
 		}
-		a.lapsed = err
-		return err
+		return a.setLapsed(err)
 	}
 	return nil
 }
@@ -184,4 +185,21 @@ func (a *Admitted) AllowsConsumer(account [32]byte) bool {
 		}
 	}
 	return false
+}
+
+// Lapsed reports whether the admission has lapsed for good: a refused renewal, or a long stretch without a
+// successful check. A lapsed admission serves nothing, and its reader list must not be used for anything else.
+func (a *Admitted) Lapsed() bool { return a.lapsedErr() != nil }
+
+func (a *Admitted) lapsedErr() error {
+	a.lapseMu.Lock()
+	defer a.lapseMu.Unlock()
+	return a.lapsed
+}
+
+func (a *Admitted) setLapsed(err error) error {
+	a.lapseMu.Lock()
+	defer a.lapseMu.Unlock()
+	a.lapsed = err
+	return err
 }

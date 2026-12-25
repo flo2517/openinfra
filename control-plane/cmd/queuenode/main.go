@@ -204,13 +204,15 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 		}
 		a, err := admissions.Install(reader, b)
 		if err != nil {
-			return fmt.Errorf("%s: refused: %w", path, err)
+			// A refused bundle is not served; the other queues are. The refusal is named here, not at start.
+			fmt.Fprintf(out, "queue %s is not served by this node: refused: %v\n", hex.EncodeToString(b.QueueID), err)
+			continue
 		}
 		bundleByQueue[hex.EncodeToString(b.QueueID)] = b
 		fmt.Fprintf(out, "admitted queue %s at version %d (finalized height %d)\n", hex.EncodeToString(a.QueueID), a.Version, height)
 	}
-	if len(bundles) == 0 {
-		return errors.New("no owner bundle: the node admits nothing without one (pass --bundle)")
+	if len(bundleByQueue) == 0 {
+		return errors.New("no owner bundle was admitted: the node admits nothing without one (pass --bundle)")
 	}
 
 	presentKey, err := presentKeyReader(*chainRPC)
