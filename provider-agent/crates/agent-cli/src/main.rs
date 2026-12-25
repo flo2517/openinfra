@@ -1136,6 +1136,30 @@ fn image_layers_switch_for_start(
 /// layers (and refuses to start if they cannot run), false keeps them off. Without a setting they
 /// turn on only when a layer source, the Docker disk probe and a disk limit are all configured;
 /// otherwise they stay off and the state line says what to set.
+/// The bind the mirror uses unless the owner sets one.
+fn bind_for_default() -> String {
+    env::var("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR_BIND")
+        .unwrap_or_else(|_| "127.0.0.1:5055".to_string())
+}
+
+/// IL58: with the setting unset, the layers may start only when the switch accepts every
+/// condition. The same check the explicit switch makes, so a refusal here is a refusal there.
+pub(crate) fn unset_setting_check(
+    pull_mode: bool,
+    source: bool,
+    bind: &str,
+    disk_limit_bytes: Option<u64>,
+) -> Result<(), String> {
+    agent_core::image_layers_switch::check_switch(agent_core::image_layers_switch::SwitchInputs {
+        enabled: true,
+        pull_mode,
+        bind,
+        source_configured: source,
+        disk_limit_bytes,
+    })
+    .map(|_| ())
+}
+
 /// IL58: whether the Docker disk probe folder can be read right now (the same free-space read the
 /// layers use). No folder set is not an answer.
 pub(crate) fn probe_answers_at_start(probe: Option<&std::path::Path>) -> bool {
@@ -1253,6 +1277,45 @@ mod image_layers_start_tests {
         let started =
             image_layers_switch_for_start(true, true, "127.0.0.1:5055", true, None, Some(1 << 30));
         assert!(matches!(started, Ok(Some(_))), "{started:?}");
+    }
+
+    /// IL58 table: every condition of the layers, with the setting unset and then explicit. With
+    /// the setting unset the layers are on only in the full row, and no row stops the start (the
+    /// check's refusal is folded into "off"). Explicit on refuses exactly the rows the check refuses.
+    #[test]
+    fn the_unset_setting_never_stops_the_start_in_any_combination() {
+        // (pull, source, probe answers, disk limit, bind, expected on when unset)
+        type Row = (bool, bool, bool, Option<u64>, &'static str, bool);
+        let rows: [Row; 12] = [
+            (true, true, true, Some(1 << 30), "127.0.0.1:5055", true),
+            (false, true, true, Some(1 << 30), "127.0.0.1:5055", false),
+            (true, false, true, Some(1 << 30), "127.0.0.1:5055", false),
+            (true, true, false, Some(1 << 30), "127.0.0.1:5055", false),
+            (true, true, true, None, "127.0.0.1:5055", false),
+            (true, true, true, Some(0), "127.0.0.1:5055", false),
+            (true, true, true, Some(1 << 30), "0.0.0.0:5055", false),
+            (false, false, false, None, "0.0.0.0:5055", false),
+            (true, true, true, Some(1), "127.0.0.1:5055", true),
+            (false, true, true, None, "127.0.0.1:5055", false),
+            (true, false, false, Some(0), "0.0.0.0:5055", false),
+            (false, true, false, Some(1 << 30), "127.0.0.1:5055", false),
+        ];
+        for (pull, source, probe, limit, bind, expected) in rows {
+            let default_on = layers_mirror_default(None, source, probe, limit).0;
+            let checked = unset_setting_check(pull, source, bind, limit).is_ok();
+            let unset_on = default_on && checked;
+            assert_eq!(
+                unset_on, expected,
+                "unset: pull={pull} source={source} probe={probe} limit={limit:?} bind={bind}"
+            );
+            // Explicit on: the same rows are refused exactly where the check refuses.
+            let explicit = layers_mirror_default(Some(true), source, probe, limit).0;
+            assert!(explicit, "an explicit on is always on by the default rule");
+            assert_eq!(
+                unset_setting_check(pull, source, bind, limit).is_err(),
+                !checked
+            );
+        }
     }
 
     #[test]
@@ -1493,12 +1556,26 @@ async fn start_image_layers_mirror(
     if mirror_setting.is_none() && source_setting && probe_set && !probe_answers {
         warn!("image layers stay off: the Docker disk probe does not answer at start; set OPENINFRA_AGENT_DOCKER_DISK_PROBE to a folder on Docker's disk to turn them on");
     }
-    let (enabled, state) = layers_mirror_default(
+    let (mut enabled, state) = layers_mirror_default(
         mirror_setting,
         source_setting,
         probe_set && probe_answers,
         disk_limit_setting,
     );
+    // IL58: with the setting unset, no layer condition may stop the start. A combination the switch
+    // would refuse (a chain mode other than pull, a disk limit of 0, a bind that is not loopback)
+    // leaves the layers off with a warning.
+    if mirror_setting.is_none() && enabled {
+        if let Err(reason) = unset_setting_check(
+            pull_mode,
+            source_setting,
+            &bind_for_default(),
+            disk_limit_setting,
+        ) {
+            warn!(%reason, "image layers stay off: a condition for them is not met");
+            enabled = false;
+        }
+    }
     info!(state, "image layers");
     let bind = env::var("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR_BIND")
         .unwrap_or_else(|_| "127.0.0.1:5055".to_string());
@@ -2263,6 +2340,21 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         }
         Arc::new(executor)
     };
+    // IL63: with the layers on and Docker's root not read at start (Docker not ready yet), the root
+    // is read again every 10 seconds until it answers. Until then every layer deploy is refused.
+    if image_layers.is_some() && !docker_executor.publish_docker_root().await {
+        warn!("image layers: Docker's root is not read yet; layer deploys are refused until it is, and it is read again every 10 seconds");
+        let retry = Arc::clone(&docker_executor);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                if retry.publish_docker_root().await {
+                    info!("image layers: Docker's root is read; layer deploys are admitted again");
+                    break;
+                }
+            }
+        });
+    }
     let watched_executor = Arc::clone(&docker_executor);
     tokio::spawn(async move { watched_executor.watch_containers().await });
 
