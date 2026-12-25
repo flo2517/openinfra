@@ -216,11 +216,11 @@ log "4. row D: a policy for an unregistered provider was refused before payment"
 kill "$(cat "$agent_dir/agent.pid")" >/dev/null 2>&1 || true
 sleep 3
 unset OPENINFRA_AGENT_IMAGE_SIGNATURE_ENFORCE
-off_pid_before="$(wc -l <"$agent_dir/start.log")"
 start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "$mailbox_csv" >/dev/null \
   || fail "row E: the Agent did not restart with enforcement off"
+# The helper truncates start.log on each start, so the restarted log holds only this run's lines.
 wait_until 240 5 "row E: the withdrawal to be published" \
-  bash -c "tail -n +$off_pid_before '$agent_dir/start.log' | grep -q 'the last statement is taken back'" \
+  grep -q "the last statement is taken back" "$agent_dir/start.log" \
   || fail "row E: the Agent did not take its statement back after the restart"
 sleep 30
 if lease_e="$(submit_policy E "$tenant_key_id" "$agent_account" "$mailbox_csv")"; then
