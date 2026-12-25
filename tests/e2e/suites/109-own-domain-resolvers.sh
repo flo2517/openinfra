@@ -56,7 +56,7 @@ for i in 0 1 2; do
   server="${own_server_names[$i]}"
   good="$(check_resolver "$addr" "$port" "$server" "good.$zone")"
   grep -q 'status: NOERROR' <<<"$good" || fail "resolver $addr:$port did not answer good.$zone with NOERROR: $good"
-  grep -qiE ';; flags:.* ad( |$)' <<<"$good" || fail "resolver $addr:$port did not set AD for good.$zone (it does not validate): $good"
+  grep -qiE ';; flags:.* ad[; ]' <<<"$good" || fail "resolver $addr:$port did not set AD for good.$zone (it does not validate): $good"
   bad="$(check_resolver "$addr" "$port" "$server" "bad.$zone")"
   grep -q 'status: SERVFAIL' <<<"$bad" || fail "resolver $addr:$port did not answer bad.$zone with SERVFAIL: $bad"
   log "resolver $addr:$port validates: good.$zone AD, bad.$zone SERVFAIL"
