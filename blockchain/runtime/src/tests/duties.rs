@@ -117,7 +117,8 @@ fn a_refused_unstarted_lease_comes_back_in_full_at_the_timeout() {
 
         // Before the timeout nobody can close it. The refused call pays its own fee, which is burned
         // as a failed transaction's fee, so issuance is read after it.
-        let abandon = |lease_id| pallet_scheduling::Call::<Runtime>::abandon_unstarted_lease { lease_id };
+        let abandon =
+            |lease_id| pallet_scheduling::Call::<Runtime>::abandon_unstarted_lease { lease_id };
         refused_and_charged(
             &other,
             abandon(leases[0]),
@@ -126,10 +127,14 @@ fn a_refused_unstarted_lease_comes_back_in_full_at_the_timeout() {
         let issuance_before = Balances::total_issuance();
         // Both the deposit and the escrow are held by the tenant before the close.
         assert!(
-            pallet_escrow::Escrows::<Runtime>::get(leases[0]).is_some_and(|escrow| escrow.state == pallet_escrow::EscrowState::Funded),
+            pallet_escrow::Escrows::<Runtime>::get(leases[0])
+                .is_some_and(|escrow| escrow.state == pallet_escrow::EscrowState::Funded),
             "the lease has no funded escrow, so the escrow is not part of this check"
         );
-        assert!(Balances::reserved_balance(&tenant) > 0, "nothing is held for the lease");
+        assert!(
+            Balances::reserved_balance(&tenant) > 0,
+            "nothing is held for the lease"
+        );
         System::set_block_number(System::block_number() + DeploymentTimeout::get());
         free(&other, abandon(leases[0]));
 
@@ -158,7 +163,11 @@ fn a_refused_unstarted_lease_comes_back_in_full_at_the_timeout() {
             tenant_before,
             "the tenant did not get its whole deposit and escrow back"
         );
-        assert_eq!(Balances::reserved_balance(&tenant), 0, "money stayed reserved");
+        assert_eq!(
+            Balances::reserved_balance(&tenant),
+            0,
+            "money stayed reserved"
+        );
         assert_eq!(
             Balances::free_balance(&provider),
             provider_before,
