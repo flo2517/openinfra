@@ -394,6 +394,11 @@ impl OrderedStorage for ChainOrderedStorage {
 
 /// The disk a span bills: the real disk, never above the ordered size. An unknown or zero
 /// ordered size bills no disk, so a size that is not yet read never bills upward.
+/// MU44: an image above a known ordered size is refused. An unknown or zero order never refuses.
+pub fn image_exceeds_order(image_bytes: u64, ordered_gb: Option<u64>) -> bool {
+    matches!(ordered_gb, Some(gb) if gb > 0 && image_bytes > gb.saturating_mul(GIB))
+}
+
 pub fn billed_disk_bytes(real_bytes: u64, ordered_gb: Option<u64>) -> u64 {
     match ordered_gb {
         Some(gb) if gb > 0 => real_bytes.min(gb.saturating_mul(GIB)),
@@ -643,11 +648,17 @@ impl VmExecutor {
         Ok(executor)
     }
 
+    /// `chain` is the Agent's chain reader, or None when this Agent has none. It is required, so a
+    /// start path cannot leave the ordered storage unset by accident (ADR-078 Amendment 3).
     pub async fn connect(
         state: Arc<LocalState>,
         settings: ExecutorSettings,
+        chain: Option<Arc<dyn agent_chain::ChainVerifier>>,
     ) -> Result<Self, ExecutorError> {
-        Self::connect_with(state, settings, false).await
+        let mut executor = Self::connect_with(state, settings, false).await?;
+        executor.ordered =
+            chain.map(|chain| Arc::new(ChainOrderedStorage(chain)) as Arc<dyn OrderedStorage>);
+        Ok(executor)
     }
 
     async fn connect_with(
@@ -2522,6 +2533,18 @@ mod tests {
             // The span from the missing reading to the next one is not billed at all.
             assert_eq!(samples[2].ram_mb_seconds, 0);
             assert_eq!(samples[2].storage_gb_seconds, 0);
+        }
+
+        #[test]
+        fn an_image_above_a_known_order_is_refused_and_an_unknown_one_never_is() {
+            let gib = 1u64 << 30;
+            // MU44: above the known order, by one byte.
+            assert!(image_exceeds_order(gib + 1, Some(1)));
+            // Exactly the order is not above it.
+            assert!(!image_exceeds_order(gib, Some(1)));
+            // An unknown or zero order never refuses.
+            assert!(!image_exceeds_order(10 * gib, None));
+            assert!(!image_exceeds_order(10 * gib, Some(0)));
         }
 
         #[test]

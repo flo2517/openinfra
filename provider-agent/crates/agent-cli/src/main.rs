@@ -2554,6 +2554,8 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     let late_vm = agent_executor::LateVmExecutor::default();
     if config.executor.vm_enabled || !holding.is_empty() {
         let vm_settings = config.executor.clone();
+        // The chain reader for the ordered storage of each VM's lease (ADR-078 Amendment 3).
+        let ordered_chain = chain_verifier.clone();
         let vm_sockets_dir = config.executor.vm_sockets_dir.clone();
         let vm_state = Arc::clone(&local_state);
         let late = late_vm.clone();
@@ -2588,6 +2590,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     agent_executor::vm::VmExecutor::connect(
                         Arc::clone(&vm_state),
                         vm_settings.clone(),
+                        ordered_chain.clone(),
                     )
                     .await
                 } else {
