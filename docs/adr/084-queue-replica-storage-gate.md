@@ -233,7 +233,11 @@ Open until accepted: the exact certificate fields and their encoding, and the re
 - TLS on each replica and the matching client setting (amendment 3, QG92 to QG96 and QG103).
 - The five-process proof of repair, run with real programs and real keys (QG99), before the repair path merges.
 
-## Amendment 4: replacing one replica of a queue (design, proposed, no code)
+## Amendment 4: replacing one replica of a queue (accepted 2026-12-25, no code yet)
+
+Status: Accepted on 2026-12-25 by the owner (Florian), through the coordinator. Acceptance authorizes the design only: the code
+follows in its own PR, after the certificate renewal and the public-listen limits, and opening a port to the internet is a
+separate decision that this acceptance does not cover.
 
 A replica that is lost is replaced by a new one, with the queue's entries carried over. Nothing here is built yet. Quorum numbers
 as in this ADR: R = 5 replicas, W = 3 confirmations. The log is one hash chain per (queue_id, producer_key) (ADR-060), so tips,
