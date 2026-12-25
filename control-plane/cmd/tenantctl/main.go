@@ -253,6 +253,21 @@ func run(args []string) error {
 		if *noDeliver {
 			return errors.New("--logs cannot be combined with --no-deliver: the grant goes to the mailboxes after placement")
 		}
+		if *workloadID == "" || *saltHex == "" {
+			return errors.New("--logs needs --workload-id and --salt-hex: the record of the submit holds them, so a rerun is the same request")
+		}
+		fingerprint, err := logsFingerprint(map[string]any{
+			"image": *image, "vm_image_url": *vmImageURL, "image_layers": *imageLayers,
+			"duration_blocks": *durationBlocks, "cpu_millicores": *cpuMillicores, "ram_mb": *ramMB,
+			"storage_gb": *storageGB, "profile": *profile, "zone": *zone, "min_reputation_bps": *minReputation,
+			"requires_vm": *requiresVM, "egress_mbps": *egressMbps, "gpu_count": *gpuCount,
+		})
+		if err != nil {
+			return err
+		}
+		if err := recordLogsSubmit(logsRecordPath(*workloadID), logsRecord{WorkloadID: *workloadID, Salt: strings.ToLower(*saltHex), Fingerprint: fingerprint}); err != nil {
+			return err
+		}
 	}
 	var function *tenantclient.FunctionInputs
 	if *functionImage != "" || *functionMemoryMB != 0 || *functionMaxDurationMs != 0 {
@@ -574,6 +589,12 @@ func run(args []string) error {
 	if result.LeaseID != 0 {
 		fmt.Printf("lease:        %d\n", result.LeaseID)
 		fmt.Printf("provider:     %x\n", result.Provider)
+		if *logsFlag {
+			// The lease goes into the record first, so a rerun never pays for a second lease.
+			if err := markLogsLease(logsRecordPath(*workloadID), result.LeaseID); err != nil {
+				fmt.Fprintf(os.Stderr, "warning: the lease is not in the record: %v\n", err)
+			}
+		}
 	}
 	if result.LeaseID != 0 && *connectDir != "" {
 		if err := recordConnectedLease(*connectDir, result.LeaseID, *connectAddress); err != nil {
