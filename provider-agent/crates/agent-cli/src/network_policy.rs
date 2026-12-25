@@ -299,6 +299,56 @@ mod tests {
     }
 
     // A process named like the VMM, under the VM's uid: /proc sees it, pgrep -x does not (VH80).
+    fn vh80_dump(label: &str, vmm: &mut std::process::Child, dir: &std::path::Path) {
+        let pid = vmm.id();
+        eprintln!(
+            "VH80DIAG {label}: pid={pid} expected_uid={VM_UID} program={} dir_exists={}",
+            dir.join("cloud-hypervisor").display(),
+            dir.exists()
+        );
+        eprintln!("VH80DIAG {label}: try_wait={:?}", vmm.try_wait());
+        match std::fs::read_to_string(format!("/proc/{pid}/status")) {
+            Ok(status) => {
+                let keep = |l: &&str| {
+                    l.starts_with("Name:")
+                        || l.starts_with("State:")
+                        || l.starts_with("Uid:")
+                        || l.starts_with("Threads:")
+                        || l.starts_with("PPid:")
+                };
+                for line in status.lines().filter(keep) {
+                    eprintln!("VH80DIAG {label}: {line}");
+                }
+            }
+            Err(error) => eprintln!("VH80DIAG {label}: /proc/{pid}/status unreadable: {error}"),
+        }
+        let mut seen = 0;
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                if let Ok(status) = std::fs::read_to_string(entry.path().join("status")) {
+                    let uid_line = status.lines().find(|l| l.starts_with("Uid:")).unwrap_or("");
+                    if uid_line.contains("61210") && seen < 20 {
+                        seen += 1;
+                        let state = status
+                            .lines()
+                            .find(|l| l.starts_with("State:"))
+                            .unwrap_or("");
+                        let nm = status
+                            .lines()
+                            .find(|l| l.starts_with("Name:"))
+                            .unwrap_or("");
+                        eprintln!("VH80DIAG {label}: uid61210 proc {name}: {nm} | {state}");
+                    }
+                }
+            }
+        }
+        eprintln!("VH80DIAG {label}: processes under 61210 listed: {seen}");
+    }
+
     fn spawn_vmm(dir: &std::path::Path) -> std::process::Child {
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::process::CommandExt;
@@ -329,6 +379,9 @@ mod tests {
         // VH80: a real VMM-named process under the VM's uid is seen; a range without it is not.
         let mut vmm = spawn_vmm(&dir);
         std::thread::sleep(Duration::from_millis(200));
+        vh80_dump("after 200 ms", &mut vmm, &dir);
+        std::thread::sleep(Duration::from_secs(1));
+        vh80_dump("after 1.2 s", &mut vmm, &dir);
         assert_eq!(
             vmm_running(VM_RANGE),
             Some(true),
