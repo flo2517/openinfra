@@ -5,7 +5,6 @@ import (
 	"os"
 	"time"
 
-	"github.com/openinfra/network/internal/queuenode"
 	"github.com/openinfra/network/internal/queuereplica"
 	"github.com/openinfra/network/internal/queuetls"
 )
@@ -16,10 +15,15 @@ const certReloadEvery = 30 * time.Second
 // certReloader renews the node's replica certificate without a restart: when the file changes, the new
 // certificate is parsed and checked with the node's own checks. A refused certificate leaves the current
 // one in place, and the refusal is logged once for that version of the file.
+// certRenewer is the node's check and switch for a renewed certificate (the node's RenewCertificate).
+type certRenewer interface {
+	RenewCertificate(c *queuereplica.Certificate) error
+}
+
 type certReloader struct {
 	path   string
 	signer *queuereplica.NodeSigner
-	node   *queuenode.Node
+	node   certRenewer
 	wiring *repairWiring // nil when the node does not repair
 	tls    *tlsState
 	stamp  fileStamp
@@ -58,6 +62,7 @@ func (r *certReloader) reload() error {
 	if err := r.node.RenewCertificate(&rc); err != nil {
 		return err
 	}
+	// The node has accepted the certificate; the listener and the repair switch only now.
 	r.tls.leaf.Store(&leaf)
 	if r.wiring != nil {
 		r.wiring.setCert(raw)
