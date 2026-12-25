@@ -81,6 +81,7 @@ func runStatus(args []string) error {
 	fmt.Printf("provider:     %x\n", lease.Provider)
 	fmt.Printf("start_block:  %d\n", lease.Start)
 	fmt.Printf("end_block:    %d\n", lease.End)
+	fmt.Println(volumeRetentionNotice)
 	if lease.State == 0 {
 		// A lease that has not started: say what it means and the free way out, from the chain.
 		if state, err := blockchainbridge.ReadUnstartedLease(ctx, client.RPC(), *leaseID); err == nil {
@@ -89,6 +90,10 @@ func runStatus(args []string) error {
 	}
 	return nil
 }
+
+// volumeRetentionNotice is said where a customer stops a lease or sees when it ends (ADR-034
+// Amendment 1). The chain does not say whether a lease mounted a volume, so it is always said.
+const volumeRetentionNotice = "volumes:      copy your data out of a volume (--volume) before you stop the lease or it ends. You cannot choose a new lease's provider to get back to it, and it is erased 7 days after your last lease that mounted it is over"
 
 func runStop(args []string) error {
 	flags := flag.NewFlagSet("tenantctl stop", flag.ContinueOnError)
@@ -136,6 +141,8 @@ func runStop(args []string) error {
 		fmt.Fprintf(os.Stderr, "lease %d has not started. If it still has not after a short wait, this cancels it: within %d blocks of scheduling, cancelling burns %d units of the scheduling deposit.\n",
 			*leaseID, tenantclient.CancelFeeWindowBlocks, tenantclient.CancelFeeUnits)
 	}
+	// Before the stop: afterwards the customer may not reach the data. It asks nothing, so scripts run as before.
+	fmt.Fprintln(os.Stderr, volumeRetentionNotice)
 	outcome, err := client.Stop(ctx, *leaseID, time.Duration(*waitSecs)*time.Second)
 	if err != nil {
 		return err

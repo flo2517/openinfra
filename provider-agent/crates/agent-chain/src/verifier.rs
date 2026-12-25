@@ -500,6 +500,14 @@ pub trait ChainVerifier: Send + Sync {
     /// over an unbound or zero genesis hash.
     async fn signing_genesis_hash(&self) -> Result<[u8; 32], ChainError>;
 
+    /// Block 0's hash as the source answers it now. An operator's node can be
+    /// wiped and started on a new chain behind the same address while the Agent
+    /// runs, so that source asks again. A source tied to its chain spec keeps
+    /// this default.
+    async fn current_genesis_hash(&self) -> Result<[u8; 32], ChainError> {
+        self.signing_genesis_hash().await
+    }
+
     /// The account's nonce at the finalized head (`system_accountNextIndex`,
     /// design §4.2): the sequential submission counter the confirmation
     /// submitter fetches per extrinsic. Read through the source's own

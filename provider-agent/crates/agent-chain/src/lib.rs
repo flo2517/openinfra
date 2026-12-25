@@ -737,6 +737,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_operator_source_reads_block_zero_again_when_asked() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake operator node");
+        let addr = listener.local_addr().expect("fake operator node addr");
+        // The node is wiped and started on a new chain after the first answer.
+        tokio::spawn(async move {
+            for byte in ["cd", "ef"] {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let mut buf = vec![0u8; 8192];
+                let _ = socket.read(&mut buf).await.expect("read request");
+                let body = format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"result":"0x{}"}}"#,
+                    byte.repeat(32)
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("write response");
+                socket.shutdown().await.ok();
+            }
+        });
+
+        let settings = ChainSettings {
+            chain_mode: agent_core::ChainMode::Verify,
+            source: agent_core::ChainSource::OperatorNode,
+            operator_node_endpoint: format!("http://{addr}"),
+            ..ChainSettings::default()
+        };
+        let verifier = build_verifier(&settings)
+            .await
+            .expect("build")
+            .expect("a verifier");
+        assert_eq!(
+            verifier.current_genesis_hash().await.ok(),
+            Some([0xefu8; 32])
+        );
+        // Signatures stay bound to the chain of the start.
+        assert_eq!(
+            verifier.signing_genesis_hash().await.ok(),
+            Some([0xcdu8; 32])
+        );
+    }
+
+    #[tokio::test]
     async fn build_verifier_light_client_without_a_spec_path_fails_closed() {
         // verify + light_client but no configured spec: a config error,
         // refused at construction -- never a silent no-op verifier.
