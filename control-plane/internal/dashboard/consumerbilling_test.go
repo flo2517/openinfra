@@ -148,6 +148,50 @@ func TestTenantsAndProvidersSeeTheBillingDate(t *testing.T) {
 	}
 }
 
+func TestWorkloadUsageIsShownToItsOwnerOnly(t *testing.T) {
+	ctx, server, pool := newAuthTestServer(t)
+	server.WithMetering(metering.NewPostgresRepository(pool))
+	aliceID, aliceKey := issueSessionKeyForUser(t, server, userauth.RoleTenant)
+	_, bobKey := issueSessionKeyForUser(t, server, userauth.RoleTenant)
+	line := insertInvoiceLineFor(t, ctx, pool, aliceID)
+	var workloadID string
+	if err := pool.QueryRow(ctx, `SELECT workload_id FROM invoice_lines WHERE invoice_line_id=$1`, line).Scan(&workloadID); err != nil {
+		t.Fatal(err)
+	}
+	// The workload was created a while before its statement.
+	if _, err := pool.Exec(ctx, `UPDATE workloads SET created_at = now() - interval '2 minutes' WHERE workload_id=$1`, workloadID); err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/v1/my/workloads/" + workloadID + "/usage"
+
+	if other := doAuthedGet(t, server.Handler(), path, bobKey); other.Code != http.StatusNotFound {
+		t.Fatalf("another tenant: status %d body %s, want 404", other.Code, other.Body.String())
+	}
+	read := func(query string) (periods []metering.UsagePeriod, next string) {
+		t.Helper()
+		response := doAuthedGet(t, server.Handler(), path+query, aliceKey)
+		if response.Code != http.StatusOK {
+			t.Fatalf("status %d body %s", response.Code, response.Body.String())
+		}
+		var body struct {
+			Periods []metering.UsagePeriod `json:"periods"`
+			Next    string                 `json:"next_cursor"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		return body.Periods, body.Next
+	}
+	periods, next := read("")
+	if next != "" || len(periods) != 1 || periods[0].Status != metering.StatusMeasured ||
+		periods[0].InvoiceLineID != line || periods[0].RAMMBSeconds == nil || *periods[0].RAMMBSeconds != 20 {
+		t.Fatalf("periods = %+v, next %q", periods, next)
+	}
+	if after, _ := read("?cursor=1"); len(after) != 0 {
+		t.Fatalf("after the only statement: %+v", after)
+	}
+}
+
 func TestConsumerRaisesAndReadsDisputesOnOwnLineOnly(t *testing.T) {
 	ctx, server, pool := newAuthTestServer(t)
 	server.WithMetering(metering.NewPostgresRepository(pool))

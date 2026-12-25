@@ -3,6 +3,7 @@ package queuenode
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -157,7 +158,17 @@ func (a *AutoRepair) repairOne(ctx context.Context, b *behindChain) {
 	r, err := a.Repairer(b.queueID, b.producer)
 	if err == nil {
 		rctx, cancel := context.WithTimeout(ctx, RepairPeerTimeout*time.Duration(RepairRoundEntries))
-		_, err = r.Repair(rctx, b.queueID, b.producer, from, to)
+		// The round's top is found by a galloping search over quorum answers, then the range is
+		// repaired down to it. A top at the tip means no quorum holds tip+1: the chain is caught up here.
+		var top uint64
+		top, err = r.FindTop(rctx, b.queueID, b.producer, tip, to)
+		if err == nil && top == tip {
+			err = fmt.Errorf("%w (caught up at %d)", ErrNotHeld, tip)
+		}
+		if err == nil {
+			to = top
+			_, err = r.RepairRange(rctx, b.queueID, b.producer, from, top)
+		}
 		cancel()
 	}
 	var fork ErrRepairFork
@@ -188,6 +199,13 @@ func (a *AutoRepair) repairOne(ctx context.Context, b *behindChain) {
 		a.mu.Unlock()
 		a.logf("queue repair: FORK at sequence %d. Local entry %x, signature %x. Quorum entry %x, signature %x. Both kept on disk; the repair stops here and does not choose.",
 			fork.Sequence, fork.LocalHash, fork.LocalSignature, fork.QuorumHash, fork.QuorumSignature)
+	case errors.Is(err, ErrRepairGap):
+		// A sequence after the tip is held by no quorum while a later one is held. The gap is reported
+		// and the chain is dropped; nothing is skipped.
+		a.mu.Lock()
+		delete(a.behind, k)
+		a.mu.Unlock()
+		a.logf("queue repair: stopped at sequence %d, removed by retention at the peers while later entries remain: %v", from, err)
 	case errors.Is(err, ErrNotHeld):
 		// QG84: no quorum holds the sequence. Retrying cannot change that, so the chain is dropped and reported.
 		a.mu.Lock()
