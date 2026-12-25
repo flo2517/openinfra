@@ -185,8 +185,8 @@ type keysRotateOptions struct {
 	walletPath string
 	newPath    string
 	yes        bool
-	// abandonPending moves a pending queue send into the state's abandoned list, with its bytes, so the rotation
-	// can go ahead after a theft. The entry is not sent again; the abandoned list keeps it for a check.
+	// abandonPending lifts the refusal for a pending queue send and for an unreadable queue state file. It changes
+	// no file: the pending entry stays as it is, and nothing is sent under its sequence again (QG237).
 	abandonPending bool
 	genesis        *genesisOptions
 }
@@ -286,12 +286,21 @@ func rotateWith(ctx context.Context, chain rotationChain, opts keysRotateOptions
 	}
 	// A pending queue send is signed by the key being replaced. Rotating under it would leave a send the new key
 	// cannot finish, so the rotation waits for it to be stored, unless the owner says otherwise.
-	pending, err := pendingQueueSends(opts.walletPath)
+	// A pending queue send is signed by the key being replaced. Nothing is changed for it here: the refusal says how
+	// to proceed, and --abandon-pending only lifts the refusal (QG237). The state files are not written by this step.
+	pending, corrupt, err := pendingQueueSends(opts.walletPath)
 	if err != nil {
 		return err
 	}
+	if len(corrupt) > 0 && !opts.abandonPending {
+		return fmt.Errorf("a queue state file cannot be read (%s): not rotating. Repair or remove the damaged file, or pass --abandon-pending to rotate anyway (QG238)",
+			strings.Join(corrupt, ", "))
+	}
+	if len(corrupt) > 0 {
+		fmt.Fprintf(out, "skipped %d unreadable queue state file(s) because --abandon-pending was given: %s\n", len(corrupt), strings.Join(corrupt, ", "))
+	}
 	if len(pending) > 0 && !opts.abandonPending {
-		return fmt.Errorf("a queue send is pending for %s (sequence %s): not rotating. Run `tenantctl queue recover` or `tenantctl queue send` for that queue until it is stored, then rotate. If the key is stolen and time matters, pass --abandon-pending",
+		return fmt.Errorf("a queue send is pending for %s (sequence %s): not rotating. Run `tenantctl queue recover` or `tenantctl queue send` for that queue until it is stored, then rotate. If the key is stolen and time matters, pass --abandon-pending: the pending entry is not changed and is not sent again by this command",
 			strings.Join(pending.queues(), ", "), pending.sequences())
 	}
 	queues, err := queueStates(opts.walletPath)
@@ -299,15 +308,12 @@ func rotateWith(ctx context.Context, chain rotationChain, opts keysRotateOptions
 		return err
 	}
 	if len(queues) > 0 {
-		fmt.Fprintf(out, "this key sends to %d queue(s): %s. After the rotation this key cannot send to them; the new key cannot send to them either until the queue's policy lists it (a new policy version, not built yet). Finish any interrupted command first: rerunning it afterwards would pay twice.\n",
+		fmt.Fprintf(out, "this key sends to %d queue(s): %s. After the rotation this key cannot send to them; the new key cannot send to them either until the queue's policy lists it (a new policy version, not built yet).\n",
 			len(queues), strings.Join(queues, ", "))
 	}
+	fmt.Fprintln(out, "finish any interrupted command first: rerunning it after the rotation would pay twice.")
 	if len(pending) > 0 && opts.abandonPending {
-		n, err := abandonPendingSends(opts.walletPath)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(out, "abandoned %d pending queue send(s) (sequence %s); their bytes are kept in the state, not sent again.\n", n, pending.sequences())
+		fmt.Fprintf(out, "a pending queue send (sequence %s) is left as it is; it was not sent again, and it will not be sent by this command.\n", pending.sequences())
 	}
 	fmt.Fprint(out, rotationCostText(balance))
 	if !opts.yes && !confirm(in, out) {
@@ -449,16 +455,17 @@ func (p pendingSends) sequences() string {
 	return strings.Join(parts, ", ")
 }
 
-// pendingQueueSends lists the queues whose send state holds a pending entry. The state files are the wallet's
-// own: <wallet>.queue-<id>.state, the name a send looks for.
-func pendingQueueSends(walletPath string) (pendingSends, error) {
+// pendingQueueSends lists the queues whose send state holds a pending entry, and the state files it cannot read.
+// The state files are the wallet's own: <wallet>.queue-<id>.state, the name a send looks for.
+func pendingQueueSends(walletPath string) (pendingSends, []string, error) {
 	dir := filepath.Dir(walletPath)
 	base := filepath.Base(walletPath)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var out pendingSends
+	var corrupt []string
 	for _, e := range entries {
 		name := e.Name()
 		if e.IsDir() || !strings.HasPrefix(name, base+".queue-") || !strings.HasSuffix(name, ".state") {
@@ -466,13 +473,14 @@ func pendingQueueSends(walletPath string) (pendingSends, error) {
 		}
 		st, err := loadProducerState(filepath.Join(dir, name))
 		if err != nil {
-			return nil, err
+			corrupt = append(corrupt, name)
+			continue
 		}
 		if st.Pending != nil {
 			out = append(out, pendingQueue{queue: strings.TrimSuffix(strings.TrimPrefix(name, base+".queue-"), ".state"), sequence: st.Pending.Sequence})
 		}
 	}
-	return out, nil
+	return out, corrupt, nil
 }
 
 // queueStates lists the queues this wallet has send state for.
@@ -492,37 +500,4 @@ func queueStates(walletPath string) ([]string, error) {
 		out = append(out, strings.TrimSuffix(strings.TrimPrefix(name, base+".queue-"), ".state"))
 	}
 	return out, nil
-}
-
-// abandonPendingSends moves each pending entry into its state's abandoned list, with its bytes. The sequence
-// stays where it is, so nothing is sent again under it.
-func abandonPendingSends(walletPath string) (int, error) {
-	dir := filepath.Dir(walletPath)
-	base := filepath.Base(walletPath)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return 0, err
-	}
-	n := 0
-	for _, e := range entries {
-		name := e.Name()
-		if e.IsDir() || !strings.HasPrefix(name, base+".queue-") || !strings.HasSuffix(name, ".state") {
-			continue
-		}
-		path := filepath.Join(dir, name)
-		st, err := loadProducerState(path)
-		if err != nil {
-			return n, err
-		}
-		if st.Pending == nil {
-			continue
-		}
-		st.Abandoned = append(st.Abandoned, *st.Pending)
-		st.Pending = nil
-		if err := saveProducerState(path, st); err != nil {
-			return n, err
-		}
-		n++
-	}
-	return n, nil
 }
