@@ -166,6 +166,23 @@ pub struct LocalLease {
     /// workload from. A custodial spec has none and is never meshed
     /// (ADR-065 §1).
     pub tenant: Option<AccountId>,
+    /// What the executor decided about this container for the mesh (ADR-058 Amendment 6, point 6).
+    pub role: MeshRole,
+}
+
+/// The executor's decision for a container. Only `Workload` and a ready `DatabaseServer` are attached; a database
+/// helper (init, backup, probe) never is, and a server is not attached before its first start is complete or
+/// when its tenant subnet overlaps the mesh range. The executor sets `ready`; this module only obeys it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MeshRole {
+    /// Not known to be an ordinary workload: never attached.
+    #[default]
+    Unknown,
+    Workload,
+    DatabaseServer {
+        ready: bool,
+    },
+    DatabaseHelper,
 }
 
 /// The two clocks of a pass.
@@ -841,6 +858,16 @@ impl<C: MeshChain + 'static, R: PeerRecords, H: MeshHelper> Controller<C, R, H> 
         // The network is the tenant's: a workload deployed for another, or
         // kept from another chain, does not go into it.
         if lease.tenant != Some(membership.consumer) {
+            self.leave(lease_id, false).await?;
+            return Ok(Report::Refused);
+        }
+        // A database's helper containers never join the mesh, and its server only once the executor says it is ready.
+        if matches!(
+            lease.role,
+            MeshRole::Unknown
+                | MeshRole::DatabaseHelper
+                | MeshRole::DatabaseServer { ready: false }
+        ) {
             self.leave(lease_id, false).await?;
             return Ok(Report::Refused);
         }

@@ -16,13 +16,15 @@ use agent_chain::peer_mailbox::HttpPeerMailbox;
 use agent_chain::verifier::ChainVerifier;
 use agent_core::errors::IdentityError;
 use agent_core::identity::IdentityManager;
-use agent_core::local_state::{LocalState, WorkloadPhase, WorkloadRecord, WorkloadRuntime};
+use agent_core::local_state::{
+    LocalState, MeshRoleRecord, WorkloadPhase, WorkloadRecord, WorkloadRuntime,
+};
 use agent_core::AgentConfig;
 use agent_mesh::addressing::port_range;
 use agent_mesh::cadence::Cadence;
 use agent_mesh::controller::{
     AccountId, Arrived, BlockHash, Controller, Head, LeaseState, Link, LocalLease, Membership,
-    MeshChain, NetworkTag, Now, PeerRecords, Report, Turn,
+    MeshChain, MeshRole, NetworkTag, Now, PeerRecords, Report, Turn,
 };
 use agent_mesh::protocol::HelperClient;
 use agent_mesh::reconcile::PeerState;
@@ -122,7 +124,11 @@ fn directory(config: &AgentConfig) -> PathBuf {
 /// The workloads the controller is told about: containers that hold a lease.
 /// One left out loses its key, so only a stopped or failed one is: a container
 /// Docker does not answer for yet (`Lost`) stays listed.
-fn local_leases(records: Vec<WorkloadRecord>) -> Vec<LocalLease> {
+fn local_leases(
+    records: Vec<WorkloadRecord>,
+    stored: impl Fn(&str) -> Result<Option<MeshRoleRecord>, ()>,
+    started: impl Fn(&str) -> Result<bool, ()>,
+) -> Vec<LocalLease> {
     records
         .into_iter()
         .filter(|r| r.runtime == WorkloadRuntime::Container)
@@ -134,9 +140,37 @@ fn local_leases(records: Vec<WorkloadRecord>) -> Vec<LocalLease> {
                 // Set only by the deploy of a spec verified against the
                 // finalized lease's consumer.
                 tenant: r.tenant,
+                role: mesh_role(
+                    stored(&r.workload_id),
+                    started(&r.workload_id),
+                    &r.workload_id,
+                ),
             })
         })
         .collect()
+}
+
+/// The mesh role of a container. A stored value that cannot be read is unknown, and an unknown role is never
+/// attached. A record without a stored role predates roles: a database's record id is a database, not ready
+/// (it is not attached until the executor marks it ready); any other record is an ordinary workload.
+/// A database server is never attached before the executor marks it ready.
+fn mesh_role(
+    stored: Result<Option<MeshRoleRecord>, ()>,
+    started: Result<bool, ()>,
+    workload_id: &str,
+) -> MeshRole {
+    // A server is ready only when the disk says its first start completed; an unreadable record is not ready.
+    let ready = started.unwrap_or(false);
+    match stored {
+        Err(()) => MeshRole::Unknown,
+        Ok(Some(MeshRoleRecord::Workload)) => MeshRole::Workload,
+        Ok(Some(MeshRoleRecord::DatabaseHelper)) => MeshRole::DatabaseHelper,
+        Ok(Some(MeshRoleRecord::DatabaseServer)) => MeshRole::DatabaseServer { ready },
+        Ok(None) if agent_core::local_state::is_database_record_id(workload_id) => {
+            MeshRole::DatabaseServer { ready }
+        }
+        Ok(None) => MeshRole::Workload,
+    }
 }
 
 /// What the daemon hands the mesh when it is on.
@@ -273,7 +307,11 @@ impl Mesh {
                 // An unreadable state is not an empty one: that would take
                 // every lease out of the mesh.
                 let leases = match local_state.chain_workloads() {
-                    Ok(records) => local_leases(records),
+                    Ok(records) => local_leases(
+                        records,
+                        |id| local_state.mesh_role(id).map_err(|_| ()),
+                        |id| local_state.database_started(id).map_err(|_| ()),
+                    ),
                     Err(error) => {
                         warn!(%error, "mesh: cannot read the local state; pass skipped");
                         continue;
@@ -472,7 +510,7 @@ mod tests {
             record("4", WorkloadPhase::Lost),
             record("5", WorkloadPhase::Failed),
         ];
-        let leases = local_leases(records);
+        let leases = local_leases(records, |_| Ok(None), |_| Ok(false));
         assert_eq!(
             leases
                 .iter()
@@ -522,6 +560,64 @@ mod tests {
         assert_eq!(
             describe(5, &report),
             "lease 5: meshed, key published\n  peer lease 6: unreachable (no peer record)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod mesh_role_tests {
+    use super::*;
+
+    #[test]
+    fn a_record_without_a_stored_role_keeps_the_old_rule() {
+        assert_eq!(
+            mesh_role(Ok(None), Ok(false), "0b5e3f2a-0000-4000-8000-000000000001"),
+            MeshRole::Workload
+        );
+        assert_eq!(
+            mesh_role(Ok(None), Ok(false), "pgdb-0b5e3f2a"),
+            MeshRole::DatabaseServer { ready: false }
+        );
+    }
+
+    #[test]
+    fn a_stored_role_is_what_the_mesh_uses() {
+        assert_eq!(
+            mesh_role(Ok(Some(MeshRoleRecord::Workload)), Ok(false), "pgdb-x"),
+            MeshRole::Workload
+        );
+        assert_eq!(
+            mesh_role(Ok(Some(MeshRoleRecord::DatabaseServer)), Ok(false), "0b5e"),
+            MeshRole::DatabaseServer { ready: false }
+        );
+        assert_eq!(
+            mesh_role(Ok(Some(MeshRoleRecord::DatabaseHelper)), Ok(false), "0b5e"),
+            MeshRole::DatabaseHelper
+        );
+    }
+
+    #[test]
+    fn an_unreadable_stored_role_is_unknown_and_never_attached() {
+        assert_eq!(mesh_role(Err(()), Ok(false), "0b5e"), MeshRole::Unknown);
+    }
+
+    #[test]
+    fn a_server_is_ready_only_when_its_first_start_is_on_disk() {
+        assert_eq!(
+            mesh_role(Ok(Some(MeshRoleRecord::DatabaseServer)), Ok(true), "0b5e"),
+            MeshRole::DatabaseServer { ready: true }
+        );
+        assert_eq!(
+            mesh_role(Ok(Some(MeshRoleRecord::DatabaseServer)), Ok(false), "0b5e"),
+            MeshRole::DatabaseServer { ready: false }
+        );
+        assert_eq!(
+            mesh_role(Ok(None), Ok(true), "pgdb-0b5e"),
+            MeshRole::DatabaseServer { ready: true }
+        );
+        assert_eq!(
+            mesh_role(Ok(Some(MeshRoleRecord::DatabaseServer)), Err(()), "0b5e"),
+            MeshRole::DatabaseServer { ready: false }
         );
     }
 }
