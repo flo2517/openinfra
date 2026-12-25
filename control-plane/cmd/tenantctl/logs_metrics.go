@@ -31,9 +31,13 @@ const metricsSilentAfter = 3 * time.Minute
 // sampleNames are the counters the Agent writes as samples. A sample under any other name is malformed.
 var sampleNames = map[string]bool{"cpu_ns_total": true, "memory_bytes": true, "egress_bytes_total": true}
 
-// metricCounters remembers the last value read for each counter of one stream, across batches. A sample carries no
-// container label, so one session follows one container: a value lower than the last one means the container was
-// replaced (ADR-053 §5), and the reader says so instead of treating it as a counter that went back.
+// cumulativeNames are the samples that only grow while a container lives. memory_bytes is what is in use at that
+// moment: it goes down in a healthy container.
+var cumulativeNames = map[string]bool{"cpu_ns_total": true, "egress_bytes_total": true}
+
+// metricCounters remembers the last value read for each cumulative counter of one stream, across batches. A sample
+// carries no container label, so one session follows one container: a value lower than the last one means the
+// container was replaced (ADR-053 §5), and the reader says so instead of treating it as a counter that went back.
 type metricCounters struct {
 	last map[string]int64
 }
@@ -47,7 +51,7 @@ func metricLines(records []observationbatch.Record, counters *metricCounters) ([
 		if err != nil {
 			return nil, fmt.Errorf("metrics record at sequence %d is malformed: %w", record.Sequence, err)
 		}
-		if name, value, ok := sampleValue(record.Payload); ok {
+		if name, value, ok := sampleValue(record.Payload); ok && cumulativeNames[name] {
 			if counters.last == nil {
 				counters.last = map[string]int64{}
 			}
@@ -98,8 +102,8 @@ func metricLine(payload []byte) (string, error) {
 	}
 	name := string(nameBytes)
 	for _, c := range name {
-		if unicode.IsControl(c) || unicode.IsSpace(c) {
-			return "", errors.New("name has a control character or a space")
+		if !unicode.IsPrint(c) || unicode.IsSpace(c) {
+			return "", errors.New("name has a character that does not print, or a space")
 		}
 	}
 	var line string
@@ -153,7 +157,7 @@ func metricLine(payload []byte) (string, error) {
 // newest sample is too old. last is the time of the newest verified record, when hasRecords is set.
 func metricsReport(report io.Writer, hasRecords bool, now, last time.Time) {
 	fmt.Fprintln(report, "storage, ingress and GPU: not available (the Agent does not sample them)")
-	fmt.Fprintln(report, "one session follows one container: a lease's second workload is not sampled, and a sample lower than the last one is a new container")
+	fmt.Fprintln(report, "one session follows one container: a lease's second workload is not sampled, and a total lower than the last one is a new container")
 	switch {
 	case !hasRecords:
 		fmt.Fprintln(report, "no metrics sample has been read yet")

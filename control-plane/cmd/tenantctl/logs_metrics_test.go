@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -149,10 +151,10 @@ func TestMetricsStreamNames(t *testing.T) {
 }
 
 func TestRetryCommandRepeatsOnlyANonDefaultStreams(t *testing.T) {
-	if got := retryStreams("stdout,stderr"); got != "" {
+	if got := retryStreams(tenantobjects.WriteStreamStderr | tenantobjects.WriteStreamStdout); got != "" {
 		t.Fatalf("the default is repeated: %q", got)
 	}
-	with := logsGrantRetryCommand(7, logsGrantRetry{logKey: "k", chain: "c", mailboxes: "m", dayBytes: 1, totalBytes: 2, streams: retryStreams("stdout,stderr,metrics")})
+	with := logsGrantRetryCommand(7, logsGrantRetry{logKey: "k", chain: "c", mailboxes: "m", dayBytes: 1, totalBytes: 2, streams: retryStreams(grantStreams(0) | tenantobjects.WriteStreamMetrics)})
 	if !strings.Contains(with, "--streams stdout,stderr,metrics") {
 		t.Fatalf("the retry drops metrics: %s", with)
 	}
@@ -201,6 +203,112 @@ func TestAReplacedContainerIsSaidSoAcrossBatches(t *testing.T) {
 	}
 	if strings.Contains(lines[1], "new container") {
 		t.Fatalf("a first memory sample is called a new container: %q", lines[1])
+	}
+	// Memory in use goes down in a healthy container: a lower value says nothing about the container.
+	lower := []observationbatch.Record{{Sequence: 5, Payload: metricSample("memory_bytes", 4, fixedAt)}}
+	lines, err = metricLines(lower, &counters)
+	if err != nil || strings.Contains(lines[0], "new container") {
+		t.Fatalf("less memory in use is called a new container: %q, %v", lines, err)
+	}
+}
+
+func TestMetricsAreRefusedWhenTheyWouldUseUpTheLogsLimits(t *testing.T) {
+	const week = 7 * 24 * 60 * 60 / logGrantBlockSeconds
+	all := grantStreams(0) | tenantobjects.WriteStreamMetrics
+	for _, c := range []struct {
+		name       string
+		mask       uint8
+		day, total uint64
+		refused    bool
+	}{
+		{"no metrics, small limits", grantStreams(0), 1, 1, false},
+		{"room for both", all, 50_000_000, 350_000_000, false},
+		{"the day limit is below a day of metrics", all, 10_000_000, 350_000_000, true},
+		{"the total runs out before the lease ends", all, 50_000_000, 50_000_000, true},
+	} {
+		var note bytes.Buffer
+		err := checkMetricsRoom(c.mask, c.day, c.total, week, &note)
+		if (err != nil) != c.refused {
+			t.Errorf("%s: %v", c.name, err)
+		}
+		if c.name == "room for both" && !strings.Contains(note.String(), "13 MB a day, 91 MB until the lease ends") {
+			t.Errorf("the cost is not said: %q", note.String())
+		}
+	}
+}
+
+// The provider writes one batch and one head a minute. This keeps the stated cost at or above their real sizes.
+func TestTheStatedMetricsCostCoversABatchAndAHeadAMinute(t *testing.T) {
+	f := newWholeFixture(t, 100)
+	batch, sealed := f.metricsBatch("n1:1")
+	head := f.head(f.key, observationbatch.StreamMetrics, 90, 2, observationbatch.Link(sealed), false, "n1:1")
+	day := (len(batch.Versions[0].Data) + len(head.Versions[0].Data)) * 24 * 60
+	if day > metricsBytesPerDay || day < metricsBytesPerDay/2 {
+		t.Fatalf("a day of metrics is %d bytes, stated %d", day, metricsBytesPerDay)
+	}
+}
+
+func TestACopyForOtherStreamsIsNotSentAgain(t *testing.T) {
+	p := testPlan(t, []string{"http://127.0.0.1:1"})
+	_ = issueLogGrant(context.Background(), p) // the copy is saved before the refused PUT
+	asked := grantStreams(0) | tenantobjects.WriteStreamMetrics
+	var note bytes.Buffer
+	if err := checkCopyStreams(p.CopyPath, true, grantStreams(0), &note); err != nil {
+		t.Fatalf("the same streams are refused: %v", err)
+	}
+	if err := checkCopyStreams(p.CopyPath, true, asked, &note); err == nil {
+		t.Fatal("a grant without metrics would be sent again as one with metrics")
+	}
+	if err := checkCopyStreams(p.CopyPath, false, asked, &note); err != nil || !strings.Contains(note.String(), "covers stdout,stderr; the new one covers stdout,stderr,metrics") {
+		t.Fatalf("a renewal does not say what changes: %q, %v", note.String(), err)
+	}
+}
+
+func TestSubmitRefusesAWrongLogStreamBeforeAnythingIsPaid(t *testing.T) {
+	t.Setenv("OPENINFRA_TENANT_LOGS_ENABLED", "true")
+	// No wallet and no chain behind these flags: a check made after the payment would fail on them first.
+	err := run([]string{"submit", "--wallet", "/nonexistent", "--chain", "http://127.0.0.1:1", "--mailboxes", "http://127.0.0.1:1",
+		"--image", "example.com/a@sha256:" + strings.Repeat("a", 64), "--cpu-millicores", "100", "--ram-mb", "64", "--storage-gb", "1",
+		"--duration-blocks", "100", "--logs", "--log-day-bytes", "1", "--log-total-bytes", "1", "--log-streams", "stdout,metric"})
+	if err == nil || !strings.Contains(err.Error(), "--log-streams") {
+		t.Fatalf("a wrong stream name is not refused first: %v", err)
+	}
+}
+
+// metricsBatch is one sample as the Agent sends it: three records in a batch, sequences 0 to 2.
+func (f *wholeFixture) metricsBatch(nodes ...string) (namedContents, observationbatch.Sealed) {
+	f.t.Helper()
+	var records []observationbatch.Record
+	for i, name := range []string{"cpu_ns_total", "memory_bytes", "egress_bytes_total"} {
+		records = append(records, observationbatch.Record{Sequence: uint64(i), ReceivedAtMs: fixedAt, Payload: metricSample(name, 5, fixedAt)})
+	}
+	h := observationbatch.Header{LeaseID: 7, Stream: observationbatch.StreamMetrics, LastSequence: 2, Segment: observationbatch.Segment{ID: f.seg}}
+	sealed, err := observationbatch.Seal(f.recipient, f.genesis, f.key, h, [32]byte{}, records, nil)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	blob, err := observationbatch.MarshalSealed(sealed)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	name := fmt.Sprintf("observation/7/metrics/%x/%020d.sealed", f.seg, 0)
+	return namedContents{Name: name, Versions: []version{{Data: blob, Nodes: nodes}}}, sealed
+}
+
+// `logs --lease` is the reader of what the provider writes under a grant: it reads metrics when asked.
+func TestTheLeaseReaderReadsTheMetricsStream(t *testing.T) {
+	f := newWholeFixture(t, 100)
+	b, sealed := f.metricsBatch("n1:1")
+	h := f.head(f.key, observationbatch.StreamMetrics, 90, 2, observationbatch.Link(sealed), false, "n1:1")
+	contents := leaseContents{Names: []namedContents{b, h}}
+	if _, err := f.sigs(false).checkStreams(contents, nil, observationbatch.StreamMetrics); err != nil {
+		t.Fatal(err)
+	}
+	if p := f.point(observationbatch.StreamMetrics); p == nil || p.LastSequence != 2 || p.HeadHeight != 90 {
+		t.Fatalf("the metrics stream was not read: %+v", p)
+	}
+	if err := runLogsLease([]string{"--lease", "7", "--stream", "ingress"}); err == nil || strings.Contains(err.Error(), "not defined") {
+		t.Fatalf("logs --lease does not take --stream: %v", err)
 	}
 }
 

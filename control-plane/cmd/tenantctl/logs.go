@@ -154,6 +154,9 @@ func runLogs(args []string) error {
 	if err != nil {
 		return err
 	}
+	if stream == observationbatch.StreamMetrics && len(batches) == 0 {
+		metricsReport(os.Stderr, false, time.Time{}, time.Time{})
+	}
 	// A head under an earlier counter is counted as retired, not refused.
 	heads, refusedHeads, retiredHeads, err := readHeadsKeyed(dir, *leaseID, stream, signers[0].composite, genesis, signers[1:])
 	if err != nil {
