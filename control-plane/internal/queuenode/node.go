@@ -167,6 +167,7 @@ func (n *Node) admit(queueID []byte) (*queueregistry.Admitted, error) {
 		return nil, err
 	}
 	n.cfg.Store.SetQueueProducers(queueID, len(a.Policy.Producers))
+	n.cfg.Store.SetQueueRetentionDays(queueID, a.Policy.RetentionDays)
 	if err := n.ReserveQueue(queueID, a.Policy.MaxBytes); err != nil {
 		return nil, err
 	}

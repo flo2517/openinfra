@@ -118,7 +118,8 @@ func openNode(s nodeSetup) (*queuenode.Node, *queuestore.Store, error) {
 		// the producers come from one read of the admission; a queue not admitted lists nobody.
 		Policy: func(queueID []byte) (consumers, producers [][32]byte) {
 			a, ok := s.Admissions.Admitted(queueID)
-			if !ok {
+			if !ok || a.Lapsed() {
+				// A lapsed admission's reader list is not current: nothing is freed by it.
 				return nil, nil
 			}
 			for _, p := range a.Policy.Producers {
