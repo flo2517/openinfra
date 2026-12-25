@@ -46,11 +46,8 @@ type Admitted struct {
 	// AdmittedAt is the finalized height of the last successful check, the
 	// admission's own check or its last renewal.
 	AdmittedAt uint64
-	// lapsed is set for good when the admission is refused for a reason that
-	// cannot recover on its own.
-	lapsed error
-	// lapse guards lapsed: the sweep reads it while requests renew the admission. A pointer, so the
-	// admission can be copied (its lapse state is shared by every copy).
+	// lapse holds the lapse, and its lock guards AdmittedAt too: requests and the sweep renew the admission at the
+	// same time. A pointer, so the admission can be copied (its lapse state is shared by every copy).
 	lapse *lapseState
 }
 
@@ -126,13 +123,14 @@ func (a *Admitted) Current(chain Chain) error {
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrChainUnreadable, err)
 	}
-	if height < a.AdmittedAt+RenewEvery {
+	last := a.checkedAt()
+	if height < last+RenewEvery {
 		return nil
 	}
 	if err := a.renew(chain, height); err != nil {
 		if errors.Is(err, ErrChainUnreadable) {
-			if height >= a.AdmittedAt+LapseAfter {
-				return a.setLapsed(fmt.Errorf("%w: no successful check since block %d", ErrLapsed, a.AdmittedAt))
+			if height >= last+LapseAfter {
+				return a.setLapsed(fmt.Errorf("%w: no successful check since block %d", ErrLapsed, last))
 			}
 			return nil
 		}
@@ -164,6 +162,10 @@ func (a *Admitted) renew(chain Chain, height uint64) error {
 	if rec.Version != a.Version {
 		return ErrPolicyVersion
 	}
+	if a.lapse != nil {
+		a.lapse.mu.Lock()
+		defer a.lapse.mu.Unlock()
+	}
 	a.AdmittedAt = height
 	return nil
 }
@@ -192,10 +194,19 @@ func (a *Admitted) AllowsConsumer(account [32]byte) bool {
 // successful check. A lapsed admission serves nothing, and its reader list must not be used for anything else.
 func (a *Admitted) Lapsed() bool { return a.lapsedErr() != nil }
 
-// lapseState is the lapse of one admission, under its own lock.
+// lapseState is the lapse of one admission, under its own lock. err is set for good when the admission is refused
+// for a reason that cannot recover on its own.
 type lapseState struct {
 	mu  sync.Mutex
 	err error
+}
+
+func (a *Admitted) checkedAt() uint64 {
+	if a.lapse != nil {
+		a.lapse.mu.Lock()
+		defer a.lapse.mu.Unlock()
+	}
+	return a.AdmittedAt
 }
 
 // An admission built as a literal (tests and harnesses only, not Admit) has no lapse state: it never lapses
