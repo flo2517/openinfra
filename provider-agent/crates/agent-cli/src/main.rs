@@ -15,6 +15,7 @@ mod log_grant;
 mod log_observer;
 mod log_sources;
 mod log_starter;
+mod log_wiring;
 mod mesh;
 mod mtls;
 mod network_mailboxes;
@@ -1505,6 +1506,12 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // disconnect gate is dropped in `pull` mode inside agent-api (ADR-044
     // §5 amending ADR-028 §2: the chain is the anchor for new work).
     let chain_verifier = agent_chain::build_verifier(&config.chain).await?;
+    // ADR-053 OW1b: the tenant log switch is off by default. With it on, a missing setting refuses the
+    // start, and the message names each one (log_wiring).
+    let log_switch = log_wiring::enabled_from_env();
+    // The observer the executor is given now; its real sources are installed later in the start, once
+    // the delivery exists. With the switch off it is not given at all.
+    let log_late = Arc::new(log_wiring::LateObserver::default());
     // ADR-057 Amendment 8: the snapshot loop is off unless the owner turns it on. When it is on and a
     // piece it needs is missing, the Agent refuses to start, and the error names each missing piece.
     agent_snapshot::wiring::preflight(
@@ -1781,6 +1788,15 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         }
         _ => None,
     };
+    // ADR-053 OW1b: with the tenant log switch on, a missing setting refuses the start, and the
+    // message names each one. Checked once the encryption key is known, before the executor is built.
+    log_wiring::check_for_start(
+        &config,
+        log_switch,
+        chain_verifier.is_some(),
+        encryption_keypair.is_some(),
+    )
+    .map_err(|reason| anyhow::anyhow!(reason))?;
     // ADR-044 Amendment 2: an Agent in verify or pull whose chain stays unreachable says so,
     // with the reason and what to check, instead of sitting idle.
     if let Some(verifier) = chain_verifier.as_ref() {
@@ -2068,6 +2084,13 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             &config.executor,
             &agent_inventory::NvidiaSmiProbe,
         ));
+        // ADR-053 OW1b: with the switch on, the executor tells the log observer about each container.
+        let executor = if log_switch {
+            executor
+                .with_observer(Arc::clone(&log_late) as Arc<dyn agent_executor::WorkloadObserver>)
+        } else {
+            executor
+        };
         // DP77: the sweep reads the finalized chain's clock; with no chain there is none, so it deletes nothing.
         let executor = match chain_verifier.as_ref() {
             Some(verifier) => executor
@@ -2572,6 +2595,41 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                 }
                 None => None,
             };
+            // ADR-053 OW1b: with the switch on, the log sources read grants and the directory through the
+            // spec's delivery, and the observer goes into the slot the executor was given.
+            if let (true, Some(verifier), Some(account)) =
+                (log_switch, chain_verifier.as_ref(), chain_account)
+            {
+                let Some(delivery) = delivery.clone() else {
+                    anyhow::bail!(
+                        "tenant logs: no delivery to read grants with (the start check should have refused this)"
+                    );
+                };
+                let sources = Arc::new(log_sources::ChainLogSources::new(
+                    Arc::clone(verifier),
+                    delivery,
+                    account,
+                    tokio::runtime::Handle::current(),
+                    config.chain.mailboxes.clone(),
+                    agent_chain::delivery::DeliveryOptions {
+                        allow_non_public_locators_dev: config.chain.allow_non_public_locators_dev,
+                        resolver: None,
+                        operator_ca: config.chain.mailbox_ca_bundles()?,
+                    },
+                ));
+                let observer = log_wiring::build_observer(
+                    sources,
+                    bollard::Docker::connect_with_local_defaults()?,
+                    Arc::new(identity_manager.composite_identity()?),
+                    identity_manager.ed25519_seed(),
+                    account,
+                    config.executor.state_path.with_file_name("tenant-logs"),
+                    tokio::runtime::Handle::current(),
+                );
+                log_late.set(Arc::new(observer));
+            }
+            log_wiring::ensure_observer(log_switch, log_late.is_set())
+                .map_err(|reason| anyhow::anyhow!(reason))?;
             layer_delivery = delivery.clone();
             if let Some(factory) = image_layer_factory(
                 layer_delivery.clone(),
@@ -5916,6 +5974,31 @@ mod tests {
         assert!(initial_config(Some(&spec), Some(ChainMode::Off)).is_err());
         assert_eq!(parse_chain_mode("pull"), Ok(ChainMode::Pull));
         assert!(parse_chain_mode("banana").is_err());
+    }
+
+    /// The log switch's start check, on a config read by the real loader (ADR-053 OW1b).
+    #[test]
+    fn the_log_switch_checks_a_config_read_by_the_real_loader() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        persist_config_at(&path, &AgentConfig::default()).unwrap();
+        let read = || parse_config(&fs::read_to_string(&path).unwrap()).unwrap();
+
+        assert!(log_wiring::check_for_start(&read(), false, false, false).is_ok());
+
+        let error = log_wiring::check_for_start(&read(), true, false, false).unwrap_err();
+        assert!(error.contains("OPENINFRA_TENANT_LOGS_ENABLED"));
+        assert!(error.contains("a chain source"));
+        assert!(error.contains("storage mailbox"));
+        assert!(error.contains("encryption key"));
+
+        let mut configured = read();
+        configured.chain.mailboxes = vec!["https://storage.example:8443".to_string()];
+        let error = log_wiring::check_for_start(&configured, true, true, false).unwrap_err();
+        assert!(error.contains("encryption key"));
+        assert!(!error.contains("storage mailbox"));
+
+        assert!(log_wiring::check_for_start(&configured, true, true, true).is_ok());
     }
 
     /// The operator moves `chain_mode` while a join is still retrying: the id goes

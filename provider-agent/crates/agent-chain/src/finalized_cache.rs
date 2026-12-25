@@ -17,8 +17,9 @@ pub const HEAD_REFRESH: Duration = Duration::from_secs(3);
 pub const HEAD_MAX_AGE: Duration = Duration::from_secs(30);
 
 pub struct FinalizedHeadCache {
-    /// The last head, and when its height last changed (SG65). A repeated height does not count as
-    /// a new one: its age runs on from the change.
+    /// The highest head read, and when its height was first reached (SG65). Only a height above the
+    /// highest seen renews it: a repeated or a lower height does not, so two nodes that answer in
+    /// turn cannot keep the cache fresh (SG68).
     head: Arc<Mutex<Option<(FinalizedHead, Instant)>>>,
     max_age: Duration,
 }
@@ -37,11 +38,13 @@ impl FinalizedHeadCache {
             loop {
                 if let Ok(finalized) = verifier.finalized_head().await {
                     if let Ok(mut slot) = cell.lock() {
-                        let changed = match slot.as_ref() {
-                            Some((known, at)) if known.number == finalized.number => *at,
-                            _ => Instant::now(),
+                        let renewed = match slot.as_ref() {
+                            Some((known, _)) if finalized.number <= known.number => None,
+                            _ => Some((finalized, Instant::now())),
                         };
-                        *slot = Some((finalized, changed));
+                        if let Some(renewed) = renewed {
+                            *slot = Some(renewed);
+                        }
                     }
                 }
                 tokio::time::sleep(refresh).await;
@@ -121,6 +124,42 @@ mod tests {
         assert!(
             cache.get().is_none(),
             "a height that stayed the same for longer than max age is stale"
+        );
+    }
+
+    /// Two nodes that answer a lower height in turn do not keep the cache fresh (SG68): only a
+    /// height above the highest one seen renews it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_height_that_goes_down_again_is_not_fresh() {
+        let chain = Arc::new(TestChain::new());
+        chain
+            .finalized_number
+            .store(10, std::sync::atomic::Ordering::SeqCst);
+        let handle = tokio::runtime::Handle::current();
+        let cache = FinalizedHeadCache::start(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            &handle,
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+        );
+        assert!(wait_for(&cache).is_some(), "the first height is fresh");
+        // The reader sees 10, 9, 10, 9 in turn: none of them is above 10.
+        let flip = tokio::spawn({
+            let chain = Arc::clone(&chain);
+            async move {
+                for step in 0..40u32 {
+                    let number = if step % 2 == 0 { 9 } else { 10 };
+                    chain
+                        .finalized_number
+                        .store(number, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        });
+        let _ = flip.await;
+        assert!(
+            cache.get().is_none(),
+            "heights that only go down and up again are stale after max age"
         );
     }
 }
