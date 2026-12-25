@@ -31,7 +31,7 @@ func resolveFixture(t *testing.T) ([]ReplicaEntry, tenantclient.QueuePolicy, *si
 		entries = append(entries, ReplicaEntry{Provider: r.Provider, Key: r.Key, Cert: r.Cert})
 		providers = append(providers, r.Provider)
 	}
-	policy := tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 1, MaxReceives: 1,
+	policy := tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 1, MaxReceives: 1, MaxBytes: 1 << 20,
 		Owner: [32]byte{9}, Producers: [][]byte{producerKey(t)}, Consumers: [][32]byte{{8}}}
 	replicaSet, err := tenantclient.ReplicaSetCommitment(providers)
 	if err != nil {

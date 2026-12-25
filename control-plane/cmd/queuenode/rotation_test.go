@@ -75,7 +75,7 @@ func (f *rotationFixture) certSignedBy(t *testing.T, key ed25519.PrivateKey) {
 // start opens the node as the program does, with the given present-key reader.
 func (f *rotationFixture) start(t *testing.T, present func(context.Context, [32]byte) ([32]byte, error)) error {
 	t.Helper()
-	node, store, err := openNode(nodeSetup{
+	node, store, err := openNode(nodeSetup{MaxQueueBytes: 1 << 30, MaxTotalBytes: 8 << 30,
 		PresentKey: present, ListenAddr: "127.0.0.1:0", StoreDir: filepath.Join(f.dir, "store"), StateDir: f.stateDir,
 		ReplayDir: filepath.Join(f.dir, "replay"), Genesis: f.genesis, Provider: f.account,
 		NodeKeyFile: queuereplica.NodeKeyPath(f.stateDir), CertFile: f.certPath,

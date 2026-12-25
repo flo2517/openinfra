@@ -119,7 +119,7 @@ func TestARotatedProviderIsReadUnderItsPresentKey(t *testing.T) {
 	if src != SourceRecord || ep.Host != "203.0.113.7" {
 		t.Fatalf("before the rotation the account's record is used, got %+v src=%v", ep, src)
 	}
-	reader.SetSigningKeys(map[[32]byte]blockchainbridge.LiveProvider{account: {Key: accountOf(present)}})
+	reader.SetSigningKeys(blockchainbridge.LiveList{Head: 2, Live: map[[32]byte]blockchainbridge.LiveProvider{account: {Key: accountOf(present)}}})
 	ep, src = reader.Endpoint(context.Background(), account, true)
 	if src != SourceRecord || ep.Host != "203.0.113.9" {
 		t.Fatalf("after the rotation the present key's record is used, got %+v src=%v", ep, src)
@@ -244,5 +244,17 @@ func TestAMailboxWithCredentialsIsRefusedWithoutPrintingThem(t *testing.T) {
 		if strings.Contains(err.Error(), "sec") {
 			t.Fatalf("the error must not show the password: %v", err)
 		}
+	}
+}
+
+// signing keys from a list at an older head than the one held are not taken.
+func TestASigningKeyListFromAnOlderHeadIsNotTaken(t *testing.T) {
+	reader := &RecordReader{}
+	var account, newKey, oldKey [32]byte
+	account[0], newKey[0], oldKey[0] = 1, 2, 3
+	reader.SetSigningKeys(blockchainbridge.LiveList{Head: 7, Live: map[[32]byte]blockchainbridge.LiveProvider{account: {Key: newKey, Rotations: 1}}})
+	reader.SetSigningKeys(blockchainbridge.LiveList{Head: 6, Live: map[[32]byte]blockchainbridge.LiveProvider{account: {Key: oldKey, Rotations: 0}}})
+	if reader.keys[account] != newKey || reader.counters[account] != 1 {
+		t.Fatalf("the list at head 7 must stay, got key first byte %d counter %d", reader.keys[account][0], reader.counters[account])
 	}
 }

@@ -107,7 +107,7 @@ struct FakeState {
     /// states along pallet-lease's transition table to exercise the
     /// gate.
     lease_states: std::collections::HashMap<u64, pallet_openinfra_lease::LeaseState>,
-    closed_leases: Vec<u64>,
+    closed_leases: Vec<(u64, pallet_openinfra_lease::EndReason)>,
     cancelled_leases: Vec<u64>,
     /// ADR-054: offered GPUs and the reserved ones.
     gpus: std::collections::HashMap<u64, u8>,
@@ -281,8 +281,8 @@ impl LeaseCreator<u64, u64> for FakeLease {
     fn lease_state(lease_id: u64) -> Option<pallet_openinfra_lease::LeaseState> {
         STATE.with(|s| s.borrow().lease_states.get(&lease_id).copied())
     }
-    fn close_unstarted_lease(lease_id: u64) {
-        STATE.with(|s| s.borrow_mut().closed_leases.push(lease_id));
+    fn close_unstarted_lease(lease_id: u64, reason: pallet_openinfra_lease::EndReason) {
+        STATE.with(|s| s.borrow_mut().closed_leases.push((lease_id, reason)));
     }
     fn lease_cancelled(lease_id: u64) {
         STATE.with(|s| s.borrow_mut().cancelled_leases.push(lease_id));
@@ -1714,7 +1714,10 @@ fn a_lease_that_never_started_is_refused_by_both_writers_and_stays_abandonable()
         assert_eq!(committed(1), (0, 0, 0));
         assert_eq!(
             STATE.with(|s| s.borrow().closed_leases.clone()),
-            vec![lease_id]
+            vec![(
+                lease_id,
+                pallet_openinfra_lease::EndReason::AbandonedBeforeStart
+            )]
         );
     });
 }
@@ -3279,7 +3282,10 @@ fn cancel_burns_the_base_deposit_only_inside_the_window() {
             assert!(pallet_scheduling::PendingLeases::<Test>::get(42).is_empty());
             assert_eq!(
                 STATE.with(|s| s.borrow().closed_leases.clone()),
-                vec![lease_id]
+                vec![(
+                    lease_id,
+                    pallet_openinfra_lease::EndReason::CancelledBeforeStart
+                )]
             );
             assert_eq!(
                 STATE.with(|s| s.borrow().cancelled_leases.clone()),
