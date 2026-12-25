@@ -1,0 +1,514 @@
+#!/usr/bin/env bash
+# Suite 108: a VM through the normal path, on a host Agent beside the Compose stack.
+#
+# First run: setup, one host Agent with the VM option on (run as root through sudo, since a VM
+# backend needs it), a plain VM start through the tenant's signed lease, the VM seen running,
+# and the tenant's signed stop, after which no VMM is left. The VH48 row (restart with the option
+# off and the VM settings removed) comes after this one passes.
+#
+# Needs: /dev/kvm usable by root, cloud-hypervisor and its firmware in the places the workflow
+# installs them (/usr/local/bin, /usr/local/share/openinfra-vm). The workflow sets all of that.
+set -euo pipefail
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+export E2E_REPO_ROOT="$repo_root"
+# shellcheck source=tests/e2e/lib/common.sh
+. "$repo_root/tests/e2e/lib/common.sh"
+
+# --- preflight: everything the rows below need on this runner, checked before any stack or VM work.
+# Every missing piece is reported in one go, so one failed run shows them all.
+# The image's source on the public web, and its digest. The runner downloads it once and serves it
+# from its own HTTPS server (below): public hosts use RSA certificate chains, and the Agent refuses
+# them by the ED25519-only rule of ADR-048 section 2. This suite therefore does not cover public image
+# hosts; a run that does must come after that rule is decided.
+vm_source_url="https://cloud-images.ubuntu.com/minimal/releases/noble/release-20261211/ubuntu-24.04-minimal-cloudimg-amd64.img"
+vm_sha="998917f30f02a11770923b651ee0b8526b54096b375981b4b3d1fbf232e59b60"
+vm_firmware="${OPENINFRA_AGENT_VM_FIRMWARE:-/usr/local/share/openinfra-vm/hypervisor-fw}"
+preflight_missing=()
+need() { # need <description> <command...>: records the failure, runs on
+  local what="$1"; shift
+  "$@" >/dev/null 2>&1 || preflight_missing+=("$what")
+}
+need "/dev/kvm is writable by root" sudo -n test -w /dev/kvm
+need "the kernel offers Landlock" grep -q landlock /sys/kernel/security/lsm
+need "cloud-hypervisor is installed and executable" test -x /usr/local/bin/cloud-hypervisor
+need "cloud-hypervisor runs (--version)" /usr/local/bin/cloud-hypervisor --version
+need "the VM firmware is at $vm_firmware" test -f "$vm_firmware"
+need "nft is installed" command -v nft
+need "root can list nftables tables" sudo -n nft list tables
+need "ip is installed" command -v ip
+need "pgrep and pkill are installed" bash -c 'command -v pgrep && command -v pkill'
+need "uuidgen is installed" command -v uuidgen
+need "curl is installed" command -v curl
+need "sudo runs without a password" sudo -n true
+need "the VM image URL answers (HEAD)" curl -sfIL --max-time 60 -o /dev/null "$vm_source_url"
+need "python3 is installed" command -v python3
+need "openssl is installed" command -v openssl
+free_kib="$(df -Pk /tmp | awk 'NR==2 {print $4}')"
+if [[ "${free_kib:-0}" -lt $((3 * 1024 * 1024)) ]]; then
+  preflight_missing+=("at least 3 GiB free under /tmp (have $((${free_kib:-0} / 1024)) MiB)")
+fi
+if [[ "${#preflight_missing[@]}" -gt 0 ]]; then
+  printf 'preflight: %s\n' "${preflight_missing[@]}" >&2
+  fail "preflight: ${#preflight_missing[@]} requirement(s) missing on this runner (listed above)"
+fi
+log "preflight: every requirement of suite 108 is here"
+
+require_stack_up postgres redis blockchain-node control-plane
+ensure_shared_binaries
+
+chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
+# The tenant client and the mailbox are not in the shared build: this suite builds them, as 101 does.
+go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/tenantctl" ./cmd/tenantctl
+go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/mailbox" ./cmd/mailbox
+tenantctl="$E2E_BIN_DIR/tenantctl"
+# killchain reads a lease's escrow on the finalized head (as suite 112 builds it).
+if [[ ! -x "$E2E_BIN_DIR/killchain" ]]; then
+  ( cd "$repo_root/control-plane" && go build -o "$E2E_BIN_DIR/killchain" ./cmd/killchain ) || fail "could not build cmd/killchain"
+fi
+test_dir="$(mktemp -d)"
+register_cleanup "rm -rf \"$test_dir\""
+
+# dump_isolation <label> -- the isolation table as root (the Agent's user) and as the runner, for a diagnosis.
+dump_isolation() {
+  log "isolation table $1, as root:"
+  sudo -n nft list table inet openinfra_isolation 2>&1 | sed 's/^/  /' || true
+  log "isolation table $1, as the runner:"
+  nft list table inet openinfra_isolation 2>&1 | sed 's/^/  /' || true
+}
+
+# no_agent_running: true once no host Agent is left (rows 3b and 4 use it)
+no_agent_running() { ! sudo pgrep -f "agent-cl[i] start" >/dev/null 2>&1; }
+
+# --- row 4: with VMs off and no VMM running, a start removes this host's VM tables -------------
+# A function, so it also runs after a row 2 failure: it needs no VM to have started.
+row4_vms_off() {
+sudo -n pkill -f "agent-cl[i] start" || true
+wait_until 30 2 "the VM host's Agent has stopped" no_agent_running \
+  || fail "row 4: the VM host's Agent did not stop"
+off_dir="$test_dir/off-agent"
+off_provider="$(OPENINFRA_AGENT_VM_ENABLED=false E2E_AGENT_CHAIN_MODE=pull E2E_AGENT_CHAIN_SPEC="$chain_spec_path" \
+  start_provider_agent "$off_dir" 18109)" \
+  || { tail -60 "$off_dir/start.log" >&2 2>/dev/null || true; fail "row 4: the VM-off Agent did not join"; }
+if sudo -n nft list tables | grep -q '^table inet openinfra_vm_'; then
+  sudo -n nft list tables >&2
+  echo "row 4: the shared VM folder (what holds capacity):" >&2
+  sudo -n ls -la /var/lib/openinfra-vm >&2 || true
+  echo "row 4: the VM-off Agent's words on its VM tables:" >&2
+  grep -E "VM tables|VM table" "$off_dir/start.log" >&2 || echo "(none in $off_dir/start.log)" >&2
+  fail "row 4: a VM table is still loaded after a start with VMs off"
+fi
+log "row 4: the VM-off Agent ($off_provider) started and no VM table is left"
+}
+
+# --- the VM image, served by this runner over HTTPS with an Ed25519 chain -----------------------
+# The Agent fetches it as a customer would: by URL, through its own client, checked against the
+# digest. Its trust comes from one root file the operator names (OPENINFRA_AGENT_VM_IMAGE_TRUST_ROOT),
+# and that root is Ed25519, as the Agent's ED25519-only rule requires. The server listens on one
+# routable address (the Agent refuses reserved ranges), which is local to this runner: the route is
+# checked before anything starts, and the address and the name are removed at the end.
+image_host="images.openinfra-e2e.test"
+image_addr="203.0.114.7"
+image_port=8443
+image_dir="$(mktemp -d /tmp/openinfra-image.XXXXXX)"
+register_cleanup "rm -rf '$image_dir'"
+mkdir -p "$image_dir/www"
+curl -fsSL --max-time 1800 -o "$image_dir/www/ubuntu.qcow2" "$vm_source_url" \
+  || fail "image: could not download the VM image from its source"
+echo "$vm_sha  $image_dir/www/ubuntu.qcow2" | sha256sum -c - >/dev/null \
+  || fail "image: the downloaded VM image does not match its digest"
+(
+  cd "$image_dir"
+  openssl genpkey -algorithm ED25519 -out ca.key 2>/dev/null
+  openssl req -x509 -key ca.key -subj "/CN=openinfra e2e image CA" -days 2 \
+    -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" -out ca.pem
+  openssl genpkey -algorithm ED25519 -out leaf.key 2>/dev/null
+  openssl req -new -key leaf.key -subj "/CN=$image_host" -out leaf.csr
+  printf 'subjectAltName=DNS:%s\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\n' \
+    "$image_host" >leaf.ext
+  openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -extfile leaf.ext -out leaf.pem 2>/dev/null
+) || fail "image: could not make the test certificate chain"
+cat >"$image_dir/serve.py" <<'PY'
+import functools, http.server, ssl, sys
+addr, port, root, cert, key = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
+httpd = http.server.ThreadingHTTPServer((addr, port), functools.partial(http.server.SimpleHTTPRequestHandler, directory=root))
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(cert, key)
+httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+httpd.serve_forever()
+PY
+# the address: a dummy interface if the runner has the module, else an alias on loopback; both are local
+if sudo -n ip link add openinfra-img0 type dummy 2>/dev/null && sudo -n ip link set openinfra-img0 up; then
+  image_dev=openinfra-img0
+  register_cleanup "sudo -n ip link del openinfra-img0 2>/dev/null || true"
+else
+  image_dev=lo
+fi
+sudo -n ip addr add "$image_addr/32" dev "$image_dev" || fail "image: could not add $image_addr on $image_dev"
+register_cleanup "sudo -n ip addr del $image_addr/32 dev $image_dev 2>/dev/null || true"
+route="$(ip route get "$image_addr" 2>/dev/null | head -1)"
+case "$route" in
+  "local $image_addr "*|*"dev $image_dev "*) ;;
+  *) fail "image: the route to $image_addr is not local (got: ${route:-nothing})" ;;
+esac
+echo "$image_addr $image_host" | sudo -n tee -a /etc/hosts >/dev/null || fail "image: could not name the image host"
+register_cleanup "sudo -n sed -i '/ $image_host\$/d' /etc/hosts 2>/dev/null || true"
+[[ "$(getent hosts "$image_host" | awk '{print $1}')" == "$image_addr" ]] || fail "image: $image_host does not resolve to $image_addr"
+(cd "$image_dir" && exec python3 serve.py "$image_addr" "$image_port" "$image_dir/www" "$image_dir/leaf.pem" "$image_dir/leaf.key") \
+  >"$image_dir/serve.log" 2>&1 &
+image_pid=$!
+register_cleanup "kill $image_pid >/dev/null 2>&1 || true"
+for _ in $(seq 1 20); do
+  timeout 5 openssl s_client -connect "$image_addr:$image_port" -servername "$image_host" -CAfile "$image_dir/ca.pem" \
+    -verify_return_error -tls1_3 -groups X25519 -sigalgs ed25519 </dev/null 2>/dev/null | grep -q "Verify return code: 0" && break
+  sleep 1
+done
+timeout 5 openssl s_client -connect "$image_addr:$image_port" -servername "$image_host" -CAfile "$image_dir/ca.pem" \
+  -verify_return_error -tls1_3 -groups X25519 -sigalgs ed25519 </dev/null 2>/dev/null | grep -q "Verify return code: 0" \
+  || fail "image: the image server does not answer the Agent's ED25519-only offer"
+# the Agent's root: an operator-owned file in a folder root owns, as an operator would install it
+sudo -n install -d -m 0755 -o root -g root /var/lib/openinfra-e2e || fail "image: could not make the root folder"
+sudo -n install -m 0644 -o root -g root "$image_dir/ca.pem" /var/lib/openinfra-e2e/image-trust-root.pem \
+  || fail "image: could not install the trust root"
+register_cleanup "sudo -n rm -rf /var/lib/openinfra-e2e"
+export OPENINFRA_AGENT_VM_IMAGE_TRUST_ROOT=/var/lib/openinfra-e2e/image-trust-root.pem
+vm_url="https://$image_host:$image_port/ubuntu.qcow2"
+log "image: served at $vm_url from $image_dev ($image_addr) with an Ed25519 chain"
+
+# --- row 0: the prerequisites of a VM host ------------------------------------------------------
+sudo -n test -w /dev/kvm || fail "row 0: /dev/kvm is not usable by root"
+[[ -x /usr/local/bin/cloud-hypervisor ]] || fail "row 0: cloud-hypervisor is not installed"
+[[ -f /usr/local/share/openinfra-vm/hypervisor-fw ]] || fail "row 0: the VM firmware is not installed"
+log "row 0: /dev/kvm, cloud-hypervisor and the firmware are in place"
+# The start refuses IPv4 forwarding off (the boot proof turns it on the same way).
+sudo -n sysctl -w net.ipv4.ip_forward=1 >/dev/null || fail "row 0: could not turn IPv4 forwarding on"
+[[ "$(cat /proc/sys/net/ipv4/ip_forward)" == "1" ]] || fail "row 0: IPv4 forwarding is still off"
+# The deploy reserves the disk limit for the VM and for its download: 2 x 8 GiB must fit.
+free_vm_disk="$(df -B1 --output=avail /var/lib 2>/dev/null | tail -1 | tr -d ' ')"
+[[ "${free_vm_disk:-0}" -ge 17179869184 ]] || fail "row 0: less than 16 GiB free under /var/lib for the VM disks (${free_vm_disk:-?} bytes)"
+
+# --- the isolation table, loaded for this Agent's VM range (once, before it starts) -------------
+export OPENINFRA_AGENT_VM_ENABLED=true
+# the VM slots: the default is 0, which refuses every VM ("VM workloads are disabled on this Agent")
+export OPENINFRA_AGENT_MAX_VM_WORKLOADS=2
+export OPENINFRA_AGENT_VM_SUBNET=10.203.0.0/24
+export OPENINFRA_AGENT_VM_ID_RANGE=61000-61063
+export OPENINFRA_AGENT_VM_FIRMWARE=/usr/local/share/openinfra-vm/hypervisor-fw
+# the boot proof sets the serial log too: the guest's own boot lines are the first thing to read
+export OPENINFRA_AGENT_VM_SERIAL_LOG=1
+# the default limit is 20 GiB, reserved in full while an image downloads: this runner keeps 8 GiB
+export OPENINFRA_AGENT_VM_DISK_LIMIT_BYTES=8589934592
+sudo -E "$E2E_BIN_DIR/agent-cli" network-policy apply --allow 10.0.0.0/8 \
+  >"$test_dir/policy.out" 2>&1 || { cat "$test_dir/policy.out" >&2; fail "row 0: network-policy apply failed"; }
+log "row 0: the isolation table is loaded for the VM range"
+# The compose service workload-network-policy re-applies the table every 10 s with the range it was
+# started with. The stack came up before this suite set the range, so its table has no VM rule and
+# would replace this one: recreate that service with the range now exported.
+"${compose[@]}" up -d --no-deps --force-recreate workload-network-policy >"$test_dir/watcher.out" 2>&1 \
+  || { cat "$test_dir/watcher.out" >&2; fail "row 0: could not restart the workload policy watcher with the VM range"; }
+dump_isolation "after row 0"
+
+# --- the tenant, its funds and the mailbox ------------------------------------------------------
+tenant_seed="$test_dir/tenant.key"
+head -c 32 /dev/urandom >"$tenant_seed"
+chmod 600 "$tenant_seed"
+tenant_account="$("$tenantctl" account --wallet "$tenant_seed")" || fail "tenantctl account failed"
+"$repo_root/deployments/scripts/fund-dev-providers.sh" "$tenant_account:suite108-tenant" >"$test_dir/fund.out" 2>&1 \
+  || { cat "$test_dir/fund.out" >&2; fail "fund-dev-providers.sh failed for the tenant"; }
+
+mailbox_port=28108
+("$E2E_BIN_DIR/mailbox" --chain "$chain_rpc" --listen "127.0.0.1:${mailbox_port}" --max-leases 16 --sweep-secs 10) \
+  >"$test_dir/mailbox.log" 2>&1 &
+mailbox_pid=$!
+register_cleanup "kill $mailbox_pid >/dev/null 2>&1 || true; wait $mailbox_pid 2>/dev/null || true"
+
+# --- row 1: one host Agent, VM option on, joined like any provider ------------------------------
+export E2E_AGENT_WRAPPER="sudo -E --preserve-env=OPENINFRA_AGENT_VM_IMAGE_TRUST_ROOT,OPENINFRA_AGENT_VM_ENABLED,OPENINFRA_AGENT_MAX_VM_WORKLOADS,OPENINFRA_AGENT_VM_SUBNET,OPENINFRA_AGENT_VM_ID_RANGE,OPENINFRA_AGENT_VM_FIRMWARE,OPENINFRA_AGENT_VM_SERIAL_LOG,OPENINFRA_AGENT_VM_DISK_LIMIT_BYTES"
+agent_dir="$test_dir/vm-agent"
+# Pull mode, as suite 110 runs its Agents and as the product defaults to: the Agent publishes its
+# offer on chain and takes its leases from the mailbox the tenant names. Its chain spec is the dev
+# chain's, exported as suite 110 does.
+ensure_chainverify_tool || fail "row 1: the chainverify tool cannot be built"
+peer_id="$(blockchain_node_peer_id)" || fail "row 1: cannot discover blockchain-node's p2p peer id"
+chain_spec_path="$test_dir/chain-spec-dev.json"
+export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/$(e2e_port BLOCKCHAIN_P2P_PORT 30333)/p2p/$peer_id" \
+  || fail "row 1: chain spec export failed"
+provider_id="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_MIN_FUNDED_SECS=1 E2E_AGENT_CHAIN_MODE=pull E2E_AGENT_CHAIN_SPEC="$chain_spec_path" E2E_AGENT_MAILBOXES="http://127.0.0.1:${mailbox_port}" \
+  start_provider_agent "$agent_dir" 18108)" \
+  || { tail -60 "$agent_dir/start.log" >&2 2>/dev/null || true; fail "row 1: the host Agent did not join"; }
+log "row 1: the host Agent joined as provider $provider_id with the VM option on"
+# The offer is on chain before any lease is submitted (as suite 110 waits for it).
+agent_account="$(cd "$agent_dir" && ${E2E_AGENT_WRAPPER:-} "$E2E_BIN_DIR/agent-cli" account)" \
+  || fail "row 1: agent-cli account failed"
+[[ "$agent_account" =~ ^[0-9a-f]{64}$ ]] || fail "row 1: the Agent's account is not 64 hex: '$agent_account'"
+wait_until_reporting 180 5 "the VM host's on-chain resource offer" --fatal 3 -- \
+  "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$agent_account" \
+  || fail "row 1: the on-chain resource offer never landed (account $agent_account)"
+log "row 1: the offer of account $agent_account is on chain"
+
+dump_isolation "before row 2"
+# --- row 2: the plain VM start through the tenant's signed lease --------------------------------
+workload="$(uuidgen)"
+submit_out="$test_dir/tenant-submit.out"
+set +e
+"$tenantctl" submit \
+  --wallet "$tenant_seed" \
+  --chain "$chain_rpc" \
+  --mailboxes "http://127.0.0.1:${mailbox_port}" \
+  --vm-image-url "$vm_url" --vm-image-sha256 "$vm_sha" --requires-vm \
+  --workload-id "$workload" \
+  --cpu-millicores 1000 --ram-mb 512 --storage-gb 1 \
+  --duration-blocks 20000 \
+  --wait-secs 300 >"$submit_out" 2>&1
+submit_rc=$?
+set -e
+if [[ "$submit_rc" != "0" ]]; then
+  dump_isolation "at the row 2 failure"
+  cat "$submit_out" >&2; tail -60 "$agent_dir/start.log" >&2 || true
+  log "rows 3 to 3b and 4 need the VM: row 4 runs alone after the failure"
+  set +e
+  row4_vms_off
+  row4_rc=$?
+  set -e
+  [[ "$row4_rc" == "0" ]] && log "row 4 passed after the row 2 failure"
+  fail "row 2: tenantctl submit failed (rc=$submit_rc); row 4 rc=$row4_rc"
+fi
+lease="$(sed -n 's/^lease: *//p' "$submit_out" | head -1)"
+[[ "$lease" =~ ^[0-9]+$ ]] || fail "row 2: tenantctl did not report a lease id (see $submit_out)"
+log "row 2: the VM is submitted on lease $lease"
+# The escrow reserves the max charge from the tenant, so the tenant is funded for it first (as suite 110 does).
+"$repo_root/deployments/scripts/fund-dev-providers.sh" "$tenant_account:suite108-tenant-escrow" >"$test_dir/fund-escrow.out" 2>&1 \
+  || { cat "$test_dir/fund-escrow.out" >&2; fail "row 2: could not fund the tenant for the escrow"; }
+"$tenantctl" escrow fund --wallet "$tenant_seed" --chain "$chain_rpc" --lease "$lease" --provider "$agent_account" \
+  --max-charge 600 --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 --schema 1 \
+  --cpu-millicores 1000 --ram-mb 512 --storage-gb 1 --network-mb-per-second 0 --yes >"$test_dir/escrow.out" 2>&1 \
+  || { cat "$test_dir/escrow.out" >&2; fail "row 2: the escrow of lease $lease could not be funded"; }
+
+vm_running() {
+  sudo pgrep -f 'cloud-h[y]pervisor' >/dev/null 2>&1
+}
+# The Agent's own words for a refused VM, so the first refusal is seen at once (not after a timeout).
+vm_refusal() {
+  sudo -n grep -E "deploy hook refused|could not start|VM workloads are disabled|reservation refused|not enough free disk|the VM backend is refused|executor refused|VM image is refused|could not be fetched" \
+    "$agent_dir/start.log" 2>/dev/null | tail -5 || true
+}
+row2_wait_for_vmm() {
+  local i refusal
+  for i in $(seq 1 40); do
+    vm_running && return 0
+    refusal="$(vm_refusal)"
+    if [[ -n "$refusal" ]]; then
+      echo "row 2: the Agent refused the VM of lease $lease:" >&2
+      echo "$refusal" >&2
+      return 1
+    fi
+    sleep 15
+  done
+  return 1
+}
+if ! row2_wait_for_vmm; then
+  tail -40 "$agent_dir/start.log" >&2 || true
+  log "rows 3 to 3b need the VM: row 4 runs alone after the failure"
+  set +e
+  row4_vms_off
+  row4_rc=$?
+  set -e
+  fail "row 2: no VMM runs for lease $lease (the Agent's reason is above); row 4 rc=$row4_rc"
+fi
+log "row 2: a cloud-hypervisor process runs for the VM"
+
+# --- row 2b: the VM's rule stays in its own table through the watcher's reloads ------------------
+# Security's three cases: a watcher with no range, a watcher with another range, and an nft that
+# fails on `list`. Each runs for a while with the VM running; the VM's rule must be there at every
+# second, and the VMM must keep running.
+vm_table="openinfra_vm_61000_61063"
+vm_rule_seen() {
+  sudo -n nft list table inet "$vm_table" 2>/dev/null | grep -q 'meta skuid 61000-61063'
+}
+watch_keeps_the_rule() {  # watch_keeps_the_rule <label> <seconds> <env assignments...> -- runs the watcher
+  local label="$1" seconds="$2"; shift 2
+  local watch_log="$test_dir/watch-$label.log" i
+  sudo -E env "$@" "$E2E_BIN_DIR/agent-cli" network-policy apply --allow 10.0.0.0/8 --watch 2 \
+    >"$watch_log" 2>&1 &
+  for i in $(seq 1 "$seconds"); do
+    vm_rule_seen || { sudo pkill -f 'network-polic[y] apply --allow 10.0.0.0/8 --watch 2' || true; fail "row 2b ($label): the VM rule was missing at second $i (see $watch_log)"; }
+    vm_running || { sudo pkill -f 'network-polic[y] apply --allow 10.0.0.0/8 --watch 2' || true; fail "row 2b ($label): the VMM stopped at second $i"; }
+    sleep 1
+  done
+  sudo pkill -f 'network-polic[y] apply --allow 10.0.0.0/8 --watch 2' || true
+  sleep 1
+  log "row 2b ($label): the VM rule and the VMM held for ${seconds}s"
+}
+watch_keeps_the_rule "no-range" 20 -u OPENINFRA_AGENT_VM_ID_RANGE
+watch_keeps_the_rule "other-range" 20 OPENINFRA_AGENT_VM_ID_RANGE=61064-61127
+# An nft that fails on `list`: the watcher's own listing fails, and it must not drop the VM rule.
+nft_shim="$test_dir/nft-shim"
+mkdir -p "$nft_shim"
+real_nft="$(command -v nft)"
+printf '#!/bin/bash\nif [[ "$1" == "list" ]]; then exit 1; fi\nexec %s "$@"\n' "$real_nft" >"$nft_shim/nft"
+chmod +x "$nft_shim/nft"
+watch_keeps_the_rule "list-fails" 20 OPENINFRA_AGENT_VM_ID_RANGE=61000-61063 "PATH=$nft_shim:$PATH"
+
+# --- row 2c: the VM's usage reached the chain as a charge above zero ----------------------------
+# "<state> <charged>" of the lease's escrow on the finalized head; the escrow is Funded and charged.
+escrow_charged_above_zero() {
+  local state charged
+  read -r state charged < <("$E2E_BIN_DIR/killchain" escrow-charged -rpc "$chain_rpc" -lease "$lease" 2>/dev/null) || return 1
+  [[ "$state" == "Funded" && "$charged" -gt 0 ]]
+}
+wait_until 300 10 "the escrow of lease $lease to be charged above zero" escrow_charged_above_zero \
+  || { tail -40 "$agent_dir/start.log" >&2 || true; fail "row 2c: lease $lease was never charged on chain"; }
+log "row 2c: lease $lease was charged on chain: $("$E2E_BIN_DIR/killchain" escrow-charged -rpc "$chain_rpc" -lease "$lease")"
+
+# --- row 2c, plausibility: the charge must match what the host measured for this VM ----------
+# The escrow is funded at --price-cpu 1 and --price-ram 1 (per core-second, per MB-second), with
+# storage and network at 0. So the charge is CPU seconds plus RAM MB-seconds. The host measures the
+# VMM's CPU time itself (never the guest), and the RAM term is the configured memory for the window.
+# Bounds: the charge trails the host by at most a sample period, so it is at least half the host's
+# CPU; and it is at most the host's CPU plus the configured memory for the whole window, plus slack.
+# Egress and disk are not on the chain at these prices, so they are not checked here.
+vmm_cpu_seconds() {
+  local pid hz stat
+  pid="$(ps -eo pid=,args= | awk '/cloud-hypervisor/ && !/awk/ {print $1; exit}')"
+  [[ -n "$pid" && -r "/proc/$pid/stat" ]] || return 1
+  hz="$(getconf CLK_TCK)"
+  stat="$(cat "/proc/$pid/stat")"
+  stat="${stat##*) }"
+  # After the command name, field 3 (state) is the first token, so utime (14) is $12 and stime (15) $13.
+  awk -v hz="$hz" '{ printf "%.2f\n", ($12 + $13) / hz }' <<< "$stat"
+}
+row2c_start="$(date +%s)"
+cpu_at_check="$(vmm_cpu_seconds)" || fail "row 2c: the VMM process of lease $lease is not found, so the charge cannot be checked"
+charged_now="$("$E2E_BIN_DIR/killchain" escrow-charged -rpc "$chain_rpc" -lease "$lease" 2>/dev/null | awk '{print $2}')"
+window_s="$(( $(date +%s) - row2c_start + 60 ))"
+log "row 2c plausibility: charged=$charged_now host_cpu_s=$cpu_at_check window_s=$window_s memory_mb=512"
+awk -v c="$charged_now" -v cpu="$cpu_at_check" -v mem=512 -v w="$window_s" \
+  'BEGIN { lo = cpu / 2; hi = cpu + mem * w + 10; exit !(c >= lo && c <= hi) }' \
+  || fail "row 2c: the charge $charged_now is not plausible for the host's CPU $cpu_at_check s and 512 MB over $window_s s"
+
+# --- row 2d and 2e (VH84): the watcher stopped while a VM runs -------------------------------------
+# The VM host needs a permanent watcher. Stopped with the rules in place, the VM goes on (2d). Stopped
+# with the rules erased (nft flush ruleset), the VM is shut down within about 30 s and its disk is kept,
+# and the Agent says why (2e). Restarting the watcher loads the rules again.
+start_watcher() {
+  "${compose[@]}" up -d --no-deps --force-recreate workload-network-policy >"$test_dir/watcher-restart.out" 2>&1 \
+    || { cat "$test_dir/watcher-restart.out" >&2; fail "could not restart the workload policy watcher"; }
+}
+shared_loaded() { sudo -n nft list table inet openinfra_isolation >/dev/null 2>&1; }
+own_loaded() { sudo -n nft list table inet "$vm_table" >/dev/null 2>&1; }
+vmm_gone() { ! sudo pgrep -f 'cloud-h[y]pervisor' >/dev/null 2>&1; }
+refused_since() { [[ "$(grep -c "not loaded" "$agent_dir/start.log" || true)" -gt "$1" ]]; }
+disk_files() { sudo -n find "$agent_dir" -type f -size +100M 2>/dev/null | wc -l; }
+
+log "row 2d: the watcher is stopped with the VM running: the rules stay and the VM goes on"
+"${compose[@]}" stop workload-network-policy >"$test_dir/watcher-stop.out" 2>&1 \
+  || { cat "$test_dir/watcher-stop.out" >&2; fail "row 2d: could not stop the watcher"; }
+sleep 25
+vm_running || fail "row 2d: the VMM stopped when the watcher was stopped"
+shared_loaded && own_loaded || fail "row 2d: a rule was removed when the watcher was stopped"
+start_watcher
+wait_until 60 5 "the shared table is loaded again after the watcher restarts" shared_loaded \
+  || fail "row 2d: the watcher did not load the table again"
+log "row 2d: the rules stayed and the VMM kept running with the watcher stopped"
+
+log "row 2e: the watcher is stopped and the rules are erased: the VM is shut down, its disk kept"
+disks_before="$(disk_files)"
+[[ "$disks_before" -ge 1 ]] || fail "row 2e: no VM disk found under $agent_dir before the erase"
+"${compose[@]}" stop workload-network-policy >"$test_dir/watcher-stop2.out" 2>&1 \
+  || { cat "$test_dir/watcher-stop2.out" >&2; fail "row 2e: could not stop the watcher"; }
+# The whole ruleset is saved first and put back after, so the runner's other tables (Docker's
+# among them) are not left erased for the rows behind this one.
+sudo -n nft list ruleset >"$test_dir/ruleset-before-2e.nft" || fail "row 2e: could not save the ruleset"
+sudo -n nft flush ruleset || fail "row 2e: nft flush ruleset failed"
+erased_at="$(date +%s)"
+wait_until 120 5 "the VMM is shut down after the rules are erased" vmm_gone \
+  || { tail -60 "$agent_dir/start.log" >&2 || true; fail "row 2e: the VMM still runs 120 s after the rules were erased"; }
+log "row 2e: the VMM was shut down $(( $(date +%s) - erased_at )) s after the rules were erased"
+[[ "$(disk_files)" -ge "$disks_before" ]] || fail "row 2e: a VM disk was removed with the rules"
+grep -q "not loaded" "$agent_dir/start.log" || { tail -60 "$agent_dir/start.log" >&2 || true; fail "row 2e: the Agent did not say why the VM was stopped (no 'not loaded' message)"; }
+sudo -n nft flush ruleset || fail "row 2e: could not clear the rules before the restore"
+sudo -n nft -f "$test_dir/ruleset-before-2e.nft" || fail "row 2e: could not restore the ruleset"
+start_watcher
+wait_until 60 5 "the shared table is loaded again after the watcher restarts" shared_loaded \
+  || fail "row 2e: the watcher did not load the table again"
+log "row 2e: the disk was kept and the Agent named the missing table"
+
+# --- row 2d (ADR-048 Amendment 1): one whole download from a public image host through the Agent's
+# own image client, digest checked. The image is the minimal Ubuntu 24.04 cloud image of the dated
+# release 20240608 (238,747,648 bytes). Its SHA-256 is pinned from that release's SHA256SUMS. The
+# dated directory never changes, so the pin stays valid. The live test is ignored in the unit runs.
+UBUNTU_IMAGE_URL="https://cloud-images.ubuntu.com/minimal/releases/noble/release-20240608/ubuntu-24.04-minimal-cloudimg-amd64.img"
+UBUNTU_IMAGE_SHA256="da21d7d27c242f79102e2943cde0cc8bbd900690297814b03b8559f3022e6957"
+(
+  cd "$repo_root/provider-agent" && \
+  OPENINFRA_LIVE_IMAGE_URL="$UBUNTU_IMAGE_URL" OPENINFRA_LIVE_IMAGE_SHA256="$UBUNTU_IMAGE_SHA256" \
+    cargo test -p agent-executor a_public_image_host_downloads_and_verifies_through_the_image_client -- --ignored --nocapture
+) || fail "row 2d: the Ubuntu image did not download and verify through the Agent's image client"
+log "row 2d: the Ubuntu image downloaded through the image client and its digest matched"
+
+# --- row 3: the tenant's signed stop; no VMM is left --------------------------------------------
+stop_out="$test_dir/tenant-stop.out"
+set +e
+"$E2E_BIN_DIR/tenantctl" stop \
+  --wallet "$tenant_seed" \
+  --chain "$chain_rpc" \
+  --lease-id "$lease" \
+  --wait-secs 300 >"$stop_out" 2>&1
+stop_rc=$?
+set -e
+[[ "$stop_rc" == "0" ]] || { cat "$stop_out" >&2; fail "row 3: the tenant's stop did not complete (rc=$stop_rc)"; }
+no_vmm() { ! sudo pgrep -f 'cloud-h[y]pervisor' >/dev/null 2>&1; }
+wait_until 300 10 "no VMM is left after lease $lease" no_vmm \
+  || { tail -80 "$agent_dir/start.log" >&2 || true; fail "row 3: a VMM is still running after the stop"; }
+log "row 3: the stop completed and no VMM is left"
+log "suite 108 first run: rows 0 to 3 passed"
+
+# --- row 3b (VH84 case A): the watcher is late at startup; a VM is refused, then started by the retry --
+# The watcher is stopped and the rules are erased; a new VM lease is submitted and funded. The Agent
+# refuses its start and names the missing table in its log. The watcher is started again, and the
+# Agent's retry starts the VM.
+log "row 3b: the watcher is late: a VM is submitted with no rules, refused, then started by the retry"
+"${compose[@]}" stop workload-network-policy >"$test_dir/watcher-stop3.out" 2>&1 \
+  || { cat "$test_dir/watcher-stop3.out" >&2; fail "row 3b: could not stop the watcher"; }
+sudo -n nft list ruleset >"$test_dir/ruleset-before-3b.nft" || fail "row 3b: could not save the ruleset"
+sudo -n nft flush ruleset || fail "row 3b: nft flush ruleset failed"
+refusals_before="$(grep -c "not loaded" "$agent_dir/start.log" || true)"
+workload2="$(uuidgen)"
+set +e
+"$tenantctl" submit \
+  --wallet "$tenant_seed" \
+  --chain "$chain_rpc" \
+  --mailboxes "http://127.0.0.1:${mailbox_port}" \
+  --vm-image-url "$vm_url" --vm-image-sha256 "$vm_sha" --requires-vm \
+  --workload-id "$workload2" \
+  --cpu-millicores 1000 --ram-mb 512 --storage-gb 1 \
+  --duration-blocks 20000 \
+  --wait-secs 60 >"$test_dir/tenant-submit-3b.out" 2>&1
+set -e
+lease2="$(sed -n 's/^lease: *//p' "$test_dir/tenant-submit-3b.out" | head -1)"
+[[ "$lease2" =~ ^[0-9]+$ ]] || { cat "$test_dir/tenant-submit-3b.out" >&2; fail "row 3b: no lease id for the late-watcher VM"; }
+"$repo_root/deployments/scripts/fund-dev-providers.sh" "$tenant_account:suite108-tenant-3b" >"$test_dir/fund-3b.out" 2>&1 \
+  || { cat "$test_dir/fund-3b.out" >&2; fail "row 3b: could not fund the tenant for the escrow"; }
+"$tenantctl" escrow fund --wallet "$tenant_seed" --chain "$chain_rpc" --lease "$lease2" --provider "$agent_account" \
+  --max-charge 600 --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 --schema 1 \
+  --cpu-millicores 1000 --ram-mb 512 --storage-gb 1 --network-mb-per-second 0 --yes >"$test_dir/escrow-3b.out" 2>&1 \
+  || { cat "$test_dir/escrow-3b.out" >&2; fail "row 3b: the escrow of lease $lease2 could not be funded"; }
+wait_until 120 5 "the Agent refuses the VM of lease $lease2 and names the missing table" \
+  refused_since "$refusals_before" \
+  || { tail -60 "$agent_dir/start.log" >&2 || true; fail "row 3b: the Agent did not refuse the VM with the missing table named"; }
+vmm_gone || fail "row 3b: a VMM runs while the rules are missing"
+log "row 3b: the VM is refused and the log names the missing table"
+sudo -n nft flush ruleset || fail "row 3b: could not clear the rules before the restore"
+sudo -n nft -f "$test_dir/ruleset-before-3b.nft" || fail "row 3b: could not restore the ruleset"
+start_watcher
+wait_until 60 5 "the shared table is loaded again" shared_loaded || fail "row 3b: the watcher did not load the table again"
+wait_until 240 10 "the retry starts the VM of lease $lease2" vm_running \
+  || { tail -60 "$agent_dir/start.log" >&2 || true; fail "row 3b: the retry did not start the VM of lease $lease2"; }
+log "row 3b: the retry started the VM of lease $lease2"
+set +e
+"$E2E_BIN_DIR/tenantctl" stop --wallet "$tenant_seed" --chain "$chain_rpc" --lease-id "$lease2" --wait-secs 300 >"$test_dir/tenant-stop-3b.out" 2>&1
+stop3b_rc=$?
+set -e
+[[ "$stop3b_rc" == "0" ]] || { cat "$test_dir/tenant-stop-3b.out" >&2; fail "row 3b: the stop of lease $lease2 did not complete"; }
+wait_until 300 10 "no VMM is left after lease $lease2" vmm_gone || fail "row 3b: a VMM is still running after the stop"
+
+row4_vms_off
