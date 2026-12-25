@@ -318,9 +318,9 @@ const MISSING_PASSES_BEFORE_SHUTDOWN: u32 = 2;
 const UNANSWERED_PASSES_BEFORE_SHUTDOWN: u32 = 4;
 
 impl VmExecutor {
-    /// Looks at the isolation table again on a lease pass. A flushed table is loaded again from
-    /// the saved list, and the guard tables of each VM are loaded again in the same pass. A VM is
-    /// shut down, with its disk kept, only when that cannot be done on two passes in a row.
+    /// Looks at the isolation again on a lease pass. The Agent loads its own VM table again, with the
+    /// guard tables of each VM, in the same pass; the shared table is the watcher's to load. A VM is
+    /// shut down, with its disk kept, only when the isolation stays missing over the passes allowed.
     pub async fn watch_isolation(&self) -> Result<(), ExecutorError> {
         use std::sync::atomic::Ordering::SeqCst;
         let Some(watch) = self.isolation.as_ref() else {
@@ -336,7 +336,7 @@ impl VmExecutor {
                 match self.reload_table(watch) {
                     Ok(()) => match firewall::isolation_state(watch.runner.as_ref(), watch.ids) {
                         firewall::IsolationState::Loaded => {
-                            info!("the isolation table was loaded again from the saved list");
+                            info!("the isolation rules were loaded again");
                         }
                         _ => missing = Some(reason),
                     },
@@ -680,8 +680,8 @@ impl VmExecutor {
             })?;
         }
         executor.recover().await?;
-        // The isolation table is looked at again on each lease pass, which loads it again from the
-        // saved list before any VM is shut down (a start is not a reason to shut down).
+        // The isolation is looked at again on each lease pass, which loads this Agent's VM table again
+        // before any VM is shut down (a start is not a reason to shut down).
         Ok(executor)
     }
 
@@ -3830,8 +3830,8 @@ mod tests {
         );
     }
 
-    /// A flush of the table is loaded again from the saved list in the same pass: the VM keeps
-    /// running and nothing is shut down.
+    /// A flushed VM table is loaded again by the Agent in the same pass: the VM keeps running and
+    /// nothing is shut down. The shared table is the watcher's, so it stays missing in this pass.
     #[tokio::test]
     async fn a_flushed_table_is_loaded_again_in_the_same_pass() {
         let directory = tempfile::tempdir().expect("dir");
@@ -3857,7 +3857,7 @@ mod tests {
             vec![
                 nft_output(1),             // the table is listed: gone after the flush
                 nft_output(0),             // the tables are listed: nft answers
-                nft_output(0),             // the saved list is loaded again
+                nft_output(0),             // this Agent's VM table is loaded again
                 table_listing_with_rule(), // and the table is there, with this Agent's rule
                 shared_listing(),          // and the shared table has its forward and input chains
             ],
