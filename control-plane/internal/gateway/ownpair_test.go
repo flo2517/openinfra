@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
@@ -174,3 +175,87 @@ func TestBothVersionOneDigestsSurviveARestart(t *testing.T) {
 }
 
 func hexOf(b [32]byte) string { return hex.EncodeToString(b[:]) }
+
+// A withdrawal closes the lease's names without calling LeaseOver: the group's floors are not
+// touched by a version 1 withdrawal.
+func TestAVersionOneWithdrawalDoesNotEndTheLease(t *testing.T) {
+	f := newOwnFixture(t)
+	f.pairOn = true
+	in := f.intake(t, true)
+	name := "shop.example.com"
+	if code := postTo(t, in.Handler(), "/v2/pair", pairOf(t, f, name, 2, 4000, 2, 5000)); code != http.StatusNoContent {
+		t.Fatalf("pair: want 204, got %d", code)
+	}
+	if code := postTo(t, in.Handler(), "/v2/pair", pairOf(t, f, name, 3, 100, 3, 5000)); code != http.StatusAccepted {
+		t.Fatalf("withdrawal: want 202, got %d", code)
+	}
+	if len(f.overHooks) != 0 {
+		t.Fatalf("a version 1 withdrawal called LeaseOver for %v", f.overHooks)
+	}
+}
+
+// After the version 1 declaration is withdrawn, a version 2 declaration alone waits: nothing in
+// force answers for the lease (202), and the name stays closed.
+func TestAVersionTwoAfterAWithdrawalWaits(t *testing.T) {
+	f := newOwnFixture(t)
+	f.pairOn = true
+	in := f.intake(t, true)
+	name := "shop.example.com"
+	if code := postTo(t, in.Handler(), "/v2/pair", pairOf(t, f, name, 2, 4000, 2, 5000)); code != http.StatusNoContent {
+		t.Fatalf("pair: want 204, got %d", code)
+	}
+	if code := postTo(t, in.Handler(), "/v2/pair", pairOf(t, f, name, 3, 100, 3, 5000)); code != http.StatusAccepted {
+		t.Fatalf("withdrawal: want 202, got %d", code)
+	}
+	if code := ownPost(t, in.Handler(), f.declaration(t, name, 7, 4)); code != http.StatusAccepted {
+		t.Fatalf("v2 after the withdrawal: want 202, got %d", code)
+	}
+	if _, _, _, ok := in.OwnDeclaration(name, 7); ok {
+		t.Fatal("a name opened after the version 1 declaration was withdrawn")
+	}
+}
+
+// The version 1 record of an ended lease is freed, so it does not count against the limits.
+func TestAnEndedLeaseFreesItsVersionOneRecord(t *testing.T) {
+	f := newOwnFixture(t)
+	f.pairOn = true
+	in := f.intake(t, true)
+	if code := postTo(t, in.Handler(), "/v2/pair", pairOf(t, f, "shop.example.com", 1, 4000, 1, 5000)); code != http.StatusNoContent {
+		t.Fatalf("pair: want 204, got %d", code)
+	}
+	in.LeaseEnded(7)
+	in.mu.Lock()
+	_, held := in.v1[7]
+	in.mu.Unlock()
+	if held {
+		t.Fatal("the version 1 record of an ended lease is still held")
+	}
+}
+
+// A signature that does not verify is refused before the head is read.
+func TestAnUnsignedPairIsRefusedFirst(t *testing.T) {
+	f := newOwnFixture(t)
+	f.pairOn = true
+	in := f.intake(t, true)
+	d1 := signedV1(t, f, 1, 4000)
+	d1.Signature = append([]byte{}, d1.Signature...)
+	d1.Signature[0] ^= 0xff
+	body, err := EncodeOwnPair(wireOf(d1), f.declarationExpiring(t, "shop.example.com", 7, 1, 5000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := postTo(t, in.Handler(), "/v2/pair", body); code != http.StatusUnauthorized {
+		t.Fatalf("unsigned version 1: want 401, got %d", code)
+	}
+}
+
+// The pair feature needs the group's account: without it the intake does not start.
+func TestThePairFeatureNeedsTheGroupAccount(t *testing.T) {
+	f := newOwnFixture(t)
+	_, err := NewOwnIntake(OwnIntakeConfig{Enabled: true, Gateway: f.gateway, OwnGenesis: f.genesis,
+		Leases: f.leases, Head: func(context.Context) (string, uint64, error) { return "0x", 100, nil },
+		Table: f.table, PairEnabled: true})
+	if err == nil {
+		t.Fatal("the pair feature started without the group's account")
+	}
+}

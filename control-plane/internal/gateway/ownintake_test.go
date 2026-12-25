@@ -70,12 +70,13 @@ func newOwnFixture(t *testing.T) *ownFixture {
 func (f *ownFixture) intake(t *testing.T, enabled bool) *OwnIntake {
 	t.Helper()
 	cfg := OwnIntakeConfig{
-		Enabled:     enabled,
-		PairEnabled: f.pairOn,
-		StatePath:   f.statePath,
-		Gateway:     f.gateway,
-		OwnGenesis:  f.genesis,
-		Leases:      f.leases,
+		Enabled:       enabled,
+		PairEnabled:   f.pairOn,
+		GroupConsumer: [32]byte{0x99},
+		StatePath:     f.statePath,
+		Gateway:       f.gateway,
+		OwnGenesis:    f.genesis,
+		Leases:        f.leases,
 		Head: func(context.Context) (string, uint64, error) {
 			return "0xhead", 100, nil
 		},

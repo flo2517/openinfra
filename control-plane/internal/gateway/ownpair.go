@@ -111,6 +111,11 @@ func (in *OwnIntake) servePair(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	// The signature is checked before any chain read or log line.
+	if err := VerifyDeclaration(d1); err != nil {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
 	d2, err := ownname.Decode(v2b)
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
@@ -136,18 +141,13 @@ func (in *OwnIntake) servePair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if withdrawal {
-		in.withdrawV1(d1, digest1)
-		w.WriteHeader(http.StatusAccepted)
+		w.WriteHeader(in.withdrawV1(d1, digest1))
 		return
 	}
+	// The version 1 declaration is kept inside the same locked step as the name.
 	cw := &codeWriter{}
-	in.serveBody(cw, r, v2b, true)
-	if cw.code != http.StatusNoContent {
-		w.WriteHeader(cw.code)
-		return
-	}
-	in.storeV1(d1, digest1)
-	w.WriteHeader(http.StatusNoContent)
+	in.serveBody(cw, r, v2b, &pairV1{d: d1, digest: digest1})
+	w.WriteHeader(cw.code)
 }
 
 // checkV1 checks the version 1 declaration of a pair against the finalized head and the version 2
@@ -178,9 +178,6 @@ func (in *OwnIntake) checkV1(ctx context.Context, d1 IngressDeclaration, d2 ownn
 	}
 	if in.cfg.GroupConsumer != ([32]byte{}) && facts.Consumer == in.cfg.GroupConsumer {
 		return http.StatusConflict, "a lease of the group is not served by the pair", false
-	}
-	if err := VerifyDeclaration(d1); err != nil {
-		return http.StatusUnauthorized, "the version 1 declaration does not verify", false
 	}
 	digest1, err := DeclarationDigest(d1)
 	if err != nil {
@@ -228,17 +225,56 @@ func (in *OwnIntake) checkV1(ctx context.Context, d1 IngressDeclaration, d2 ownn
 	return 0, "", false
 }
 
-// holdsV1 says whether a version 1 declaration is held for the lease.
-func (in *OwnIntake) holdsV1(lease uint64) bool {
-	in.mu.Lock()
-	defer in.mu.Unlock()
-	_, ok := in.v1[lease]
-	return ok
+// pairV1 is the version 1 declaration of a pair that the pair handler checked. It is kept with the
+// name, inside the same locked step as the name.
+type pairV1 struct {
+	d      IngressDeclaration
+	digest [32]byte
 }
 
-// storeV1 keeps a version 1 declaration that opened a name. A newer digest keeps the one it
-// replaces until that one expires.
-func (in *OwnIntake) storeV1(d IngressDeclaration, digest [32]byte) {
+// v1Fits checks a version 1 declaration against the floor and the limits as they are now. The
+// caller holds decideMu, so nothing can change between this check and the write.
+func (in *OwnIntake) v1Fits(d IngressDeclaration, digest [32]byte) (int, string) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	h := hex.EncodeToString(digest[:])
+	if cur, held := in.v1[d.Lease]; held {
+		if d.Revision < cur.Revision {
+			return http.StatusConflict, "version 1 revision is below the floor"
+		}
+		if d.Revision == cur.Revision && h != cur.Digest {
+			return http.StatusConflict, "version 1 revision is equal to the floor with another digest"
+		}
+		return 0, ""
+	}
+	mine := 0
+	acct := hex.EncodeToString(d.Account[:])
+	for _, v := range in.v1 {
+		if v.Account == acct {
+			mine++
+		}
+	}
+	if len(in.v1) >= maxOwnDecls {
+		return http.StatusTooManyRequests, "the gateway holds its maximum of leases"
+	}
+	if mine >= maxOwnDeclsPerAccount {
+		return http.StatusTooManyRequests, "this account holds its share of leases"
+	}
+	return 0, ""
+}
+
+// holdsV1InForce says whether a version 1 declaration in force, on this port, is held for the lease.
+// A withdrawn or expired record is not in force.
+func (in *OwnIntake) holdsV1InForce(lease, number uint64, port uint16) bool {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	v, ok := in.v1[lease]
+	return ok && v.Expiry > number && v.Port == port
+}
+
+// putV1 keeps a version 1 declaration that opened a name. A newer digest keeps the one it
+// replaces until that one expires. The caller holds decideMu.
+func (in *OwnIntake) putV1(d IngressDeclaration, digest [32]byte) {
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	h := hex.EncodeToString(digest[:])
@@ -256,23 +292,33 @@ func (in *OwnIntake) storeV1(d IngressDeclaration, digest [32]byte) {
 	in.saveLocked()
 }
 
-// withdrawV1 records a withdrawal above the floor: it closes every own name of the lease and
-// keeps the withdrawn revision as the floor.
-func (in *OwnIntake) withdrawV1(d IngressDeclaration, digest [32]byte) {
-	in.closeLeaseNames(d.Lease)
+// withdrawV1 records a withdrawal above the floor: it closes every own name of the lease and keeps
+// the withdrawn revision as the floor. It writes only for a lease that holds a version 1 declaration,
+// and it checks the floor under decideMu, after the lookups.
+func (in *OwnIntake) withdrawV1(d IngressDeclaration, digest [32]byte) int {
+	in.decideMu.Lock()
+	defer in.decideMu.Unlock()
 	in.mu.Lock()
-	defer in.mu.Unlock()
-	if in.v1 == nil {
-		in.v1 = map[uint64]ownV1Rec{}
+	cur, held := in.v1[d.Lease]
+	in.mu.Unlock()
+	if !held {
+		return http.StatusAccepted
 	}
+	if d.Revision <= cur.Revision {
+		return http.StatusConflict
+	}
+	in.closeLeaseNamesLocked(d.Lease)
+	in.mu.Lock()
 	in.v1[d.Lease] = ownV1Rec{Revision: d.Revision, Digest: hex.EncodeToString(digest[:]), Expiry: d.Expiry,
 		Account: hex.EncodeToString(d.Account[:]), Port: d.Port}
 	in.saveLocked()
+	in.mu.Unlock()
+	return http.StatusAccepted
 }
 
-// closeLeaseNames closes the own names a lease serves without touching the revision floor.
-func (in *OwnIntake) closeLeaseNames(lease uint64) {
-	in.decideMu.Lock()
+// closeLeaseNamesLocked closes the own names a lease serves, keeping the revision floor. The caller
+// holds decideMu. It does not call LeaseOver: that hook ends the group's floors as well.
+func (in *OwnIntake) closeLeaseNamesLocked(lease uint64) {
 	in.mu.Lock()
 	var gone []string
 	for key, d := range in.decls {
@@ -289,12 +335,8 @@ func (in *OwnIntake) closeLeaseNames(lease uint64) {
 		}
 	}
 	in.mu.Unlock()
-	in.decideMu.Unlock()
 	for _, name := range closeNow {
 		in.cfg.Table.CloseName(name)
 	}
 	in.cfg.Table.LeaseDown(lease, "the version 1 declaration of the lease was withdrawn")
-	if in.cfg.LeaseOver != nil {
-		in.cfg.LeaseOver(lease)
-	}
 }

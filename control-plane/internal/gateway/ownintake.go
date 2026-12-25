@@ -220,6 +220,10 @@ func NewOwnIntake(cfg OwnIntakeConfig) (*OwnIntake, error) {
 	if cfg.Leases == nil || cfg.Head == nil || cfg.Table == nil {
 		return nil, ErrOwnIntakeConfig
 	}
+	// The pair needs the group's account: without it a lease of the group could carry an own name.
+	if cfg.PairEnabled && cfg.GroupConsumer == ([32]byte{}) {
+		return nil, ErrOwnIntakeConfig
+	}
 	in := &OwnIntake{cfg: cfg, revisions: map[string]ownRev{}, decls: map[string]ownDecl{},
 		lookups: map[string][]time.Time{}, inflight: make(chan struct{}, maxLookupsInFlight)}
 	in.v1 = map[uint64]ownV1Rec{}
@@ -256,6 +260,7 @@ func (in *OwnIntake) LeaseEnded(lease uint64) int {
 			delete(in.revisions, k) // DN32: an ended lease keeps no pairs
 		}
 	}
+	delete(in.v1, lease) // an ended lease keeps no version 1 record either
 	in.saveLocked()
 	in.mu.Unlock()
 	// DN36: the other leases of a name keep it. A name with no entry left is closed here, so it is
@@ -349,20 +354,15 @@ func (in *OwnIntake) serve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusRequestEntityTooLarge)
 		return
 	}
-	in.serveBody(w, r, body, false)
+	in.serveBody(w, r, body, nil)
 }
 
 // serveBody decides one version 2 declaration that is already read. v1Ok says that the same
 // request carried a version 1 declaration for the lease, checked by the pair handler.
-func (in *OwnIntake) serveBody(w http.ResponseWriter, r *http.Request, body []byte, v1Ok bool) {
+func (in *OwnIntake) serveBody(w http.ResponseWriter, r *http.Request, body []byte, pair *pairV1) {
 	d, err := ownname.Decode(body)
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if in.cfg.PairEnabled && !v1Ok && !in.holdsV1(d.Lease) {
-		// Pair mode: a name opens only while a version 1 declaration is held for its lease.
-		w.WriteHeader(http.StatusAccepted)
 		return
 	}
 	// The signature is checked before any state or network read.
@@ -379,6 +379,12 @@ func (in *OwnIntake) serveBody(w http.ResponseWriter, r *http.Request, body []by
 	hash, number, err := in.cfg.Head(ctx)
 	if err != nil || !in.advance(number) {
 		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if in.cfg.PairEnabled && pair == nil && d.Expiry > number && !in.holdsV1InForce(d.Lease, number, d.Port) {
+		// Pair mode: a name opens only while a version 1 declaration in force, on this port, is held
+		// for its lease. A withdrawal (an expiry at or below the head) needs none.
+		w.WriteHeader(http.StatusAccepted)
 		return
 	}
 	ctx = WithFinalizedHead(ctx, hash)
@@ -497,6 +503,15 @@ func (in *OwnIntake) serveBody(w http.ResponseWriter, r *http.Request, body []by
 		w.WriteHeader(code)
 		return
 	}
+	if pair != nil {
+		// The version 1 floor is checked again here, under the decision lock, so a pair that
+		// started earlier cannot overtake a newer one.
+		if code, reason := in.v1Fits(pair.d, pair.digest); code != 0 {
+			log.Printf("gateway: own-domain pair refused for lease %d: %s", d.Lease, reason)
+			w.WriteHeader(code)
+			return
+		}
+	}
 	entry := ownname.Entry{Tenant: accountHex, Lease: d.Lease, Declaration: hex.EncodeToString(h[:])}
 	switch {
 	case state.Held && !otherHolder:
@@ -510,6 +525,9 @@ func (in *OwnIntake) serveBody(w http.ResponseWriter, r *http.Request, body []by
 	}
 	if err == nil {
 		in.markVerified(d.FullName, d.Lease)
+		if pair != nil {
+			in.putV1(pair.d, pair.digest)
+		}
 	}
 	if err == nil && otherHolder {
 		// DN44, DN45: a move drops every entry of the old account for this name, so none of its
@@ -768,6 +786,10 @@ func (in *OwnIntake) Sweep(ctx context.Context) {
 	for k, d := range in.decls {
 		keys = append(keys, k)
 		leases[d.Lease] = true
+	}
+	// A version 1 record with no name left is checked too, so its lease's end frees it.
+	for l := range in.v1 {
+		leases[l] = true
 	}
 	in.mu.Unlock()
 	sort.Strings(keys)
