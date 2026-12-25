@@ -243,7 +243,7 @@ func TestEnsureLeaseCompletedSignsRequestCompletionAsTheConsumer(t *testing.T) {
 	chain.onSubmit = func(*fakeScheduleChain) { setLeaseState(chain, leaseID, leaseStateCompleted) }
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	lease, err := registrar.EnsureLeaseCompleted(ctx, leaseID)
+	lease, err := registrar.EnsureLeaseCompleted(ctx, leaseID, hash)
 	if err != nil || lease.State != leaseStateCompleted {
 		t.Fatalf("%+v, %v", lease, err)
 	}
@@ -257,7 +257,7 @@ func TestEnsureLeaseCompletedSignsRequestCompletionAsTheConsumer(t *testing.T) {
 	assertNoSudoOnTheLeasePath(t, chain)
 
 	// Repeating it is a no-op on a Completed lease.
-	if _, err := registrar.EnsureLeaseCompleted(ctx, leaseID); err != nil || len(chain.submitted) != 1 {
+	if _, err := registrar.EnsureLeaseCompleted(ctx, leaseID, hash); err != nil || len(chain.submitted) != 1 {
 		t.Fatalf("repeat: %v, submitted %d", err, len(chain.submitted))
 	}
 }
@@ -271,7 +271,7 @@ func TestEnsureLeaseCompletedEndsADisputedLease(t *testing.T) {
 	chain.onSubmit = func(*fakeScheduleChain) { setLeaseState(chain, leaseID, leaseStateCompleted) }
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	lease, err := registrar.EnsureLeaseCompleted(ctx, leaseID)
+	lease, err := registrar.EnsureLeaseCompleted(ctx, leaseID, hash)
 	if err != nil || lease.State != leaseStateCompleted || len(chain.submitted) != 1 {
 		t.Fatalf("%+v, %v, submitted %d", lease, err, len(chain.submitted))
 	}
@@ -281,7 +281,7 @@ func TestEnsureLeaseCompletedRefusesALeaseTheBridgeDoesNotOwn(t *testing.T) {
 	chain := &fakeScheduleChain{storage: map[string][]byte{}}
 	registrar := newLeaseTestRegistrar(t, chain)
 	chain.put(leaseStorageKey(1), leaseStorageRecord(providerAccount(0x11), providerAccount(0x33), [32]byte{4}, leaseStateActive))
-	if _, err := registrar.EnsureLeaseCompleted(context.Background(), 1); err == nil {
+	if _, err := registrar.EnsureLeaseCompleted(context.Background(), 1, [32]byte{4}); err == nil {
 		t.Fatal("completing another tenant's lease must be refused before anything is signed")
 	}
 	if len(chain.submitted) != 0 {
@@ -321,4 +321,35 @@ func TestLeaseHandshakeCreateThenProviderActivationThenWait(t *testing.T) {
 		t.Fatalf("submitted %d extrinsics, want exactly the create_lease", len(chain.submitted))
 	}
 	assertNoSudoOnTheLeasePath(t, chain)
+}
+
+// A restored database can hold an id under which this account has another
+// workload's lease: nothing is signed for it.
+func TestEnsureLeaseCompletedLeavesAnotherWorkloadsLease(t *testing.T) {
+	const leaseID = 31
+	chain := &fakeScheduleChain{storage: map[string][]byte{}}
+	registrar := newLeaseTestRegistrar(t, chain)
+	chain.put(leaseStorageKey(leaseID), leaseStorageRecord(providerAccount(0x11), registrar.account, [32]byte{4}, leaseStateActive))
+	_, err := registrar.EnsureLeaseCompleted(context.Background(), leaseID, [32]byte{5})
+	if !errors.Is(err, ErrLeaseOfAnotherWorkload) || len(chain.submitted) != 0 {
+		t.Fatalf("err = %v with %d submissions, want another workload's lease left alone", err, len(chain.submitted))
+	}
+}
+
+// An id another account holds asks for another one, and nothing is signed
+// under it.
+func TestEnsureLeaseCreatedReportsATakenID(t *testing.T) {
+	const leaseID = 31
+	provider, hash := providerAccount(0x11), [32]byte{4}
+	for name, state := range map[string]byte{"live": leaseStateActive, "ended": leaseStateCompleted} {
+		t.Run(name, func(t *testing.T) {
+			chain := &fakeScheduleChain{storage: map[string][]byte{}}
+			registrar := newLeaseTestRegistrar(t, chain)
+			chain.put(leaseStorageKey(leaseID), leaseStorageRecord(provider, providerAccount(0x77), hash, state))
+			_, err := registrar.EnsureLeaseCreated(context.Background(), leaseID, provider, hash, leaseTestDuration)
+			if !errors.Is(err, ErrLeaseNumberTaken) || len(chain.submitted) != 0 {
+				t.Fatalf("err = %v with %d submissions, want the id reported as taken", err, len(chain.submitted))
+			}
+		})
+	}
 }

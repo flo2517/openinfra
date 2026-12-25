@@ -165,8 +165,14 @@ fn a_failed_challenge_window_costs_the_day_and_not_the_bond() {
 }
 
 #[test]
-fn an_upheld_dispute_clears_the_days_failure() {
-    for upheld in [true, false] {
+fn an_upheld_dispute_judges_the_days_round_on_the_ruled_score() {
+    for (ruled, passed, failed) in [
+        (None, false, true),
+        (Some(0), false, true),
+        (Some(4_000), false, true),
+        (Some(5_000), false, false),
+        (Some(10_000), true, false),
+    ] {
         let validators = [id(11), id(12), id(13), id(14), id(15)];
         let (node, tenant) = (id(1), id(2));
         let mut accounts = validators.to_vec();
@@ -194,12 +200,15 @@ fn an_upheld_dispute_clears_the_days_failure() {
                 node.clone(),
                 first,
                 DIMENSION,
-                upheld,
-                upheld.then_some(0),
+                ruled.is_some(),
+                ruled,
             ));
             let day = day(&node, first);
             assert!(!day.is_disputed(first) && day.is_challenged(first));
-            assert_eq!(day.has_failed(first), !upheld);
+            assert_eq!(
+                (day.has_passed(first), day.has_failed(first)),
+                (passed, failed)
+            );
         });
     }
 }

@@ -824,13 +824,17 @@ func (r *PostgresRepository) assignLeaseOnce(ctx context.Context, item Workload,
 		return 0, ErrCapacityExceeded
 	}
 
+	number, err := freeLeaseID(ctx, tx)
+	if err != nil {
+		return 0, err
+	}
 	err = tx.QueryRow(ctx, `
 		UPDATE workloads
-		SET state='LEASE_PENDING', provider_id=$2, lease_id=nextval('workload_lease_id_seq'), resource_hash=$3,
+		SET state='LEASE_PENDING', provider_id=$2, lease_id=$6, resource_hash=$3,
 		    version=version+1, updated_at=now(), worker_id=NULL, worker_lease_until=NULL
 		WHERE workload_id=$1 AND state='SCHEDULING' AND version=$4 AND worker_id=$5 AND worker_lease_until>now()
 		RETURNING lease_id`,
-		item.WorkloadID, providerID, resourceHash[:], item.Version, item.WorkerID,
+		item.WorkloadID, providerID, resourceHash[:], item.Version, item.WorkerID, number,
 	).Scan(&leaseID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, ErrConflict
@@ -865,7 +869,7 @@ func (r *PostgresRepository) assignLeaseOnce(ctx context.Context, item Workload,
 // for the workload's LIFECYCLE state, not for which provider it runs on.
 //
 // leaseID is the chain-assigned id (pallet-scheduling's partitioned space),
-// not a nextval of workload_lease_id_seq; resourceHash is the lease's
+// not one the Control Plane drew; resourceHash is the lease's
 // resource_hash as finalized on-chain. The transition is the same
 // SCHEDULING -> LEASE_PENDING CAS AssignLease performs, guarded by the claim
 // (version, worker id, unexpired lease), so a worker that lost its claim
@@ -906,63 +910,75 @@ func (r *PostgresRepository) AssignOnChainLease(ctx context.Context, item Worklo
 // hard-codes the same number.
 const OnChainLeaseFirstID uint64 = 1 << 32
 
-// StartLeaseNumbers moves a lease sequence that has given out no number yet to
-// a random point in the lower half of the ids a caller may choose. The chain
-// keys leases by id across all accounts, and Portals that share a chain do not
-// coordinate (ADR-064): databases that all count from 1 would ask for each
-// other's ids, which the chain refuses. A sequence already in use is left as
-// it is.
-func (r *PostgresRepository) StartLeaseNumbers(ctx context.Context) error {
-	number, err := randomLeaseNumber()
+// A lease id this Control Plane chooses is drawn at random for each lease, in
+// 1..2^32-1. The chain keys leases by id across all accounts and Portals that
+// share it do not coordinate (ADR-064), so an id that follows from earlier ones
+// could be taken ahead of time, and a database restored from a backup would
+// give out ids of its own newer leases.
+
+// leaseIDDraws bounds how often a draw this database already uses is redone.
+const leaseIDDraws = 8
+
+func randomLeaseID() (int64, error) {
+	offset, err := rand.Int(rand.Reader, big.NewInt(int64(OnChainLeaseFirstID-1)))
 	if err != nil {
-		return err
+		return 0, fmt.Errorf("draw a lease id: %w", err)
 	}
-	_, err = r.pool.Exec(ctx, `
-		SELECT setval('workload_lease_id_seq', $1::bigint, false)
-		WHERE NOT (SELECT is_called FROM workload_lease_id_seq)`, number)
-	if err != nil {
-		return fmt.Errorf("start the lease numbers: %w", err)
+	return offset.Int64() + 1, nil
+}
+
+// freeLeaseID draws an id that no workload of this database holds. The UNIQUE
+// constraint on lease_id still refuses a double drawn at the same moment.
+func freeLeaseID(ctx context.Context, tx pgx.Tx) (int64, error) {
+	for range leaseIDDraws {
+		number, err := randomLeaseID()
+		if err != nil {
+			return 0, err
+		}
+		var used bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM workloads WHERE lease_id=$1)`, number).Scan(&used); err != nil {
+			return 0, err
+		}
+		if !used {
+			return number, nil
+		}
 	}
-	return nil
+	return 0, errors.New("no free lease id was drawn")
 }
 
 // ReplaceLeaseNumber gives a workload in LEASE_PENDING another lease id, for
-// one the chain holds for another account. The sequence first jumps forward to
-// a random point, never back, so that two databases whose numbers run over each
-// other part at once. The new id is stored before anything is sent under it.
+// one the chain holds for another account. The new id is stored before anything
+// is sent under it.
 func (r *PostgresRepository) ReplaceLeaseNumber(ctx context.Context, item Workload) error {
 	held, err := strconv.ParseInt(item.LeaseID, 10, 64)
 	if err != nil {
 		return fmt.Errorf("parse the lease id: %w", err)
 	}
-	number, err := randomLeaseNumber()
-	if err != nil {
-		return err
+	for range leaseIDDraws {
+		number, err := randomLeaseID()
+		if err != nil {
+			return err
+		}
+		if number == held {
+			continue
+		}
+		command, err := r.pool.Exec(ctx, `
+			UPDATE workloads SET lease_id=$5, updated_at=now()
+			WHERE workload_id=$1 AND state='LEASE_PENDING' AND lease_id=$2 AND version=$3 AND worker_id=$4 AND worker_lease_until>now()`,
+			item.WorkloadID, held, item.Version, item.WorkerID, number)
+		var postgresError *pgconn.PgError
+		if errors.As(err, &postgresError) && postgresError.Code == "23505" {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("replace the lease id: %w", err)
+		}
+		if command.RowsAffected() != 1 {
+			return ErrConflict
+		}
+		return nil
 	}
-	if _, err := r.pool.Exec(ctx, `
-		SELECT setval('workload_lease_id_seq', GREATEST($1::bigint, nextval('workload_lease_id_seq')))`, number); err != nil {
-		return fmt.Errorf("move the lease numbers on: %w", err)
-	}
-	command, err := r.pool.Exec(ctx, `
-		UPDATE workloads SET lease_id=nextval('workload_lease_id_seq'), updated_at=now()
-		WHERE workload_id=$1 AND state='LEASE_PENDING' AND lease_id=$2 AND version=$3 AND worker_id=$4 AND worker_lease_until>now()`,
-		item.WorkloadID, held, item.Version, item.WorkerID)
-	if err != nil {
-		return fmt.Errorf("replace the lease id: %w", err)
-	}
-	if command.RowsAffected() != 1 {
-		return ErrConflict
-	}
-	return nil
-}
-
-// randomLeaseNumber draws from the lower half of the ids a caller may choose.
-func randomLeaseNumber() (int64, error) {
-	offset, err := rand.Int(rand.Reader, big.NewInt(int64(OnChainLeaseFirstID/2)))
-	if err != nil {
-		return 0, fmt.Errorf("draw a lease number: %w", err)
-	}
-	return offset.Int64() + 1, nil
+	return errors.New("no free lease id was drawn")
 }
 
 // OpenLease is the lease of a workload that no longer runs, not known to have
@@ -970,6 +986,9 @@ func randomLeaseNumber() (int64, error) {
 type OpenLease struct {
 	WorkloadID string
 	LeaseID    uint64
+	// ResourceHash is what the workload's lease was created with: a lease under
+	// LeaseID with another hash is not this workload's.
+	ResourceHash [32]byte
 	// KeepToTerm: the workload failed and its tenant did not ask for its stop.
 	KeepToTerm bool
 }
@@ -981,7 +1000,7 @@ func (r *PostgresRepository) ListOpenLeases(ctx context.Context, limit int) ([]O
 		return nil, nil
 	}
 	rows, err := r.pool.Query(ctx, `
-		SELECT workload_id, lease_id, state = 'FAILED' AND stop_request_id IS NULL
+		SELECT workload_id, lease_id, state = 'FAILED' AND stop_request_id IS NULL, COALESCE(resource_hash,'\x'::bytea)
 		FROM workloads
 		WHERE state IN ('STOPPED', 'FAILED') AND lease_id IS NOT NULL AND lease_released_at IS NULL
 		ORDER BY lease_checked_at ASC NULLS FIRST, updated_at
@@ -994,10 +1013,12 @@ func (r *PostgresRepository) ListOpenLeases(ctx context.Context, limit int) ([]O
 	for rows.Next() {
 		var lease OpenLease
 		var leaseID int64
-		if err := rows.Scan(&lease.WorkloadID, &leaseID, &lease.KeepToTerm); err != nil {
+		var resourceHash []byte
+		if err := rows.Scan(&lease.WorkloadID, &leaseID, &lease.KeepToTerm, &resourceHash); err != nil {
 			return nil, err
 		}
 		lease.LeaseID = uint64(leaseID)
+		copy(lease.ResourceHash[:], resourceHash)
 		leases = append(leases, lease)
 	}
 	return leases, rows.Err()

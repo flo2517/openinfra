@@ -526,7 +526,8 @@ const (
 	// addresses (ADR-080). The bridge signs none of their calls.
 	// spec_version 44 -> 45, transaction_version 28 -> 29: resolve_dispute takes the corrected score (ADR-018
 	// Amendment 2), an ended lease says why (ADR-045 Amendment 10), and close_unstarted_lease (Amendment 11).
-	supportedSpecVersion        = 45
+	// spec_version 45 -> 46: a ruling that upholds a dispute sets the provider's score (ADR-018 Amendment 3).
+	supportedSpecVersion        = 46
 	supportedTransactionVersion = 29
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
@@ -621,6 +622,10 @@ var ErrLeaseTerminalState = errors.New("lease reached a terminal or disputed sta
 // id, so the caller needs another one.
 var ErrLeaseNumberTaken = errors.New("the lease id is held by another account")
 
+// ErrLeaseOfAnotherWorkload reports a lease of this account under the id with
+// another resource hash than the workload's: it is not that workload's lease.
+var ErrLeaseOfAnotherWorkload = errors.New("the lease under this id is another workload's")
+
 type Registrar struct {
 	rpc        *RPCClient
 	privateKey ed25519.PrivateKey
@@ -661,7 +666,7 @@ type FinalizedLease struct {
 
 // EnsureLeaseCompleted returns only after the lease is Completed in finalized
 // storage. Repeating the call for an already completed lease is a no-op.
-func (r *Registrar) EnsureLeaseCompleted(ctx context.Context, leaseID uint64) (FinalizedLease, error) {
+func (r *Registrar) EnsureLeaseCompleted(ctx context.Context, leaseID uint64, resourceHash [32]byte) (FinalizedLease, error) {
 	if err := r.lock(ctx); err != nil {
 		return FinalizedLease{}, err
 	}
@@ -686,6 +691,9 @@ func (r *Registrar) EnsureLeaseCompleted(ctx context.Context, leaseID uint64) (F
 	}
 	if lease.Consumer != r.Account() {
 		return FinalizedLease{}, fmt.Errorf("lease %d is not owned by the bridge account", leaseID)
+	}
+	if lease.ResourceHash != resourceHash {
+		return FinalizedLease{}, fmt.Errorf("lease %d: %w", leaseID, ErrLeaseOfAnotherWorkload)
 	}
 	if lease.State == leaseStateCompleted {
 		return lease, nil

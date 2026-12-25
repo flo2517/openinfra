@@ -773,7 +773,7 @@ func (successfulLeases) EnsureLeaseCreated(context.Context, uint64, [32]byte, [3
 func (successfulLeases) WaitLeaseActive(context.Context, uint64, [32]byte, [32]byte, uint32) (blockchainbridge.FinalizedLease, error) {
 	return blockchainbridge.FinalizedLease{}, nil
 }
-func (successfulLeases) EnsureLeaseCompleted(context.Context, uint64) (blockchainbridge.FinalizedLease, error) {
+func (successfulLeases) EnsureLeaseCompleted(context.Context, uint64, [32]byte) (blockchainbridge.FinalizedLease, error) {
 	return blockchainbridge.FinalizedLease{}, nil
 }
 

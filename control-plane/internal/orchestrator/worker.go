@@ -101,7 +101,9 @@ type LeaseRegistrar interface {
 	// WaitLeaseActive returns once the provider's own activate_lease is
 	// visible in finalized storage (ADR-045 Amendment 2); it submits nothing.
 	WaitLeaseActive(context.Context, uint64, [32]byte, [32]byte, uint32) (blockchainbridge.FinalizedLease, error)
-	EnsureLeaseCompleted(context.Context, uint64) (blockchainbridge.FinalizedLease, error)
+	// EnsureLeaseCompleted completes the lease with that resource hash; another
+	// lease under the id is left as it is.
+	EnsureLeaseCompleted(context.Context, uint64, [32]byte) (blockchainbridge.FinalizedLease, error)
 }
 
 // OnChainScheduler is the orchestrator's view of pallet-scheduling (ADR-038
@@ -186,6 +188,7 @@ type SecurityGroupResolver interface {
 }
 
 type Worker struct {
+	leasesTaken         takenLeases
 	store               PersistentStore
 	directory           ProviderDirectory
 	leases              LeaseRegistrar
@@ -401,6 +404,7 @@ func (w *Worker) processItem(ctx context.Context, item workloadapi.Workload) err
 			// The next pass creates the lease under the new id. A crash here
 			// leaves either id stored, and the chain is read before anything is
 			// sent under it.
+			w.leasesTaken.note(time.Now())
 			if replaceErr := w.store.ReplaceLeaseNumber(ctx, item); replaceErr != nil {
 				err = errors.Join(err, replaceErr)
 			}
@@ -605,7 +609,12 @@ func (w *Worker) processItem(ctx context.Context, item workloadapi.Workload) err
 		}
 		chainCtx, chainCancel := context.WithTimeout(ctx, 30*time.Second)
 		defer chainCancel()
-		if _, err := w.leases.EnsureLeaseCompleted(chainCtx, leaseID); err != nil {
+		if _, err := w.leases.EnsureLeaseCompleted(chainCtx, leaseID, item.ResourceHash); err != nil {
+			if errors.Is(err, blockchainbridge.ErrLeaseOfAnotherWorkload) {
+				// Nothing of this workload's is left to end on chain.
+				slog.Warn("the lease under a stopped workload's id is another workload's; left as it is", "workload_id", item.WorkloadID, "lease_id", leaseID)
+				return w.store.MarkStopped(ctx, item, leaseID)
+			}
 			if errors.Is(err, blockchainbridge.ErrLeaseNotActivated) {
 				// The container is stopped. Retrying here would hold the workload in
 				// STOPPING for as long as the chain keeps the lease Created, so it ends
