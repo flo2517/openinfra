@@ -49,8 +49,9 @@ type Admitted struct {
 	// lapsed is set for good when the admission is refused for a reason that
 	// cannot recover on its own.
 	lapsed error
-	// lapseMu guards lapsed: the sweep reads it while requests renew the admission.
-	lapseMu sync.Mutex
+	// lapse guards lapsed: the sweep reads it while requests renew the admission. A pointer, so the
+	// admission can be copied (its lapse state is shared by every copy).
+	lapse *lapseState
 }
 
 // RenewEvery is how old, in finalized blocks, an admission gets before the
@@ -103,7 +104,7 @@ func Admit(chain Chain, queueID []byte, policy tenantclient.QueuePolicy, replica
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrChainUnreadable, err)
 	}
-	return &Admitted{QueueID: append([]byte(nil), queueID...), Policy: policy, Commitment: commitment,
+	return &Admitted{lapse: &lapseState{}, QueueID: append([]byte(nil), queueID...), Policy: policy, Commitment: commitment,
 		Version: rec.Version, ReplicaSet: replicaSet, AdmittedAt: height}, nil
 }
 
@@ -191,15 +192,29 @@ func (a *Admitted) AllowsConsumer(account [32]byte) bool {
 // successful check. A lapsed admission serves nothing, and its reader list must not be used for anything else.
 func (a *Admitted) Lapsed() bool { return a.lapsedErr() != nil }
 
+// lapseState is the lapse of one admission, under its own lock.
+type lapseState struct {
+	mu  sync.Mutex
+	err error
+}
+
+// An admission built as a literal (tests and harnesses only, not Admit) has no lapse state: it never lapses
+// and cannot remember one.
 func (a *Admitted) lapsedErr() error {
-	a.lapseMu.Lock()
-	defer a.lapseMu.Unlock()
-	return a.lapsed
+	if a.lapse == nil {
+		return nil
+	}
+	a.lapse.mu.Lock()
+	defer a.lapse.mu.Unlock()
+	return a.lapse.err
 }
 
 func (a *Admitted) setLapsed(err error) error {
-	a.lapseMu.Lock()
-	defer a.lapseMu.Unlock()
-	a.lapsed = err
+	if a.lapse == nil {
+		return err
+	}
+	a.lapse.mu.Lock()
+	defer a.lapse.mu.Unlock()
+	a.lapse.err = err
 	return err
 }
