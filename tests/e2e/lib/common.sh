@@ -586,7 +586,8 @@ register_and_verify_agent_provider() {
 withdraw_agent_offer() {
   local work_dir="$1" output
   [[ -f "$work_dir/config.yaml" ]] || return 0
-  if output="$(cd "$work_dir" && timeout 180 "$E2E_BIN_DIR/agent-cli" pause 2>&1)"; then
+  # The state folder of a wrapped (root) Agent is root-only, so the pause goes through the same wrapper.
+  if output="$(cd "$work_dir" && timeout 180 ${E2E_AGENT_WRAPPER:-} "$E2E_BIN_DIR/agent-cli" pause 2>&1)"; then
     log "the offer of the agent in $work_dir is off the chain"
   else
     log "WARNING: the agent in $work_dir may still have an offer on chain; a later suite's lease can go to it: $(tail -n 3 <<<"$output")"
@@ -692,7 +693,11 @@ start_provider_agent() {
   agent_disk_settings
   local work_dir="$1" listen_port="$2" storage_section="${3:-}" extra_section="${4:-}"
   mkdir -p "$work_dir"
-  register_cleanup "rm -rf \"$work_dir\""
+  if [[ -n "${E2E_AGENT_WRAPPER:-}" ]]; then
+    register_cleanup "sudo rm -rf \"$work_dir\""  # root-owned state inside
+  else
+    register_cleanup "rm -rf \"$work_dir\""
+  fi
   (
     cd "$work_dir"
     "$E2E_BIN_DIR/agent-cli" init --chain-mode off >/dev/null
