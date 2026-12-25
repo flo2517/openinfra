@@ -3,7 +3,6 @@ package blockchainbridge
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -108,23 +107,6 @@ func liveProvidersFromValues(accounts [][32]byte, currents, values [][]byte) (ma
 	return live, skipped
 }
 
-// decodeRotations reads Keys::Rotations: a u32 little-endian, and no value is 0. Any other length is an error.
-func decodeRotations(value []byte) (uint64, error) {
-	if value == nil {
-		return 0, nil
-	}
-	if len(value) != 4 {
-		return 0, fmt.Errorf("Keys.Rotations is %d bytes, want 4", len(value))
-	}
-	return uint64(binary.LittleEndian.Uint32(value)), nil
-}
-
-// FinalizedLiveProviders returns the Verified and Active providers at the
-// finalized head, keyed by account, and how many records it skipped. A key
-// that does not decode is skipped and counted inside FinalizedProviderAccountsCounted (#718). It reads
-// the Providers values in JSON-RPC batches of providerListBatch, so one read
-// costs a few round trips, not one per registered provider (KS6). The whole
-// read is bounded by providerListTimeout.
 // LiveList is the live provider list read at one finalized head, with that head's number: a reader keeps
 // the list only while its head does not go back.
 type LiveList struct {
@@ -155,6 +137,12 @@ func (c *RPCClient) headNumber(ctx context.Context, hash string) (uint64, error)
 	return n, nil
 }
 
+// FinalizedLiveList returns the Verified and Active providers at the finalized head, with that head's number,
+// keyed by account, and how many records it skipped. A key
+// that does not decode is skipped and counted inside FinalizedProviderAccountsCounted (#718). It reads
+// the Providers values in JSON-RPC batches of providerListBatch, so one read
+// costs a few round trips, not one per registered provider (KS6). The whole
+// read is bounded by providerListTimeout.
 func (c *RPCClient) FinalizedLiveList(ctx context.Context) (LiveList, error) {
 	ctx, cancel := context.WithTimeout(ctx, providerListTimeout)
 	defer cancel()

@@ -255,18 +255,21 @@ func run(args []string) error {
 		}
 		records := server.EnableStorageRecords(genesis)
 		records.SetWarmup(*endpointWarmup)
-		source := func() (map[[32]byte]mailbox.StorageProvider, error) {
+		source := func() (mailbox.StorageProviderList, error) {
 			readCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			live, skipped, err := rpc.FinalizedLiveProviders(readCtx)
-			if skipped > 0 {
-				logger.Warn("mailbox: skipped provider keys that do not decode in the live list", "skipped", skipped)
+			list, err := rpc.FinalizedLiveList(readCtx)
+			if list.Skipped > 0 {
+				logger.Warn("mailbox: skipped provider keys that do not decode in the live list", "skipped", list.Skipped)
 			}
-			providers := make(map[[32]byte]mailbox.StorageProvider, len(live))
-			for account, provider := range live {
+			if err != nil {
+				return mailbox.StorageProviderList{}, err
+			}
+			providers := make(map[[32]byte]mailbox.StorageProvider, len(list.Live))
+			for account, provider := range list.Live {
 				providers[account] = mailbox.StorageProvider{Status: provider.Status, Key: provider.Key}
 			}
-			return providers, err
+			return mailbox.StorageProviderList{Head: list.Head, Providers: providers}, nil
 		}
 		storageStop := make(chan struct{})
 		defer close(storageStop)

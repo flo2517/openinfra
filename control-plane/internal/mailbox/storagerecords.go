@@ -62,9 +62,15 @@ type StorageProvider struct {
 	Key [32]byte
 }
 
-// StorageProviderSource reads every registered provider's finalized status and
-// present key, by account.
-type StorageProviderSource func() (map[[32]byte]StorageProvider, error)
+// StorageProviderList is the provider list read at one finalized head: the store keeps it only while the head does
+// not go back.
+type StorageProviderList struct {
+	Head      uint64
+	Providers map[[32]byte]StorageProvider
+}
+
+// StorageProviderSource reads every registered provider's finalized status and present key, by account, at one head.
+type StorageProviderSource func() (StorageProviderList, error)
 
 type storageEntry struct {
 	wire     []byte
@@ -81,6 +87,8 @@ type StorageRecordStore struct {
 	records      map[[32]byte]storageEntry
 	providers    map[[32]byte]StorageProvider
 	providersAt  time.Time
+	// head is the finalized head the held list was read at.
+	head uint64
 	// usableSince is when the list last became usable after not being so.
 	usableSince time.Time
 	// keySince is, per account, since when a usable list has had it live under
@@ -135,12 +143,16 @@ func (s *StorageRecordStore) RefreshProviders(src StorageProviderSource) error {
 	if src == nil {
 		return ErrRegistryDown
 	}
-	providers, err := src()
+	list, err := src()
 	if err != nil {
 		return err
 	}
+	providers := list.Providers
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if list.Head < s.head {
+		return ErrListBehind
+	}
 	now, usable := s.clock(), s.listUsableLocked()
 	if !usable {
 		s.usableSince = now
@@ -155,7 +167,7 @@ func (s *StorageRecordStore) RefreshProviders(src StorageProviderSource) error {
 			keySince[account] = s.keySince[account]
 		}
 	}
-	s.providers, s.providersAt, s.keySince = providers, now, keySince
+	s.providers, s.providersAt, s.keySince, s.head = providers, now, keySince, list.Head
 	return nil
 }
 
