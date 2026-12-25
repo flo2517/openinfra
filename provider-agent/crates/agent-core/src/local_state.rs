@@ -96,6 +96,9 @@ const LEASE_MISSING_TREE: &str = "lease-missing-v1";
 const RETENTION_TREE: &str = "database-volume-retention-v1";
 /// DP76: a database whose container was ever created. Kept apart from the retention entries.
 const CREATED_TREE: &str = "database-container-created-v1";
+/// The mesh role of a container, from the signed spec at its deploy (ADR-058 Amendment 6, point 6). Key = workload id;
+/// value = one byte (see `MeshRoleRecord`). A record without a value predates the role.
+const MESH_ROLE_TREE: &str = "mesh-role-v1";
 /// Databases that ended with no tenant known and no retention entry: their volumes are kept, and each start says so.
 const UNOWNED_TREE: &str = "database-volume-unowned-v1";
 /// DP15: databases the write gate stopped (ADR-076). Key = workload id; the reason is kept apart
@@ -107,6 +110,8 @@ const GROUP_CLAIM_TREE: &str = "database-group-claims-v1";
 
 #[derive(Debug, Error)]
 pub enum LocalStateError {
+    #[error("the mesh role stored for workload {0} cannot be read")]
+    CorruptMeshRole(String),
     #[error("a rotation binding is stored under a key that is not a lease id")]
     CorruptRotationKey,
     #[error("a different rotation binding is already stored for lease {0}")]
@@ -301,6 +306,36 @@ pub struct SecurityGroupRule {
     pub port_range_min: Option<u16>,
     pub port_range_max: Option<u16>,
     pub remote_ip_prefix: String,
+}
+
+/// The mesh role the Agent recorded for a container from its signed spec (ADR-058 Amendment 6, point 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeshRoleRecord {
+    /// An ordinary workload of a tenant.
+    Workload,
+    /// A managed database's server container, which may be attached only once it is ready.
+    DatabaseServer,
+    /// A database's helper container (init, backup, probe): never attached.
+    DatabaseHelper,
+}
+
+impl MeshRoleRecord {
+    fn byte(self) -> u8 {
+        match self {
+            Self::Workload => 1,
+            Self::DatabaseServer => 2,
+            Self::DatabaseHelper => 3,
+        }
+    }
+
+    fn from_byte(bytes: &[u8]) -> Option<Self> {
+        match bytes {
+            [1] => Some(Self::Workload),
+            [2] => Some(Self::DatabaseServer),
+            [3] => Some(Self::DatabaseHelper),
+            _ => None,
+        }
+    }
 }
 
 /// The new end of a lease, and whether it moved for the first time.
@@ -768,6 +803,7 @@ pub struct LocalState {
     chain: RwLock<ChainScope>,
     retention: sled::Tree,
     created: sled::Tree,
+    mesh_roles: sled::Tree,
     unowned: sled::Tree,
     gate_stops: sled::Tree,
     group_claims: sled::Tree,
@@ -813,6 +849,7 @@ impl LocalState {
         let lease_missing = database.open_tree(LEASE_MISSING_TREE)?;
         let retention = database.open_tree(RETENTION_TREE)?;
         let created = database.open_tree(CREATED_TREE)?;
+        let mesh_roles = database.open_tree(MESH_ROLE_TREE)?;
         let unowned = database.open_tree(UNOWNED_TREE)?;
         let gate_stops = database.open_tree(GATE_STOP_TREE)?;
         let group_claims = database.open_tree(GROUP_CLAIM_TREE)?;
@@ -844,6 +881,7 @@ impl LocalState {
             chain: RwLock::new(ChainScope::Off),
             retention,
             created,
+            mesh_roles,
             unowned,
             gate_stops,
             group_claims,
@@ -2086,6 +2124,29 @@ impl LocalState {
         self.created.insert(workload_id.as_bytes(), &[1u8][..])?;
         self.created.flush()?;
         Ok(())
+    }
+
+    /// Records the mesh role of a workload's container. Written at the deploy, from the signed spec.
+    pub fn set_mesh_role(
+        &self,
+        workload_id: &str,
+        role: MeshRoleRecord,
+    ) -> Result<(), LocalStateError> {
+        self.mesh_roles
+            .insert(workload_id.as_bytes(), &[role.byte()][..])?;
+        self.mesh_roles.flush()?;
+        Ok(())
+    }
+
+    /// The stored mesh role. `Ok(None)` for a record written before roles existed; `Err` when the stored
+    /// value cannot be read, which the mesh must treat as unknown (never attached).
+    pub fn mesh_role(&self, workload_id: &str) -> Result<Option<MeshRoleRecord>, LocalStateError> {
+        match self.mesh_roles.get(workload_id.as_bytes())? {
+            None => Ok(None),
+            Some(bytes) => MeshRoleRecord::from_byte(&bytes)
+                .map(Some)
+                .ok_or_else(|| LocalStateError::CorruptMeshRole(workload_id.to_string())),
+        }
     }
 
     /// DP76: whether a container was ever created for this database on this Agent.
