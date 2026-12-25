@@ -148,7 +148,7 @@ restart_pull_agent() {
   ( cd "$agent_dir" || exit 1
     exec >>"$stack_dir/agent-start.log" 2>&1
     exec env \
-      OPENINFRA_AGENT_INGRESS_PORT_RANGE="${relay_port}-${relay_port}" \
+      OPENINFRA_AGENT_INGRESS_PORT_RANGE="${ingress_range:-${relay_port}-${relay_port}}" \
       OPENINFRA_AGENT_INGRESS_PUBLIC_IP=127.0.0.1 \
       OPENINFRA_AGENT_INGRESS_RELAY_SOCKET="$relay_socket" \
       OPENINFRA_AGENT_INGRESS_RELAY_UID="$relay_uid" \

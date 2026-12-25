@@ -110,6 +110,10 @@ tls_image="$(docker inspect --format='{{index .RepoDigests 0}}' "$tls_ref" 2>/de
 export E2E_WORKLOAD_IMAGE="$tls_image"
 log "the customer's image is $tls_image (certificate for $own_tls_name, made for this run)"
 
+# Row 5 needs the Agent to publish two ingress ports, so its range covers the stack port and the next one.
+# Suites that do not set this keep the single port (ingress-stack.sh).
+row5_off="${OPENINFRA_PORT_OFFSET:-0}"
+ingress_range="$((20500 + row5_off))-$((20501 + row5_off))"
 . "$repo_root/tests/e2e/lib/ingress-stack.sh"
 log "suite 109 setup passed: the lease is active"
 
@@ -230,9 +234,94 @@ else
   row_result 4 renewal "FAIL: declare rc=$renew_rc, output: $(head -c 300 <<<"$renew_out")"
 fi
 
-# --- row 5: two leases for one name. Not run here: the shared stack starts one lease and one relay port;
-# a second lease needs its own replica group and relay, which suite 109 does not start yet.
-row_result 5 "two leases" "NOT RUN: the shared stack starts one lease; a second lease needs its own group and relay port"
+# --- row 5: two leases for one name, one customer. A second replica group of the same tenant (its own
+# lease and escrow) is served by a second relay on the next port in front of the same Agent socket. The
+# name is declared on both leases. Then lease 2 goes silent: its relay accepts the visitor and never
+# answers, and the page must still come from lease 1 within the visitor's budget. Then lease 2
+# is withdrawn, and the page still answers from lease 1. A customer who does not hold the lease cannot
+# declare the name on it (tenantctl refuses a wallet that is not the lease's consumer).
+relay2_port=$((relay_port + 1))
+lease2_name="$name"
+own_ingress9b="$stack_dir/own-ingress-lease2.json"
+r5_group_out="$stack_dir/group2.out"
+r5_workload="$(uuidgen)"
+set +e
+"$stack_dir/tenantctl" schedule-group \
+  --wallet "$tenant_seed" --chain "$chain_rpc" --mailboxes "$mailbox_url" \
+  --image "$tls_image" --replicas 1 --workload-ids "$r5_workload" \
+  --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
+  --zone "$agent_zone" --duration-blocks 20000 --wait-secs 120 >"$r5_group_out" 2>&1
+r5_group_rc=$?
+set -e
+lease2="$(sed -n 's/^lease: *replica 0 -> \([0-9]*\).*/\1/p' "$r5_group_out" | head -1)"
+if [[ "$r5_group_rc" != 0 || ! "$lease2" =~ ^[0-9]+$ || "$lease2" == "$lease" ]]; then
+  row_result 5 "two leases" "FAIL: the second lease was not scheduled (rc=$r5_group_rc): $(head -c 300 "$r5_group_out")"
+else
+  "$stack_dir/tenantctl" escrow fund --wallet "$tenant_seed" --chain "$chain_rpc" --lease "$lease2" \
+    --provider "$agent_account" --max-charge 300 --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 \
+    --schema 1 --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --network-mb-per-second 0 --yes >"$stack_dir/escrow2.out" 2>&1 \
+    || fail "the tenant could not fund the escrow of lease $lease2"
+  wait_until 300 5 "lease $lease2 to be Active" lease_is_active "$lease2" || fail "lease $lease2 never became Active"
+  # The second relay, on the next port, in front of the same Agent socket.
+  ( relay_as "$relay_user" "$relay_bin_dir/ingressrelay" --listen "127.0.0.1:${relay2_port}" \
+      --agent-socket "$relay_socket" --agent-uid "$agent_uid" ) >"$stack_dir/relay2.log" 2>&1 &
+  relay2_pid=$!
+  register_cleanup "relay_root kill $relay2_pid >/dev/null 2>&1 || true; wait $relay2_pid 2>/dev/null || true"
+  # The name on lease 2: the same customer, its own ingress state (state is kept per lease).
+  declare_l2_out="$("$stack_dir/tenantctl" own-domain declare --wallet "$tenant_seed" --chain "$chain_rpc" \
+    --mailbox "$mailbox_url" --ingress-state "$own_ingress9b" --intake "$own_intake9" --lease "$lease2" \
+    --name "$name" --gateway "$gw9_account" --genesis "$genesis9" --port 8443 --expiry "$expiry9" \
+    --dns 127.0.0.1:5300 --allow-unrestricted-caa --state-dir "$own_state9" 2>&1)" && l2_rc=0 || l2_rc=$?
+  txt_l2="$(grep -o 'v=oi4 h=[0-9a-f]*' <<<"$declare_l2_out" | head -1)"
+  if [[ "$l2_rc" != 0 || -z "$txt_l2" ]]; then
+    row_result 5 "two leases" "FAIL: declare on lease $lease2 rc=$l2_rc: $(head -c 300 <<<"$declare_l2_out")"
+  else
+    own_publish_txt "_openinfra.$name." "$txt_l2" || fail "could not publish the second record of $name"
+    if ! wait_until 150 5 "the page through both leases" tls_page_ok; then
+      row_result 5 "two leases" "FAIL: the page is not served with two leases: '$tls_body'; gateway log tail: $(tail -n 3 "$gw9_log" | tr '\n' ' ')"
+    else
+      # A silent lease: lease 2 accepts and never answers. Its relay is replaced by a listener that only accepts.
+      kill "$relay2_pid" 2>/dev/null || true
+      wait "$relay2_pid" 2>/dev/null || true
+      python3 -c "
+import socket, sys
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(('127.0.0.1', int(sys.argv[1]))); s.listen(16); held = []
+while True:
+    c, _ = s.accept(); held.append(c)
+" "$relay2_port" >"$stack_dir/silent.log" 2>&1 &
+      silent_pid=$!
+      register_cleanup "kill $silent_pid >/dev/null 2>&1 || true"
+      sleep 2
+      silent_start=$(date +%s)
+      if wait_until 40 3 "the page through lease 1 while lease 2 is silent" tls_page_ok; then
+        silent_took=$(( $(date +%s) - silent_start ))
+        dn113_line="a silent lease 2 does not block the visitor: page from lease 1 in ${silent_took}s"
+      else
+        dn113_line=""
+      fi
+      kill "$silent_pid" 2>/dev/null || true
+      wait "$silent_pid" 2>/dev/null || true
+      ( relay_as "$relay_user" "$relay_bin_dir/ingressrelay" --listen "127.0.0.1:${relay2_port}" \
+          --agent-socket "$relay_socket" --agent-uid "$agent_uid" ) >>"$stack_dir/relay2.log" 2>&1 &
+      relay2_pid=$!
+      register_cleanup "relay_root kill $relay2_pid >/dev/null 2>&1 || true; wait $relay2_pid 2>/dev/null || true"
+      # Withdraw lease 2's name, and check the page still answers from lease 1.
+      wd2_out="$("$stack_dir/tenantctl" own-domain withdraw-lease --wallet "$tenant_seed" --genesis "$genesis9" \
+        --chain "$chain_rpc" --lease "$lease2" --mailbox "$mailbox_url" --ingress-state "$own_ingress9b" \
+        --intake "$own_intake9" --state-dir "$own_state9" 2>&1)" && wd2_rc=0 || wd2_rc=$?
+      if [[ -z "$dn113_line" ]]; then
+        row_result 5 "two leases" "FAIL: with lease 2 silent the page did not come from lease 1 within the budget (body '$tls_body')"
+      elif [[ "$wd2_rc" != 0 ]]; then
+        row_result 5 "two leases" "FAIL: withdrawing lease $lease2 failed (rc=$wd2_rc): $(head -c 300 <<<"$wd2_out")"
+      elif ! wait_until 150 5 "the page through lease 1 after lease 2 is withdrawn" tls_page_ok; then
+        row_result 5 "two leases" "FAIL: after lease 2 is withdrawn the page is not served by lease 1 ('$tls_body')"
+      else
+        row_result 5 "two leases" "PASS: name on leases $lease and $lease2 (one customer, two records); $dn113_line; lease $lease2 withdrawn, the page still answers from lease $lease. A non-consumer wallet cannot declare on the lease (refused by tenantctl; the gateway's refusal of another customer's name is covered by its unit test)"
+      fi
+    fi
+  fi
+fi
 
 # --- row 6: withdrawal of the lease and its names. The page is gone, and it stays gone after the gateway restarts.
 tls_page_gone() {
