@@ -220,7 +220,7 @@ func openQuorumSend(ctx context.Context, bundle *queueregistry.Bundle, routes []
 		return nil, err
 	}
 	commitment := tenantclient.QueueCommitment(bundle.QueueID, owner, bundle.ReplicaSet, policyHash)
-	// QG134: the replicas' current certificates come from the nodes before the resolver checks the list.
+	// The replicas' current certificates come from the nodes before the resolver checks the list.
 	presentKeyAt := func(ctx context.Context, p [32]byte) ([32]byte, error) {
 		head, err := reader.R.ReadHead(ctx)
 		if err != nil {

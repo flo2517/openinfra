@@ -17,7 +17,7 @@ const replicaCertTimeout = 10 * time.Second
 // replicaCertFetch asks one replica for its current certificate.
 type replicaCertFetch func(ctx context.Context, addr string, provider [32]byte) (queuereplica.Certificate, error)
 
-// refreshReplicaCertificates takes each replica's current certificate from the node (QG134). The file a tenant
+// refreshReplicaCertificates takes each replica's current certificate from the node . The file a tenant
 // holds goes stale at the renewal, after seven days at most, so the send would find every replica unavailable.
 // A certificate the node serves is taken when it passes the start's check under the provider's present key and
 // ends later than the file's. A replica that cannot answer keeps its file's certificate: the resolver checks it
