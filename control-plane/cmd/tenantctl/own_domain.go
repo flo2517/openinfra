@@ -295,10 +295,12 @@ func runOwnDomain(args []string) error {
 		return runOwnResign(args[1:], os.Stdout)
 	case "withdraw":
 		return runOwnWithdraw(args[1:], os.Stdout)
+	case "withdraw-lease":
+		return runOwnWithdrawLease(args[1:], os.Stdout)
 	case "status":
 		return runOwnStatus(args[1:], os.Stdout)
 	}
-	return fmt.Errorf("unknown own-domain subcommand %q (declare, resign, withdraw, status)", args[0])
+	return fmt.Errorf("unknown own-domain subcommand %q (declare, resign, withdraw, withdraw-lease, status)", args[0])
 }
 
 type ownFlags struct {
