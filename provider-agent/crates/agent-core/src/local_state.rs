@@ -2241,6 +2241,16 @@ impl LocalState {
     pub fn forget_container_created(&self, workload_id: &str) -> Result<(), LocalStateError> {
         self.created.remove(workload_id.as_bytes())?;
         self.created.flush()?;
+        // DP115: the mesh role and the first-start mark go with the container's record.
+        self.mesh_roles.remove(workload_id.as_bytes())?;
+        self.mesh_roles.flush()?;
+        self.clear_database_started(workload_id)
+    }
+
+    /// DP115: removes a database's first-start mark. A create and a forget both clear it.
+    pub fn clear_database_started(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        self.database_started.remove(workload_id.as_bytes())?;
+        self.database_started.flush()?;
         Ok(())
     }
 

@@ -129,22 +129,38 @@ fn local_leases(
     stored: impl Fn(&str) -> Result<Option<MeshRoleRecord>, ()>,
     started: impl Fn(&str) -> Result<bool, ()>,
 ) -> Vec<LocalLease> {
+    // DP114: a database has two records that name one container. One entry per lease: the database record's
+    // first-start mark decides for its container, and the database record itself is never listed.
+    let database_ready: std::collections::HashMap<String, bool> = records
+        .iter()
+        .filter(|r| agent_core::local_state::is_database_record_id(&r.workload_id))
+        .filter_map(|r| {
+            let container = r.container_id.clone()?;
+            Some((container, started(&r.workload_id).unwrap_or(false)))
+        })
+        .collect();
     records
         .into_iter()
         .filter(|r| r.runtime == WorkloadRuntime::Container)
         .filter(|r| !matches!(r.phase, WorkloadPhase::Stopped | WorkloadPhase::Failed))
+        .filter(|r| !agent_core::local_state::is_database_record_id(&r.workload_id))
         .filter_map(|r| {
-            Some(LocalLease {
-                lease_id: r.lease_id.parse().ok()?,
-                container_id: r.container_id?,
-                // Set only by the deploy of a spec verified against the
-                // finalized lease's consumer.
-                tenant: r.tenant,
-                role: mesh_role(
+            let container_id = r.container_id?;
+            let role = match database_ready.get(&container_id) {
+                Some(ready) => MeshRole::DatabaseServer { ready: *ready },
+                None => mesh_role(
                     stored(&r.workload_id),
                     started(&r.workload_id),
                     &r.workload_id,
                 ),
+            };
+            Some(LocalLease {
+                lease_id: r.lease_id.parse().ok()?,
+                container_id,
+                // Set only by the deploy of a spec verified against the
+                // finalized lease's consumer.
+                tenant: r.tenant,
+                role,
             })
         })
         .collect()
@@ -619,5 +635,44 @@ mod mesh_role_tests {
             mesh_role(Ok(Some(MeshRoleRecord::DatabaseServer)), Err(()), "0b5e"),
             MeshRole::DatabaseServer { ready: false }
         );
+    }
+}
+
+#[cfg(test)]
+mod one_entry_per_lease_tests {
+    use super::*;
+
+    fn record_of(workload_id: &str, lease_id: &str, container: &str) -> WorkloadRecord {
+        serde_json::from_value(serde_json::json!({
+            "workload_id": workload_id,
+            "lease_id": lease_id,
+            "image": "example@sha256:digest",
+            "spec_hash": vec![0u8; 32],
+            "container_id": container,
+            "phase": WorkloadPhase::Running,
+        }))
+        .expect("a record")
+    }
+
+    #[test]
+    fn a_database_and_its_lease_record_make_one_entry_with_the_databases_mark() {
+        let records = vec![
+            record_of("pgdb-abc", "7", "container-7"),
+            record_of("0b5e", "7", "container-7"),
+        ];
+        let leases = local_leases(records, |_| Ok(None), |id| Ok(id == "pgdb-abc"));
+        assert_eq!(leases.len(), 1);
+        assert_eq!(leases[0].role, MeshRole::DatabaseServer { ready: true });
+    }
+
+    #[test]
+    fn a_database_not_marked_ready_is_one_entry_not_ready() {
+        let records = vec![
+            record_of("pgdb-abc", "7", "container-7"),
+            record_of("0b5e", "7", "container-7"),
+        ];
+        let leases = local_leases(records, |_| Ok(None), |_| Ok(false));
+        assert_eq!(leases.len(), 1);
+        assert_eq!(leases[0].role, MeshRole::DatabaseServer { ready: false });
     }
 }

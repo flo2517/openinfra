@@ -5001,6 +5001,8 @@ impl DockerExecutor {
         } else {
             agent_core::local_state::MeshRoleRecord::Workload
         };
+        // DP115: a create starts from no mark: a first start from an earlier life of this id never counts.
+        self.state.clear_database_started(workload_id)?;
         self.state.set_mesh_role(workload_id, role)?;
         Ok(())
     }
@@ -6286,9 +6288,8 @@ impl DockerExecutor {
         }
         record.phase = WorkloadPhase::Running;
         self.save_workload(record)?;
-        if agent_core::local_state::is_database_record_id(&record.workload_id) {
-            self.state.note_database_started(&record.workload_id)?;
-        }
+        // DP113: the first-start mark is not written here. Only the database path, once the setup is complete,
+        // may write it; until that is wired, no database server is marked ready.
         info!(workload_id = %record.workload_id, %container_id, "Docker confirmed workload running");
         Ok(())
     }
