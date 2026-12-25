@@ -774,6 +774,9 @@ start_provider_agent() {
   # to root once more, before the wrapped start.
   if [[ -n "${E2E_AGENT_WRAPPER:-}" ]]; then
     sudo chown root:root "$work_dir/config.yaml" || return 1
+    # The Portal keys file is read by the root Agent through a trusted-file check too; it is the
+    # checkout's copy, which the runner owns.
+    [[ -z "${OPENINFRA_AGENT_PORTAL_KEYS_FILE:-}" ]] || sudo chown root:root "$OPENINFRA_AGENT_PORTAL_KEYS_FILE" || return 1
   fi
   # `exec` here, not `cd ... && agent-cli start`: without it, bash forks a
   # subshell process to run this pipeline and $! below would be *that*
