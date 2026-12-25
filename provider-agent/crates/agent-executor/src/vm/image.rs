@@ -1283,6 +1283,26 @@ mod tls_tests {
             .is_err());
     }
 
+    /// Live check for suite 108 only: one whole download from a public image host through the
+    /// production client, its digest compared with the value the suite read from the host's checksum
+    /// file. Needs the public internet, so it is ignored in the unit runs.
+    #[tokio::test]
+    #[ignore = "live: run by suite 108 with OPENINFRA_LIVE_IMAGE_URL and OPENINFRA_LIVE_IMAGE_SHA256"]
+    async fn a_public_image_host_downloads_and_verifies_through_the_image_client() {
+        let url = std::env::var("OPENINFRA_LIVE_IMAGE_URL").expect("OPENINFRA_LIVE_IMAGE_URL");
+        let want =
+            std::env::var("OPENINFRA_LIVE_IMAGE_SHA256").expect("OPENINFRA_LIVE_IMAGE_SHA256");
+        let dir = tempfile::tempdir().unwrap();
+        let got = HttpsImageFetcher::new()
+            .fetch_to_file(&url, &dir.path().join("image.img"))
+            .await
+            .expect("the download must pass through the image client");
+        assert_eq!(
+            got, want,
+            "the image's digest must match the host's checksum file"
+        );
+    }
+
     #[tokio::test]
     async fn an_rsa_certificate_is_still_refused_by_another_agent_client() {
         // A client of the Agent other than the image client keeps the ED25519-only provider.
