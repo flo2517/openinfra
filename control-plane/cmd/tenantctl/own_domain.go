@@ -53,6 +53,17 @@ type ownEntry struct {
 	H        string `json:"h"` // the record hash, hex
 }
 
+// ownStringKept reports whether a stored lease of the name, other than skip, still uses the string h.
+// A string is keyed by its hash, which has no lease in it, so two leases can share one.
+func ownStringKept(nm *ownName, h, skip string) bool {
+	for lk, e := range nm.Leases {
+		if lk != skip && e.H == h {
+			return true
+		}
+	}
+	return false
+}
+
 // ownName is one name of the account: its salt and its lease entries.
 type ownName struct {
 	Salt   string               `json:"salt"`
@@ -102,6 +113,10 @@ type ownLeaseState struct {
 	Number  uint64   // the finalized head's number
 }
 
+// errOwnLeaseEnded is the clear chain answer that a lease is over: not on chain, not active, or
+// past its end. Any other error is not an answer about the lease.
+var errOwnLeaseEnded = errors.New("lease is over")
+
 // readOwnLease reads a lease at the finalized head. The lease must be live: Active and before its end.
 func readOwnLease(ctx context.Context, ch ownChain, lease uint64) (ownLeaseState, error) {
 	var out ownLeaseState
@@ -117,10 +132,10 @@ func readOwnLease(ctx context.Context, ch ownChain, lease uint64) (ownLeaseState
 		return out, fmt.Errorf("read lease %d: %w", lease, err)
 	}
 	if !found {
-		return out, fmt.Errorf("lease %d is not on chain", lease)
+		return out, fmt.Errorf("lease %d is not on chain: %w", lease, errOwnLeaseEnded)
 	}
 	if !facts.Active || out.Number >= uint64(facts.End) {
-		return out, fmt.Errorf("lease %d is not live at the finalized head", lease)
+		return out, fmt.Errorf("lease %d is not live at the finalized head: %w", lease, errOwnLeaseEnded)
 	}
 	out.Account = facts.Consumer
 	if out.Present, err = ch.PresentKeyAt(ctx, head, facts.Consumer); err != nil {
@@ -451,7 +466,9 @@ func runOwnDeclare(args []string, out io.Writer) error {
 			Key: hex.EncodeToString(ck.PublicKey()[:32]), Revision: rev, Expiry: *f.expiry, H: hex.EncodeToString(h[:]),
 		}
 		for other, e := range nm.Leases {
-			if other != lk {
+			// The record hash has no lease in it, so two leases can share one string.
+			// Print a removal only for a string no stored lease of the name still uses.
+			if other != lk && !ownStringKept(nm, e.H, other) {
 				fmt.Fprintf(out, "the gateway has the new string: remove the older string of lease %s: %s\n", other, ownTXTPrefix+e.H)
 			}
 		}
@@ -552,7 +569,12 @@ func runOwnResign(args []string, out io.Writer) error {
 		if status != http.StatusNoContent {
 			return fmt.Errorf("%s: the gateway did not accept the declaration (%d)", name, status)
 		}
-		fmt.Fprintf(out, "  the gateway has the new string: remove %s\n", ownTXTPrefix+e.H)
+		// The old string goes only when no other lease of the name still uses it.
+		if !ownStringKept(nm, e.H, lk) {
+			fmt.Fprintf(out, "  the gateway has the new string: remove %s\n", ownTXTPrefix+e.H)
+		} else {
+			fmt.Fprintf(out, "  the gateway has the new string; the older one stays, another lease of the name still publishes it\n")
+		}
 		e.Key = signing
 		e.Revision = rev
 		e.Expiry = *f.expiry
@@ -652,13 +674,21 @@ func runOwnWithdraw(args []string, out io.Writer) error {
 		}
 	}
 	skipped := 0
+	var unread []uint64
 	for _, lease := range leases {
 		if *f.lease == 0 {
 			ls, err := readOwnLease(ctx, ch, lease)
-			if err != nil {
+			if err != nil && errors.Is(err, errOwnLeaseEnded) {
 				// DN59: a lease that is over ends its names with it; the others still go.
 				fmt.Fprintf(out, "lease %d is not live (%v): skipped, its name ends with it\n", lease, err)
 				skipped++
+				continue
+			}
+			if err != nil {
+				// The chain could not answer. The lease may still be live, so it is not
+				// skipped as over: it stays, the others go on, and the command fails at the end.
+				fmt.Fprintf(out, "lease %d: the chain could not be read (%v): not withdrawn\n", lease, err)
+				unread = append(unread, lease)
 				continue
 			}
 			if err := requirePresent(ck, ls); err != nil {
@@ -711,6 +741,9 @@ func runOwnWithdraw(args []string, out io.Writer) error {
 	}
 	if skipped > 0 {
 		fmt.Fprintf(out, "%d lease(s) skipped: not live on chain\n", skipped)
+	}
+	if len(unread) > 0 {
+		return fmt.Errorf("lease(s) %v not withdrawn: the chain could not be read; run again when it answers", unread)
 	}
 	return nil
 }
