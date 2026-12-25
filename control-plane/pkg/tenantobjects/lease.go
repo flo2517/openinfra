@@ -42,6 +42,8 @@ type Lease struct {
 	// Remaining is what is left of the lease at the chain's block time, short
 	// of a margin. A slower chain makes the real lease longer, never shorter.
 	Remaining time.Duration
+	// End is the lease's recorded end, in blocks (the grant's expiry is counted from it).
+	End uint64
 }
 
 // Lease reads the lease and its provider at one finalized head. What is left of
@@ -86,6 +88,7 @@ func (r Registry) Lease(ctx context.Context, id uint64) (Lease, error) {
 	if end <= now+leaseMarginBlocks {
 		return lease, fmt.Errorf("%w: lease %d has ended or is about to", ErrNoLiveLease, id)
 	}
+	lease.End = end
 	lease.Remaining = time.Duration(end-now-leaseMarginBlocks) * time.Duration(blockchainbridge.BlockSeconds) * time.Second //nolint:gosec // end is a u32
 	copy(lease.Provider[:], record[:32])
 	copy(lease.Consumer[:], record[32:64])
