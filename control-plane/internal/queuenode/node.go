@@ -33,6 +33,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -91,6 +92,8 @@ type LeaseChecker interface {
 type Config struct {
 	// Enabled must be true for Start to bind anything (E6).
 	Enabled bool
+	// Limits bound a node that listens beyond loopback: connections, handshake time, streams.
+	Limits ConnLimits
 	// PublicListen is the separate, off-by-default option to listen beyond loopback (ADR-084 Amendment 3, QG123).
 	// Its limits and load test come first (QG96). It needs TLS as well.
 	PublicListen bool
@@ -187,11 +190,16 @@ func (n *Node) admitConsumer(queueID []byte, account [32]byte) error {
 
 // Node serves the four queue operations over loopback gRPC.
 type Node struct {
-	cfg      Config
-	replay   *replayCache
-	listener net.Listener
-	server   *grpc.Server
-	held     queryLimiter
+	cfg Config
+	// cert is the replica certificate the node uses now: it starts as Config.Certificate and is
+	// replaced by RenewCertificate, so a renewal needs no restart.
+	cert atomic.Pointer[queuereplica.Certificate]
+	// replicaCerts bounds ReplicaCertificate per node: the route has no caller to limit by (ADR-084 Amendment 3).
+	replicaCerts windowLimiter
+	replay       *replayCache
+	listener     net.Listener
+	server       *grpc.Server
+	held         queryLimiter
 	// autoRepair is the self-started repair for chains this node is behind on (QG56), when configured.
 	autoRepair *AutoRepair
 	// repairLimit bounds the repair routes per caller and per node (QG83).
@@ -274,21 +282,12 @@ func New(cfg Config) (*Node, error) {
 		}
 	}
 	if cfg.Signer != nil && cfg.Certificate != nil {
-		// The certificate must name the key the node signs with, for this chain.
-		if cfg.Certificate.NodeKey != cfg.Signer.PublicKey() || cfg.Certificate.Genesis != cfg.Genesis {
-			return nil, errors.New("queuenode: the replica certificate does not match the node's key or chain")
-		}
-		// QG32: the provider account must be this node's, and an end date near at hand is
-		// logged, since a certificate that ends stops the node from voting.
-		if cfg.Certificate.Provider != cfg.Provider {
-			return nil, errors.New("queuenode: the replica certificate names another provider")
-		}
 		now := time.Now()
 		if cfg.Now != nil {
 			now = cfg.Now()
 		}
-		if !now.Before(time.Unix(int64(cfg.Certificate.NotAfter), 0)) {
-			return nil, errors.New("queuenode: the replica certificate has expired; renew it before the node starts")
+		if err := checkCertificate(cfg.Certificate, cfg.Signer.PublicKey(), cfg.Genesis, cfg.Provider, now); err != nil {
+			return nil, err
 		}
 		if left := time.Unix(int64(cfg.Certificate.NotAfter), 0).Sub(now); left < 48*time.Hour {
 			log.Printf("queuenode: the replica certificate ends in %s; renew it or the node stops voting", left.Round(time.Minute))
@@ -311,7 +310,45 @@ func New(cfg Config) (*Node, error) {
 	if err != nil {
 		return nil, fmt.Errorf("queuenode: height floor: %w", err)
 	}
-	return &Node{cfg: cfg, replay: rc, floor: floor, autoRepair: cfg.Repair}, nil
+	n := &Node{cfg: cfg, replay: rc, floor: floor, autoRepair: cfg.Repair,
+		replicaCerts: windowLimiter{max: replicaCertPerNodePerMinute}}
+	n.cert.Store(cfg.Certificate)
+	return n, nil
+}
+
+// checkCertificate is the one check of a replica certificate: it names this node's key and chain and this
+// provider, and it has not ended (ADR-084 Amendment 3). New and RenewCertificate both use it.
+func checkCertificate(c *queuereplica.Certificate, key, genesis, provider [32]byte, now time.Time) error {
+	if c.NodeKey != key || c.Genesis != genesis {
+		return errors.New("queuenode: the replica certificate does not match the node's key or chain")
+	}
+	if c.Provider != provider {
+		return errors.New("queuenode: the replica certificate names another provider")
+	}
+	if !now.Before(time.Unix(int64(c.NotAfter), 0)) {
+		return errors.New("queuenode: the replica certificate has expired; renew it before the node starts")
+	}
+	return nil
+}
+
+// Certificate is the replica certificate the node uses now.
+func (n *Node) Certificate() *queuereplica.Certificate { return n.cert.Load() }
+
+// RenewCertificate switches the node to a new replica certificate, with the same checks as at start-up.
+// A certificate that is refused leaves the current one in place.
+func (n *Node) RenewCertificate(c *queuereplica.Certificate) error {
+	if n.cfg.Signer == nil {
+		return errors.New("queuenode: the node has no signer; nothing to renew")
+	}
+	now := time.Now()
+	if n.cfg.Now != nil {
+		now = n.cfg.Now()
+	}
+	if err := checkCertificate(c, n.cfg.Signer.PublicKey(), n.cfg.Genesis, n.cfg.Provider, now); err != nil {
+		return err
+	}
+	n.cert.Store(c)
+	return nil
 }
 
 // Start binds the loopback listener and serves in the background.
@@ -322,10 +359,13 @@ func (n *Node) Start() error {
 	}
 	// Plain TCP on loopback, TLS 1.3 everywhere else (ADR-084 Amendment 3). A node given TLS material
 	// serves it only off loopback, so local tools and tests keep their plain connection.
+	limits := n.cfg.Limits.withDefaults()
 	if n.cfg.TLS != nil && !loopbackListen(n.cfg.ListenAddr) {
-		ln = tls.NewListener(ln, n.cfg.TLS)
+		ln = newLimitListener(ln, n.cfg.TLS, limits)
 	}
-	srv := grpc.NewServer(grpc.ForceServerCodec(rawCodec{}))
+	srv := grpc.NewServer(grpc.ForceServerCodec(rawCodec{}),
+		grpc.MaxConcurrentStreams(limits.Streams),
+		grpc.MaxRecvMsgSize(2*maxMessageBytes), grpc.MaxSendMsgSize(2*maxMessageBytes))
 	srv.RegisterService(n.serviceDesc(), n)
 	n.listener = ln
 	n.server = srv
@@ -569,11 +609,12 @@ func (n *Node) doAppend(msg []byte, _ callerauth.Request) (proto.Message, error)
 // signConfirmation fills the signed fields of an append reply. Without a signer, or
 // when the node may not confirm, the fields stay empty and the reply never votes.
 func (n *Node) signConfirmation(resp *queuev1.AppendResponse, e queueentry.Entry) {
-	if n.cfg.Signer == nil || n.cfg.Certificate == nil {
+	cert := n.cert.Load()
+	if n.cfg.Signer == nil || cert == nil {
 		// Without the certificate the node does not know which provider it signs for (QG47).
 		return
 	}
-	if uint64(n.cfg.Now().Unix()) >= n.cfg.Certificate.NotAfter {
+	if uint64(n.cfg.Now().Unix()) >= cert.NotAfter {
 		// The certificate has ended while the node runs: it stops voting (the start check refuses an expired one).
 		return
 	}
@@ -581,7 +622,7 @@ func (n *Node) signConfirmation(resp *queuev1.AppendResponse, e queueentry.Entry
 	if err != nil {
 		return
 	}
-	st, sig, err := n.cfg.Signer.SignConfirmation(n.cfg.Genesis, n.cfg.Certificate.Provider, hash, e.Sequence, true, n.cfg.Store.CaughtUp())
+	st, sig, err := n.cfg.Signer.SignConfirmation(n.cfg.Genesis, cert.Provider, hash, e.Sequence, true, n.cfg.Store.CaughtUp())
 	if err != nil {
 		return
 	}
@@ -607,7 +648,10 @@ func (n *Node) replicaCertificateHandler() grpc.MethodHandler {
 }
 
 func (n *Node) doReplicaCertificate() (proto.Message, error) {
-	c := n.cfg.Certificate
+	if !n.replicaCerts.allow(n.cfg.Now()) {
+		return nil, status.Error(codes.ResourceExhausted, "too many certificate requests; try again later")
+	}
+	c := n.cert.Load()
 	if c == nil {
 		return nil, status.Error(codes.FailedPrecondition, "this node holds no replica certificate")
 	}

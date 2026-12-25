@@ -301,9 +301,11 @@ signature with either half wrong, a tenant without `grant_key_id`, an exhausted 
 over or another provider's, and a node that cannot read the chain are refused;
 a grant never allows a write or a delete; Go and Rust agree on the signed grant through shared vectors.
 
-## Amendment 2: a write grant for an Agent that stores a tenant's logs (Proposed)
+## Amendment 2: a write grant for an Agent that stores a tenant's logs (Accepted)
 
 Refs #343 (the sink of [ADR-053](053-tenant-logs-metrics-alarms.md) Amendment 4), #58.
+
+Accepted on 2026-12-25 by the owner, who answered yes to the question put to him in the project chat. Point 1 names the node choice: the tenant's tool chooses the nodes, at least two, and at most one of them is the lease's own provider.
 
 ### Context
 
