@@ -6200,8 +6200,6 @@ mod start_pass_tests {
         }
     }
 
-    /// The light client has no genesis hash until it is synced: the read is repeated, not given up.
-
     /// A stop that was recorded but not finished does not hold the database for ever: a finalized read that
     /// names this node clears the record, and the start loop may start the container again.
     #[tokio::test]
