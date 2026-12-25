@@ -81,12 +81,19 @@ func parseLeaseAbandon(args []string, stderr io.Writer) (leaseAbandonRequest, er
 
 // leaseAbandonDecision says whether abandon may be sent now, from the state read at the finalized head.
 // It returns nil when it may be sent, and a reason otherwise.
-func leaseAbandonDecision(state blockchainbridge.UnstartedLeaseState) error {
+func leaseAbandonDecision(state blockchainbridge.UnstartedLeaseState, leaseID uint64, escrowHeld bool) error {
 	if !state.Found {
 		return errDone
 	}
 	if state.Confirmed {
 		return errors.New("the provider confirmed the deployment, so the lease is not unstarted and cannot be abandoned")
+	}
+	// IL68: while the escrow is still held, the tenant gets it back in one call from the stop: it
+	// returns the deposit and the escrow together and burns nothing. An abandon would leave the escrow
+	// to be claimed later, so it is refused and the stop is named, with the block it is free from.
+	if escrowHeld {
+		return fmt.Errorf("the escrow is still held: run `tenantctl stop --wallet <seed> --chain <rpc> --lease %d` from block %d (finalized head %d); it returns the deposit and the escrow together and burns nothing, and an abandon would leave the escrow to be claimed later",
+			leaseID, blockchainbridge.UnstartedStopFreeBlock(state), state.Head)
 	}
 	due := blockchainbridge.UnstartedAbandonBlock(state)
 	if state.Head < due {
@@ -131,7 +138,11 @@ func runLeaseAbandon(ctx context.Context, req leaseAbandonRequest, stdin io.Read
 	if err != nil {
 		return fmt.Errorf("read lease %d at the finalized head: %w", req.lease, err)
 	}
-	if err := leaseAbandonDecision(state); err != nil {
+	escrow, escrowFound, err := blockchainbridge.FinalizedEscrowView(ctx, client.RPC(), req.lease)
+	if err != nil {
+		return fmt.Errorf("read escrow for lease %d: %w", req.lease, err)
+	}
+	if err := leaseAbandonDecision(state, req.lease, escrowFound && escrow.State == "Funded"); err != nil {
 		if errors.Is(err, errDone) {
 			fmt.Fprintf(stdout, "lease %d: %v\n", req.lease, err)
 			return nil

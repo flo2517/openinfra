@@ -44,3 +44,9 @@ func EncodeAbandonUnstartedCall(leaseID uint64) []byte {
 	call := []byte{schedulingPalletIndex, abandonUnstartedLeaseCallIndex}
 	return binary.LittleEndian.AppendUint64(call, leaseID)
 }
+
+// UnstartedStopFreeBlock is the first block from which a customer's stop returns the deposit and the
+// escrow together, burning nothing: the scheduling block plus the cancel fee window.
+func UnstartedStopFreeBlock(state UnstartedLeaseState) uint64 {
+	return state.ScheduledAt + cancelFeeWindowBlocks
+}
