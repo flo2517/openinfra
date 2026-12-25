@@ -248,7 +248,7 @@ log "after the rotation: lease $lease_b was charged (escrow: $(escrow_of "$lease
 
 certs="$repo_root/deployments/local/certs"
 usage_b_reached() {
-  "$E2E_BIN_DIR/killchain" fetch-usage -agent "https://127.0.0.1:${agent_port}" -provider "$agent_chain_account" \
+  "$E2E_BIN_DIR/killchain" fetch-usage -rpc "$chain_rpc" -agent "https://127.0.0.1:${agent_port}" -provider "$agent_chain_account" \
     -workload "$wid_b" -cert "$certs/client.crt" -client-key "$certs/client.key" -ca "$certs/ca.crt" \
     -summary "$test_dir/usage-b.json" >"$test_dir/usage-b.out" 2>&1 || { echo "fetch-usage exit $?" >>"$test_dir/usage-b.out"; return 1; }
   local charge

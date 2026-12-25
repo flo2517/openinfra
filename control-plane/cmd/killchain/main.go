@@ -76,7 +76,7 @@ func run(ctx context.Context, args []string, out *os.File) (int, error) {
 	}
 
 	if cmd == "fetch-usage" {
-		return fetchUsage(ctx, out, *agentEndpoint, *provider, *workload, *certFile, *keyFile2, *caFile, *summaryFile)
+		return fetchUsage(ctx, out, *rpcURL, *agentEndpoint, *provider, *workload, *certFile, *keyFile2, *caFile, *summaryFile)
 	}
 
 	rpc, err := blockchainbridge.NewRPCClient(*rpcURL, &http.Client{Timeout: 30 * time.Second})
@@ -335,13 +335,26 @@ func loadSummary(path string) (blockchainbridge.OnchainMeteringSummary, error) {
 // (GetUsageSummary) with the test client identity, then writes the summary in
 // the settle-escrow JSON shape. The Agent answers the Control Plane's client
 // identity; nothing here goes through a Control Plane.
-func fetchUsage(ctx context.Context, out *os.File, endpoint, provider, workload, certFile, keyFile, caFile, outFile string) (int, error) {
-	if endpoint == "" || workload == "" || certFile == "" || keyFile == "" || caFile == "" || outFile == "" {
-		return 1, errors.New("fetch-usage needs -agent, -provider, -workload, -cert, -client-key, -ca and -summary (output)")
+func fetchUsage(ctx context.Context, out *os.File, rpcURL, endpoint, provider, workload, certFile, keyFile, caFile, outFile string) (int, error) {
+	if endpoint == "" || workload == "" || certFile == "" || keyFile == "" || caFile == "" || outFile == "" || rpcURL == "" {
+		return 1, errors.New("fetch-usage needs -rpc, -agent, -provider, -workload, -cert, -client-key, -ca and -summary (output)")
 	}
 	account, err := parseAccount(provider)
 	if err != nil {
 		return 1, err
+	}
+	// The Agent presents the key in force, which after a rotation is not the account: the Control Plane's registry gives the same
+	// key, and so must this reader. The key is read from the finalized chain.
+	rpc, err := blockchainbridge.NewRPCClient(rpcURL, &http.Client{Timeout: 30 * time.Second})
+	if err != nil {
+		return 1, err
+	}
+	keys, err := rpc.FinalizedKeysInForce(ctx, [][32]byte{account})
+	if err != nil {
+		return 1, fmt.Errorf("read the key in force: %w", err)
+	}
+	if len(keys) != 1 || len(keys[0].Current) != 32 {
+		return 1, errors.New("the chain has no key in force for this provider")
 	}
 	client, err := agentmanager.NewMTLSClient(certFile, keyFile, caFile)
 	if err != nil {
@@ -357,7 +370,7 @@ func fetchUsage(ctx context.Context, out *os.File, endpoint, provider, workload,
 	response, err := client.FetchUsageSummary(ctx, agentmanager.RegisteredProvider{
 		ProviderID:    hex.EncodeToString(providerID[:]),
 		Account:       account[:],
-		PublicKey:     account[:],
+		PublicKey:     keys[0].Current,
 		AgentEndpoint: endpoint,
 	}, workload)
 	if err != nil {
