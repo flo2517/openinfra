@@ -268,7 +268,7 @@ func rotateWith(ctx context.Context, chain rotationChain, opts keysRotateOptions
 	case actionDone:
 		// A rerun after a stop between finality and the state copy must still carry the state (the rotation is
 		// final, so only the copy is left). The copy runs only when the new keystore holds the key in force.
-		if carried, err := carryIfHoldsKeyInForce(opts, inForce); err != nil {
+		if carried, err := carryIfHoldsKeyInForce(opts, inForce, genesis); err != nil {
 			return fmt.Errorf("the rotation was already finalized, but the queue state is not carried: %w; copy the files named <old keystore>.queue-*.state to <new keystore>.queue-*.state before any send", err)
 		} else if carried > 0 {
 			fmt.Fprintf(out, "queue state carried to the new keystore: %d file(s).\n", carried)
@@ -445,9 +445,12 @@ func carryQueueStates(oldPath, newPath string) (int, error) {
 
 // carryIfHoldsKeyInForce copies the queue states when the new keystore is the one holding the key in force. A
 // keystore that holds some other key gets nothing.
-func carryIfHoldsKeyInForce(opts keysRotateOptions, inForce [32]byte) (int, error) {
+func carryIfHoldsKeyInForce(opts keysRotateOptions, inForce, genesis [32]byte) (int, error) {
 	if _, err := os.Lstat(opts.newPath); err != nil {
 		return 0, nil
+	}
+	if err := checkStoredGenesis(opts.newPath, genesis, opts.genesis.Accept); err != nil {
+		return 0, err
 	}
 	seed, err := loadWalletSeed(opts.newPath)
 	if err != nil {
