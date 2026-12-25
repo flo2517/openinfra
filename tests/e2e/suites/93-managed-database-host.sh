@@ -76,8 +76,10 @@ tests::real_path_erase_refuses_while_a_container_runs_on_the_volume"
 real_failed=""
 while read -r row; do
   real_log="$(mktemp)"
+  # Exit 0 is not enough: with --exact a name that matches nothing exits 0 and runs zero tests.
   if (cd "$repo_root/provider-agent" && OPENINFRA_PGDB_TEST_IMAGE="$MDB_PG18_IMAGE" \
-    "$pgdb_bin" --ignored --exact --test-threads=1 "$row") >"$real_log" 2>&1; then
+    "$pgdb_bin" --ignored --exact --test-threads=1 "$row") >"$real_log" 2>&1 \
+    && grep -q "^test result: ok. 1 passed" "$real_log"; then
     echo "[93] row ok: $row"
   else
     # The test's own output, last lines only; the test prints secret values as <redacted>.
@@ -87,6 +89,18 @@ while read -r row; do
   fi
   rm -f "$real_log"
 done <<<"$real_rows"
+# DP21 states (agent-executor, a real daemon): created, running, paused, restarting and exited keep
+# the volume of a database and of a customer. It lives in the executor crate, so it is run here,
+# and it must run exactly one passing test.
+dp21_out="$(cd "$repo_root/provider-agent" && CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo_root/provider-agent/target}" \
+  cargo test -p agent-executor --lib tenant_network_conflict_tests::dp21_every_container_state_that_may_run_keeps_the_volume -- --ignored --exact 2>&1)" || dp21_failed=1
+if [[ -z "${dp21_failed:-}" ]] && grep -q "^test result: ok. 1 passed" <<<"$dp21_out"; then
+  echo "[93] row ok: dp21 states (executor)"
+else
+  echo "[93] row FAILED: dp21 states (executor): it did not run exactly one passing test" >&2
+  tail -n 60 <<<"$dp21_out" >&2
+  real_failed="$real_failed dp21-states"
+fi
 # DP130 (a plain unit test, not a daemon row): a failed database keeps its volume while its lease runs. It must
 # run, so the block fails when no test matched (a filter that matches nothing would pass silently).
 dp130_out="$(cd "$repo_root/provider-agent" && CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo_root/provider-agent/target}" \
