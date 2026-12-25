@@ -622,7 +622,8 @@ impl VmExecutor {
         let runner: Arc<dyn crate::rate_limit::CommandRunner> =
             Arc::new(crate::rate_limit::SystemCommandRunner);
         if !stop_only {
-            firewall::check_isolation_loaded(runner.as_ref(), ids)?;
+            // This Agent's VM table is loaded before the check that reads it (a fresh host has none).
+            firewall::prepare_start(runner.as_ref(), &settings.vm_sockets_dir, ids)?;
             cloud_hypervisor::check_landlock_support(&settings.cloud_hypervisor_binary).await?;
         }
         let watch_runner = Arc::clone(&runner);
@@ -3748,6 +3749,16 @@ mod tests {
         })
     }
 
+    fn shared_listing() -> std::io::Result<std::process::Output> {
+        use std::os::unix::process::ExitStatusExt;
+        Ok(std::process::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: b"table inet openinfra_isolation {\n  chain forward {\n  }\n  chain input {\n  }\n}\n"
+                .to_vec(),
+            stderr: Vec::new(),
+        })
+    }
+
     fn table_listing_with_rule() -> std::io::Result<std::process::Output> {
         use std::os::unix::process::ExitStatusExt;
         Ok(std::process::Output {
@@ -3848,6 +3859,7 @@ mod tests {
                 nft_output(0),             // the tables are listed: nft answers
                 nft_output(0),             // the saved list is loaded again
                 table_listing_with_rule(), // and the table is there, with this Agent's rule
+                shared_listing(),          // and the shared table has its forward and input chains
             ],
             &vm_executor,
         ));

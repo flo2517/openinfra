@@ -223,27 +223,73 @@ pub fn vm_table_script(first: u32, last: u32) -> String {
     )
 }
 
-/// The names of the VM tables in the output of `nft list tables`.
+/// The range of a VM table name: exactly `openinfra_vm_<first>_<last>` in family inet. The per-slot
+/// guard tables (`openinfra_vm_<slot>` and `openinfra_vm_<slot>_nat`, family ip) do not match.
+pub fn vm_table_range(name: &str) -> Option<(u32, u32)> {
+    let rest = name.strip_prefix(VM_TABLE_PREFIX)?;
+    let (first, last) = rest.split_once('_')?;
+    if first.is_empty()
+        || last.is_empty()
+        || !first
+            .bytes()
+            .chain(last.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((first.parse().ok()?, last.parse().ok()?))
+}
+
+/// The VM tables in the output of `nft list tables`: `table inet <name>` lines of VM table names.
 pub fn vm_table_names_in(listing: &str) -> Vec<String> {
     listing
-        .split_whitespace()
-        .filter(|word| word.starts_with(VM_TABLE_PREFIX))
-        .map(str::to_string)
+        .lines()
+        .filter_map(|line| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            match words.as_slice() {
+                ["table", "inet", name] if vm_table_range(name).is_some() => {
+                    Some((*name).to_string())
+                }
+                _ => None,
+            }
+        })
         .collect()
 }
 
-/// The VM range the shared table keeps for an older watcher's rule. A watcher started with a range
-/// keeps it only while no Agent has loaded its own VM table (`vm_tables`: whether any is loaded,
-/// or Err when nft cannot say). Once one is loaded the shared table keeps none, so a watcher never
-/// removes a VM rule of its own; without a range there is nothing to keep.
+/// Whether the listing of `nft list tables` has the table `name` in family inet.
+pub fn table_in(listing: &str, name: &str) -> bool {
+    listing
+        .lines()
+        .any(|line| line.split_whitespace().eq(["table", "inet", name]))
+}
+
+/// The range of the VM rule an older watcher left in the shared table, read from its output chain
+/// (`meta skuid <first>-<last>`). None when the listing has no such rule.
+pub fn legacy_rule_range_in(shared_table: &str) -> Option<(u32, u32)> {
+    shared_table.lines().find_map(|line| {
+        let mut words = line.split_whitespace();
+        while let Some(word) = words.next() {
+            if word == "skuid" {
+                let (first, last) = words.next()?.split_once('-')?;
+                return Some((first.parse().ok()?, last.parse().ok()?));
+            }
+        }
+        None
+    })
+}
+
+/// The VM range the shared table keeps for an older watcher's rule (`old`). The rule is kept only
+/// until the VM table of exactly that range is loaded (`own_table_loaded`), and an unreadable
+/// answer refuses the load (Err): a rule is never dropped while nft cannot say.
+#[allow(clippy::result_unit_err)] // the unreadable answer carries no reason: the caller refuses the load
 pub fn legacy_vm_range(
-    range: Option<(u32, u32)>,
-    vm_tables: Result<bool, ()>,
-) -> Option<(u32, u32)> {
-    match (range?, vm_tables) {
-        (_, Ok(true)) => None,
-        (range, Ok(false) | Err(())) => Some(range),
-    }
+    old: Option<(u32, u32)>,
+    own_table_loaded: Result<bool, ()>,
+) -> Result<Option<(u32, u32)>, ()> {
+    let Some(range) = old else {
+        return Ok(None);
+    };
+    Ok(if own_table_loaded? { None } else { Some(range) })
 }
 
 /// What the probe container runs. Exit 0 means both chains refused it the way
@@ -518,17 +564,49 @@ mod vm_table_tests {
         assert!(vm_table_names_in("table inet openinfra_isolation\n").is_empty());
     }
 
+    // VH81: the per-slot guards (openinfra_vm_3 and openinfra_vm_3_nat, family ip) are not VM tables.
     #[test]
-    fn the_legacy_rule_is_kept_only_while_no_vm_table_is_loaded() {
+    fn the_guard_tables_are_not_vm_tables() {
+        let listing = "table ip openinfra_vm_3\ntable ip openinfra_vm_3_nat\ntable inet openinfra_vm_3_nat\ntable inet openinfra_vm_61000_61063\n";
+        assert_eq!(vm_table_names_in(listing), vec!["openinfra_vm_61000_61063"]);
+        assert_eq!(vm_table_range("openinfra_vm_3"), None);
+        assert_eq!(vm_table_range("openinfra_vm_3_nat"), None);
+        assert_eq!(
+            vm_table_range("openinfra_vm_61000_61063"),
+            Some((61000, 61063))
+        );
+        assert!(table_in(
+            "table inet openinfra_vm_61000_61063\n",
+            "openinfra_vm_61000_61063"
+        ));
+        assert!(!table_in(
+            "table ip openinfra_vm_61000_61063\n",
+            "openinfra_vm_61000_61063"
+        ));
+    }
+
+    // VH82: the old shared rule's range is read from the loaded table, not guessed from the environment.
+    #[test]
+    fn the_old_rule_range_is_read_from_the_shared_table() {
+        let old = "table inet openinfra_isolation {\n  chain output {\n    meta skuid 61000-61063 reject with icmpx admin-prohibited\n  }\n}\n";
+        assert_eq!(legacy_rule_range_in(old), Some((61000, 61063)));
+        assert_eq!(
+            legacy_rule_range_in("table inet openinfra_isolation {}\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn the_old_rule_is_kept_until_the_table_of_its_own_range_is_loaded() {
         let range = Some((61000, 61063));
-        // no range: nothing to keep, whatever the tables
-        assert_eq!(legacy_vm_range(None, Ok(false)), None);
-        assert_eq!(legacy_vm_range(None, Err(())), None);
-        // a range and no VM table yet (an upgraded host): the old rule is kept until the Agent's table is in
-        assert_eq!(legacy_vm_range(range, Ok(false)), range);
-        // a VM table is loaded: the shared table keeps no VM rule
-        assert_eq!(legacy_vm_range(range, Ok(true)), None);
-        // nft cannot say: keep the old rule rather than drop a VM's protection
-        assert_eq!(legacy_vm_range(range, Err(())), range);
+        // no old rule: nothing to keep, whatever the tables
+        assert_eq!(legacy_vm_range(None, Ok(false)), Ok(None));
+        assert_eq!(legacy_vm_range(None, Err(())), Ok(None));
+        // an old rule and its own table not loaded yet: kept
+        assert_eq!(legacy_vm_range(range, Ok(false)), Ok(range));
+        // its own table loaded: the shared table keeps no VM rule
+        assert_eq!(legacy_vm_range(range, Ok(true)), Ok(None));
+        // nft cannot say: the load is refused rather than dropping a VM's protection
+        assert_eq!(legacy_vm_range(range, Err(())), Err(()));
     }
 }

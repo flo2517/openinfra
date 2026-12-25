@@ -94,6 +94,33 @@ pub fn isolation_state(runner: &dyn CommandRunner, vm_ids: IdRange) -> Isolation
     if !String::from_utf8_lossy(&output.stdout).contains(&rule) {
         return IsolationState::Missing(format!("the VM table {table} has no `{rule}` rule"));
     }
+    // The guest protections are the shared table's forward and input chains (the watcher loads it):
+    // a VM is refused while they are not there.
+    let shared = match runner.run(
+        "nft",
+        &[
+            "list".to_string(),
+            "table".to_string(),
+            "inet".to_string(),
+            crate::isolation::TABLE_NAME.to_string(),
+        ],
+    ) {
+        Ok(output) => output,
+        Err(error) => return IsolationState::NoAnswer(format!("running nft: {error}")),
+    };
+    if !shared.status.success() {
+        return IsolationState::Missing(format!(
+            "the isolation table {} is not loaded (the network-policy watcher loads it)",
+            crate::isolation::TABLE_NAME
+        ));
+    }
+    let listing = String::from_utf8_lossy(&shared.stdout);
+    if !listing.contains("chain forward") || !listing.contains("chain input") {
+        return IsolationState::Missing(format!(
+            "the isolation table {} has no forward or input chain",
+            crate::isolation::TABLE_NAME
+        ));
+    }
     IsolationState::Loaded
 }
 
@@ -155,7 +182,10 @@ mod isolation_state_tests {
     #[test]
     fn a_loaded_table_with_the_vm_rule_is_loaded() {
         let runner = Canned {
-            answers: Mutex::new(vec![out(0, &table_with_rule())]),
+            answers: Mutex::new(vec![
+                out(0, &table_with_rule()),
+                out(0, "table inet openinfra_isolation {\n  chain forward {\n  }\n  chain input {\n  }\n}\n"),
+            ]),
         };
         assert!(matches!(
             isolation_state(&runner, ids()),
@@ -222,6 +252,17 @@ pub fn check_isolation_loaded(
             ExecutorError::Engine(format!("the VM backend is refused: {reason}")),
         ),
     }
+}
+
+/// What a VM start needs before it runs: this Agent's VM table is loaded (a fresh host has none),
+/// then the isolation is checked. The check alone would refuse every start on a fresh host.
+pub fn prepare_start(
+    runner: &dyn CommandRunner,
+    folder: &Path,
+    vm_ids: IdRange,
+) -> Result<(), ExecutorError> {
+    load_vm_table(runner, folder, vm_ids)?;
+    check_isolation_loaded(runner, vm_ids)
 }
 
 /// Loads a guard script from `path` (written by the caller in the VM's own folder). A
@@ -323,7 +364,16 @@ mod tests {
             b"table inet openinfra_vm_1500000000_1500000063 { chain output { meta skuid 1500000000-1500000063 reject } }".to_vec(),
             true,
         );
-        assert!(check_isolation_loaded(&with, ids).is_ok());
+        // the Listing answers every call alike: its text also has the shared table's chains
+        let with_shared = Listing(
+            b"table inet openinfra_vm_1500000000_1500000063 { chain output { meta skuid 1500000000-1500000063 reject } }\nchain forward { }\nchain input { }".to_vec(),
+            true,
+        );
+        assert!(check_isolation_loaded(&with_shared, ids).is_ok());
+        assert!(
+            check_isolation_loaded(&with, ids).is_err(),
+            "no shared table chains: refused (VH78)"
+        );
         let other = Listing(
             b"table inet openinfra_vm_1600000000_1600000063 { chain output { meta skuid 1600000000-1600000063 reject } }".to_vec(),
             true,
@@ -331,5 +381,65 @@ mod tests {
         assert!(check_isolation_loaded(&other, ids).is_err());
         let missing = Listing(Vec::new(), false);
         assert!(check_isolation_loaded(&missing, ids).is_err());
+    }
+
+    // Real nft in this process's network namespace: run as root in `unshare -n`, with --ignored.
+    fn real_load(script: &str) -> bool {
+        use std::io::Write as _;
+        let mut child = std::process::Command::new("nft")
+            .args(["-f", "-"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("nft");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(script.as_bytes())
+            .expect("write");
+        child.wait().expect("wait").success()
+    }
+
+    fn real_delete(table: &str) {
+        let _ = std::process::Command::new("nft")
+            .args(["delete", "table", "inet", table])
+            .status();
+    }
+
+    // VH78 and VH79, with real nft: the shared table's chains are part of the VM's check, and a
+    // fresh host starts a VM once its own table is loaded by the start path.
+    #[test]
+    #[ignore = "needs root and nft: run as `unshare -n cargo test -- --ignored real_nft`"]
+    fn real_nft_vm_start_needs_the_shared_chains_and_loads_its_own_table() {
+        let ids = IdRange::parse("61200-61263").expect("range");
+        let runner = crate::rate_limit::SystemCommandRunner;
+        let folder = std::env::temp_dir().join(format!("vh79-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("folder");
+        real_delete(crate::isolation::TABLE_NAME);
+        real_delete(&vm_table_name(ids.start, ids.end));
+        // VH79: a fresh host has no own table; the check alone refuses, the start path loads it first.
+        assert!(
+            real_load(&crate::isolation::ruleset(&[], &[])),
+            "shared table loads"
+        );
+        assert!(
+            check_isolation_loaded(&runner, ids).is_err(),
+            "no own table: the check alone refuses"
+        );
+        assert!(
+            prepare_start(&runner, &folder, ids).is_ok(),
+            "VH79: the start path loads the own table, then checks"
+        );
+        // VH78: a flushed shared table refuses a VM even with the own table there.
+        real_delete(crate::isolation::TABLE_NAME);
+        assert!(
+            check_isolation_loaded(&runner, ids).is_err(),
+            "VH78: the shared table's chains are checked for a VM"
+        );
+        assert!(real_load(&crate::isolation::ruleset(&[], &[])));
+        assert!(check_isolation_loaded(&runner, ids).is_ok());
+        real_delete(crate::isolation::TABLE_NAME);
+        real_delete(&vm_table_name(ids.start, ids.end));
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }
