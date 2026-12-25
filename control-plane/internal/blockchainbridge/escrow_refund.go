@@ -18,9 +18,12 @@ const refundEscrowCallIndex byte = 2
 type EscrowRefundState struct {
 	Found          bool
 	State          string
+	Payer          [32]byte
 	Head           uint64
 	FundedAt       uint64
 	LastStreamedAt *uint64
+	LeaseEnded     bool
+	LeaseEnd       uint64
 }
 
 // ReadEscrowRefund reads the escrow record and the head it is read at. It changes nothing.
@@ -46,6 +49,7 @@ func ReadEscrowRefund(ctx context.Context, rpc *RPCClient, leaseID uint64) (Escr
 		return EscrowRefundState{}, err
 	}
 	state.State = escrow.stateName()
+	state.Payer = escrow.Payer
 	state.Head = head
 	state.FundedAt = uint64(escrow.FundedAt)
 	if escrow.LastStreamedAt != nil {
@@ -55,11 +59,15 @@ func ReadEscrowRefund(ctx context.Context, rpc *RPCClient, leaseID uint64) (Escr
 	return state, nil
 }
 
-// EscrowRefundUnlockBlock is the first block at which refund_escrow may be signed, as an estimate:
-// the chain counts the window from the last streamed block, or from funding when nothing has
-// streamed, and it does not add back blocks the escrow spent paused. A later call is still
-// refused by the chain, which costs the transaction fee.
+// EscrowRefundUnlockBlock is the first block at which refund_escrow may be signed, as an estimate.
+// For an escrow whose lease ran and ended, the window counts from the lease's end block (the chain
+// counts from the end of the lease, not from the last payment). Otherwise it counts from the last
+// streamed block, or from funding when nothing has streamed. Pauses are not added back. A call
+// before the real unlock is refused by the chain, and the fee is lost.
 func EscrowRefundUnlockBlock(state EscrowRefundState) uint64 {
+	if state.LeaseEnded {
+		return uint64(state.LeaseEnd) + escrowRefundWindowBlocks
+	}
 	anchor := state.FundedAt
 	if state.LastStreamedAt != nil {
 		anchor = *state.LastStreamedAt
