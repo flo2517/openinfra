@@ -16,7 +16,7 @@ import (
 
 // errSubmitSpecChanged refuses a rerun whose spec differs from the first submit with the same salt. The chain
 // would take the new spec as a second request and charge for it, so the rerun stops before anything is paid.
-var errSubmitSpecChanged = errors.New("the spec differs from the first submit with this salt: refused before paying (nothing was paid for this run; keep every flag of the first submit, or pass a new --workload-id for a new workload)")
+var errSubmitSpecChanged = errors.New("the spec differs from the first submit with this salt: refused before paying (nothing was paid for this run; run again with every flag of the first submit)")
 
 // submitRecord keeps, before a submit pays, the spec hash and the image signature of that submit. The signature
 // is randomised, so a rerun must reuse the stored one to build the same spec.

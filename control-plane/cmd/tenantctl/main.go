@@ -53,6 +53,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"syscall"
@@ -508,7 +509,12 @@ func run(args []string) error {
 	var recordPath string
 	var stored submitRecord
 	var storedFound bool
-	recordPath = submitRecordPath(*walletPath, salt)
+	// The record sits beside the wallet's real file, so a symlink or another path to the same wallet finds it.
+	resolvedWallet, err := filepath.EvalSymlinks(*walletPath)
+	if err != nil {
+		return fmt.Errorf("resolve the wallet path: %w", err)
+	}
+	recordPath = submitRecordPath(resolvedWallet, salt)
 	if err := refuseRerunWithoutImageKey(recordPath, *imageKeyPath != ""); err != nil {
 		return err
 	}
@@ -592,7 +598,7 @@ func run(args []string) error {
 		TSIPublicKey:      tsiPublicKey,
 		ImageSignatures:   imageSignatures,
 	}
-	if recordPath != "" {
+	if *imageKeyPath != "" {
 		specBytes, err := tenantclient.BuildSpecBytes(spec, salt)
 		if err != nil {
 			return err
