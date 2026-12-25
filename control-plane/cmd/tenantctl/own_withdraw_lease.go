@@ -17,6 +17,7 @@ import (
 	"io"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/openinfra/network/internal/compositesig"
@@ -85,7 +86,7 @@ func runOwnWithdrawLease(args []string, out io.Writer) error {
 	cf := ingressChainFlags{wallet: f.wallet, chainRPC: f.chain, trustRPC: f.trust, genesis: &genesisOptions{Explicit: *f.genesis}}
 	plan, err := planIngressSend(ctx, cf, ingressSend{
 		mailbox: *f.mailbox, statePath: *f.ingressState, lease: *f.lease, slot: -1,
-		validFor: withdrawHorizon, withdraw: true, gateway: gatewayB, sent: &sent,
+		validFor: withdrawHorizon, withdraw: true, pairWithdraw: true, gateway: gatewayB, sent: &sent,
 	})
 	if err != nil {
 		return err
@@ -112,7 +113,17 @@ func runOwnWithdrawLease(args []string, out io.Writer) error {
 	}
 	fmt.Fprintf(out, "lease %d: gateway answered %d to the version 1 withdrawal (name %s): %s\n", *f.lease, status, first, reply)
 	if !ownAnswerOK(status) {
-		return fmt.Errorf("lease %d: the gateway did not accept the version 1 withdrawal (%d); the slot is not withdrawn", *f.lease, status)
+		return fmt.Errorf("lease %d: the gateway did not withdraw the lease (%d: %q); the slot is not withdrawn", *f.lease, status, strings.TrimSpace(reply))
+	}
+	if !strings.Contains(reply, "withdrawn") {
+		// The gateway accepted without closing anything: it holds no version 1 declaration of this
+		// lease, so there is no route to close here. The mailbox slot can still be withdrawn on its own.
+		next := "the mailbox slot is already withdrawn, so nothing else is needed"
+		if !plan.done {
+			next = fmt.Sprintf("withdraw the mailbox slot with `tenantctl ingress withdraw --slot %d`", plan.slot)
+		}
+		return fmt.Errorf("lease %d: the gateway holds no version 1 declaration for this lease (it answered %d without a withdrawal), so no route is open for it here; %s. "+
+			"The version 1 declaration ends on its own at its expiry", *f.lease, status, next)
 	}
 	if !plan.done {
 		if err := commitIngressSend(ctx, plan); err != nil {

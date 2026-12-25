@@ -478,12 +478,18 @@ func (l *SNIListener) handle(client net.Conn) {
 	if sc.rt.own {
 		cands = l.ownCandidates(name)
 	}
+	// Every lease a visitor tries shares one total budget, so two silent leases cost one
+	// budget, not one budget per lease.
+	dialer.Deadline = time.Now().Add(ownDialBudget(gw.cfg.DialTimeout))
 	var backend net.Conn
 	var pc *proxied
 	for {
 		var lease uint64
 		var target Target
 		var gen uint64
+		if sc.rt.own && time.Now().After(dialer.Deadline) {
+			return
+		}
 		if sc.rt.own {
 			lease, target, gen, err = gw.pickOwnAmong(cands)
 			if err != nil {
@@ -511,10 +517,11 @@ func (l *SNIListener) handle(client net.Conn) {
 		if err == nil {
 			break
 		}
-		// A plain route has one target: a refused opening ends the connection, not a new dial.
-		if !sc.rt.own || !errors.Is(err, errOpeningRefused) {
+		// A plain route has one target: a failed dial or opening ends the connection, not a new dial.
+		if !sc.rt.own {
 			return
 		}
+		// An own name tries its next lease after a refused opening or a failed dial.
 		cands = withoutLease(cands, lease)
 	}
 	defer backend.Close()
@@ -554,6 +561,12 @@ func (l *SNIListener) ownDeclaration(name string, lease uint64) ([32]byte, uint1
 		return [32]byte{}, 0, 0, false
 	}
 	return own.OwnDeclaration(name, lease)
+}
+
+// ownDialBudget is the total time one visitor may spend dialling the leases of an own name: two
+// dial timeouts, so a lease that is silent or unreachable cannot hold the visitor for longer.
+func ownDialBudget(dialTimeout time.Duration) time.Duration {
+	return 2 * dialTimeout
 }
 
 // errOpeningRefused is the answer when every opening of one lease was refused.

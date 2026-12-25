@@ -77,6 +77,15 @@ func TestQueueOverTLSOnAPrivateAddress(t *testing.T) {
 	if os.Getenv("OPENINFRA_TLS_PROCESS_PROOF") != "1" {
 		t.Skip("set OPENINFRA_TLS_PROCESS_PROOF=1 to run replicas on a private interface address (CI sets it)")
 	}
+	t.Run("first key", func(t *testing.T) { tlsQueueProof(t, false) })
+	// A customer that rotated its key: the lease and the policy name the account, the wallet holds the new key, and
+	// every step signs with the key in force. Kept in CI so that a lost line cannot lock out only rotated customers.
+	t.Run("rotated key", func(t *testing.T) { tlsQueueProof(t, true) })
+}
+
+// tlsQueueProof runs the queue over TLS on a private address. With rotated set, the wallet key is the customer's
+// new key and the chain names the old account for it.
+func tlsQueueProof(t *testing.T, rotated bool) {
 	host := privateIPv4(t)
 	if host == "" {
 		t.Fatal("OPENINFRA_TLS_PROCESS_PROOF is set but this machine has no non-loopback IPv4 address")
@@ -92,6 +101,11 @@ func TestQueueOverTLSOnAPrivateAddress(t *testing.T) {
 		t.Fatal(err)
 	}
 	tenant := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, 32)).Public().(ed25519.PublicKey)
+	// account is the chain account the lease and the policy name: the wallet key, or the first key when rotated.
+	account := tenant
+	if rotated {
+		account = ed25519.NewKeyFromSeed(bytes.Repeat([]byte{8}, 32)).Public().(ed25519.PublicKey)
+	}
 	prodPub := senderPublicKey(t, wallet)
 	genesis := [32]byte{1, 2, 3}
 	owner, err := compositesig.GenerateKey(compositesig.Composite65)
@@ -99,7 +113,7 @@ func TestQueueOverTLSOnAPrivateAddress(t *testing.T) {
 		t.Fatal(err)
 	}
 	var tenantID [32]byte
-	copy(tenantID[:], tenant)
+	copy(tenantID[:], account)
 	pol := tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 7, MaxReceives: 5, MaxBytes: 2 << 20,
 		Producers: [][]byte{prodPub}, Consumers: [][32]byte{tenantID}}
 	copy(pol.Owner[:], owner.PublicKey()[:32])
@@ -141,10 +155,15 @@ func TestQueueOverTLSOnAPrivateAddress(t *testing.T) {
 	for i := range accounts {
 		l := make([]byte, 105)
 		copy(l, accounts[i][:])
-		copy(l[32:], tenant)
+		copy(l[32:], account)
 		binary.LittleEndian.PutUint32(l[100:], 100000)
 		l[104] = 1
 		chain.kv[strings.ToLower(blockchainbridge.LeaseStorageKey(uint64(i+1)))] = "0x" + h(l)
+	}
+	if rotated {
+		// Keys: the account's key in force is the wallet key, and the wallet key acts for the account.
+		chain.kv[blockchainbridge.MapStorageKey("Keys", "CurrentKey", account)] = "0x" + h(tenant)
+		chain.kv[blockchainbridge.MapStorageKey("Keys", "IdentityOfKey", tenant)] = "0x" + h(account)
 	}
 	srv := httptest.NewServer(chain)
 	defer srv.Close()

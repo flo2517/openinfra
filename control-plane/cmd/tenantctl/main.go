@@ -537,11 +537,10 @@ func run(args []string) error {
 	// --logs keeps the record too: its spec hash covers every flag, which the logs fingerprint does not.
 	needsRecord := *imageKeyPath != "" || *logsFlag
 	record = submitRecord{Salt: hex.EncodeToString(salt)}
-	if needsRecord {
-		stored, storedFound, err = loadSubmitRecord(recordPath, salt)
-		if err != nil {
-			return err
-		}
+	// Every submit looks for the record, so a plain rerun after a --logs submit is checked too.
+	stored, storedFound, err = loadSubmitRecord(recordPath, salt)
+	if err != nil {
+		return err
 	}
 	if *imageKeyPath != "" {
 		var signature *agentv1.ImageSignature
@@ -619,7 +618,7 @@ func run(args []string) error {
 		TSIPublicKey:      tsiPublicKey,
 		ImageSignatures:   imageSignatures,
 	}
-	if needsRecord {
+	if needsRecord || storedFound {
 		specBytes, err := tenantclient.BuildSpecBytes(spec, salt)
 		if err != nil {
 			return err

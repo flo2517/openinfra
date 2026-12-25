@@ -171,3 +171,26 @@ func TestASymlinkToTheWalletFindsTheSameRecord(t *testing.T) {
 		t.Fatalf("a record was written beside the symlink, where the rerun cannot find it: %v", got)
 	}
 }
+
+// A plain rerun after a submit with --logs is checked against the record too: a changed flag is refused
+// before paying, and the same flags go on.
+func TestAPlainRerunAfterALogsSubmitIsCheckedAgainstTheRecord(t *testing.T) {
+	chain := stubChain(t).URL
+	dir := t.TempDir()
+	wallet := newWallet(t, dir)
+	logKey := filepath.Join(dir, "storage.key")
+	if err := os.WriteFile(logKey, make([]byte, 32), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeGrantSeedFor(t, logKey)
+	logs := []string{"--logs", "--salt-hex", strings.Repeat("07", 32), "--log-key", logKey, "--log-day-bytes", "1000", "--log-total-bytes", "10000",
+		"--allow-http-mailboxes", "--log-copy", filepath.Join(dir, "copy.json")}
+	t.Setenv(logsSwitchVar, "true")
+	_ = run(submitArgv(chain, wallet, logs...))
+	if len(records(t, wallet)) != 1 {
+		t.Fatal("the --logs submit did not keep its record")
+	}
+	if err := run(submitArgv(chain, wallet, "--salt-hex", strings.Repeat("07", 32), "--cpu-millicores", "500")); !errors.Is(err, errSubmitSpecChanged) {
+		t.Fatalf("a plain rerun with a changed flag: got %v, want errSubmitSpecChanged", err)
+	}
+}
