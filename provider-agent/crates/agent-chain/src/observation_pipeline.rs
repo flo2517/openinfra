@@ -69,6 +69,8 @@ pub enum PipelineError {
 pub struct PipelineSlots {
     running: Arc<AtomicUsize>,
     max: usize,
+    /// The running metrics pipelines, counted apart: see [`PipelineSlots::for_metrics`].
+    metrics: Arc<AtomicUsize>,
 }
 
 impl PipelineSlots {
@@ -76,6 +78,17 @@ impl PipelineSlots {
         Self {
             running: Arc::new(AtomicUsize::new(0)),
             max,
+            metrics: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// The slots of the metrics pipelines: half the limit, on top of it. A lease has one metrics
+    /// stream for its two log streams, so metrics never take a slot that another lease's logs need.
+    pub fn for_metrics(&self) -> Self {
+        Self {
+            running: Arc::clone(&self.metrics),
+            max: self.max / 2,
+            metrics: Arc::clone(&self.metrics),
         }
     }
 
