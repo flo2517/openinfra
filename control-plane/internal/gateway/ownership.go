@@ -40,9 +40,12 @@ var ErrBadSignature = errors.New("the answer's signature does not verify")
 
 // Challenge is what the gateway sends and what the answer must commit to.
 type Challenge struct {
-	Nonce              [32]byte // fresh per probe, from crypto/rand
-	Genesis            [32]byte // the chain's genesis hash
-	Account            [32]byte // the provider's account
+	Nonce   [32]byte // fresh per probe, from crypto/rand
+	Genesis [32]byte // the chain's genesis hash
+	Account [32]byte // the provider's account
+	// Rotations is the counter of the account's key in force at the same head. It is not part of Message: the
+	// statement carries it, and the statement check uses it.
+	Rotations          uint64
 	Lease              uint64
 	FinalizedBlock     uint64
 	FinalizedBlockHash [32]byte

@@ -64,23 +64,69 @@ type Limit struct {
 }
 
 // Over returns the most this reservation can have used in elapsed, counted in
-// whole seconds. A workload with no reserved bandwidth has no network limit.
+// whole seconds. Network with no reserved bandwidth is not billed.
 func (r Reservation) Over(elapsed time.Duration) Limit {
 	var seconds uint64
 	if elapsed > 0 {
 		seconds = uint64(elapsed / time.Second)
 	}
-	limit := Limit{
+	return Limit{
 		CPUCoreSeconds:   saturatingMul(r.CPUMillicores, seconds) / 1000,
 		RAMMBSeconds:     saturatingMul(r.RAMMB, seconds),
 		StorageGBSeconds: saturatingMul(r.StorageGB, seconds),
-		NetworkMB:        math.MaxUint64,
-	}
-	if mbps := r.IngressMbps + r.EgressMbps; mbps > 0 {
 		// Megabits to megabytes, rounded in the provider's favour.
-		limit.NetworkMB = saturatingMul(mbps, seconds) / 8
+		NetworkMB: saturatingMul(r.IngressMbps+r.EgressMbps, seconds) / 8,
 	}
-	return limit
+}
+
+// BillingBound is what limits the billing of a workload: its reservation, over
+// the time it ran.
+type BillingBound struct {
+	Reservation Reservation
+	// Runs are the intervals it ran, each closed, up to when the statement was
+	// received.
+	Runs []Run
+}
+
+// ran returns how long the workload ran after since.
+func (b BillingBound) ran(since time.Time) time.Duration {
+	var total time.Duration
+	for _, run := range b.Runs {
+		from := run.From
+		if since.After(from) {
+			from = since
+		}
+		if run.To.After(from) {
+			total += run.To.Sub(from)
+		}
+	}
+	return total
+}
+
+// InAll is the most the lease can be billed for all its statements together.
+func (b BillingBound) InAll() Limit {
+	return b.Reservation.Over(b.ran(time.Time{}))
+}
+
+// Since is the most one statement can add, when previous is the baseline of the
+// last accepted one, or nil for the first. Time before the baseline, used or
+// not, is never billed by a later statement.
+func (b BillingBound) Since(previous *time.Time) Limit {
+	if previous == nil {
+		return b.InAll()
+	}
+	return b.Reservation.Over(b.ran(*previous))
+}
+
+// AtMost returns usage held down to limit, counter by counter.
+func (usage Usage) AtMost(limit Limit) Usage {
+	network := min(usage.NetworkEgressMB+usage.NetworkIngressMB, limit.NetworkMB)
+	usage.CPUCoreSeconds = min(usage.CPUCoreSeconds, limit.CPUCoreSeconds)
+	usage.RAMMBSeconds = min(usage.RAMMBSeconds, limit.RAMMBSeconds)
+	usage.StorageGBSeconds = min(usage.StorageGBSeconds, limit.StorageGBSeconds)
+	usage.NetworkEgressMB = min(usage.NetworkEgressMB, network)
+	usage.NetworkIngressMB = network - usage.NetworkEgressMB
+	return usage
 }
 
 // Billable returns what to bill for these signed totals: what they reach

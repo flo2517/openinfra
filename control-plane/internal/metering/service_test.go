@@ -24,7 +24,7 @@ type testFixture struct {
 }
 
 // amplReservation is large enough that the usage of these tests is within it.
-var amplReservation = Reservation{CPUMillicores: 64_000, RAMMB: 1 << 20, StorageGB: 1 << 20}
+var amplReservation = Reservation{CPUMillicores: 64_000, RAMMB: 1 << 20, StorageGB: 1 << 20, IngressMbps: 1000, EgressMbps: 1000}
 
 func newTestFixture(t *testing.T) *testFixture {
 	t.Helper()
@@ -458,6 +458,7 @@ func TestRecordUsageDoesNotBillPreEpochCountersOfAnOlderWorkload(t *testing.T) {
 		t.Fatalf("first statement of an older workload billed %d, want 0 (its counters include pre-epoch usage)", first.TotalAmount)
 	}
 
+	f.service.now = func() time.Time { return f.now.Add(10 * time.Second) }
 	second := f.signedResponse(2, uint64(f.now.Unix())+10)
 	second.Summary.CpuCoreSeconds += 100
 	second.Signature = ed25519.Sign(f.privateKey, signedBytes([32]byte{}, second.Summary))

@@ -14,16 +14,31 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/openinfra/network/internal/eventlog"
 	"github.com/openinfra/network/internal/keyinforce"
 )
 
 // PostgresRepository implements Repository against migration 000016's
 // metering_cursors/metering_evidence/invoice_lines/
 // metering_evidence_rejections tables.
-type PostgresRepository struct{ pool *pgxpool.Pool }
+type PostgresRepository struct {
+	pool *pgxpool.Pool
+	// lifecycleSigners are the Control Plane's event log keys.
+	lifecycleSigners [][]byte
+}
 
 func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
 	return &PostgresRepository{pool: pool}
+}
+
+// WithLifecycleSigners names the keys this Control Plane signs its event log
+// with, and returns the repository. Without them no entry says when a workload
+// ran, and it counts from its creation.
+func (r *PostgresRepository) WithLifecycleSigners(keys ...[32]byte) *PostgresRepository {
+	for _, key := range keys {
+		r.lifecycleSigners = append(r.lifecycleSigners, key[:])
+	}
+	return r
 }
 
 func (r *PostgresRepository) ProviderPublicKey(ctx context.Context, providerID string) (ed25519.PublicKey, error) {
@@ -60,16 +75,44 @@ func (r *PostgresRepository) ProviderCompositeKey(ctx context.Context, providerI
 	return compositeKey, nil
 }
 
+// lifecycleEntries reads the workload's event log entries that say when it ran.
+// Only entries signed by this Control Plane count: the log also holds entries
+// that others signed.
+func (r *PostgresRepository) lifecycleEntries(ctx context.Context, workloadID string) ([]lifecycleEntry, error) {
+	rows, err := r.pool.Query(ctx, `SELECT event_type, recorded_at FROM event_log
+		WHERE subject_type = $1 AND subject_id = $2 AND signer_public_key = ANY($3)
+		  AND event_type IN ('DEPLOYING', 'RUNNING', 'STOPPED', 'FAILED')
+		ORDER BY sequence`, string(eventlog.SubjectWorkloadLifecycle), []byte(workloadID), r.lifecycleSigners)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var entries []lifecycleEntry
+	for rows.Next() {
+		var entry lifecycleEntry
+		if err := rows.Scan(&entry.eventType, &entry.at); err != nil {
+			return nil, err
+		}
+		entries = append(entries, entry)
+	}
+	return entries, rows.Err()
+}
+
 func (r *PostgresRepository) Workload(ctx context.Context, workloadID string) (WorkloadRef, error) {
 	var providerID *string
 	var leaseID *int64
 	var consumerID *string
 	var createdAt time.Time
 	var cpuMillicores, ramMB, storageGB, ingressMbps, egressMbps int64
-	err := r.pool.QueryRow(ctx, `SELECT provider_id, lease_id, owner_id::text, created_at,
+	var id, state string
+	var updatedAt time.Time
+	var stopRequestedAt *time.Time
+	err := r.pool.QueryRow(ctx, `SELECT workload_id::text, provider_id, lease_id, owner_id::text, created_at,
+		state, updated_at, stop_requested_at,
 		reserved_cpu_millicores, reserved_ram_mb, reserved_storage_gb, reserved_ingress_mbps, reserved_egress_mbps
 		FROM workloads WHERE workload_id = $1`, workloadID).
-		Scan(&providerID, &leaseID, &consumerID, &createdAt, &cpuMillicores, &ramMB, &storageGB, &ingressMbps, &egressMbps)
+		Scan(&id, &providerID, &leaseID, &consumerID, &createdAt, &state, &updatedAt, &stopRequestedAt,
+			&cpuMillicores, &ramMB, &storageGB, &ingressMbps, &egressMbps)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return WorkloadRef{}, ErrWorkloadNotFound
 	}
@@ -81,6 +124,14 @@ func (r *PostgresRepository) Workload(ctx context.Context, workloadID string) (W
 		CPUMillicores: uint64(cpuMillicores), RAMMB: uint64(ramMB), StorageGB: uint64(storageGB),
 		IngressMbps: uint64(ingressMbps), EgressMbps: uint64(egressMbps),
 	}}
+	if stopRequestedAt != nil {
+		ref.StopRequestedAt = *stopRequestedAt
+	}
+	entries, err := r.lifecycleEntries(ctx, id)
+	if err != nil {
+		return WorkloadRef{}, err
+	}
+	ref.Runs = runsFrom(entries, createdAt, state, updatedAt)
 	if providerID != nil {
 		ref.ProviderID = *providerID
 	}
@@ -184,11 +235,12 @@ func (r *PostgresRepository) AcceptEvidence(ctx context.Context, request AcceptR
 	if previousAcceptedAt != nil && added.IsZero() && !request.FinalStatement {
 		return Result{Outcome: OutcomeUnchanged}, nil
 	}
-	// What is billed stays within the limit on the lease's totals. The signed
-	// totals are stored as they are; the billed counters can be below what
-	// they added. A row written before statements carried totals has zero
-	// totals and counts as nothing billed.
-	if request.Limit != nil {
+	// What is billed stays within the bound, both on the lease's totals and on
+	// what this statement adds since the baseline. The signed totals are stored
+	// as they are; the billed counters can be below what they added. A row
+	// written before statements carried totals has zero totals and counts as
+	// nothing billed.
+	if request.Bound != nil {
 		var billedCPU, billedRAM, billedStorage, billedNetwork, billedEgress, billedGPU int64
 		if err := tx.QueryRow(ctx, `
 			SELECT COALESCE(SUM(LEAST(cpu_core_seconds, total_cpu_core_seconds)), 0)::bigint,
@@ -203,10 +255,10 @@ func (r *PostgresRepository) AcceptEvidence(ctx context.Context, request AcceptR
 		).Scan(&billedCPU, &billedRAM, &billedStorage, &billedNetwork, &billedEgress, &billedGPU); err != nil {
 			return Result{}, err
 		}
-		added = request.Totals.Billable(*request.Limit, Usage{
+		added = request.Totals.Billable(request.Bound.InAll(), Usage{
 			CPUCoreSeconds: uint64(billedCPU), RAMMBSeconds: uint64(billedRAM), StorageGBSeconds: uint64(billedStorage),
 			NetworkEgressMB: uint64(billedEgress), NetworkIngressMB: uint64(billedNetwork - billedEgress), GPUSeconds: uint64(billedGPU),
-		})
+		}).AtMost(request.Bound.Since(previousAcceptedAt))
 	}
 	charge, err := request.Price(added, Baseline{PreviousAcceptedAt: previousAcceptedAt, WorkloadCreatedAt: request.WorkloadCreatedAt})
 	if err != nil || !chargeFitsBigint(charge) {

@@ -172,9 +172,12 @@ Decisions:
 
 - **TLS 1.3 on both sides** (QG92). Both the node and its client require TLS 1.3. The TLS session ends in the node itself. The
   node key is never given to a proxy or a sidecar.
-- **The replica certificate travels inside the TLS handshake** (QG93). The node's certificate chain carries the replica certificate
-  (provider-signed, naming the node key, purpose and expiry). The client checks everything before it sends a request: the chain
-  names the provider it expects, not just any member of the replica set. There is no fallback to a plain connection.
+- **The replica certificate travels inside the TLS handshake** (QG93). The node presents the certificate described below. The
+  client checks it before it sends a request: it names the provider the client dialed, not just any member of the replica set.
+  There is no fallback to a plain connection off loopback.
+- **No client certificate** (QG124). The handshake asks for none and checks none. A caller without a replica certificate (a
+  tenant or a producer) connects the same way. A replica that calls another node carries its own certificate inside each signed
+  message, and the node checks it there, per call.
 - **No rotation counter.** The replica certificate is signed by the provider's present key. A retired key can never sign again, so a
   certificate under it can never become valid again, and the format does not change.
 - **Renewal by the Agent** (QG94). The certificate ends after seven days at most. The Agent renews it itself, only for the node key the
@@ -182,11 +185,20 @@ Decisions:
 - **Check after connecting** (QG95). The client checks the certificate again once the connection is up, so a connection does not
   outlive a rotation. If the chain cannot be read at that point, the client refuses.
 - **Check at an interval** (QG103). The client also checks the certificate again at a regular interval while the connection is
-  open, not only on connecting. The interval is set by the design before the first real network; a certificate that fails the
-  check closes the connection.
-- **Public listening** (QG96) is a separate option, off by default, with per-caller and per-node limits and a load test before it
-  is switched on. Opening a port is the owner's decision.
+  open, not only on connecting. The interval is one minute (`RecheckInterval`). A certificate that fails the check closes the
+  connection. If the chain cannot be read at that moment, the client refuses it as well: the check is not skipped.
+- **Public listening** (QG96, QG123) is a separate option, off by default: the node refuses any listen address beyond loopback
+  unless `--listen-public` is given and TLS is set. The flag's help says that per-caller and per-node limits and a load test
+  come first. Opening a port is the owner's decision.
 - **Curves** follow the project's list: hybrid post-quantum key exchange first, not X25519 alone (ADR-048).
+
+Encoding of the node's certificate (QG93, provisional):
+
+The node presents one X.509 certificate, self-signed by its Ed25519 node key, valid as long as the replica certificate. The
+replica certificate, in its own encoding, is the DER OCTET STRING of the extension 1.3.6.1.4.1.99999.1.1, not critical. A
+client checks the replica certificate and the handshake's proof of the key; it doesn't check the self-signature, names or a
+certificate chain. The client then refuses any bytes after the extension's value. The extension number is provisional and
+changes, on all nodes together, before the first real network.
 
 Repair answers carry the certificate (QG99, amendment 3):
 
@@ -221,7 +233,11 @@ Open until accepted: the exact certificate fields and their encoding, and the re
 - TLS on each replica and the matching client setting (amendment 3, QG92 to QG96 and QG103).
 - The five-process proof of repair, run with real programs and real keys (QG99), before the repair path merges.
 
-## Amendment 4: replacing one replica of a queue (design, proposed, no code)
+## Amendment 4: replacing one replica of a queue (accepted 2026-12-25, no code yet)
+
+Status: Accepted on 2026-12-25 by the owner (Florian), through the coordinator. Acceptance authorizes the design only: the code
+follows in its own PR, after the certificate renewal and the public-listen limits, and opening a port to the internet is a
+separate decision that this acceptance does not cover.
 
 A replica that is lost is replaced by a new one, with the queue's entries carried over. Nothing here is built yet. Quorum numbers
 as in this ADR: R = 5 replicas, W = 3 confirmations. The log is one hash chain per (queue_id, producer_key) (ADR-060), so tips,
