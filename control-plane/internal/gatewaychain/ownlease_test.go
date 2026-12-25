@@ -107,7 +107,7 @@ func TestAFailedOwnReadKeepsTheLastTarget(t *testing.T) {
 }
 
 // A lease whose reads keep failing keeps its last target only within the gateway's 60 seconds
-//: after that its route is dropped.
+// : after that its route is dropped.
 func TestAFailingOwnLeaseKeepsItsTargetOnlyWithinSixtySeconds(t *testing.T) {
 	pub, priv, _ := ed25519.GenerateKey(nil)
 	genesis := [32]byte{0x6e}
