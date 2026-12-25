@@ -9,7 +9,7 @@ import (
 )
 
 func leaseBody() LeaseBody {
-	return LeaseBody{LeaseID: 7, Provider: strings.Repeat("ab", 32), GrantKeyID: strings.Repeat("cd", 32)}
+	return LeaseBody{LeaseID: 7, Provider: strings.Repeat("ab", 32), GrantKeyID: strings.Repeat("cd", 32), Genesis: strings.Repeat("ef", 32)}
 }
 
 func entry(t *testing.T, kind string, body any) Entry {
@@ -18,7 +18,7 @@ func entry(t *testing.T, kind string, body any) Entry {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return Entry{Kind: kind, Body: blob, Signer: "tenant", Signature: "sig"}
+	return Entry{Kind: kind, Body: blob}
 }
 
 func nodes() NodesBody {
@@ -32,7 +32,7 @@ func nodes() NodesBody {
 func newRecord(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "lease-7.json")
-	if err := Create(path, leaseBody(), "tenant", "sig"); err != nil {
+	if err := Create(path, leaseBody()); err != nil {
 		t.Fatal(err)
 	}
 	if err := Append(path, entry(t, KindNodes, nodes())); err != nil {
@@ -71,7 +71,7 @@ func TestRecordRoundTripsWithOwnerOnlyPermissions(t *testing.T) {
 
 func TestCreateNeverReplacesARecord(t *testing.T) {
 	path := newRecord(t)
-	if err := Create(path, leaseBody(), "tenant", "sig"); err == nil {
+	if err := Create(path, leaseBody()); err == nil {
 		t.Fatal("a second create must not replace the record (SG76)")
 	}
 }
@@ -132,7 +132,7 @@ func TestAnAppendWithAWrongLinkIsRefused(t *testing.T) {
 
 func TestARecordNeedsTwoNodesAndAStatement(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "lease-7.json")
-	if err := Create(path, leaseBody(), "tenant", "sig"); err != nil {
+	if err := Create(path, leaseBody()); err != nil {
 		t.Fatal(err)
 	}
 	one := NodesBody{Nodes: nodes().Nodes[:1]}

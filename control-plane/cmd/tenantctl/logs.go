@@ -198,6 +198,11 @@ func runLogs(args []string) error {
 		}
 		fmt.Fprintf(os.Stderr, "%d old head(s) listed; add --delete-old-heads --yes with --nodes and --key to delete them\n", len(names))
 	}
+	// The batch reader checks the batches only. The heads of the progress file belong to logs --lease, which sees
+	// every node's head and the retired keys; this reader's own head view would lower or rewrite them.
+	if err := leaveSavedHeads(&report, progressPath(*pinPath), genesis, *leaseID, *streamName); err != nil {
+		return err
+	}
 	if err := applyProgress(progressPath(*pinPath), genesis, *leaseID, *streamName, report, *acceptLaterStart, os.Stderr); err != nil {
 		return err
 	}
@@ -225,8 +230,9 @@ type logReport struct {
 	HeadExplained bool
 	// HeadKept is set when a holder still serves the saved head under a retired key.
 	HeadKept bool
-	// NodeRetired is the highest head each node served under a retired key, confirmed by the chain.
-	NodeRetired map[string]retiredHead
+	// NodeRetired is every head each node served under a retired key, confirmed by the chain. The saved head
+	// may be any of them: keeping only the highest one lost the saved head once a newer one was written.
+	NodeRetired map[string][]retiredHead
 	// HeadBlockHex is the block hash of the newest checked head, hex.
 	HeadBlockHex string
 	// Gaps are the ranges every verified batch declared as not recorded, in order.
@@ -1456,37 +1462,37 @@ type keyInForcer interface {
 // readBatchSigners is the key path the batch readers share: the provider's key statement is verified
 // against the key in force on the chain, pinned per counter, and each older statement the tenant names
 // is verified under its own pin. It returns the signers each batch is checked with.
-func readBatchSigners(ctx context.Context, client keyInForcer, provider, genesis [32]byte, statementPath, pinPath, oldStatements string, acceptChangedKey bool) ([]keyedSigner, uint64, error) {
+func readVerifiedStatement(ctx context.Context, client keyInForcer, provider, genesis [32]byte, statementPath, pinPath, oldStatements string, acceptChangedKey bool) ([]keyedSigner, uint64, verifiedStatement, error) {
 	inForce, err := client.KeyInForce(ctx, provider)
 	if err != nil {
-		return nil, 0, fmt.Errorf("read the provider's key in force: %w", err)
+		return nil, 0, verifiedStatement{}, fmt.Errorf("read the provider's key in force: %w", err)
 	}
 
 	statementBlob, err := os.ReadFile(statementPath)
 	if err != nil {
-		return nil, 0, fmt.Errorf("read the key statement: %w", err)
+		return nil, 0, verifiedStatement{}, fmt.Errorf("read the key statement: %w", err)
 	}
 	statement, err := providerkey.DecodeV2(statementBlob)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, verifiedStatement{}, err
 	}
 	composite, err := providerkey.VerifyV2(statement, inForce, genesis, provider)
 	if err != nil {
-		return nil, 0, fmt.Errorf("key statement: %w", staleStatementError(err, statement.Rotations, inForce))
+		return nil, 0, verifiedStatement{}, fmt.Errorf("key statement: %w", staleStatementError(err, statement.Rotations, inForce))
 	}
 	highest, hadPin, err := providerkey.HighestPinnedCounter(pinPath, genesis, provider[:])
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, verifiedStatement{}, err
 	}
 	if err := providerkey.CheckPin(pinPath, genesis, provider[:], statement.Rotations, composite, acceptChangedKey); err != nil {
 		if errors.Is(err, providerkey.ErrPinChanged) {
 			pinned, _, perr := providerkey.PinnedKey(pinPath, genesis, provider[:], statement.Rotations)
 			if perr != nil {
-				return nil, 0, perr
+				return nil, 0, verifiedStatement{}, perr
 			}
-			return nil, 0, pinChangedError(pinned, inForce)
+			return nil, 0, verifiedStatement{}, pinChangedError(pinned, inForce)
 		}
-		return nil, 0, err
+		return nil, 0, verifiedStatement{}, err
 	}
 	// A counter pinned after an earlier one is a rotation, and the tenant is told so.
 	if hadPin && statement.Rotations > highest {
@@ -1500,11 +1506,25 @@ func readBatchSigners(ctx context.Context, client keyInForcer, provider, genesis
 		}
 		older, err := olderSigner(strings.TrimSpace(text), genesis, provider, pinPath, statement.Rotations)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, verifiedStatement{}, err
 		}
 		signers = append(signers, older)
 	}
-	return signers, statement.Rotations, nil
+	return signers, statement.Rotations, verifiedStatement{Raw: statementBlob, Counter: statement.Rotations, Key: composite}, nil
+}
+
+// verifiedStatement is a provider key statement as the check verified it: its bytes as read, its counter, and the
+// composite key it verified to. The record keeps these, so a later read compares them and never the file again.
+type verifiedStatement struct {
+	Raw     []byte
+	Counter uint64
+	Key     []byte
+}
+
+// readBatchSigners is readVerifiedStatement without the verified statement.
+func readBatchSigners(ctx context.Context, client keyInForcer, provider, genesis [32]byte, statementPath, pinPath, oldStatements string, acceptChangedKey bool) ([]keyedSigner, uint64, error) {
+	signers, counter, _, err := readVerifiedStatement(ctx, client, provider, genesis, statementPath, pinPath, oldStatements, acceptChangedKey)
+	return signers, counter, err
 }
 
 // retiredHead is a head under a retired key that the chain confirms: its height and block hash.
