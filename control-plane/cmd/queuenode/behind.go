@@ -75,12 +75,21 @@ func probeBehind(auto *queuenode.AutoRepair, store *queuestore.Store, wiring *re
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), queuenode.RepairPeerTimeout*2)
 	defer cancel()
-	held, err := r.Holders(ctx, queueID, producer, tip+1)
-	if err != nil || held < r.W {
+	held, absent, gone, err := r.HoldersVerdict(ctx, queueID, producer, tip+1)
+	if err != nil {
 		return
 	}
-	fmt.Fprintf(out, "queue repair: a quorum is ahead of this replica (sequence %d held by %d peers); repair starts\n", tip+1, held)
-	auto.NoteBehind(queueID, producer, tip)
+	if held >= r.W {
+		fmt.Fprintf(out, "queue repair: a quorum is ahead of this replica (sequence %d held by %d peers); repair starts\n", tip+1, held)
+		auto.NoteBehind(queueID, producer, tip)
+		return
+	}
+	// A quorum says the entry after the tip is not held, and one of them says it was removed by
+	// retention. The repair walk then reports the gap instead of the chain staying quiet.
+	if absent >= r.W && gone {
+		fmt.Fprintf(out, "queue repair: sequence %d is removed by retention on a quorum; the gap is reported\n", tip+1)
+		auto.NoteBehind(queueID, producer, tip)
+	}
 }
 
 // behindEnabled reads --behind-check-every: 0 turns the check off (as --sweep-every does), a negative value is

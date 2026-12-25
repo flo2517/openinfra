@@ -11,6 +11,8 @@ const DIGEST: &str =
 
 #[derive(Default)]
 struct FakeEngine {
+    /// The subnet a container reads back as its tenant network's; empty means the default of the tests.
+    subnet: Mutex<Option<String>>,
     /// Whether `inspect` reports the containers running (after a start, as Docker does).
     report_running: std::sync::atomic::AtomicBool,
     /// Makes `start` refuse (as the group step does when it cannot apply the groups).
@@ -207,6 +209,14 @@ impl ContainerEngine for FakeEngine {
         }
         Ok(())
     }
+    async fn container_tenant_subnet(&self, _container_id: &str) -> Result<String, ExecutorError> {
+        Ok(self
+            .subnet
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| "10.210.0.0/16".to_string()))
+    }
     async fn ensure_tenant_network(
         &self,
         grant: &TenantNetworkGrant,
@@ -216,6 +226,12 @@ impl ContainerEngine for FakeEngine {
             .unwrap()
             .push("ensure_tenant_network".into());
         Ok(grant.network())
+    }
+    async fn tenant_network_subnet(
+        &self,
+        _network: &TenantNetwork,
+    ) -> Result<String, ExecutorError> {
+        Ok("10.210.0.0/16".to_string())
     }
     async fn ensure_volume(
         &self,
@@ -433,13 +449,13 @@ async fn a_tag_image_never_reaches_the_engine() {
 #[tokio::test]
 async fn start_is_refused_when_the_fence_forbids_writes() {
     let engine = FakeEngine::default();
-    let _st = store("fence");
+    let st = store("fence");
     let s = spec();
     let inst = instance_for(&s);
     // No verified epoch at all: the start must not reach the engine.
     let empty = EpochFence::new("agent-a".to_string(), 10_000);
     assert!(matches!(
-        start(&engine, &empty, &inst, 0).await,
+        start(&engine, &st, &empty, &inst, 0).await,
         Err(PgError::Fenced(Refusal::NoVerifiedEpoch))
     ));
     assert!(!engine.calls.lock().unwrap().contains(&"start".to_string()));
@@ -453,7 +469,9 @@ async fn start_proceeds_for_the_named_writer_and_stop_cleans_up() {
     let inst = create_database(&engine, &st, &s, "pw", &good_placement(), &tenant_files())
         .await
         .unwrap();
-    start(&engine, &fence_writer(2), &inst, 1).await.unwrap();
+    start(&engine, &st, &fence_writer(2), &inst, 1)
+        .await
+        .unwrap();
     stop(&engine, &st, &inst).await.unwrap();
     let calls = engine.calls.lock().unwrap().clone();
     assert_eq!(
@@ -1435,14 +1453,17 @@ mod caller_tests {
             .map(|(_, entry)| entry)
             .expect("retention");
         assert_eq!(entry.retained_until, Some(until));
-        // The chain's period covers at least the host's deadline, so both clocks hold to the same date.
-        let host_left = until
-            - std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
         assert!(entry.chain_period_secs >= agent_core::local_state::DATABASE_VOLUME_RETENTION_SECS);
-        assert!(entry.chain_period_secs >= host_left - 60);
+        // Once anchored, the chain's date is never before the host's deadline.
+        let host_now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let anchored = state
+            .anchor_volume_chain(&id, host_now)
+            .expect("anchor")
+            .expect("entry");
+        assert!(anchored.chain_until.unwrap_or(0) >= until);
         assert_eq!(entry.volume_name, instance.volume_name);
         assert!(
             engine.removed.lock().unwrap().is_empty(),
@@ -1670,7 +1691,7 @@ mod caller_tests {
             finalized_height: 11,
         };
         let mut memory = HashMap::new();
-        recheck_write_gate(&engine, &p, 10_000, &mut memory)
+        recheck_write_gate(&engine, &st, &p, 10_000, &mut memory)
             .await
             .expect("gate pass");
         assert_eq!(
@@ -1981,7 +2002,7 @@ mod caller_tests {
         .expect("placed");
         let mut memory = HashMap::new();
         assert_eq!(
-            recheck_write_gate(&engine, &p, 2, &mut memory)
+            recheck_write_gate(&engine, &st, &p, 2, &mut memory)
                 .await
                 .expect("ok"),
             GatePass::default()
@@ -2010,7 +2031,7 @@ mod caller_tests {
             ..path(true, &other, &a)
         };
         for now in [3, 4] {
-            recheck_write_gate(&engine, &q, now, &mut memory)
+            recheck_write_gate(&engine, &st, &q, now, &mut memory)
                 .await
                 .expect("the gate acts");
         }
@@ -2051,7 +2072,7 @@ mod caller_tests {
         .await
         .expect("placed while this Agent is the writer");
         assert_eq!(
-            recheck_write_gate(&engine, &p, 2, &mut memory)
+            recheck_write_gate(&engine, &st, &p, 2, &mut memory)
                 .await
                 .expect("recheck"),
             GatePass::default()
@@ -2068,7 +2089,7 @@ mod caller_tests {
             state,
             ..path(true, &theirs, &a)
         };
-        let stopped = recheck_write_gate(&engine, &q, 3, &mut memory)
+        let stopped = recheck_write_gate(&engine, &st, &q, 3, &mut memory)
             .await
             .expect("recheck");
         assert_eq!(stopped.stopped.len(), 1);
@@ -2113,7 +2134,7 @@ mod caller_tests {
         .await
         .expect("placed");
         let mut memory = HashMap::new();
-        let ok = recheck_write_gate(&engine, &p, 2, &mut memory)
+        let ok = recheck_write_gate(&engine, &st, &p, 2, &mut memory)
             .await
             .expect("recheck");
         assert_eq!(ok, GatePass::default());
@@ -2123,7 +2144,7 @@ mod caller_tests {
             state,
             ..path(true, &none, &a)
         };
-        let stopped = recheck_write_gate(&engine, &q, 3, &mut memory)
+        let stopped = recheck_write_gate(&engine, &st, &q, 3, &mut memory)
             .await
             .expect("recheck after one failed read");
         assert!(
@@ -2167,7 +2188,7 @@ mod caller_tests {
         let mut memory = HashMap::new();
         // The fence verifies the last finalized read at t = 2.
         assert_eq!(
-            recheck_write_gate(&engine, &p, 2, &mut memory)
+            recheck_write_gate(&engine, &st, &p, 2, &mut memory)
                 .await
                 .expect("ok"),
             GatePass::default()
@@ -2180,13 +2201,13 @@ mod caller_tests {
             ..path(true, &down, &a)
         };
         assert_eq!(
-            recheck_write_gate(&engine, &q, 5_000, &mut memory)
+            recheck_write_gate(&engine, &st, &q, 5_000, &mut memory)
                 .await
                 .expect("inside the bound"),
             GatePass::default()
         );
         // Past the bound (2 + 10_000 ms): the database stops.
-        let stopped = recheck_write_gate(&engine, &q, 10_003, &mut memory)
+        let stopped = recheck_write_gate(&engine, &st, &q, 10_003, &mut memory)
             .await
             .expect("stop");
         assert_eq!(
@@ -2207,7 +2228,7 @@ mod caller_tests {
         );
         // Reads still failing: it stays stopped and nothing starts.
         assert_eq!(
-            recheck_write_gate(&engine, &q, 10_500, &mut memory)
+            recheck_write_gate(&engine, &st, &q, 10_500, &mut memory)
                 .await
                 .expect("still down"),
             GatePass::default()
@@ -2223,7 +2244,7 @@ mod caller_tests {
             state,
             ..path(true, &back, &a)
         };
-        let restarted = recheck_write_gate(&engine, &r, 10_600, &mut memory)
+        let restarted = recheck_write_gate(&engine, &st, &r, 10_600, &mut memory)
             .await
             .expect("restart");
         assert_eq!(restarted.restarted, vec![id.clone()]);
@@ -2272,7 +2293,7 @@ mod caller_tests {
         .await
         .expect("placed");
         let mut memory = HashMap::new();
-        recheck_write_gate(&engine, &p, 2, &mut memory)
+        recheck_write_gate(&engine, &st, &p, 2, &mut memory)
             .await
             .expect("ok");
         let down = Epoch(Err(()));
@@ -2281,7 +2302,7 @@ mod caller_tests {
             state,
             ..path(true, &down, &a)
         };
-        let stopped = recheck_write_gate(&engine, &q, 10_003, &mut memory)
+        let stopped = recheck_write_gate(&engine, &st, &q, 10_003, &mut memory)
             .await
             .expect("stop");
         assert_eq!(stopped.stopped.len(), 1);
@@ -2298,7 +2319,7 @@ mod caller_tests {
             state,
             ..path(true, &back, &a)
         };
-        let restarted = recheck_write_gate(&engine, &r, 20_000, &mut fresh)
+        let restarted = recheck_write_gate(&engine, &st, &r, 20_000, &mut fresh)
             .await
             .expect("restart");
         assert_eq!(restarted.restarted, stopped.stopped);
@@ -2344,7 +2365,7 @@ mod caller_tests {
             .expect("database")
             .workload_id;
         let mut memory = HashMap::new();
-        recheck_write_gate(&engine, &p, 2, &mut memory)
+        recheck_write_gate(&engine, &st, &p, 2, &mut memory)
             .await
             .expect("ok");
         let down = Epoch(Err(()));
@@ -2353,7 +2374,7 @@ mod caller_tests {
             state,
             ..path(true, &down, &a)
         };
-        recheck_write_gate(&engine, &q, 10_003, &mut memory)
+        recheck_write_gate(&engine, &st, &q, 10_003, &mut memory)
             .await
             .expect("stop");
         engine
@@ -2373,7 +2394,8 @@ mod caller_tests {
                 state,
                 ..path(true, &next, &a)
             };
-            let _ = recheck_write_gate(&engine, &rn, 20_000 + step * 100_000, &mut memory).await;
+            let _ =
+                recheck_write_gate(&engine, &st, &rn, 20_000 + step * 100_000, &mut memory).await;
         }
         let starts = engine
             .calls
@@ -2431,7 +2453,7 @@ mod caller_tests {
             .await
             .expect("started");
         let mut memory = HashMap::new();
-        recheck_write_gate(&engine, &p, 2, &mut memory)
+        recheck_write_gate(&engine, &st, &p, 2, &mut memory)
             .await
             .expect("ok");
         let down = Epoch(Err(()));
@@ -2440,7 +2462,7 @@ mod caller_tests {
             state,
             ..path(true, &down, &a)
         };
-        recheck_write_gate(&engine, &q, 10_003, &mut memory)
+        recheck_write_gate(&engine, &st, &q, 10_003, &mut memory)
             .await
             .expect("stop");
         engine
@@ -2456,7 +2478,7 @@ mod caller_tests {
             state,
             ..path(true, &next, &a)
         };
-        let _ = recheck_write_gate(&engine, &rn, 20_000, &mut memory).await;
+        let _ = recheck_write_gate(&engine, &st, &rn, 20_000, &mut memory).await;
         let db_id = state
             .workloads()
             .expect("records")
@@ -2524,7 +2546,7 @@ mod caller_tests {
         .await
         .expect("placed");
         let mut memory = HashMap::new();
-        recheck_write_gate(&engine, &p, 2, &mut memory)
+        recheck_write_gate(&engine, &st, &p, 2, &mut memory)
             .await
             .expect("ok");
         let down = Epoch(Err(()));
@@ -2533,7 +2555,7 @@ mod caller_tests {
             state,
             ..path(true, &down, &a)
         };
-        recheck_write_gate(&engine, &q, 10_003, &mut memory)
+        recheck_write_gate(&engine, &st, &q, 10_003, &mut memory)
             .await
             .expect("stop");
         // The writer is back, and every restart is refused.
@@ -2562,7 +2584,8 @@ mod caller_tests {
                 state,
                 ..path(true, &next, &a)
             };
-            let _ = recheck_write_gate(&engine, &rn, 20_000 + step * 100_000, &mut memory).await;
+            let _ =
+                recheck_write_gate(&engine, &st, &rn, 20_000 + step * 100_000, &mut memory).await;
         }
 
         assert_eq!(
@@ -2602,7 +2625,7 @@ mod caller_tests {
         .await
         .expect("placed");
         let mut memory = HashMap::new();
-        recheck_write_gate(&engine, &p, 2, &mut memory)
+        recheck_write_gate(&engine, &st, &p, 2, &mut memory)
             .await
             .expect("ok");
         let down = Epoch(Err(()));
@@ -2611,7 +2634,7 @@ mod caller_tests {
             state,
             ..path(true, &down, &a)
         };
-        let stopped = recheck_write_gate(&engine, &q, 10_003, &mut memory)
+        let stopped = recheck_write_gate(&engine, &st, &q, 10_003, &mut memory)
             .await
             .expect("stop");
         assert_eq!(stopped.stopped.len(), 1);
@@ -2635,7 +2658,7 @@ mod caller_tests {
             }),
             Some(hook.clone()),
         );
-        let restarted = recheck_write_gate(&restart_engine, &r, 20_000, &mut fresh)
+        let restarted = recheck_write_gate(&restart_engine, &st, &r, 20_000, &mut fresh)
             .await
             .expect("restart");
         assert_eq!(restarted.restarted, stopped.stopped);
@@ -2747,7 +2770,7 @@ mod caller_tests {
         .await
         .expect("placed");
         let mut memory = HashMap::new();
-        recheck_write_gate(&engine, &p, 2, &mut memory)
+        recheck_write_gate(&engine, &st, &p, 2, &mut memory)
             .await
             .expect("ok");
         let down = Epoch(Err(()));
@@ -2756,7 +2779,7 @@ mod caller_tests {
             state,
             ..path(true, &down, &a)
         };
-        let stopped = recheck_write_gate(&engine, &q, 10_003, &mut memory)
+        let stopped = recheck_write_gate(&engine, &st, &q, 10_003, &mut memory)
             .await
             .expect("pause");
         assert_eq!(stopped.stopped.len(), 1);
@@ -2771,7 +2794,7 @@ mod caller_tests {
             wall_unix: LEASE_END + 1,
             ..path(true, &back, &a)
         };
-        let pass = recheck_write_gate(&engine, &r, 20_000, &mut memory)
+        let pass = recheck_write_gate(&engine, &st, &r, 20_000, &mut memory)
             .await
             .expect("pass after the lease end");
         assert!(
@@ -2808,7 +2831,7 @@ mod caller_tests {
         .await
         .expect("placed");
         let mut memory = HashMap::new();
-        recheck_write_gate(&engine, &p, 2, &mut memory)
+        recheck_write_gate(&engine, &st, &p, 2, &mut memory)
             .await
             .expect("ok");
         let behind = Epoch(Ok(Observation {
@@ -2821,7 +2844,7 @@ mod caller_tests {
             state,
             ..path(true, &behind, &a)
         };
-        let pass = recheck_write_gate(&engine, &q, 3, &mut memory)
+        let pass = recheck_write_gate(&engine, &st, &q, 3, &mut memory)
             .await
             .expect("pass");
         assert!(pass.stopped.is_empty());
@@ -2856,7 +2879,7 @@ mod caller_tests {
         .await
         .expect("placed");
         let mut memory = HashMap::new();
-        recheck_write_gate(&engine, &p, 2, &mut memory)
+        recheck_write_gate(&engine, &st, &p, 2, &mut memory)
             .await
             .expect("ok");
         let down = Epoch(Err(()));
@@ -2865,7 +2888,7 @@ mod caller_tests {
             state,
             ..path(true, &down, &a)
         };
-        let paused = recheck_write_gate(&engine, &q, 10_003, &mut memory)
+        let paused = recheck_write_gate(&engine, &st, &q, 10_003, &mut memory)
             .await
             .expect("pause");
         let id = paused.stopped[0].clone();
@@ -2890,7 +2913,7 @@ mod caller_tests {
             state.store_workload(&record).expect("stored");
         };
         let gate = async {
-            recheck_write_gate(&engine, &r, 10_600, &mut memory)
+            recheck_write_gate(&engine, &st, &r, 10_600, &mut memory)
                 .await
                 .expect("gate pass")
         };
@@ -2951,7 +2974,7 @@ mod caller_tests {
             ..path(true, &mine, &a)
         };
         let good = DatabasePath { state, ..mine_ok };
-        recheck_write_gate(&engine, &good, 2, &mut memory)
+        recheck_write_gate(&engine, &st, &good, 2, &mut memory)
             .await
             .expect("verified");
         let down = Epoch(Err(()));
@@ -2973,7 +2996,7 @@ mod caller_tests {
             record.phase = agent_core::local_state::WorkloadPhase::Running;
             state.store_workload(&record).expect("stored");
         };
-        let gate = async { recheck_write_gate(&engine, &q, 10_003, &mut memory).await };
+        let gate = async { recheck_write_gate(&engine, &st, &q, 10_003, &mut memory).await };
         let ((), pass) = tokio::join!(placement_finishes, gate);
         let pass = pass.expect("gate pass");
         assert_eq!(pass.stopped, vec![id.clone()]);
@@ -3060,7 +3083,7 @@ mod caller_tests {
             ..path(true, &none, &a)
         };
         assert_eq!(
-            recheck_write_gate(&engine, &q, 2, &mut HashMap::new())
+            recheck_write_gate(&engine, &st, &q, 2, &mut HashMap::new())
                 .await
                 .expect("recheck")
                 .stopped
@@ -3530,13 +3553,18 @@ mod start_pass_tests {
         std::fs::create_dir_all(&secrets).unwrap();
         for name in [
             crate::rules::PASSWORD_SECRET_NAME,
-            crate::rules::HBA_FILE_NAME,
             crate::rules::SERVER_CERT_NAME,
             crate::rules::SERVER_KEY_NAME,
             crate::rules::DATABASE_CA_NAME,
         ] {
             std::fs::write(secrets.join(name), b"x").unwrap();
         }
+        // The access file is a real one: a start checks its backup line against the subnet Docker gives.
+        std::fs::write(
+            secrets.join(crate::rules::HBA_FILE_NAME),
+            crate::hba_conf("tenantdb", "tenant_app", "10.210.0.0/16").unwrap(),
+        )
+        .unwrap();
         let record = WorkloadRecord {
             chain: None,
             tenant: None,
@@ -3987,4 +4015,44 @@ mod start_pass_tests {
             .unwrap();
         assert!(dir.join(crate::rules::HBA_FILE_NAME).is_file());
     }
+}
+
+#[tokio::test]
+async fn the_start_rewrites_the_backup_subnet_when_docker_gives_another_and_refuses_a_bad_one() {
+    let engine = FakeEngine::default();
+    let st = store("prepare-start");
+    let key = crate::database_secret_key(Uuid::new_v4());
+    let dir = st.dir_for(&key);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(crate::rules::HBA_FILE_NAME),
+        hba_conf("tenantdb", "tenant_app", "10.210.0.0/16").unwrap(),
+    )
+    .unwrap();
+    // The tenant's network was made again with another subnet: the start names that one.
+    *engine.subnet.lock().unwrap() = Some("10.240.0.0/16".to_string());
+    let proof = crate::prepare_start(&engine, &st, &key, "container-1")
+        .await
+        .expect("the start is checked");
+    let file = std::fs::read_to_string(dir.join(crate::rules::HBA_FILE_NAME)).unwrap();
+    assert!(file.contains("\"openinfra_backup\" 10.240.0.0/16 cert"));
+    assert!(!file.contains("10.210.0.0/16"));
+    crate::start_checked(
+        &engine,
+        proof,
+        agent_core::gate::StartMounts::Volumes(&["volume-1"]),
+    )
+    .await
+    .expect("started");
+    assert!(engine.calls.lock().unwrap().contains(&"start".to_string()));
+    // A subnet that is not one IPv4 network refuses the start, and the file stays as it was.
+    *engine.subnet.lock().unwrap() = Some("samenet".to_string());
+    assert!(crate::prepare_start(&engine, &st, &key, "container-1")
+        .await
+        .is_err());
+    assert_eq!(
+        std::fs::read_to_string(dir.join(crate::rules::HBA_FILE_NAME)).unwrap(),
+        file
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
