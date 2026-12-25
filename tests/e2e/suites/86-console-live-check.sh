@@ -100,7 +100,7 @@ producer="$("$tenantctl" image-key new --out "$test_dir/queue-producer.key" 2>/d
 queue_nonce="$(od -An -vtx1 -N32 /dev/urandom | tr -d ' \n')"
 replicas="$(od -An -vtx1 -N32 /dev/urandom | tr -d ' \n')"
 printf '%s\n' "$replicas" >"$test_dir/queue-replicas.txt"
-printf 'owner=%s\nproducer=%s\nconsumer=%s\nreplication_factor=1\nwrite_quorum=1\nretention_days=7\nmax_receives=3\nmax_bytes=1048576\n' \
+printf 'owner=%s\nproducer=%s\nconsumer=%s\nreplication_factor=1\nwrite_quorum=1\nretention_days=7\nmax_receives=3\nmax_bytes=2097152\n' \
   "$queue_owner" "$producer" "$queue_owner" >"$test_dir/queue-policy.txt"
 create_log="$test_dir/queue-create.log"
 # The transfer is visible to the register call only once it is in a block, so a refused

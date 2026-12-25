@@ -377,6 +377,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/my/workloads/{workload_id}", s.requireRole(userauth.RoleTenant, s.myWorkload))
 	mux.HandleFunc("POST /api/v1/my/workloads/{workload_id}/stop", s.requireRole(userauth.RoleTenant, s.stopMyWorkload))
 	mux.HandleFunc("GET /api/v1/metering/epoch", s.meteringEpoch)
+	mux.HandleFunc("GET /api/v1/my/workloads/{workload_id}/usage", s.requireRole(userauth.RoleTenant, s.myWorkloadUsage))
 	mux.HandleFunc("GET /api/v1/my/invoice-lines", s.requireRole(userauth.RoleTenant, s.myInvoiceLines))
 	mux.HandleFunc("GET /api/v1/my/invoice-lines/{invoice_line_id}", s.requireRole(userauth.RoleTenant, s.myInvoiceLine))
 	mux.HandleFunc("GET /api/v1/my/invoice-lines/{invoice_line_id}/disputes", s.requireRole(userauth.RoleTenant, s.myInvoiceLineDisputes))

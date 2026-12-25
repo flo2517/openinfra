@@ -297,6 +297,11 @@ pub trait Executor: Send + Sync {
         Ok(false)
     }
     async fn stop(&self, workload_id: &str) -> anyhow::Result<()>;
+    /// The lease of a workload that has no record here, as its container says.
+    /// The default knows none.
+    async fn unrecorded_lease(&self, _workload_id: &str) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
     /// `stop` for a lease whose term is over. A workload that runs is first
     /// marked, so that its signed STOPPED entry is written once the finalized
     /// chain shows the end (ADR-039 Amendment 7). The default marks nothing.
@@ -381,6 +386,9 @@ pub struct AgentGrpcServer {
     /// attestations. `None` when the Agent has not joined (no provider id), so
     /// nothing is attested.
     pub provider_events: Option<Arc<providerevents::ProviderEventEmitter>>,
+    /// How many Portal keys are pinned now. With several, a stop names its
+    /// lease. `None` counts as one.
+    pub pinned_portals: Option<Arc<dyn Fn() -> usize + Send + Sync>>,
 }
 
 /// Sentinel key for a MeasureBandwidth caller this handler could not
@@ -545,6 +553,39 @@ const METERING_FLOOR_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// This Agent's gRPC service implementation.
 impl AgentGrpcServer {
+    /// A stop is made under the workload's lease (ADR-064: several Portals may
+    /// serve one Agent). Another lease is refused, and so is none when several
+    /// Portal keys are pinned. Checked before anything is given up.
+    async fn check_stop_lease(&self, workload_id: &str, lease_id: &str) -> Result<(), Status> {
+        if lease_id.is_empty() {
+            if self
+                .pinned_portals
+                .as_ref()
+                .is_some_and(|count| count() > 1)
+            {
+                return Err(Status::failed_precondition(
+                    "name the workload's lease: this Agent serves several Portals",
+                ));
+            }
+            return Ok(());
+        }
+        let held = match self.local_state.workload(workload_id) {
+            Ok(record) => Some(record.lease_id),
+            Err(LocalStateError::WorkloadNotFound(_)) => self
+                .executor
+                .unrecorded_lease(workload_id)
+                .await
+                .map_err(|error| Status::internal(error.to_string()))?,
+            Err(error) => return Err(Status::internal(error.to_string())),
+        };
+        if held.is_some_and(|held| !held.is_empty() && held != lease_id) {
+            return Err(Status::failed_precondition(
+                "the workload is held under another lease",
+            ));
+        }
+        Ok(())
+    }
+
     /// The chain this Agent's metering statements are for.
     async fn metering_genesis_hash(&self) -> Result<[u8; 32], Status> {
         let Some(chain) = self.chain.as_ref() else {
@@ -1312,6 +1353,8 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
         if req.workload_id.is_empty() || req.workload_id.len() > 64 {
             return Err(Status::invalid_argument("invalid workload id"));
         }
+        self.check_stop_lease(&req.workload_id, &req.lease_id)
+            .await?;
         // As for `stop_keeping_data`: no deployment that comes later, or that
         // was still waiting, starts it.
         self.local_state
@@ -1374,10 +1417,14 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
         &self,
         request: Request<StopKeepingDataRequest>,
     ) -> Result<Response<StopKeepingDataResponse>, Status> {
-        let workload_id = request.into_inner().workload_id;
+        let StopKeepingDataRequest {
+            workload_id,
+            lease_id,
+        } = request.into_inner();
         if workload_id.is_empty() || workload_id.len() > 64 {
             return Err(Status::invalid_argument("invalid workload id"));
         }
+        self.check_stop_lease(&workload_id, &lease_id).await?;
         // Before the record is read: from here on, one that is missing stays so.
         self.local_state
             .give_up_workload(&workload_id)
@@ -2142,6 +2189,7 @@ mod tests {
             confirmations: None,
             local_state,
             provider_events: None,
+            pinned_portals: None,
         };
         (server, dir)
     }
@@ -2254,6 +2302,7 @@ mod tests {
             confirmations: None,
             local_state,
             provider_events: Some(emitter),
+            pinned_portals: None,
         };
         (server, identity_dir)
     }
@@ -2438,6 +2487,7 @@ mod tests {
             &server,
             Request::new(StopRequest {
                 workload_id: "w1".to_string(),
+                ..Default::default()
             }),
         )
         .await
@@ -2468,6 +2518,7 @@ mod tests {
             &server,
             Request::new(StopRequest {
                 workload_id: "w1".to_string(),
+                ..Default::default()
             }),
         )
         .await
@@ -2482,6 +2533,84 @@ mod tests {
         assert_eq!(sent[0].subject_type, "PROVIDER_ATTESTED");
         assert_eq!(sent[0].subject_id, b"provider-a:w1".to_vec());
         assert_eq!(sent[0].sequence, 1);
+    }
+
+    /// Knows a container of lease 5 for any workload that has no record.
+    struct ForgottenContainer;
+
+    #[async_trait]
+    impl Executor for ForgottenContainer {
+        async fn deploy(&self, _req: DeployRequest) -> anyhow::Result<String> {
+            anyhow::bail!("not used")
+        }
+        async fn stop(&self, _workload_id: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn unrecorded_lease(&self, _workload_id: &str) -> anyhow::Result<Option<String>> {
+            Ok(Some("5".to_string()))
+        }
+        async fn get_status(&self, _workload_id: &str) -> anyhow::Result<WorkloadStatus> {
+            anyhow::bail!("not used")
+        }
+        async fn usage_summary(
+            &self,
+            _workload_id: &str,
+            _now: u64,
+            _max_period_seconds: u64,
+        ) -> anyhow::Result<UsageSample> {
+            anyhow::bail!("not used")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_under_another_lease_is_refused_and_nothing_is_given_up() {
+        let events = Arc::new(RecordingEvents::default());
+        let (event_bus, mut receiver) = mpsc::channel(4);
+        let (mut server, _dir) = attesting_server(Arc::new(ForgottenContainer), event_bus, events);
+        server
+            .local_state
+            .reserve_workload(&workload_record("w1", "9", WorkloadPhase::Running), 8)
+            .expect("reserve workload");
+        tokio::spawn(async move {
+            while let Some(AgentEvent::CmdStop { responder, .. }) = receiver.recv().await {
+                let _ = responder.send(Ok(()));
+            }
+        });
+        async fn stop(server: &AgentGrpcServer, workload_id: &str, lease_id: &str) -> tonic::Code {
+            provider_agent_service_server::ProviderAgentService::stop(
+                server,
+                Request::new(StopRequest {
+                    workload_id: workload_id.to_string(),
+                    lease_id: lease_id.to_string(),
+                }),
+            )
+            .await
+            .map_or_else(|status| status.code(), |_| tonic::Code::Ok)
+        }
+        let refused = tonic::Code::FailedPrecondition;
+
+        // A recorded workload, then one known only by its container.
+        for (workload_id, lease_id) in [("w1", "8"), ("forgotten", "6")] {
+            assert_eq!(stop(&server, workload_id, lease_id).await, refused);
+            let kept = provider_agent_service_server::ProviderAgentService::stop_keeping_data(
+                &server,
+                Request::new(StopKeepingDataRequest {
+                    workload_id: workload_id.to_string(),
+                    lease_id: lease_id.to_string(),
+                }),
+            )
+            .await;
+            assert_eq!(kept.expect_err("refused").code(), refused);
+            assert!(!server.local_state.is_given_up(workload_id).expect("read"));
+        }
+        // With one Portal key, a Control Plane that names no lease is still obeyed.
+        server.pinned_portals = Some(Arc::new(|| 2));
+        assert_eq!(stop(&server, "w1", "").await, refused);
+        assert!(!server.local_state.is_given_up("w1").expect("read"));
+        assert_eq!(stop(&server, "w1", "9").await, tonic::Code::Ok);
+        assert_eq!(stop(&server, "forgotten", "5").await, tonic::Code::Ok);
+        server.pinned_portals = Some(Arc::new(|| 1));
+        assert_eq!(stop(&server, "w1", "").await, tonic::Code::Ok);
     }
 
     #[tokio::test]
@@ -2506,6 +2635,7 @@ mod tests {
                 &server,
                 Request::new(StopKeepingDataRequest {
                     workload_id: workload_id.to_string(),
+                    ..Default::default()
                 }),
             )
         };
@@ -2561,7 +2691,10 @@ mod tests {
         let stop = |workload_id: String| {
             provider_agent_service_server::ProviderAgentService::stop(
                 &server,
-                Request::new(StopRequest { workload_id }),
+                Request::new(StopRequest {
+                    workload_id,
+                    ..Default::default()
+                }),
             )
         };
 
@@ -2591,6 +2724,7 @@ mod tests {
             &server,
             Request::new(StopRequest {
                 workload_id: "w1".to_string(),
+                ..Default::default()
             }),
         )
         .await
@@ -2620,6 +2754,7 @@ mod tests {
             confirmations: None,
             local_state,
             provider_events: None,
+            pinned_portals: None,
         });
         server.disconnect_state.record_failure();
         server.disconnect_state.record_failure();
@@ -2774,6 +2909,7 @@ mod tests {
             confirmations: None,
             local_state,
             provider_events: None,
+            pinned_portals: None,
         });
         for _ in 0..agent_core::disconnect::DISCONNECT_THRESHOLD {
             server.disconnect_state.record_failure();
@@ -3685,6 +3821,7 @@ mod tests {
             confirmations,
             local_state,
             provider_events: None,
+            pinned_portals: None,
         };
         (server, receiver, dir)
     }

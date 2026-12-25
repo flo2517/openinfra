@@ -50,7 +50,7 @@ func startReplica(t *testing.T, consumer, genesis, provider [32]byte, producers 
 		Genesis: genesis, Provider: provider, ReplayDir: filepath.Join(dir, "replay"),
 		Admissions: testAdmissions{admitted: &queueregistry.Admitted{
 			AdmittedAt: 1 << 62,
-			Policy: tenantclient.QueuePolicy{ReplicationFactor: 3, WriteQuorum: 2, RetentionDays: 14, MaxReceives: 3, MaxBytes: 1 << 20,
+			Policy: tenantclient.QueuePolicy{ReplicationFactor: 3, WriteQuorum: 2, RetentionDays: 14, MaxReceives: 3, MaxBytes: 2 << 20,
 				Owner: [32]byte{1}, Producers: producers, Consumers: [][32]byte{consumer}},
 		}},
 		Registry: heightHead{h: h},

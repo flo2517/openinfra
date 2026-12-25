@@ -11,6 +11,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/openinfra/network/internal/queuereplica"
 	"io"
 	"net/http"
 	"os"
@@ -213,6 +214,7 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	// repair and the behind check. A queue this node already holds entries for stays open for reads and
 	// acknowledgements, and refuses new entries, when the settings were lowered.
 	for qhex, b := range bundleByQueue {
+		store.SetQueueProducers(b.QueueID, len(b.Policy.Producers))
 		closed, err := node.ReserveQueueAt(b.QueueID, b.Policy.MaxBytes)
 		if err != nil {
 			fmt.Fprintf(out, "queue %s is not served by this node: %v\n", qhex, err)
@@ -252,8 +254,17 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 		go sweepLoop(store, *sweepEvery, out, stop)
 	}
 	if tlsSt != nil && signerAll != nil {
+		// a renewal gets the start's check, under the provider's present key at the finalized head.
+		verify := func(c queuereplica.Certificate) error {
+			pk, err := presentKey(context.Background(), provider)
+			if err != nil {
+				return fmt.Errorf("%w: %v", errKeyUnread, err)
+			}
+			return queuereplica.Verify(c, genesis, provider, pk, time.Now())
+		}
 		rl := &certReloader{path: *certFile, signer: signerAll, node: node, wiring: wiring, tls: tlsSt,
-			logf: func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) }}
+			logf:   func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) },
+			verify: verify}
 		go certReloadLoop(rl, certReloadEvery, stop)
 	}
 	<-stop

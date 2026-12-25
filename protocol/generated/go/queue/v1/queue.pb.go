@@ -125,8 +125,11 @@ type RepairAnswerResponse struct {
 	Provider           []byte                 `protobuf:"bytes,5,opt,name=provider,proto3" json:"provider,omitempty"`                                               // 32 bytes, the provider account the node key is listed under
 	Signature          []byte                 `protobuf:"bytes,6,opt,name=signature,proto3" json:"signature,omitempty"`                                             // 64 bytes over RepairAnswerMessage
 	ReplicaCertificate []byte                 `protobuf:"bytes,7,opt,name=replica_certificate,json=replicaCertificate,proto3" json:"replica_certificate,omitempty"` // the node's certificate, signed by the provider's present key (QG99); empty when refused
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// expired is true when the node removed the sequence by retention: found is false, and the answer is a definite
+	// "not held" (a gap, never the end of the chain).
+	Expired       bool `protobuf:"varint,8,opt,name=expired,proto3" json:"expired,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RepairAnswerResponse) Reset() {
@@ -206,6 +209,13 @@ func (x *RepairAnswerResponse) GetReplicaCertificate() []byte {
 		return x.ReplicaCertificate
 	}
 	return nil
+}
+
+func (x *RepairAnswerResponse) GetExpired() bool {
+	if x != nil {
+		return x.Expired
+	}
+	return false
 }
 
 type RepairReadRequest struct {
@@ -1622,7 +1632,7 @@ const file_openinfra_queue_v1_queue_proto_rawDesc = "" +
 	"\tchallenge\x18\x04 \x01(\fR\tchallenge\x12\x1f\n" +
 	"\vreplica_set\x18\x05 \x03(\fR\n" +
 	"replicaSet\x12/\n" +
-	"\x13replica_certificate\x18\x06 \x01(\fR\x12replicaCertificate\"\xef\x01\n" +
+	"\x13replica_certificate\x18\x06 \x01(\fR\x12replicaCertificate\"\x89\x02\n" +
 	"\x14RepairAnswerResponse\x12\x14\n" +
 	"\x05found\x18\x01 \x01(\bR\x05found\x12\x1d\n" +
 	"\n" +
@@ -1632,7 +1642,8 @@ const file_openinfra_queue_v1_queue_proto_rawDesc = "" +
 	"replicaKey\x12\x1a\n" +
 	"\bprovider\x18\x05 \x01(\fR\bprovider\x12\x1c\n" +
 	"\tsignature\x18\x06 \x01(\fR\tsignature\x12/\n" +
-	"\x13replica_certificate\x18\a \x01(\fR\x12replicaCertificate\"\x86\x02\n" +
+	"\x13replica_certificate\x18\a \x01(\fR\x12replicaCertificate\x12\x18\n" +
+	"\aexpired\x18\b \x01(\bR\aexpired\"\x86\x02\n" +
 	"\x11RepairReadRequest\x12\x19\n" +
 	"\bqueue_id\x18\x01 \x01(\fR\aqueueId\x12!\n" +
 	"\fproducer_key\x18\x02 \x01(\fR\vproducerKey\x12#\n" +

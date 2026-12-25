@@ -15,7 +15,7 @@ import (
 
 // TenantExportFormat names the export file's layout. observe accepts only this
 // value.
-const TenantExportFormat = "openinfra-tenant-export/3"
+const TenantExportFormat = "openinfra-tenant-export/4"
 
 // TenantExport is one lease's tenant-request reading at one finalized anchor,
 // read from one node. Nothing in it is signed: an observer reads it from a node
@@ -36,17 +36,31 @@ type TenantExport struct {
 	State              string `json:"state"`
 	End                string `json:"end"`
 	TerminalBlock      string `json:"terminal_block"`
-	ScheduledAt        string `json:"scheduled_at"`
-	Scope              string `json:"scope"`
-	Answer             string `json:"answer"`
-	AnswerReason       string `json:"answer_reason,omitempty"`
+	// EndReason is which call ended the lease, EndBlock the block of that call
+	// (ADR-045 Amendment 10). EndReasonNone: the chain has no reason, and the
+	// state does not say that the lease ended. EndReasonNotRecorded: it ended
+	// under a runtime that kept none.
+	EndReason    string `json:"end_reason"`
+	EndBlock     string `json:"end_block"`
+	ScheduledAt  string `json:"scheduled_at"`
+	Scope        string `json:"scope"`
+	Answer       string `json:"answer"`
+	AnswerReason string `json:"answer_reason,omitempty"`
 	// The lease at the node's finalized head, at the time of the export: an
 	// observer uses it to refuse a log cut before the lease ended.
 	HeadNumber        string `json:"head"`
 	HeadHash          string `json:"head_hash"`
 	HeadState         string `json:"head_state"`
 	HeadTerminalBlock string `json:"head_terminal_block"`
+	HeadEndReason     string `json:"head_end_reason"`
+	HeadEndBlock      string `json:"head_end_block"`
 }
+
+// The two values of EndReason that name no call.
+const (
+	EndReasonNone        = "none"
+	EndReasonNotRecorded = "not-recorded"
+)
 
 // ExportTenantRequested reads leaseID at anchorHash. The anchor must be a
 // block the node holds, at or below its finalized head, and the canonical block
@@ -123,6 +137,14 @@ func (c *RPCClient) ExportTenantRequested(ctx context.Context, leaseID uint64, a
 	if err != nil {
 		return TenantExport{}, err
 	}
+	endReason, endBlock, err := c.leaseEndAt(ctx, leaseID, reading.Lease.State, anchor)
+	if err != nil {
+		return TenantExport{}, err
+	}
+	headEndReason, headEndBlock, err := c.leaseEndAt(ctx, leaseID, headReading.Lease.State, head)
+	if err != nil {
+		return TenantExport{}, err
+	}
 	rotations, err := c.rotationsAt(ctx, reading.Lease.Provider, anchor)
 	if err != nil {
 		return TenantExport{}, err
@@ -157,6 +179,8 @@ func (c *RPCClient) ExportTenantRequested(ctx context.Context, leaseID uint64, a
 		State:              stateName(reading.Lease.State),
 		End:                strconv.FormatUint(uint64(reading.Lease.End), 10),
 		TerminalBlock:      terminal,
+		EndReason:          endReason,
+		EndBlock:           endBlock,
 		ScheduledAt:        strconv.FormatUint(uint64(reading.ScheduledAt), 10),
 		Scope:              scopeName(reading.Scope),
 		Answer:             answer,
@@ -165,6 +189,8 @@ func (c *RPCClient) ExportTenantRequested(ctx context.Context, leaseID uint64, a
 		HeadHash:           head,
 		HeadState:          stateName(headReading.Lease.State),
 		HeadTerminalBlock:  headTerminal,
+		HeadEndReason:      headEndReason,
+		HeadEndBlock:       headEndBlock,
 	}, nil
 }
 
@@ -214,6 +240,26 @@ func (c *RPCClient) terminalBlockAt(ctx context.Context, leaseID uint64, anchorH
 		return "", fmt.Errorf("TerminalLeaseBlocks[%d] is %d bytes, expected 4", leaseID, len(raw))
 	}
 	return strconv.FormatUint(uint64(binary.LittleEndian.Uint32(raw)), 10), nil
+}
+
+// leaseEndAt reads LeaseEnds[lease] at one block: which call ended the lease,
+// and when.
+func (c *RPCClient) leaseEndAt(ctx context.Context, leaseID uint64, state tenantcall.LeaseState, hash string) (reason, block string, err error) {
+	raw, found, err := c.Storage(ctx, LeaseEndsStorageKey(leaseID), hash)
+	if err != nil {
+		return "", "", err
+	}
+	if !found {
+		if state == tenantcall.LeaseCompleted || state == tenantcall.LeaseExpired {
+			return EndReasonNotRecorded, "none", nil
+		}
+		return EndReasonNone, "none", nil
+	}
+	end, err := tenantcall.DecodeLeaseEnd(raw)
+	if err != nil {
+		return "", "", fmt.Errorf("LeaseEnds[%d]: %w", leaseID, err)
+	}
+	return end.Reason.String(), strconv.FormatUint(uint64(end.At), 10), nil
 }
 
 // rotationsAt reads the keys pallet's Rotations counter for the provider at

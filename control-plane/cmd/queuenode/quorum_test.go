@@ -257,7 +257,7 @@ func newFive(t *testing.T, producerVersion uint32, far int) *fiveEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	policy := tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 14, MaxReceives: 3, MaxBytes: 1 << 20,
+	policy := tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 14, MaxReceives: 3, MaxBytes: 2 << 20,
 		Owner: owner, Producers: [][]byte{producerKey.PublicKey()}, Consumers: [][32]byte{consumer}}
 	policyHash, err := tenantclient.PolicyHash(policy)
 	if err != nil {
