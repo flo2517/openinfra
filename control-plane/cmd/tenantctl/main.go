@@ -389,6 +389,10 @@ func run(args []string) error {
 		return fmt.Errorf("--mailboxes needs between 1 and %d locators (ADR-045 §4), got %d",
 			tenantclient.MaxDeliveryLocators, len(locators))
 	}
+	// Checked here, before anything is paid: a locator the provider cannot fetch would be paid for and written on chain.
+	if err := checkDeliveryLocators(locators); err != nil {
+		return err
+	}
 
 	var explicitSalt []byte
 	if *saltHex != "" {
