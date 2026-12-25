@@ -25,7 +25,73 @@ type quorumSource struct {
 	chainURL   string
 	pallet     string
 	addresses  replicaList
-	timeout    time.Duration
+	// replicasPath is --replicas-file: one lease per replica, from the same file as send. It replaces addresses.
+	replicasPath string
+	timeout      time.Duration
+}
+
+// useReplicasFile checks the flags for the file: a file names each replica's address and lease itself, so
+// --lease-id and --replica are refused with it, and the read or ack then takes the lease of each replica.
+func (src *quorumSource) useReplicasFile(f *queueFlags) error {
+	if src.replicasPath == "" {
+		return nil
+	}
+	if f.leaseID != 0 {
+		return errors.New("--lease-id and --replicas-file cannot be combined: the file names the lease of each replica")
+	}
+	if len(src.addresses) > 0 {
+		return errors.New("--replica and --replicas-file cannot be combined: the file names each replica")
+	}
+	f.perReplicaLease = true
+	return nil
+}
+
+// replicasFor binds the replicas of the confirmed policy: from --replica addresses, or from --replicas-file.
+func (src quorumSource) replicasFor(policy [][32]byte) ([]replicaRef, error) {
+	if src.replicasPath == "" {
+		return bindReplicas(policy, src.addresses)
+	}
+	routes, err := loadReplicasFile(src.replicasPath)
+	if err != nil {
+		return nil, err
+	}
+	return bindRoutes(policy, routes)
+}
+
+// bindRoutes matches a replicas file to the policy's replica set. Each policy replica has exactly one entry,
+// and a node key counts once: two entries that share a node key are refused, not counted twice.
+func bindRoutes(policy [][32]byte, routes []replicaRoute) ([]replicaRef, error) {
+	byProvider := map[[32]byte]replicaRoute{}
+	providerOfKey := map[[32]byte][32]byte{}
+	for _, r := range routes {
+		p := r.entry.Provider
+		if _, dup := byProvider[p]; dup {
+			return nil, fmt.Errorf("--replicas-file lists %x twice", p[:4])
+		}
+		if other, dup := providerOfKey[r.entry.Key]; dup {
+			return nil, fmt.Errorf("--replicas-file: %x and %x share one node key; a node counts once", other[:4], p[:4])
+		}
+		byProvider[p] = r
+		providerOfKey[r.entry.Key] = p
+	}
+	inPolicy := map[[32]byte]bool{}
+	for _, id := range policy {
+		inPolicy[id] = true
+	}
+	for p := range byProvider {
+		if !inPolicy[p] {
+			return nil, fmt.Errorf("--replicas-file names %x, which is not a replica of the policy", p[:4])
+		}
+	}
+	out := make([]replicaRef, 0, len(policy))
+	for _, id := range policy {
+		r, ok := byProvider[id]
+		if !ok {
+			return nil, fmt.Errorf("the policy replica %x is not in --replicas-file", id[:4])
+		}
+		out = append(out, replicaRef{providerHex: hex.EncodeToString(id[:]), provider: id, addr: r.url, lease: r.lease})
+	}
+	return out, nil
 }
 
 // quorumReceive asks every replica for the next message and decides with
@@ -80,6 +146,9 @@ func receiveFrom(f queueFlags, req *queuev1.ReceiveRequest) func(replicaRef) (*q
 		fr := f
 		fr.agent = r.addr
 		fr.providerHex = r.providerHex
+		if r.lease != 0 {
+			fr.leaseID = r.lease
+		}
 		var resp queuev1.ReceiveResponse
 		if err := callQueue(&fr, "Receive", req, &resp); err != nil {
 			return nil, err
@@ -97,6 +166,9 @@ func ackFrom(f queueFlags, queueBytes []byte, producer [32]byte) func(replicaRef
 		fr := f
 		fr.agent = r.addr
 		fr.providerHex = r.providerHex
+		if r.lease != 0 {
+			fr.leaseID = r.lease
+		}
 		req := &queuev1.AckRequest{QueueId: queueBytes, ProducerKey: producer[:], Sequence: seq,
 			EntryHash: want[:], DeadLetter: dead}
 		var resp queuev1.AckResponse
@@ -246,7 +318,7 @@ func receiveQuorum(out io.Writer, f *queueFlags, queueBytes []byte, req *queuev1
 	if err != nil {
 		return fmt.Errorf("refusing: the replica set and quorum are not confirmed by the finalized chain: %w", err)
 	}
-	replicas, err := bindReplicas(pol.replicas, src.addresses)
+	replicas, err := src.replicasFor(pol.replicas)
 	if err != nil {
 		return fmt.Errorf("refusing: %w", err)
 	}
@@ -348,7 +420,7 @@ func ackQuorum(out io.Writer, f *queueFlags, queueBytes []byte, producer [32]byt
 	if err != nil {
 		return fmt.Errorf("refusing: the replica set and quorum are not confirmed by the finalized chain: %w", err)
 	}
-	replicas, err := bindReplicas(pol.replicas, src.addresses)
+	replicas, err := src.replicasFor(pol.replicas)
 	if err != nil {
 		return fmt.Errorf("refusing: %w", err)
 	}
