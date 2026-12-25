@@ -260,6 +260,9 @@ scenario_postgres_recovery() {
 dump_lease_state() {
   local wid="$1" disposable="$2"
   ensure_chainverify_tool || log "lease state: chainverify could not be built, offers not read"
+  local lease_provider
+  lease_provider="$(psql_exec "SELECT coalesce(provider_id,'none') FROM workloads WHERE workload_id='$wid';" | tr -d '[:space:]')"
+  log "lease state: the lease's provider is $lease_provider; this disposable Agent's account is $disposable (same: $([[ "$lease_provider" == "$disposable" ]] && echo yes || echo no))"
   log "lease state: workload row"
   psql_exec "SELECT state, provider_id, lease_id, updated_at FROM workloads WHERE workload_id='$wid';" || true
   log "lease state: providers (status 2 = ACTIVE, 3 = OFFLINE)"
@@ -294,12 +297,25 @@ scenario_agent_timeout() {
   register_cleanup "psql_exec \"UPDATE providers SET status=2 WHERE provider_id NOT IN ('$provider_id');\" >/dev/null 2>&1 || true"
   psql_exec "UPDATE providers SET status=3 WHERE provider_id NOT IN ('$provider_id');" >/dev/null || true
 
+  # Submit only once this disposable Agent's own offer is final on chain. A
+  # lease placed before that offer landed has no Agent to activate it, and
+  # the workload then waits out the whole deadline (run 51696228901).
+  local agent_chain_account
+  agent_chain_account="$(cd "$work_dir" && "$E2E_BIN_DIR/agent-cli" account | tr -d '[:space:]')"
+  [[ "$agent_chain_account" =~ ^[0-9a-f]{64}$ ]] || fail "scenario_agent_timeout: no chain account for the disposable agent"
+  ensure_chainverify_tool || fail "scenario_agent_timeout: chainverify could not be built"
+  local chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)}"
+  wait_until 180 5 "the disposable agent's finalized on-chain offer" \
+    "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$agent_chain_account" \
+    || fail "scenario_agent_timeout: the disposable agent's offer never became final"
+  log "the disposable agent's offer is final on chain: $agent_chain_account"
+
   api_key="$(new_tenant "e2e-chaos-agent-timeout")"
   wid="$(submit_workload "$api_key")"
 
   wait_until 60 2 "workload $wid reaches DEPLOYING against provider $provider_id" \
     workload_state_is "$wid" DEPLOYING \
-    || { dump_lease_state "$wid" "$provider_id"; fail "workload $wid never reached DEPLOYING before the agent was killed"; }
+    || { dump_lease_state "$wid" "$agent_chain_account"; fail "workload $wid never reached DEPLOYING before the agent was killed"; }
 
   # start_provider_agent always runs the same shared binary
   # ($E2E_BIN_DIR/agent-cli start); this scenario is the only one in this
