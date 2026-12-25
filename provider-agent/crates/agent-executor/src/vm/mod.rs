@@ -352,11 +352,13 @@ impl VmExecutor {
                 return self.shut_down_unconfined(&reason).await;
             }
         }
+        // The guards are this Agent's own tables, loaded again on every pass that got an answer, also
+        // while the watcher's shared table is missing (the countdown below still applies).
         let mut guard_failed = Vec::new();
-        if missing.is_none() {
-            match self.reload_guards(watch).await {
-                Ok(failed) => guard_failed = failed,
-                Err(error) => missing = Some(format!("a VM guard is not loaded again: {error}")),
+        match self.reload_guards(watch).await {
+            Ok(failed) => guard_failed = failed,
+            Err(error) => {
+                missing.get_or_insert(format!("a VM guard is not loaded again: {error}"));
             }
         }
         let table_result = match missing {
