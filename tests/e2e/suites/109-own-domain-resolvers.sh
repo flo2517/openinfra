@@ -114,7 +114,9 @@ log "the customer's image is $tls_image (certificate for $own_tls_name, made for
 # Rows 5 and 8 need the Agent to publish three lease ports (leases 1, 2 and 3): one relay listens on the range.
 # Suites that do not set this keep the single port (ingress-stack.sh).
 row5_off="${OPENINFRA_PORT_OFFSET:-0}"
-ingress_range="$((20500 + row5_off))-$((20502 + row5_off))"
+# Eleven ports: a lease keeps its published port for one hour after it ends (FREED_HOLD_SECS = 3600),
+# and this run ends three leases, one of them withdrawn, so a range of three ran out (row 8).
+ingress_range="$((20500 + row5_off))-$((20510 + row5_off))"
 . "$repo_root/tests/e2e/lib/ingress-stack.sh"
 log "suite 109 setup passed: the lease is active"
 
@@ -458,5 +460,7 @@ if [[ "${suite_rows_failed:-0}" == 1 ]]; then
   grep -E "$lease2|$lease3" "$stack_dir/mailbox.log" | tail -n 30 >&2 2>/dev/null || echo "(none)" >&2
   echo "=== Agent lease-record lines (agent-start.log) ===" >&2
   grep -iE 'lease.?record|endpoint' "$stack_dir/agent-start.log" | tail -n 40 >&2 2>/dev/null || echo "(none)" >&2
+  echo "=== Agent ingress lines (agent-start.log): published ports ===" >&2
+  grep -E 'ingress:' "$stack_dir/agent-start.log" | tail -n 40 >&2 2>/dev/null || echo "(none)" >&2
   fail "one or more rows failed (see the ROW lines above)"
 fi
