@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 	"time"
 
+	"github.com/openinfra/network/internal/observationbatch"
 	"github.com/openinfra/network/pkg/tenantlogs"
 	"github.com/openinfra/network/pkg/tenantobjects"
 )
@@ -221,7 +223,15 @@ func fetchCheckedContents(ctx context.Context, reader rawReader, copies []leaseC
 	}
 	// Names listed by more nodes are read first, so a name every node lists is not left to one node's
 	// large objects. The order is stable within a count, so the output does not change between runs.
-	sort.SliceStable(order, func(i, j int) bool { return len(byName[order[i]]) > len(byName[order[j]]) })
+	// Batches come before heads (SG112): a run that runs out of budget loses heads, never batches.
+	sort.SliceStable(order, func(i, j int) bool {
+		hi := strings.HasSuffix(order[i], observationbatch.HeadSuffix)
+		hj := strings.HasSuffix(order[j], observationbatch.HeadSuffix)
+		if hi != hj {
+			return !hi
+		}
+		return len(byName[order[i]]) > len(byName[order[j]])
+	})
 	var out leaseContents
 	var total uint64
 	used := map[string]uint64{}

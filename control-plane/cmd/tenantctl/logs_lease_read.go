@@ -9,11 +9,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/openinfra/network/internal/hybridkem"
 	"github.com/openinfra/network/internal/observationbatch"
+	"github.com/openinfra/network/internal/queueregistry"
 	"github.com/openinfra/network/internal/tenantkeystore"
 	"github.com/openinfra/network/pkg/tenantclient"
 	"github.com/openinfra/network/pkg/tenantlogs"
@@ -46,6 +48,10 @@ func providerAccount(text string) ([32]byte, error) {
 func refuseForks(out io.Writer, contents leaseContents) error {
 	var forked []string
 	for _, named := range contents.Names {
+		// Two copies of one head name are one head: the signature is not deterministic (SG114).
+		if strings.HasSuffix(named.Name, observationbatch.HeadSuffix) {
+			continue
+		}
 		if len(named.Versions) > 1 {
 			forked = append(forked, named.Name)
 		}
@@ -192,11 +198,21 @@ func writeSealedFolder(contents leaseContents) (string, error) {
 	}
 	n := 0
 	for _, named := range contents.Names {
-		if len(named.Versions) != 1 || !strings.HasSuffix(named.Name, ".sealed") {
+		if len(named.Versions) == 0 {
 			continue
 		}
-		file := fmt.Sprintf("%06d.sealed", n)
-		n++
+		var file string
+		switch {
+		case strings.HasSuffix(named.Name, observationbatch.HeadSuffix):
+			// The batch reader's head reader parses the flat name of each head: "/" becomes "_" (the
+			// Agent never writes "_" in a name, so this cannot collide). One version is written (SG114).
+			file = strings.ReplaceAll(named.Name, "/", "_")
+		case len(named.Versions) == 1 && strings.HasSuffix(named.Name, ".sealed"):
+			file = fmt.Sprintf("%06d.sealed", n)
+			n++
+		default:
+			continue
+		}
 		if err := os.WriteFile(filepath.Join(dir, file), named.Versions[0].Data, 0o600); err != nil {
 			os.RemoveAll(dir)
 			return "", fmt.Errorf("write %s: %w", file, err)
@@ -205,12 +221,75 @@ func writeSealedFolder(contents leaseContents) (string, error) {
 	return dir, nil
 }
 
-// checkStreams runs the batch checks on the accepted contents, stream by stream. Both streams are read
-// before the result is decided, and it returns the reasons the read is not complete (SG94). A fork or an
-// unreadable batch is a hard error. The newest signed head of each stream is compared with the last batch
-// read: a head that covers more is a cut at the end (SG96), and the newest head is kept in the progress
-// file, so a head that goes back between runs is a hard error.
-func (sig leaseSignatures) checkStreams(contents leaseContents) ([]string, error) {
+// headReadLimit is how many head names a read downloads per stream and segment, newest first (SG112): the
+// bound the batch reader uses when it goes down the names until enough heads verify.
+const headReadLimit = 12
+
+// selectHeadCopies keeps the copies of the newest head names of each stream and segment, across the nodes,
+// and drops the older ones before any download (SG112). Batches are not touched.
+func selectHeadCopies(copies []leaseCopy, limit int) []leaseCopy {
+	names := map[string][]string{}
+	for _, c := range copies {
+		if !strings.HasSuffix(c.Name, observationbatch.HeadSuffix) {
+			continue
+		}
+		group := c.Name[:strings.LastIndex(c.Name, "/")]
+		names[group] = append(names[group], c.Name)
+	}
+	keep := map[string]bool{}
+	for _, list := range names {
+		sort.Sort(sort.Reverse(sort.StringSlice(list)))
+		seen := map[string]bool{}
+		for _, n := range list {
+			if seen[n] {
+				continue
+			}
+			if len(seen) == limit {
+				break
+			}
+			seen[n] = true
+			keep[n] = true
+		}
+	}
+	var out []leaseCopy
+	for _, c := range copies {
+		if !strings.HasSuffix(c.Name, observationbatch.HeadSuffix) || keep[c.Name] {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// headGapNodes names the nodes that did not serve a head this run: the nodes that did not answer the
+// listing, and the nodes that listed a head and did not give it. While one is down, the progress is not
+// saved and no rollback is said (SG113).
+func headGapNodes(contents leaseContents, unanswered []string) []string {
+	set := map[string]bool{}
+	for _, n := range unanswered {
+		set[n] = true
+	}
+	for _, named := range contents.Names {
+		if !strings.HasSuffix(named.Name, observationbatch.HeadSuffix) {
+			continue
+		}
+		for _, n := range named.Unserved {
+			set[n] = true
+		}
+	}
+	var out []string
+	for n := range set {
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// checkStreams runs the batch reader's checks on the accepted contents, stream by stream: the batches
+// (forks, signatures, gaps), then the heads with the same functions `logs` uses (readHeadsKeyed,
+// headsOnChain, reportHeads, applyProgress). Both streams are read before the result is decided. It
+// returns the reasons the read is not complete (SG94). headGaps are the nodes that did not serve a head:
+// while any is down, nothing is saved and no rollback is said (SG113).
+func (sig leaseSignatures) checkStreams(contents leaseContents, headGaps []string) ([]string, error) {
 	if err := refuseForks(os.Stdout, contents); err != nil {
 		return nil, err
 	}
@@ -219,17 +298,18 @@ func (sig leaseSignatures) checkStreams(contents leaseContents) ([]string, error
 		return nil, err
 	}
 	defer os.RemoveAll(dir)
-	// The progress file is the batch reader's, beside the pin: its HeadHeight is the newest head seen.
-	path := progressPath(sig.in.pinPath)
-	progress, err := readProgress(path)
+	rpc := queueregistry.NewHTTPRPC(strings.Split(sig.in.chainRPC, ",")[0])
+	finalized, err := queueregistry.NewChainReader(rpc, "").FinalizedHeight()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read the finalized height: %w", err)
 	}
-	genesisHex := hex.EncodeToString(sig.genesis[:])
 	var incomplete []string
 	var hard error
 	for _, stream := range []observationbatch.Stream{observationbatch.StreamStdout, observationbatch.StreamStderr} {
-		fmt.Fprintln(os.Stdout, headsLimitation(stream))
+		label, err := streamLabel(stream)
+		if err != nil {
+			return nil, err
+		}
 		batches, forks, err := readSealedBatchesConsent(dir, sig.leaseID, stream, sig.signers, nil)
 		if err != nil {
 			hard = keepFirst(hard, err)
@@ -246,74 +326,35 @@ func (sig leaseSignatures) checkStreams(contents leaseContents) ([]string, error
 			continue
 		}
 		incomplete = append(incomplete, streamIncomplete(report)...)
-		lastBatch, hasBatch := uint64(0), false
-		for _, b := range batches {
-			if !hasBatch || b.sealed.Header.LastSequence > lastBatch {
-				lastBatch, hasBatch = b.sealed.Header.LastSequence, true
-			}
+		heads, refusedHeads, retiredHeads, err := readHeadsKeyed(dir, sig.leaseID, stream, sig.signers[0].composite, sig.genesis, sig.signers[1:])
+		if err != nil {
+			hard = keepFirst(hard, err)
+			continue
 		}
-		top, topHeight, headed := newestHead(contents, stream)
-		label, _ := streamLabel(stream)
-		point := findPoint(progress, genesisHex, sig.leaseID, label)
-		if headed {
-			fmt.Fprintf(os.Stdout, "%s: the newest signed head (height %d) covers sequence %d\n", label, topHeight, top)
+		heads, unchecked, offChain, err := headsOnChain(rpc, heads, finalized)
+		if err != nil {
+			hard = keepFirst(hard, err)
+			continue
 		}
-		if headed && (!hasBatch || top > lastBatch) {
-			incomplete = append(incomplete, fmt.Sprintf("%s: a signed head covers sequence %d, past the last batch read (%d): the end is cut", label, top, lastBatch))
+		if unchecked > 0 {
+			incomplete = append(incomplete, fmt.Sprintf("%s: %d head(s) are newer than the finalized height and cannot be checked yet", label, unchecked))
 		}
-		if !headed && hasBatch {
-			incomplete = append(incomplete, fmt.Sprintf("%s: no signed head was read", label))
+		if retiredHeads > 0 {
+			fmt.Fprintf(os.Stderr, "%d signed head(s) under a key that is no longer in force are not used: no later key confirms the batches they cover\n", retiredHeads)
 		}
-		if point != nil && point.HeadHeight > 0 && (!headed || topHeight < point.HeadHeight) {
-			hard = keepFirst(hard, fmt.Errorf("%s: the newest signed head is behind the one kept from an earlier run: a node or the provider rolled back", label))
+		if len(heads) > 0 || retiredHeads == 0 {
+			reportHeads(os.Stderr, heads, refusedHeads+offChain, report, finalized)
 		}
-		if headed && (point == nil || topHeight > point.HeadHeight) {
-			next := verifiedPoint{GenesisHex: genesisHex, LeaseID: sig.leaseID, Stream: label}
-			if point != nil {
-				next = *point
-			}
-			next.HeadHeight = topHeight
-			setPoint(&progress, next)
+		report.HeadHeight = newestHeight(heads)
+		if len(headGaps) > 0 {
+			incomplete = append(incomplete, fmt.Sprintf("%s: progress not checked, the nodes did not serve their heads: %s", label, strings.Join(headGaps, ", ")))
+			continue
 		}
-	}
-	if hard == nil {
-		if err := writeProgress(path, progress); err != nil {
-			return incomplete, err
+		if err := applyProgress(progressPath(sig.in.pinPath), sig.genesis, sig.leaseID, label, report, false, os.Stderr); err != nil {
+			hard = keepFirst(hard, err)
 		}
 	}
 	return incomplete, hard
-}
-
-// newestHead is the highest covered sequence and the highest height among the verified heads of one stream.
-func newestHead(contents leaseContents, stream observationbatch.Stream) (cover, height uint64, found bool) {
-	for _, named := range contents.Names {
-		if !strings.HasSuffix(named.Name, observationbatch.HeadSuffix) || len(named.Versions) != 1 {
-			continue
-		}
-		h, err := observationbatch.DecodeHead(named.Versions[0].Data)
-		if err != nil || h.Stream != stream {
-			continue
-		}
-		if !found || h.Height > height {
-			height = h.Height
-		}
-		if h.Covered != nil && (!found || h.Covered.LastSequence > cover) {
-			cover = h.Covered.LastSequence
-		}
-		found = true
-	}
-	return cover, height, found
-}
-
-// headsLimitation says what this step does with the heads: it compares the newest head with the last batch
-// read and keeps the newest head beside the pin. A stream cut at its end is shown only when a head covers
-// more than the batches read (SG96).
-func headsLimitation(stream observationbatch.Stream) string {
-	label, err := streamLabel(stream)
-	if err != nil {
-		label = "a stream"
-	}
-	return fmt.Sprintf("the end of %s is checked against its newest signed head only where one is read", label)
 }
 
 // streamIncomplete names what keeps one stream from being complete: a declared gap, no closing record,

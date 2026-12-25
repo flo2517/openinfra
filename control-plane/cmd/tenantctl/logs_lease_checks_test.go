@@ -181,15 +181,6 @@ func TestAStreamWithoutAClosingRecordIsIncomplete(t *testing.T) {
 	}
 }
 
-func TestTheReaderSaysItDoesNotCheckTheEndsOfStreams(t *testing.T) {
-	for _, stream := range []observationbatch.Stream{observationbatch.StreamStdout, observationbatch.StreamStderr} {
-		line := headsLimitation(stream)
-		if !strings.Contains(line, "signed head") || !strings.Contains(line, "checked") {
-			t.Fatalf("the limitation is printed for %v: %q", stream, line)
-		}
-	}
-}
-
 func TestTwoNamesNeverShareAFile(t *testing.T) {
 	contents := leaseContents{Names: []namedContents{
 		{Name: "observation/7/stdout/a_0/00000000000000000000.sealed", Versions: []version{{Data: []byte("first")}}},
@@ -293,24 +284,106 @@ func TestAChangedEnvelopeIsRefusedOnArrival(t *testing.T) {
 }
 
 // The newest head of a stream is read from a Rust-built head (SG96).
-func TestTheNewestHeadIsReadFromTheStream(t *testing.T) {
-	raw, err := os.ReadFile("../../internal/observationbatch/testdata/head_rust_v2.bin")
+
+// SG112: only the newest head names of each stream and segment are downloaded, across the nodes; the
+// batches are all kept.
+func TestOnlyTheNewestHeadNamesAreDownloaded(t *testing.T) {
+	var copies []leaseCopy
+	for i := 0; i < 20; i++ {
+		name := fmt.Sprintf("observation/7/stdout/aa/head-%020d-none.head", i)
+		copies = append(copies, leaseCopy{Node: "a:1", Name: name}, leaseCopy{Node: "b:1", Name: name})
+	}
+	copies = append(copies, leaseCopy{Node: "a:1", Name: "observation/7/stdout/aa/00000000000000000000.sealed"})
+	got := selectHeadCopies(copies, 3)
+	heads := map[string]bool{}
+	batches := 0
+	for _, c := range got {
+		if strings.HasSuffix(c.Name, ".head") {
+			heads[c.Name] = true
+		} else {
+			batches++
+		}
+	}
+	if len(heads) != 3 || !heads[fmt.Sprintf("observation/7/stdout/aa/head-%020d-none.head", 19)] {
+		t.Fatalf("the three newest head names are kept: %d names", len(heads))
+	}
+	if batches != 1 {
+		t.Fatalf("the batches are not dropped: %d", batches)
+	}
+}
+
+// SG113: a node that did not answer, or listed a head and did not give it, is named; nothing else is.
+func TestAHeadNodeThatDidNotServeIsNamed(t *testing.T) {
+	contents := leaseContents{Names: []namedContents{
+		{Name: "observation/7/stdout/aa/head-00000000000000000001-none.head", Unserved: []string{"c:1"}},
+		{Name: "observation/7/stdout/aa/00000000000000000000.sealed", Unserved: []string{"d:1"}},
+	}}
+	got := headGapNodes(contents, []string{"b:1"})
+	if len(got) != 2 || got[0] != "b:1" || got[1] != "c:1" {
+		t.Fatalf("the nodes that did not serve a head are named: %v", got)
+	}
+}
+
+// SG114: two copies of one head name are one head, not a fork.
+func TestTwoCopiesOfOneHeadNameAreNotAFork(t *testing.T) {
+	var out nopWriter
+	contents := leaseContents{Names: []namedContents{
+		{Name: "observation/7/stdout/aa/head-00000000000000000001-none.head", Versions: []version{{Data: []byte("a")}, {Data: []byte("b")}}},
+	}}
+	if err := refuseForks(&out, contents); err != nil {
+		t.Fatalf("a head name with two copies is not a fork: %v", err)
+	}
+}
+
+// The head's flat name in the folder is the name the batch reader's head reader matches (SG96).
+func TestAHeadIsWrittenUnderTheNameTheBatchReaderParses(t *testing.T) {
+	blob, err := os.ReadFile("../../internal/observationbatch/testdata/head_rust_v2.bin")
 	if err != nil {
 		t.Fatal(err)
 	}
-	h, err := observationbatch.DecodeHead(raw)
+	h, err := observationbatch.DecodeHead(blob)
 	if err != nil {
 		t.Fatal(err)
 	}
-	contents := leaseContents{Names: []namedContents{{Name: "observation/x/head.head", Versions: []version{{Data: raw}}}}}
-	cover, height, found := newestHead(contents, h.Stream)
-	if !found || height != h.Height {
-		t.Fatalf("the head's height is read: found=%v height=%d want %d", found, height, h.Height)
+	cover := "none"
+	if h.Covered != nil {
+		cover = fmt.Sprintf("%020d", h.Covered.LastSequence)
 	}
-	if h.Covered != nil && cover != h.Covered.LastSequence {
-		t.Fatalf("the head's cover is read: %d", cover)
+	name := fmt.Sprintf("observation/%d/stdout/%s/head-%020d-%s.head", h.LeaseID, hex.EncodeToString(h.Segment[:]), h.Height, cover)
+	dir, err := writeSealedFolder(leaseContents{Names: []namedContents{{Name: name, Versions: []version{{Data: blob}}}}})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, _, found := newestHead(contents, h.Stream+1); found {
-		t.Fatal("a head of another stream is not the stream's newest")
+	defer os.RemoveAll(dir)
+	flat := strings.ReplaceAll(name, "/", "_")
+	if _, err := os.Stat(filepath.Join(dir, flat)); err != nil {
+		t.Fatalf("the head is written under its flat name %s: %v", flat, err)
 	}
+	if !headNameMatches(flat, h, h.Stream) {
+		t.Fatalf("the flat name %s is the one the batch reader matches", flat)
+	}
+}
+
+// SG112: batches are read before heads, so a budget that runs out costs heads, not batches.
+func TestBatchesAreReadBeforeHeads(t *testing.T) {
+	reader := &orderReader{}
+	copies := []leaseCopy{
+		{Node: "a:1", Address: addr("a:1"), Name: "observation/7/stdout/aa/head-00000000000000000001-none.head", BlobID: []byte("head"), Size: 1},
+		{Node: "a:1", Address: addr("a:1"), Name: "observation/7/stdout/aa/00000000000000000000.sealed", BlobID: []byte("batch"), Size: 1},
+	}
+	if _, err := fetchCheckedContents(context.Background(), reader, copies, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(reader.order) != 2 || reader.order[0] != "batch" {
+		t.Fatalf("the batch is read before the head: %v", reader.order)
+	}
+}
+
+// orderReader records the blob ids in the order they are read.
+type orderReader struct{ order []string }
+
+func (r *orderReader) ReadNamedBlob(_ context.Context, _ tenantobjects.NodeAddress, id []byte, _, _ uint64, sink io.Writer) error {
+	r.order = append(r.order, string(id))
+	_, err := sink.Write([]byte("x"))
+	return err
 }
