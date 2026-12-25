@@ -96,6 +96,9 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "images" {
 		return runImages(args[1:], os.Stdout, os.Stderr)
 	}
+	if len(args) > 0 && args[0] == "logs-grant" {
+		return runLogsGrant(args[1:], os.Stdout, os.Stderr)
+	}
 	if len(args) > 0 && args[0] == "object" {
 		return runObject(args[1:], os.Stdout, os.Stderr)
 	}
@@ -203,6 +206,10 @@ func run(args []string) error {
 	trustRPC := flags.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint whose answers are NOT verified against finalized headers (ADR-062 §4 Stage A; prints a warning on every run)")
 	noDeliver := flags.Bool("no-deliver", false, "schedule + wait + seal, but skip the mailbox PUTs (test/tooling mode: the envelope is printed; result.Locators stays empty)")
 	logsFlag := flags.Bool("logs", false, "give the workload's log objects a write grant at submit (refused until the log reader's checks are merged)")
+	logDayBytes := flags.Uint64("log-day-bytes", 0, "with --logs: the most bytes the logs may write per day (required, above zero; writing stops at the limit, the workload goes on)")
+	logTotalBytes := flags.Uint64("log-total-bytes", 0, "with --logs: the most bytes the logs may write in total (required, above zero)")
+	logKey := flags.String("log-key", "", "with --logs: the storage client key seed file (its grant key comes from `tenantctl object grant-key`)")
+	logCopy := flags.String("log-copy", "", "with --logs: where the grant copy is saved (default logs-grant-<lease>.json)")
 	tsiSeedPath := flags.String("tsi-seed", "", "the tenant's 64-byte composite TSI seed file (ADR-050 §1); its public key is sealed into the spec so the Agent can verify SecretUpdates for this workload")
 	functionImage := flags.String("function-image", "", "a serverless function (ADR-061 Stage 1): the image as name@sha256:<64 hex>; replaces --image")
 	functionMemoryMB := flags.Uint("function-memory-mb", 0, "the function's memory, 1..=512 MiB (ADR-061 Q3)")
@@ -235,6 +242,17 @@ func run(args []string) error {
 	}
 	if err := logsRefusal(*logsFlag, os.Getenv(logsSwitchVar)); err != nil {
 		return err
+	}
+	if *logsFlag {
+		if err := logsGrantLimits(*logDayBytes, *logTotalBytes); err != nil {
+			return err
+		}
+		if *logKey == "" {
+			return errors.New("--logs needs --log-key (the storage client key seed file)")
+		}
+		if *noDeliver {
+			return errors.New("--logs cannot be combined with --no-deliver: the grant goes to the mailboxes after placement")
+		}
 	}
 	var function *tenantclient.FunctionInputs
 	if *functionImage != "" || *functionMemoryMB != 0 || *functionMaxDurationMs != 0 {
@@ -587,6 +605,24 @@ func run(args []string) error {
 	}
 	if !result.DeliveryComplete() {
 		return fmt.Errorf("the lease is scheduled but delivery is incomplete: re-run with the SAME --salt-hex to retry (the mailbox holds one envelope per lease; a 409 on re-PUT means already delivered)")
+	}
+	if *logsFlag {
+		// The grant goes after placement and after the envelope. A failure here leaves the workload
+		// running: the lease id is printed with the command that issues the grant again.
+		copyPath := *logCopy
+		if copyPath == "" {
+			copyPath = fmt.Sprintf("logs-grant-%d.json", result.LeaseID)
+		}
+		grant := logsGrantOptions{
+			wallet: *walletPath, key: *logKey, chain: *chainRPC, mailboxes: *mailboxesRaw, copyPath: copyPath,
+			lease: result.LeaseID, dayBytes: *logDayBytes, totalBytes: *logTotalBytes,
+		}
+		if err := issueLeaseLogGrant(ctx, grant, *genesisOpts, os.Stdout, os.Stderr); err != nil {
+			fmt.Fprintf(os.Stderr, "the lease %d is placed and its workload runs, but its log grant was not issued: %v\n", result.LeaseID, err)
+			fmt.Fprintf(os.Stderr, "issue it again with: tenantctl logs-grant --lease %d --wallet <seed-file> --key %s --chain %s --mailboxes %s --log-day-bytes %d --log-total-bytes %d\n",
+				result.LeaseID, *logKey, *chainRPC, *mailboxesRaw, *logDayBytes, *logTotalBytes)
+			return exitCodeError{code: 4, msg: fmt.Sprintf("lease %d placed without its log grant", result.LeaseID)}
+		}
 	}
 	fmt.Printf("delivered:    %d envelope(s), %d bytes each\n", len(result.Locators), len(result.Envelope))
 	return nil

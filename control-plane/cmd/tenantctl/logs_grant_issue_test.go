@@ -18,7 +18,7 @@ import (
 	"github.com/openinfra/network/pkg/tenantobjects"
 )
 
-// SG82: the part's not_after is blocks left x 3 s plus a tenth, capped at thirty days.
+// the part's not_after is blocks left x 3 s plus a tenth, capped at thirty days.
 func TestTheNotAfterIsBlocksAtThreeSecondsPlusATenthCappedAtThirtyDays(t *testing.T) {
 	now := time.Unix(1_000_000, 0)
 	got, err := logNotAfter(now, 1_000+100, 1_000)
@@ -72,7 +72,7 @@ func testPlan(t *testing.T, mailboxes []string) logGrantPlan {
 	}
 }
 
-// SG85 and SG102: the copy is on disk before the first PUT, and both mailboxes take the part.
+// and : the copy is on disk before the first PUT, and both mailboxes take the part.
 func TestTheCopyIsOnDiskBeforeTheFirstPut(t *testing.T) {
 	var puts atomic.Int32
 	var copyExisted atomic.Bool

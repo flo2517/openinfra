@@ -17,14 +17,14 @@ import (
 )
 
 // logGrantBlockSeconds is the time a finalized block is taken to last when a grant's expiry is turned into
-// a time for the mailbox: 3 s a block, plus a tenth (SG82).
+// a time for the mailbox: 3 s a block, plus a tenth.
 const logGrantBlockSeconds = 3
 
 // logGrantPartMaxAge is the longest a mailbox keeps a log-grant part (ADR-068 Amendment 2, the mailbox limit).
 const logGrantPartMaxAge = tenantobjects.MaxGrantLifetime
 
 // logNotAfter is the mailbox's not_after for a part sent at now: the grant's expiry as a time (blocks left
-// x 3 s, plus a tenth), capped at thirty days (SG82). The mailbox keeps the part only this long; the grant's
+// x 3 s, plus a tenth), capped at thirty days. The mailbox keeps the part only this long; the grant's
 // real limit is its expiry height, which the nodes compare with the finalized height.
 func logNotAfter(now time.Time, expiry, finalized uint64) (uint64, error) {
 	if finalized >= expiry {
@@ -40,7 +40,7 @@ func logNotAfter(now time.Time, expiry, finalized uint64) (uint64, error) {
 }
 
 // logGrantCopy is the copy of the grant saved on disk before anything is sent: the nodes by account and
-// address, so the logs can be read again when the provider is gone (SG85).
+// address, so the logs can be read again when the provider is gone.
 type logGrantCopy struct {
 	Lease     uint64         `json:"lease"`
 	Genesis   string         `json:"genesis"`
@@ -81,7 +81,7 @@ type logGrantPlan struct {
 // Any failure is returned; the caller takes the after-placement path (exit 4) with the lease id.
 func issueLogGrant(ctx context.Context, p logGrantPlan) error {
 	if p.DayBytes == 0 || p.TotalBytes == 0 {
-		return errors.New("the byte limits must be above zero: a grant is never unlimited (SG70)")
+		return errors.New("the byte limits must be above zero: a grant is never unlimited")
 	}
 	if len(p.Mailboxes) == 0 {
 		return errors.New("no mailbox to send the grant to")
