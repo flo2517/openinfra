@@ -176,6 +176,8 @@ Refs #29. Related: #52 (out of scope here, see §5), ADR-011, ADR-012 §6.
   while the round can be disputed.
 - Rounds closed before their scores were kept are slashed under §2.
 - Reputation and the dispute bond behave as before.
+- The call has a new argument, so a proposal opened before the upgrade no
+  longer decodes: upgrade with no ruling pending (`blockchain/MIGRATION.md`).
 
 ## Amendment 3: a ruling sets the provider's score
 

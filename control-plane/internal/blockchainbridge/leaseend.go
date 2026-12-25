@@ -51,8 +51,10 @@ func (e LeaseEnd) String() string {
 }
 
 // EndStoppedLease completes the lease of a workload that no longer runs. It
-// never touches a lease with an escrow: what a provider may still charge, and
-// when a payer may take the rest back, both count from the lease's end.
+// never touches a started lease with an escrow: what a provider may still
+// charge, and when a payer may take the rest back, both count from the lease's
+// end. A lease that never started has nothing to charge: closing it gives the
+// escrow back whole.
 //
 // Ending a lease makes its Agent delete the workload's volumes. With
 // keepToTerm, a lease whose term is not over is left alone.
