@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -173,6 +175,10 @@ func runLogsLease(args []string) error {
 	if err != nil {
 		return err
 	}
+	// The statement the signatures were checked under is kept in the record, so the next read needs no file.
+	if err := keepStatement(*recordPath, rec, sig.statement); err != nil {
+		return err
+	}
 	store, err := openLeaseStore(*chainRPC, *indexPath, *rootPath, *keyPath, *trustRPC)
 	if err != nil {
 		return err
@@ -186,14 +192,17 @@ func runLogsLease(args []string) error {
 		return err
 	}
 	// The newest heads only are downloaded (SG112); the batches are all read.
-	copies = selectHeadCopies(copies, headReadLimit)
+	saved, err := savedHeadHeights(*pinPath, sig.genesis, sig.leaseID)
+	if err != nil {
+		return err
+	}
+	copies = selectHeadCopies(copies, headReadLimit, saved)
 	contents, err := fetchCheckedContents(ctx, store, batchCopies(copies), sig.accept)
 	if err != nil {
 		return err
 	}
 	reportLeaseContents(os.Stdout, contents)
-	headGaps := headGapNodes(contents, unanswered)
-	incomplete, streamErr := sig.checkStreams(contents, headGaps)
+	incomplete, streamErr := sig.checkStreams(contents, unanswered)
 	if streamErr != nil {
 		return streamErr
 	}
@@ -259,4 +268,36 @@ func listingsFromCopies(nodes []tenantobjects.NodeAddress, copies []leaseCopy, u
 		listings = append(listings, listing)
 	}
 	return listings
+}
+
+// keepStatement keeps the key statement the check verified, in the record. A statement whose counter the record
+// already holds is kept once: the same key is nothing to write, another key under that counter is refused (the
+// pin has decided that already). A new counter is appended, as a rotation is; no flag is asked for it.
+func keepStatement(recordPath string, rec tenantlogs.Record, v verifiedStatement) error {
+	kept, err := rec.StatementBodies()
+	if err != nil {
+		return err
+	}
+	key := hex.EncodeToString(v.Key)
+	for _, k := range kept {
+		if k.Counter != v.Counter {
+			continue
+		}
+		if k.Key != key {
+			return fmt.Errorf("the record holds another key for counter %d: refused, no read made", v.Counter)
+		}
+		return nil
+	}
+	entry, err := tenantlogs.NewEntry(tenantlogs.KindStatement, tenantlogs.StatementBody{
+		Counter:   v.Counter,
+		Key:       key,
+		Statement: base64.StdEncoding.EncodeToString(v.Raw),
+	})
+	if err != nil {
+		return err
+	}
+	if err := tenantlogs.Append(recordPath, entry); err != nil {
+		return fmt.Errorf("keep the statement in %s: %w", recordPath, err)
+	}
+	return nil
 }

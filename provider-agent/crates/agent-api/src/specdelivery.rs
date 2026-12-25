@@ -699,6 +699,12 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             )
         })?;
 
+        // ADR-052 amendment 2, stage 1 (report-only): the carried signatures are checked and logged.
+        // Off unless OPENINFRA_AGENT_IMAGE_SIGNATURE_REPORT is "true". It never refuses or delays.
+        if image_signature_report_enabled() {
+            report_carried_signatures(lease_id, &request);
+        }
+
         // -- DP18 (ADR-058): the generated decoder drops unknown fields, so the database block's
         // sub-fields are read from the wire bytes. A field the block does not define is refused,
         // whatever its number, before any branch below reads the block.
@@ -3220,5 +3226,123 @@ mod tenant_key_tests {
             err.to_string().contains("not a composite public key"),
             "{err}"
         );
+    }
+}
+
+/// ADR-052 amendment 2, stage 1: report-only is off unless the provider sets it to "true".
+fn image_signature_report_enabled() -> bool {
+    std::env::var("OPENINFRA_AGENT_IMAGE_SIGNATURE_REPORT")
+        .map(|value| value.trim() == "true")
+        .unwrap_or(false)
+}
+
+/// The most signatures one spec's report checks. The rest are counted in the line, not checked.
+const MAX_REPORTED_SIGNATURES: usize = 4;
+
+/// The digest of a pinned reference and whether it has the only accepted form,
+/// `name@sha256:<64 lowercase hex>` with one `@`. Nothing else of the reference is ever logged: it is the
+/// tenant's text, and no check has read it yet.
+fn report_digest(image: &str) -> Option<&str> {
+    let (name, digest) = image.split_once('@')?;
+    (!name.is_empty() && agent_core::image_signature::image_digest_bytes(digest).is_ok())
+        .then_some(digest)
+}
+
+/// Logs one line on what the carried signatures say about the image's digest. Report only: nothing here
+/// refuses the spec, and the work and the line are bounded whatever the spec carries.
+fn report_carried_signatures(lease_id: u64, request: &DeployRequest) {
+    let carried = request.image_signatures.len();
+    let Some(digest) = report_digest(&request.image) else {
+        info!(
+            lease_id,
+            carried, "image signatures (report only): the image is not pinned by one digest, nothing is checked"
+        );
+        return;
+    };
+    let checked: Vec<(&[u8], &[u8])> = request
+        .image_signatures
+        .iter()
+        .take(MAX_REPORTED_SIGNATURES)
+        .map(|sig| {
+            (
+                sig.publisher_public_key.as_slice(),
+                sig.signature.as_slice(),
+            )
+        })
+        .collect();
+    let mut outcomes: Vec<String> =
+        agent_core::image_signature::report_signatures(digest, &checked)
+            .into_iter()
+            .zip(&checked)
+            .map(|(outcome, (key, _))| {
+                let signer = agent_core::composite::short_id_of_bytes(key);
+                format!("{} by {}", outcome.label(), hex::encode(&signer[..8]))
+            })
+            .collect();
+    if outcomes.is_empty() {
+        outcomes.push("unsigned (the spec carries none)".to_string());
+    }
+    info!(
+        lease_id,
+        digest,
+        carried,
+        outcomes = outcomes.join("; "),
+        "image signatures (report only, ADR-052 amendment 2): this refuses nothing; \"valid\" means the signature matches the key attached to it, it is not a check of who signed"
+    );
+}
+
+#[cfg(test)]
+mod image_signature_report_tests {
+    use super::*;
+    use crate::proto::ImageSignature;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn logged(image: String, image_signatures: Vec<ImageSignature>) -> String {
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let request = DeployRequest {
+            image,
+            image_signatures,
+            ..Default::default()
+        };
+        tracing::subscriber::with_default(subscriber, || report_carried_signatures(7, &request));
+        let out = lines.0.lock().unwrap().clone();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn the_report_is_one_short_line_whatever_the_spec_carries() {
+        let pin = format!("sha256:{}", "a".repeat(64));
+        for image in [
+            format!("{}@{pin}", "a".repeat(100_000)),
+            format!("x\n2026-01-01T00:00:00Z  INFO a forged line\x1b[2J@{pin}"),
+            format!("a@{pin}@{pin}"),
+            format!("a@sha256:{}", "A".repeat(64)),
+            format!("a@{pin}\nforged"),
+            "nginx:1".to_string(),
+            String::new(),
+        ] {
+            let out = logged(image, vec![ImageSignature::default(); 50_000]);
+            assert_eq!(out.lines().count(), 1, "{out}");
+            assert!(out.len() < 1_200, "{} bytes", out.len());
+            assert!(!out.contains("forged"), "{out}");
+            assert!(out.contains("carried=50000"), "{out}");
+        }
     }
 }

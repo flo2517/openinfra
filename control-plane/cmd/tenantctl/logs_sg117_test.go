@@ -20,7 +20,7 @@ func TestTwelveJunkNamesOfOneNodeDoNotHideTheOtherNodesHeads(t *testing.T) {
 	for _, n := range honest {
 		copies = append(copies, leaseCopy{Node: "good:1", Name: n})
 	}
-	kept := selectHeadCopies(copies, headReadLimit)
+	kept := selectHeadCopies(copies, headReadLimit, nil)
 	got := map[string]map[string]bool{}
 	for _, c := range kept {
 		if got[c.Node] == nil {

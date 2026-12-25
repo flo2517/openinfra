@@ -399,6 +399,11 @@ const (
 
 // logPairRefusal writes a refusal line for a lease, within the bounds above.
 func (in *OwnIntake) logPairRefusal(lease uint64, reason string) {
+	in.logRefusal("own-domain pair", lease, reason)
+}
+
+// logRefusal writes a refusal line for a lease, within the bounds above; kind names the request.
+func (in *OwnIntake) logRefusal(kind string, lease uint64, reason string) {
 	in.mu.Lock()
 	if in.pairLogSeen == nil {
 		in.pairLogSeen = map[uint64]time.Time{}
@@ -432,5 +437,5 @@ func (in *OwnIntake) logPairRefusal(lease uint64, reason string) {
 	in.pairLogSeen[lease] = now
 	in.pairLogLines++
 	in.mu.Unlock()
-	log.Printf("gateway: own-domain pair refused for lease %d: %s", lease, reason)
+	log.Printf("gateway: %s refused for lease %d: %s", kind, lease, reason)
 }

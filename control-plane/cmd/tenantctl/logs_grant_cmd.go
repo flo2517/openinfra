@@ -46,17 +46,24 @@ func logsGrantLimits(day, total uint64) error {
 	return nil
 }
 
-// refuseOverValidCopy refuses to sign a new grant while the copy holds one still valid at the finalized
-// height, unless renewal was asked for (the renewal replaces the copy).
-func refuseOverValidCopy(copyPath string, finalized uint64, renew bool) error {
+// copyToResend decides what the copy means for this run. A grant the copy holds that is still valid is sent again as
+// the bytes it was sent as, unless --renew asks for a new grant; a renewal goes past the not_after it replaces.
+// It returns the copy to resend (nil when a new grant is signed) and the not_after of the copy.
+func copyToResend(copyPath string, finalized uint64, renew bool) (*logGrantCopy, uint64, error) {
 	prev, found, err := readGrantCopy(copyPath)
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
-	if found && prev.Expiry > finalized && !renew {
-		return fmt.Errorf("%s holds a grant valid until block %d: pass --renew to sign a new one", copyPath, prev.Expiry)
+	if !found {
+		return nil, 0, nil
 	}
-	return nil
+	if renew || prev.Expiry <= finalized {
+		return nil, prev.NotAfter, nil
+	}
+	if prev.Frame == "" {
+		return nil, 0, fmt.Errorf("%s holds a grant valid until block %d but no sent frame: pass --renew to sign a new one", copyPath, prev.Expiry)
+	}
+	return &prev, prev.NotAfter, nil
 }
 
 func readGrantCopy(path string) (logGrantCopy, bool, error) {
@@ -183,7 +190,8 @@ func issueLeaseLogGrant(ctx context.Context, o logsGrantOptions, pin genesisOpti
 	if expiry := tenantobjects.ExpiryForLeaseEnd(lease.End); finalized >= expiry {
 		return fmt.Errorf("lease %d has ended (its grant would expire at block %d, the chain is at %d): no grant made", o.lease, expiry, finalized)
 	}
-	if err := refuseOverValidCopy(o.copyPath, finalized, o.renew); err != nil {
+	resend, prevNotAfter, err := copyToResend(o.copyPath, finalized, o.renew)
+	if err != nil {
 		return err
 	}
 
@@ -215,22 +223,25 @@ func issueLeaseLogGrant(ctx context.Context, o logsGrantOptions, pin genesisOpti
 		return err
 	}
 	err = issueLogGrant(ctx, logGrantPlan{
-		Genesis:    genesis,
-		Lease:      o.lease,
-		Provider:   lease.Provider,
-		LeaseEnd:   lease.End,
-		Finalized:  finalized,
-		Now:        time.Now(),
-		Records:    listing.Records,
-		Want:       maxLogNodes,
-		DayBytes:   o.dayBytes,
-		TotalBytes: o.totalBytes,
-		Key:        grantKey,
-		Consumer:   consumerKey,
-		Recipient:  recipient,
-		Mailboxes:  splitLocators(o.mailboxes),
-		CopyPath:   o.copyPath,
-		Clients:    clients,
+		Resend:       resend,
+		PrevNotAfter: prevNotAfter,
+		Genesis:      genesis,
+		Lease:        o.lease,
+		Provider:     lease.Provider,
+		LeaseEnd:     lease.End,
+		Finalized:    finalized,
+		Now:          time.Now(),
+		Records:      listing.Records,
+		Want:         maxLogNodes,
+		DayBytes:     o.dayBytes,
+		TotalBytes:   o.totalBytes,
+		Key:          grantKey,
+		Consumer:     consumerKey,
+		Recipient:    recipient,
+		Mailboxes:    splitLocators(o.mailboxes),
+		CopyPath:     o.copyPath,
+		RecordPath:   leaseRecordPath(o.wallet, o.lease, genesis),
+		Clients:      clients,
 	})
 	if err != nil {
 		return err
@@ -238,4 +249,38 @@ func issueLeaseLogGrant(ctx context.Context, o logsGrantOptions, pin genesisOpti
 	fmt.Fprintf(stdout, "log grant issued for lease %d: copy %s, valid until block %d, %d mailbox(es)\n",
 		o.lease, o.copyPath, tenantobjects.ExpiryForLeaseEnd(lease.End), len(splitLocators(o.mailboxes)))
 	return nil
+}
+
+// logsGrantRetry is what the printed logs-grant command repeats from the submit.
+type logsGrantRetry struct {
+	logKey, chain, mailboxes string
+	dayBytes, totalBytes     uint64
+	allowHTTP, trustRPC      bool
+	mailboxCA, genesis       string
+	// copyPath is the grant copy the command reads and writes: the retry keeps the same --copy.
+	copyPath string
+}
+
+// logsGrantRetryCommand is the command that issues the grant again after a failed PUT. It carries --renew: the copy
+// the failed grant left on disk holds a grant that is still valid, and without --renew logs-grant refuses to sign
+// another one, so the printed command would never work.
+func logsGrantRetryCommand(lease uint64, r logsGrantRetry) string {
+	cmd := fmt.Sprintf("tenantctl logs-grant --lease %d --wallet <seed-file> --key %s --chain %s --mailboxes %s --log-day-bytes %d --log-total-bytes %d --renew",
+		lease, r.logKey, r.chain, r.mailboxes, r.dayBytes, r.totalBytes)
+	if r.copyPath != "" {
+		cmd += " --copy " + r.copyPath
+	}
+	if r.allowHTTP {
+		cmd += " --allow-http-mailboxes"
+	}
+	if r.trustRPC {
+		cmd += " --trust-rpc"
+	}
+	if r.mailboxCA != "" {
+		cmd += " --mailbox-ca " + r.mailboxCA
+	}
+	if r.genesis != "" {
+		cmd += " --genesis " + r.genesis
+	}
+	return cmd
 }

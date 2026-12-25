@@ -1068,9 +1068,11 @@ jobs:
           # a different set from the dev/test artifacts the other job keeps.
           prefix-key: v1-bench-rust
           workspaces: blockchain -> target
-          # Only main saves this cache. PRs and manual runs restore main's
-          # copy and never add their own entry to the repository's 10 GB pool.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Nothing saves this cache any more: the repository's 10 GB pool is
+          # full, and this entry (about 2.1 GB) evicted the node image that
+          # every E2E run needs. The job builds from scratch and is still well
+          # inside its 120-minute limit (a recent main run took 44 minutes).
+          save-if: false
       - name: Build the benchmarking WASM blob
         if: steps.guard.outputs.run == 'true'
         working-directory: blockchain
@@ -1171,29 +1173,33 @@ jobs:
       - name: Scan the repository for prohibited NIST curve usage
         run: deployments/scripts/check-no-nist-curves.sh
 
-  # Keeps only the newest benchmark cache. It runs after the benchmarks job,
-  # because Swatinem/rust-cache saves in its post step, which runs after the
-  # job's last step; a prune inside that job would run before the save and
-  # leave two entries.
+  # The benchmark job no longer saves a cache (save-if: false above). This job
+  # deletes the entries that job made earlier, so the 10 GB pool keeps room for
+  # the node image. Only v1-bench-rust entries are listed: the key is a prefix
+  # match, and no other job uses that prefix.
   prune-benchmark-cache:
-    name: Keep the newest benchmark cache
+    name: Delete the benchmark caches
     needs: [benchmarks]
-    if: github.ref == 'refs/heads/main' && needs.benchmarks.result == 'success'
+    # Also runs when the benchmark job was skipped by its path guard, so the
+    # entry that is already in the pool goes on the next main push.
+    if: github.ref == 'refs/heads/main' && (needs.benchmarks.result == 'success' || needs.benchmarks.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
       actions: write
     steps:
-      - name: Check out repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
-
-      - name: Delete the older benchmark caches
+      - name: Delete every v1-bench-rust cache entry
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash .github/scripts/prune-caches.sh v1-bench-rust ci.yml e2e-suites.yml
+          REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          gh cache list --repo "$REPO" --key v1-bench-rust --limit 100 --json id,key \
+            | jq -r '.[] | select(.key | startswith("v1-bench-rust")) | .id' \
+            | while read -r id; do
+                gh cache delete "$id" --repo "$REPO" && echo "deleted benchmark cache entry $id" || echo "could not delete $id"
+              done
 
   # Keeps only the newest Rust build cache of each main job. It runs after the
   # jobs, because Swatinem/rust-cache saves in its post step, after the job's

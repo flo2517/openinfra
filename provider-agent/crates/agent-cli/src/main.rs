@@ -5756,6 +5756,11 @@ fn apply_executor_env_overrides(config: &mut AgentConfig) -> Result<()> {
     if let Ok(value) = std::env::var("OPENINFRA_AGENT_VM_SERIAL_LOG") {
         config.executor.vm_serial_log = matches!(value.as_str(), "1" | "true");
     }
+    // Empty is unset: compose passes a variable it was not given as an empty one.
+    if let Ok(value) = std::env::var("OPENINFRA_AGENT_VM_IMAGE_TRUST_ROOT") {
+        config.executor.vm_image_trust_root =
+            (!value.is_empty()).then(|| std::path::PathBuf::from(value));
+    }
     Ok(())
 }
 
@@ -7671,6 +7676,29 @@ async fn managed_database_admission(
         );
     }
     let gate = Arc::new(agent_pgdb::epoch_source::PrerequisiteGate::new(missing));
+    // The check is repeated, so new databases open by themselves once what is missing is back.
+    {
+        let gate = Arc::clone(&gate);
+        let secrets_dir = settings.secrets_dir.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let missing = database_prerequisites_missing(&secrets_dir).await;
+                match gate.update(missing) {
+                    Some(agent_pgdb::epoch_source::GateChange::Closed(names)) => warn!(
+                        "new managed databases are refused: {} missing",
+                        names.join(", ")
+                    ),
+                    Some(agent_pgdb::epoch_source::GateChange::Opened) => {
+                        info!("new managed databases are accepted again")
+                    }
+                    None => {}
+                }
+            }
+        });
+    }
     let genesis = verifier.signing_genesis_hash().await.map_err(|error| {
         anyhow::anyhow!("managed databases need the chain's genesis hash: {error}")
     })?;
