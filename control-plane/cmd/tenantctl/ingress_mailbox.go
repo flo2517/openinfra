@@ -68,7 +68,22 @@ type ingressSlotRecord struct {
 type ingressState struct {
 	Lease uint64                       `json:"lease"`
 	Slots map[string]ingressSlotRecord `json:"slots"`
+	// Renewal is a renewal's signed version 1 declaration, saved before the gateway is asked. A run
+	// cut after the gateway answered sends the same bytes again. It is cleared once the mailbox
+	// has accepted the slot, or once the gateway refuses it.
+	Renewal *ingressRenewal `json:"renewal,omitempty"`
 }
+
+// ingressRenewal is the saved renewal: the slot it is for, the gateway, and the signed declaration.
+type ingressRenewal struct {
+	Key         string      `json:"key"`
+	Gateway     string      `json:"gateway"`
+	Declaration ingressFile `json:"declaration"`
+}
+
+// errStaleRenewal means a saved renewal can no longer be sent: it expired, or the lease, the key,
+// the port or the expiry changed since it was signed. The caller drops it and signs a new one.
+var errStaleRenewal = errors.New("the saved renewal no longer matches the lease, the key or the expiry")
 
 func loadIngressState(path string, lease uint64) (ingressState, error) {
 	st := ingressState{Lease: lease, Slots: map[string]ingressSlotRecord{}}
@@ -421,6 +436,9 @@ type ingressSend struct {
 	revision  uint64
 	validFor  time.Duration
 	withdraw  bool
+	// reuse, when set, is a saved declaration sent again instead of a new one signed. The
+	// revision, the slot and the signature are kept; only the frame is built again.
+	reuse *gateway.IngressDeclaration
 	// publish only
 	gateway [32]byte
 	label   string
@@ -524,7 +542,12 @@ func planIngressSend(ctx context.Context, cf ingressChainFlags, s ingressSend) (
 	prevRecord, hadPrevRecord := state.Slots[key]
 
 	revision := s.revision
-	if revision == 0 {
+	if s.reuse != nil {
+		if err := checkReusedDeclaration(*s.reuse, s, chain.genesis, consumer, chain.head, floor); err != nil {
+			return ingressPlan{}, err
+		}
+		revision = s.reuse.Revision
+	} else if revision == 0 {
 		revision, err = ingressRevision(nowMillis, floor)
 		if err != nil {
 			return ingressPlan{}, err
@@ -567,9 +590,14 @@ func planIngressSend(ctx context.Context, cf ingressChainFlags, s ingressSend) (
 		}
 		gatewayHex = hex.EncodeToString(s.gateway[:])
 	}
-	signed, err := gateway.Sign(ck, d)
-	if err != nil {
-		return ingressPlan{}, err
+	signed := gateway.IngressDeclaration{}
+	if s.reuse != nil {
+		signed = *s.reuse
+	} else {
+		signed, err = gateway.Sign(ck, d)
+		if err != nil {
+			return ingressPlan{}, err
+		}
 	}
 	if s.sent != nil {
 		*s.sent = signed
@@ -592,6 +620,25 @@ func planIngressSend(ctx context.Context, cf ingressChainFlags, s ingressSend) (
 	}, nil
 }
 
+// checkReusedDeclaration reports whether a saved renewal can be sent again: it is for this lease,
+// this port, this expiry and this key, its expiry is still ahead of the head, its signature
+// verifies, and its revision is above every revision held. Otherwise it wraps errStaleRenewal.
+func checkReusedDeclaration(r gateway.IngressDeclaration, s ingressSend, genesis, account [32]byte, head, floor uint64) error {
+	switch {
+	case r.Label != s.label, r.Lease != s.lease, r.Port != s.port, r.Genesis != genesis,
+		r.Account != account, r.Gateway != s.gateway, r.Expiry != s.expiry:
+		return fmt.Errorf("%w: the lease, port, key, gateway or expiry differ", errStaleRenewal)
+	case r.Expiry <= head:
+		return fmt.Errorf("%w: its expiry %d is at or behind the head %d", errStaleRenewal, r.Expiry, head)
+	case r.Revision <= floor:
+		return fmt.Errorf("%w: revision %d is not above the held revision %d", errStaleRenewal, r.Revision, floor)
+	}
+	if err := gateway.VerifyDeclaration(r); err != nil {
+		return fmt.Errorf("%w: %v", errStaleRenewal, err)
+	}
+	return nil
+}
+
 // commitIngressSend writes a planned declaration: the pending state, the PUT, and the settled state.
 func commitIngressSend(ctx context.Context, p ingressPlan) error {
 	step := func(format string, args ...any) { fmt.Printf("step: "+format+"\n", args...) }
@@ -604,6 +651,10 @@ func commitIngressSend(ctx context.Context, p ingressPlan) error {
 	state.Slots[key] = ingressSlotRecord{
 		Gateway: gatewayHex, Revision: revision, NotAfter: notAfter, Withdrawn: s.withdraw,
 		Pending: true, Declaration: ingressFileOf(signed),
+	}
+	// The saved renewal stays on disk until the mailbox accepts the frame.
+	if cur, err := loadIngressState(s.statePath, s.lease); err == nil {
+		state.Renewal = cur.Renewal
 	}
 	if err := saveIngressState(s.statePath, state); err != nil {
 		return fmt.Errorf("the state file was not written, so nothing was sent: %w", err)
@@ -637,6 +688,7 @@ func commitIngressSend(ctx context.Context, p ingressPlan) error {
 	rec := state.Slots[key]
 	rec.Pending = false
 	state.Slots[key] = rec
+	state.Renewal = nil
 	if err := saveIngressState(s.statePath, state); err != nil {
 		return fmt.Errorf("the mailbox accepted slot %d, but the state file was not written: %w", slot, err)
 	}
