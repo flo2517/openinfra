@@ -174,6 +174,7 @@ declare_until_204() {
   declare_saw_202=0
   while (( tries < 10 )); do
     tries=$((tries + 1))
+    echo "CALL $tries of declare_until_204 (lease $2, ingress state $3, expiry $1)"
     out="$("$stack_dir/tenantctl" own-domain declare --wallet "$tenant_seed" --chain "$chain_rpc" \
       --mailbox "$mailbox_url" --ingress-state "$3" --intake "$own_intake9" --lease "$2" \
       --name "$name" --gateway "$gw9_account" --genesis "$genesis9" --port 8443 --expiry "$1" \
@@ -421,5 +422,10 @@ else
   fi
 fi
 if [[ "${suite_rows_failed:-0}" == 1 ]]; then
+  # The gateway's refusal lines (one per lease per minute) and the state of row 1's lease, for the cause.
+  echo "=== gateway refusal lines (gateway9.log) ==="
+  grep -iE 'refus|pair|409|floor|not served|does not exist|version 1|lease' "$gw9_log" | tail -n 60 >&2 || true
+  echo "=== ingress state of row 1 (own-ingress.json) ==="
+  cat "$own_ingress9" >&2 2>/dev/null || echo "(no state file)" >&2
   fail "one or more rows failed (see the ROW lines above)"
 fi
