@@ -112,6 +112,12 @@ func encodeWriteBody(t WriteTerms) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
+// WriteBodyStreams reads the streams a grant's body covers. It checks no signature: it is for the tenant's own copy.
+func WriteBodyStreams(body []byte) (uint8, error) {
+	terms, err := decodeWriteBody(body)
+	return terms.Streams, err
+}
+
 // decodeWriteBody reads a body and refuses trailing bytes, another version or a bad stream mask.
 func decodeWriteBody(body []byte) (WriteTerms, error) {
 	var t WriteTerms

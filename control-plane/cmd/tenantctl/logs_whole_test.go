@@ -143,7 +143,7 @@ func (f *wholeFixture) run(contents leaseContents, unanswered []string, retired 
 	f.t.Helper()
 	var out bytes.Buffer
 	_ = out
-	return f.sigs(retired).checkStreams(contents, unanswered)
+	return f.sigs(retired).checkStreams(contents, unanswered, leaseLogStreams...)
 }
 
 func (f *wholeFixture) progress() progressFile {

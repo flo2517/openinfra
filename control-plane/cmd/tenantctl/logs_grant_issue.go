@@ -75,6 +75,7 @@ type logGrantPlan struct {
 	Want       int
 	DayBytes   uint64
 	TotalBytes uint64
+	Streams    uint8
 	Key        *tenantobjects.GrantKey
 	Consumer   ed25519.PrivateKey
 	Recipient  *hybridkem.PublicKey
@@ -124,7 +125,7 @@ func issueLogGrant(ctx context.Context, p logGrantPlan) error {
 		Genesis:       p.Genesis,
 		Lease:         p.Lease,
 		Agent:         p.Provider,
-		Streams:       tenantobjects.WriteStreamStdout | tenantobjects.WriteStreamStderr,
+		Streams:       grantStreams(p.Streams),
 		MaxDayBytes:   p.DayBytes,
 		MaxTotalBytes: p.TotalBytes,
 		ExpiryHeight:  expiry,
@@ -276,4 +277,13 @@ func sameNodeItems(a, b []tenantlogs.NodeItem) bool {
 		}
 	}
 	return true
+}
+
+// grantStreams is the mask a grant covers. A parameter set that names none gets the default, stdout and stderr:
+// metrics are never granted unless the mask asks for them.
+func grantStreams(mask uint8) uint8 {
+	if mask == 0 {
+		return tenantobjects.WriteStreamStdout | tenantobjects.WriteStreamStderr
+	}
+	return mask
 }
