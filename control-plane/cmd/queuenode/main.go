@@ -208,9 +208,18 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	defer store.Close()
 	// The node promises each queue its owner's size before it serves anything: a queue that does not fit is a
 	// refusal at start, named, not a queue that fails later in the middle of its life.
-	for _, b := range bundleByQueue {
-		if err := node.ReserveQueue(b.QueueID, b.Policy.MaxBytes); err != nil {
-			return fmt.Errorf("queue %s: %w", hex.EncodeToString(b.QueueID), err)
+	// A queue that does not fit is not served, and the others are: it is named in the log and left out of the
+	// repair and the behind check. A queue this node already holds entries for stays open for reads and
+	// acknowledgements, and refuses new entries, when the settings were lowered.
+	for qhex, b := range bundleByQueue {
+		closed, err := node.ReserveQueueAt(b.QueueID, b.Policy.MaxBytes)
+		if err != nil {
+			fmt.Fprintf(out, "queue %s is not served by this node: %v\n", qhex, err)
+			delete(bundleByQueue, qhex)
+			continue
+		}
+		if closed {
+			fmt.Fprintf(out, "queue %s is over this node's settings: reads and acks continue, new entries are refused\n", qhex)
 		}
 	}
 	if err := node.Start(); err != nil {

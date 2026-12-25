@@ -166,15 +166,23 @@ func (n *Node) admit(queueID []byte) (*queueregistry.Admitted, error) {
 // states none. It is refused before the first entry, never in the middle of a queue.
 var ErrNoRoom = errors.New("queuenode: no room for the queue")
 
-// ReserveQueue admits a queue's size on this node. A lower size stops new entries only (the store refuses
-// them when the queue is over its limit); stored entries are never deleted for it. A raised size needs room
-// in the node's total. Calling it again with the same size changes nothing.
+// ReserveQueue admits a queue's size on this node. It is ReserveQueueAt without the closed report.
 func (n *Node) ReserveQueue(queueID []byte, policyBytes uint64) error {
+	_, err := n.ReserveQueueAt(queueID, policyBytes)
+	return err
+}
+
+// ReserveQueueAt admits a queue's size on this node and reports whether the queue is closed. A queue that does
+// not fit is refused (ErrNoRoom) before it stores anything. A queue this node already holds entries for does
+// not stop serving: it is closed instead, which keeps its reads and acknowledgements and refuses new entries
+// (closed is true). A lower size stops new entries only; stored entries are never deleted for it. A raised
+// size needs room in the node's total; without it the raise is not granted and the size stays as it was.
+func (n *Node) ReserveQueueAt(queueID []byte, policyBytes uint64) (closed bool, err error) {
 	if policyBytes == 0 {
-		return fmt.Errorf("%w: the policy states no size", ErrNoRoom)
+		return false, fmt.Errorf("%w: the policy states no size", ErrNoRoom)
 	}
 	if policyBytes > math.MaxInt64 || n.cfg.MaxQueueBytes <= 0 || n.cfg.MaxTotalBytes <= 0 {
-		return fmt.Errorf("%w: the size is larger than this node accepts or this node has no size set", ErrNoRoom)
+		return false, fmt.Errorf("%w: the size is larger than this node accepts or this node has no size set", ErrNoRoom)
 	}
 	want := int64(policyBytes)
 	n.promMu.Lock()
@@ -183,9 +191,23 @@ func (n *Node) ReserveQueue(queueID []byte, policyBytes uint64) error {
 		n.promised = map[string]int64{}
 	}
 	key := hex.EncodeToString(queueID)
-	old := n.promised[key]
+	old, reserved := n.promised[key]
+	held := n.cfg.Store.QueueBytes(queueID)
+	// refuse is what happens when the queue does not fit: a queue with entries stays open for reads and
+	// acknowledgements, and a queue with none is refused.
+	refuse := func(reason error) (bool, error) {
+		if held == 0 {
+			// Nothing stored: the queue is not served, and what it promised is released.
+			delete(n.promised, key)
+			n.cfg.Store.SetQueueLimit(queueID, 0)
+			return false, fmt.Errorf("%w: %v", ErrNoRoom, reason)
+		}
+		n.promised[key] = held
+		n.cfg.Store.SetQueueLimit(queueID, held)
+		return true, nil
+	}
 	if want > n.cfg.MaxQueueBytes {
-		return fmt.Errorf("%w: the queue asks for %d bytes, this node accepts at most %d per queue", ErrNoRoom, want, n.cfg.MaxQueueBytes)
+		return refuse(fmt.Errorf("the queue asks for %d bytes, this node accepts at most %d per queue", want, n.cfg.MaxQueueBytes))
 	}
 	if want > old {
 		var total int64
@@ -193,12 +215,16 @@ func (n *Node) ReserveQueue(queueID []byte, policyBytes uint64) error {
 			total += v
 		}
 		if free := n.cfg.MaxTotalBytes - total; want-old > free {
-			return fmt.Errorf("%w: the queue asks for %d more bytes, this node has %d left for all queues", ErrNoRoom, want-old, free)
+			if reserved {
+				// A raise without room is not granted: the queue keeps the size it had.
+				return false, nil
+			}
+			return refuse(fmt.Errorf("the queue asks for %d more bytes, this node has %d left for all queues", want-old, free))
 		}
 	}
 	n.promised[key] = want
 	n.cfg.Store.SetQueueLimit(queueID, want)
-	return nil
+	return false, nil
 }
 
 // admitError maps an admission failure to its status. A chain that cannot be
