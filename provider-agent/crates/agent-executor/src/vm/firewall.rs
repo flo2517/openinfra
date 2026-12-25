@@ -131,6 +131,9 @@ pub fn load_vm_table(
     folder: &Path,
     vm_ids: IdRange,
 ) -> Result<(), ExecutorError> {
+    // A fresh host has no VM folder yet: it is made here, before the table file is written.
+    std::fs::create_dir_all(folder)
+        .map_err(|error| ExecutorError::Engine(format!("creating the VM folder: {error}")))?;
     let path = folder.join("vm-table.nft");
     load_guard(runner, &path, &vm_table_script(vm_ids.start, vm_ids.end))
 }
@@ -413,8 +416,11 @@ mod tests {
     fn real_nft_vm_start_needs_the_shared_chains_and_loads_its_own_table() {
         let ids = IdRange::parse("61200-61263").expect("range");
         let runner = crate::rate_limit::SystemCommandRunner;
-        let folder = std::env::temp_dir().join(format!("vh79-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).expect("folder");
+        // A folder that does not exist yet, as on a fresh host: the start path makes it.
+        let folder = std::env::temp_dir()
+            .join(format!("vh79-{}", std::process::id()))
+            .join("vm-sockets");
+        let _ = std::fs::remove_dir_all(folder.parent().expect("parent"));
         real_delete(crate::isolation::TABLE_NAME);
         real_delete(&vm_table_name(ids.start, ids.end));
         // VH79: a fresh host has no own table; the check alone refuses, the start path loads it first.
@@ -440,6 +446,6 @@ mod tests {
         assert!(check_isolation_loaded(&runner, ids).is_ok());
         real_delete(crate::isolation::TABLE_NAME);
         real_delete(&vm_table_name(ids.start, ids.end));
-        let _ = std::fs::remove_dir_all(&folder);
+        let _ = std::fs::remove_dir_all(folder.parent().expect("parent"));
     }
 }
