@@ -2,7 +2,14 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"fmt"
+	"net/http"
+	"time"
+
+	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/internal/queueregistry"
+	"github.com/openinfra/network/pkg/tenantclient"
 )
 
 // rotationReads is what the client needs from the finalized chain to sign for its account: the identity a key was
@@ -29,4 +36,33 @@ func signingAccount(ctx context.Context, chain rotationReads, head string, walle
 		return account, inForce, fmt.Errorf("the key in force for the account cannot be read; not sending: %w", err)
 	}
 	return account, inForce, nil
+}
+
+// chainSigningAccount reads the finalized chain at --chain-rpc and returns the account and the key in force for the
+// wallet key. It checks the chain's genesis first, as the other commands do, and refuses when the chain cannot be read.
+func chainSigningAccount(chainURL string, genesis [32]byte, key ed25519.PrivateKey) (account, inForce [32]byte, err error) {
+	endpoints, err := tenantclient.ParseEndpoints(chainURL)
+	if err != nil {
+		return account, inForce, fmt.Errorf("--chain-rpc: %w", err)
+	}
+	if err := checkRPCGenesis(queueregistry.NewHTTPRPC(endpoints[0]), genesis); err != nil {
+		return account, inForce, err
+	}
+	rpc, err := blockchainbridge.NewRPCClient(endpoints[0], &http.Client{Timeout: 10 * time.Second})
+	if err != nil {
+		return account, inForce, err
+	}
+	reg, err := blockchainbridge.NewReadOnlyRegistrar(rpc)
+	if err != nil {
+		return account, inForce, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	head, err := reg.ReadHead(ctx)
+	if err != nil {
+		return account, inForce, fmt.Errorf("the chain cannot be read; not sending: %w", err)
+	}
+	var walletPub [32]byte
+	copy(walletPub[:], key.Public().(ed25519.PublicKey))
+	return signingAccount(ctx, reg, head, walletPub)
 }
