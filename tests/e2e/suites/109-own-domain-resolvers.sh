@@ -17,6 +17,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 export E2E_REPO_ROOT="$repo_root"
 . "$repo_root/tests/e2e/lib/common.sh"
 . "$repo_root/tests/e2e/lib/own-resolvers.sh"
+. "$repo_root/tests/e2e/lib/relay-user.sh"
 E2E_SUITE_TAG=109
 
 if [[ -z "${GITHUB_ACTIONS:-}" ]]; then
