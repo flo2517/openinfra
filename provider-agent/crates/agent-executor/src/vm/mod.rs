@@ -869,7 +869,7 @@ impl VmExecutor {
         if !self.accepts_new {
             return Err(ExecutorError::VmDisabled);
         }
-        let _guard = self.operation_lock.lock().await;
+        let guard = self.operation_lock.lock().await;
         let candidate = self.validate(&request)?;
         let reservation = self
             .state
@@ -942,14 +942,27 @@ impl VmExecutor {
         // gate itself (Docker's own registry already enforces content
         // addressing by digest; a qcow2 blob over plain HTTPS has no
         // such built-in guarantee).
-        let image_path = match image::fetch_and_verify_image(
+        // The download (up to its timeout, and the URL is the customer's) runs without the
+        // operation lock, so the other VMs' stops and guard checks do not wait for it.
+        drop(guard);
+        let fetched = image::fetch_and_verify_image(
             self.image_fetcher.as_ref(),
             &self.settings.vm_image_cache_dir,
             &request.vm_image_url,
             &request.vm_image_sha256,
         )
-        .await
-        {
+        .await;
+        let _guard = self.operation_lock.lock().await;
+        // A stop, or a change of the record, that came meanwhile is not written over: the download is
+        // then refused (its image stays in the cache).
+        let current = self.state.workload(&record.workload_id)?;
+        if current.phase != record.phase || current.vm_handle != record.vm_handle {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "workload {} changed while its image was fetched",
+                record.workload_id
+            )));
+        }
+        let image_path = match fetched {
             Ok(image_path) => image_path,
             Err(error) => {
                 if record.vm_handle.is_none() {
@@ -1457,7 +1470,7 @@ impl VmExecutor {
         let _guard = self.operation_lock.lock().await;
         match self.state.workload(&record.workload_id) {
             // Written only when the record still has the phase recovery read: a stop, a failure or
-            // a shutdown that came meanwhile is not written over (VH67, VH70).
+            // a shutdown that came meanwhile is not written over.
             Ok(current) if current.phase != read_phase => Ok(()),
             Ok(_) => Ok(self.state.store_workload(record)?),
             Err(LocalStateError::WorkloadNotFound(_)) => Ok(()),
@@ -3939,6 +3952,84 @@ mod tests {
             WorkloadPhase::Failed,
             "a VM shut down meanwhile is not written back as Running"
         );
+    }
+
+    /// A download that does not answer for a while, after the first one.
+    struct GatedFetcher {
+        first: Vec<u8>,
+        second: Vec<u8>,
+        calls: std::sync::atomic::AtomicUsize,
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl ImageFetcher for GatedFetcher {
+        async fn fetch_to_file(
+            &self,
+            _url: &str,
+            dest: &std::path::Path,
+        ) -> Result<String, ExecutorError> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let bytes = if call == 0 {
+                &self.first
+            } else {
+                self.started.notify_one();
+                self.release.notified().await;
+                &self.second
+            };
+            std::fs::write(dest, bytes)
+                .map_err(|error| ExecutorError::Engine(format!("fake write: {error}")))?;
+            Ok(hex::encode(<[u8; 32]>::from(sha2::Sha256::digest(bytes))))
+        }
+    }
+
+    /// A download of one VM does not hold up the stop of another.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_download_does_not_hold_up_another_vms_stop() {
+        let directory = tempfile::tempdir().expect("dir");
+        let cache = directory.path().join("cache");
+        let (bytes, digest) = image_fixture();
+        let engine = Arc::new(FakeVmEngine::default());
+        let mut vm_executor = executor(engine.clone(), directory.path(), bytes.clone(), 4, cache);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        // The second VM's image has its own digest, so it is downloaded and not taken from the cache.
+        let second_bytes = b"a second image, not a qcow2 file".to_vec();
+        let second_digest = hex::encode(<[u8; 32]>::from(sha2::Sha256::digest(&second_bytes)));
+        vm_executor.image_fetcher = Arc::new(GatedFetcher {
+            first: bytes,
+            second: second_bytes,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            started: started.clone(),
+            release: release.clone(),
+        });
+        let vm_executor = Arc::new(vm_executor);
+        let first = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        vm_executor
+            .deploy(first.clone())
+            .await
+            .expect("the first VM");
+
+        let second = request(Uuid::new_v4(), Uuid::new_v4(), &second_digest);
+        let deploying = {
+            let vm_executor = vm_executor.clone();
+            let second = second.clone();
+            tokio::spawn(async move { vm_executor.deploy(second).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), started.notified())
+            .await
+            .expect("the second VM's download starts");
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            vm_executor.stop(&first.workload_id),
+        )
+        .await
+        .expect("the stop is not held up by the download")
+        .expect("the stop");
+        release.notify_one();
+        let _ = deploying.await;
     }
 
     /// The name file under a workload's own key decides a stop with no record while no VM backend is
