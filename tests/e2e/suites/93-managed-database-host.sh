@@ -69,7 +69,10 @@ echo "[93] real path: uid $(id -u), capabilities of the test binary: $(getcap "$
 # shows all of them. A failed row prints its own last lines: the server's state and masked log lines are in them.
 real_rows="tests::real_path_create_attach_remove
 tests::caller_tests::real_path_restart_runs_without_root_and_without_a_capability
-tests::caller_tests::real_path_hard_stop_during_setup_is_set_up_again"
+tests::caller_tests::real_path_hard_stop_during_setup_is_set_up_again
+tests::real_path_name_reaches_the_database_only_from_its_own_tenant
+tests::real_path_erase_with_a_leftover_stopped_container
+tests::real_path_erase_refuses_while_a_container_runs_on_the_volume"
 real_failed=""
 while read -r row; do
   real_log="$(mktemp)"
