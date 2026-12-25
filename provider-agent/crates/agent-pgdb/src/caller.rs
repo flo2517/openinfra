@@ -502,11 +502,13 @@ async fn recover_unfinished(
                 &[],
             )
             .map_err(PgError::Engine)?;
+        let run_as = crate::database_run_as(engine, &spec.image).await?;
         let check = marker::check_spec(
             &spec.image,
             &spec.volume_name,
             expected_dir,
             &format!("openinfra-pgmarker-check-{}", spec.workload_id),
+            &run_as,
         );
         let read = marker::check(engine, &check, &spec.volume_name).await;
         let _ = store.erase(&crate::database_marker_secret_key(spec.workload_id));
@@ -543,7 +545,8 @@ async fn recover_unfinished(
                 .ensure_tenant_network(&placement.grant)
                 .await
                 .map_err(PgError::Engine)?;
-            let serving = crate::container_spec(spec, secrets_dir, &network);
+            let run_as = crate::database_run_as(engine, &spec.image).await?;
+            let serving = crate::container_spec(spec, secrets_dir, &network, &run_as);
             let container_id = engine.create(&serving).await.map_err(PgError::Engine)?;
             Ok(Recovered::Served(PgInstance {
                 container_id,

@@ -149,6 +149,10 @@ impl ContainerEngine for GuardedEngine {
         self.inner.image_user_uid(image, user).await
     }
 
+    async fn image_user_gid(&self, image: &str, user: &str) -> Result<Option<u32>, ExecutorError> {
+        self.inner.image_user_gid(image, user).await
+    }
+
     async fn remove_workload_volumes(&self, workload_id: &str) -> Result<(), ExecutorError> {
         self.inner.remove_workload_volumes(workload_id).await
     }

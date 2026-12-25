@@ -148,6 +148,9 @@ impl ContainerEngine for FakeEngine {
     }
 
     /// The test image is the official postgres image, whose server user is 999 (the uid it is built with).
+    async fn image_user_gid(&self, _image: &str, user: &str) -> Result<Option<u32>, ExecutorError> {
+        Ok((user == "postgres").then_some(999))
+    }
     async fn image_user_uid(&self, _image: &str, user: &str) -> Result<Option<u32>, ExecutorError> {
         Ok((user == "postgres").then_some(fake_server_uid()))
     }
@@ -168,6 +171,7 @@ impl ContainerEngine for FakeEngine {
         Ok(Vec::new())
     }
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError> {
+        // The volume helper is kept out of the fake's record: it always succeeds and changes nothing examined.
         // The one-shot setup run is its own call and id, so the server's calls read as before.
         let marker = spec.name.contains("pgmarker");
         let check = spec.name.contains("pgmarker-check");
@@ -431,7 +435,7 @@ fn identifiers_are_plain_sql_names() {
 #[test]
 fn spec_carries_the_password_path_and_never_the_password() {
     let s = spec();
-    let cs = container_spec(&s, "/tmp/x".into(), &granted_network());
+    let cs = container_spec(&s, "/tmp/x".into(), &granted_network(), "999:999");
     let joined = cs.env.join("\n");
     assert!(joined.contains("POSTGRES_PASSWORD_FILE=/run/openinfra/secrets/postgres_password"));
     assert!(!joined.contains("hunter2"));
@@ -1226,6 +1230,158 @@ mod backup_job_tests {
 
 #[cfg(test)]
 mod caller_tests {
+    /// The database block for the image the suite names, read from the environment.
+    fn real_block() -> agent_api::proto::DatabaseBlock {
+        let mut b = block();
+        b.image = std::env::var("OPENINFRA_PGDB_TEST_IMAGE").expect("set the test image");
+        b
+    }
+
+    /// The server, read on the daemon: it runs as a user that is not root, and no capability is in its set.
+    fn assert_server_is_unprivileged(id: &str) {
+        let exec = |args: &[&str]| {
+            let out = std::process::Command::new("docker")
+                .arg("exec")
+                .arg(id)
+                .args(args)
+                .output()
+                .expect("docker exec");
+            assert!(out.status.success(), "docker exec {args:?} failed");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let uid = exec(&["id", "-u"]);
+        assert_ne!(uid, "0", "the server runs as root");
+        let caps = exec(&["grep", "CapEff", "/proc/1/status"]);
+        assert!(
+            caps.ends_with("0000000000000000"),
+            "the server holds a capability: {caps}"
+        );
+    }
+
+    /// Waits until the server answers on the daemon, for at most a minute.
+    fn wait_server_ready(id: &str) {
+        for _ in 0..60 {
+            let ready = std::process::Command::new("docker")
+                .args(["exec", id, "pg_isready", "-q"])
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false);
+            if ready {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        panic!("the server did not answer within a minute");
+    }
+
+    /// Restart on the daemon: the server comes back as the image's postgres user, with no capability.
+    /// Ignored by default; run with `--ignored real_path`.
+    #[tokio::test]
+    #[ignore]
+    async fn real_path_restart_runs_without_root_and_without_a_capability() {
+        use agent_executor::BollardEngine;
+        let engine = BollardEngine::connect().unwrap();
+        let state = real_state();
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let (e, a) = (live_epoch(), policy_on());
+        let (inst, _fence) = place(
+            &engine,
+            &store("real-restart"),
+            &path_on(&state, &e, &a),
+            Some(&real_block()),
+            "lease-real-restart",
+            LEASE_END,
+            [0x44u8; 32],
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed")
+        .expect("a database");
+        wait_server_ready(&inst.container_id);
+        assert_server_is_unprivileged(&inst.container_id);
+        let restarted = std::process::Command::new("docker")
+            .args(["restart", &inst.container_id])
+            .status()
+            .unwrap();
+        assert!(restarted.success(), "docker restart failed");
+        wait_server_ready(&inst.container_id);
+        assert_server_is_unprivileged(&inst.container_id);
+        engine.remove(&inst.container_id).await.unwrap();
+    }
+
+    /// A hard stop of the setup run on the daemon: the killed setup serves nothing, and the retry sets it up again
+    /// and serves it as the image's postgres user, with no capability. Ignored by default.
+    #[tokio::test]
+    #[ignore]
+    async fn real_path_hard_stop_during_setup_is_set_up_again() {
+        use agent_executor::BollardEngine;
+        let engine = BollardEngine::connect().unwrap();
+        let state = real_state();
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        let (e, a) = (live_epoch(), policy_on());
+        let setup_name = format!(
+            "openinfra-pgsetup-{}",
+            database_key(&tenant, "lease-real-hard")
+        );
+        let kill_when_running = async {
+            for _ in 0..600 {
+                let out = std::process::Command::new("docker")
+                    .args(["inspect", "-f", "{{.State.Running}}", &setup_name])
+                    .output();
+                if let Ok(out) = out {
+                    if String::from_utf8_lossy(&out.stdout).trim() == "true" {
+                        let _ = std::process::Command::new("docker")
+                            .args(["kill", &setup_name])
+                            .status();
+                        return true;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            false
+        };
+        let st = store("real-hard");
+        let path = path_on(&state, &e, &a);
+        let blk = real_block();
+        let (first, killed) = tokio::join!(
+            place(
+                &engine,
+                &st,
+                &path,
+                Some(&blk),
+                "lease-real-hard",
+                LEASE_END,
+                [0x55u8; 32],
+                tenant,
+                1,
+            ),
+            kill_when_running
+        );
+        assert!(killed, "the setup container never ran");
+        assert!(
+            !matches!(first, Ok(Some(_))),
+            "a killed setup must not serve"
+        );
+        let (inst, _fence) = place(
+            &engine,
+            &st,
+            &path,
+            Some(&blk),
+            "lease-real-hard",
+            LEASE_END,
+            [0x55u8; 32],
+            tenant,
+            1,
+        )
+        .await
+        .expect("the killed setup is set up again")
+        .expect("a database");
+        wait_server_ready(&inst.container_id);
+        assert_server_is_unprivileged(&inst.container_id);
+        engine.remove(&inst.container_id).await.unwrap();
+    }
+
     use super::place;
     use super::*;
     use crate::caller::{
@@ -2111,7 +2267,7 @@ mod caller_tests {
         let mut s = spec();
         s.username = "tenant_app".into();
         s.database = "tenantdb".into();
-        let container = container_spec(&s, std::env::temp_dir(), &granted_network());
+        let container = container_spec(&s, std::env::temp_dir(), &granted_network(), "999:999");
         assert!(container
             .env
             .iter()
@@ -5493,6 +5649,7 @@ async fn run_setup_on_a_real_daemon_keeps_the_status_and_the_time_limit() {
     let run = |name: &str, cmd: &[&str]| ContainerSpec {
         network: None,
         isolated: true,
+        user: None,
         name: format!("{name}-{tag}"),
         image: PINNED.into(),
         labels: HashMap::new(),

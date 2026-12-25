@@ -23,25 +23,37 @@ fn marker_path() -> String {
 
 /// The helper that reads the marker. Exit 0: it matches. Exit 3: there is no marker. Exit 1: another one.
 /// The volume is mounted read-only; the expected bytes come from the helper's secret folder.
-pub fn check_spec(image: &str, volume: &str, expected_dir: PathBuf, name: &str) -> ContainerSpec {
+pub fn check_spec(
+    image: &str,
+    volume: &str,
+    expected_dir: PathBuf,
+    name: &str,
+    run_as: &str,
+) -> ContainerSpec {
     let script = format!(
         "if [ ! -e {p} ]; then exit 3; fi; cmp -s {s}/{e} {p}; exit $?",
         p = marker_path(),
         s = SECRETS_MOUNT_PATH,
         e = EXPECTED_NAME
     );
-    helper_spec(image, volume, expected_dir, name, script, true)
+    helper_spec(image, volume, expected_dir, name, script, true, run_as)
 }
 
 /// The helper that writes the marker, then syncs the volume. Exit 0 is written.
-pub fn write_spec(image: &str, volume: &str, expected_dir: PathBuf, name: &str) -> ContainerSpec {
+pub fn write_spec(
+    image: &str,
+    volume: &str,
+    expected_dir: PathBuf,
+    name: &str,
+    run_as: &str,
+) -> ContainerSpec {
     let script = format!(
         "cp {s}/{e} {p} && sync; exit $?",
         p = marker_path(),
         s = SECRETS_MOUNT_PATH,
         e = EXPECTED_NAME
     );
-    helper_spec(image, volume, expected_dir, name, script, false)
+    helper_spec(image, volume, expected_dir, name, script, false, run_as)
 }
 
 fn helper_spec(
@@ -51,10 +63,12 @@ fn helper_spec(
     name: &str,
     script: String,
     read_only: bool,
+    run_as: &str,
 ) -> ContainerSpec {
     ContainerSpec {
         network: None::<TenantNetwork>,
         isolated: true,
+        user: Some(run_as.to_string()),
         name: name.to_string(),
         image: image.to_string(),
         labels: Default::default(),
@@ -159,10 +173,10 @@ mod tests {
 
     #[test]
     fn the_check_reads_the_volume_only_and_the_write_writes_it() {
-        let check = check_spec("img", "vol", PathBuf::from("/x"), "c");
+        let check = check_spec("img", "vol", PathBuf::from("/x"), "c", "999:999");
         assert!(check.isolated && check.network.is_none());
         assert!(check.volume_mounts[0].read_only, "the check never writes");
-        let write = write_spec("img", "vol", PathBuf::from("/x"), "w");
+        let write = write_spec("img", "vol", PathBuf::from("/x"), "w", "999:999");
         assert!(!write.volume_mounts[0].read_only);
         assert!(write.cmd[2].contains("/var/lib/postgresql/.openinfra-marker"));
         assert!(
@@ -191,8 +205,20 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oi-marker-{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(EXPECTED_NAME), expected_bytes(&[9u8; 32], 4)).unwrap();
-        let check_spec = check_spec(PINNED, &volume, dir.clone(), &format!("oi-mk-check-{tag}"));
-        let write_spec = write_spec(PINNED, &volume, dir.clone(), &format!("oi-mk-write-{tag}"));
+        let check_spec = check_spec(
+            PINNED,
+            &volume,
+            dir.clone(),
+            &format!("oi-mk-check-{tag}"),
+            "999:999",
+        );
+        let write_spec = write_spec(
+            PINNED,
+            &volume,
+            dir.clone(),
+            &format!("oi-mk-write-{tag}"),
+            "999:999",
+        );
         assert_eq!(
             super::check(&engine, &check_spec, &volume)
                 .await

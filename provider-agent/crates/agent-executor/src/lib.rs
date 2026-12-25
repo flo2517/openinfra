@@ -205,6 +205,9 @@ pub struct ContainerSpec {
     pub env: Vec<String>,
     /// Command override. Empty keeps the image's own command.
     pub cmd: Vec<String>,
+    /// The user the container runs as: a name in its image or a uid. None keeps the image's own user.
+    /// Set only by the Agent's database code, never from a request.
+    pub user: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -319,6 +322,12 @@ pub trait ContainerEngine: Send + Sync {
             "this engine cannot wait for a container".to_string(),
         ))
     }
+    /// The last lines of a container's output, stdout and stderr together. The default refuses.
+    async fn log_tail(&self, _container_id: &str, _lines: usize) -> Result<String, ExecutorError> {
+        Err(ExecutorError::Engine(
+            "this engine cannot read a container's logs".to_string(),
+        ))
+    }
     /// The ids of containers as they stop, for whatever reason. The stream may
     /// end or miss some: [`DockerExecutor::watch_containers`] also looks on its
     /// own. The default never yields.
@@ -343,6 +352,16 @@ pub trait ContainerEngine: Send + Sync {
     /// `id` binary. `None` when the image has no such user. An engine that cannot do this answers an error,
     /// so the owner of a file is never assumed.
     async fn image_user_uid(
+        &self,
+        _image: &str,
+        _user: &str,
+    ) -> Result<Option<u32>, ExecutorError> {
+        Err(ExecutorError::Engine(
+            "this engine cannot read the users of an image".to_string(),
+        ))
+    }
+    /// The primary gid of a user of an image. `None` when the image has no such user. The default refuses.
+    async fn image_user_gid(
         &self,
         _image: &str,
         _user: &str,
@@ -1733,6 +1752,14 @@ impl BollardEngine {
     /// so nothing of the tenant's image runs. A missing user is `None`. A symlink, a file over
     /// 64 KiB, a non-text file, or a user name on two lines is refused.
     async fn read_image_user(&self, image: &str, user: &str) -> Result<Option<u32>, ExecutorError> {
+        Ok(self.read_image_ids(image, user).await?.map(|(uid, _)| uid))
+    }
+
+    async fn read_image_ids(
+        &self,
+        image: &str,
+        user: &str,
+    ) -> Result<Option<(u32, u32)>, ExecutorError> {
         let engine_error = |error: bollard::errors::Error| ExecutorError::Engine(error.to_string());
         if user.is_empty()
             || !user
@@ -1795,7 +1822,7 @@ impl BollardEngine {
                     ));
                 }
             }
-            passwd_uid(&bytes, user).map_err(ExecutorError::Engine)
+            passwd_ids(&bytes, user).map_err(ExecutorError::Engine)
         };
         let outcome = tokio::time::timeout(Duration::from_secs(30), outcome)
             .await
@@ -2151,6 +2178,7 @@ fn container_config(spec: &ContainerSpec, mut host_config: HostConfig) -> Config
         } else {
             Some(spec.cmd.clone())
         },
+        user: spec.user.clone(),
         host_config: Some(host_config),
         ..Default::default()
     }
@@ -2307,6 +2335,10 @@ impl ContainerEngine for BollardEngine {
 
     async fn image_user_uid(&self, image: &str, user: &str) -> Result<Option<u32>, ExecutorError> {
         self.read_image_user(image, user).await
+    }
+
+    async fn image_user_gid(&self, image: &str, user: &str) -> Result<Option<u32>, ExecutorError> {
+        Ok(self.read_image_ids(image, user).await?.map(|(_, gid)| gid))
     }
 
     async fn create(&self, spec: &ContainerSpec) -> Result<String, ExecutorError> {
@@ -2685,6 +2717,21 @@ impl ContainerEngine for BollardEngine {
             .host_config
             .and_then(|host| host.network_mode)
             .unwrap_or_default())
+    }
+
+    async fn log_tail(&self, container_id: &str, lines: usize) -> Result<String, ExecutorError> {
+        let options = bollard::container::LogsOptions::<String> {
+            stdout: true,
+            stderr: true,
+            tail: lines.to_string(),
+            ..Default::default()
+        };
+        let mut stream = self.docker.logs(container_id, Some(options));
+        let mut out = String::new();
+        while let Some(item) = stream.next().await {
+            out.push_str(&item.map_err(container_error)?.to_string());
+        }
+        Ok(out)
     }
 
     async fn wait_exit(
@@ -5384,6 +5431,7 @@ impl DockerExecutor {
                 secrets_dir: None,
                 init_dir: None,
                 isolated: false,
+                user: None,
                 gpu_device_ids: Vec::new(),
                 env: Vec::new(),
                 cmd: Vec::new(),
@@ -8418,7 +8466,13 @@ const PASSWD_ARCHIVE_LIMIT: usize = 64 * 1024 + 2 * 512;
 /// Parses the single-file tar that Docker returns for `/etc/passwd` and finds the user's uid.
 /// `Ok(None)` when the user is not listed; an error for a link, a non-regular entry, an oversized
 /// or non-text file, or a user listed on more than one line.
+#[cfg(test)]
 fn passwd_uid(archive: &[u8], user: &str) -> Result<Option<u32>, String> {
+    passwd_ids(archive, user).map(|ids| ids.map(|(uid, _)| uid))
+}
+
+/// The uid and primary gid of a user in the image's passwd file.
+fn passwd_ids(archive: &[u8], user: &str) -> Result<Option<(u32, u32)>, String> {
     if archive.len() < 512 {
         return Err("the passwd archive is truncated".to_string());
     }
@@ -8446,7 +8500,7 @@ fn passwd_uid(archive: &[u8], user: &str) -> Result<Option<u32>, String> {
         .get(512..512 + size)
         .ok_or_else(|| "the passwd archive is truncated".to_string())?;
     let text = std::str::from_utf8(data).map_err(|_| "the passwd file is not text".to_string())?;
-    let mut found: Option<u32> = None;
+    let mut found: Option<(u32, u32)> = None;
     let mut lines = 0;
     for line in text.lines() {
         let mut fields = line.split(':');
@@ -8458,7 +8512,11 @@ fn passwd_uid(archive: &[u8], user: &str) -> Result<Option<u32>, String> {
             .nth(1)
             .and_then(|field| field.parse::<u32>().ok())
             .ok_or_else(|| "the passwd line has no numeric uid".to_string())?;
-        found = Some(uid);
+        let gid = fields
+            .next()
+            .and_then(|field| field.parse::<u32>().ok())
+            .ok_or_else(|| "the passwd line has no numeric gid".to_string())?;
+        found = Some((uid, gid));
     }
     match lines {
         0 => Ok(None),
@@ -14494,6 +14552,7 @@ mod tests {
             secrets_dir: None,
             init_dir: None,
             isolated: false,
+            user: None,
             gpu_device_ids: vec!["1".to_string()],
             env: Vec::new(),
             cmd: Vec::new(),
@@ -15558,6 +15617,7 @@ mod tests {
             secrets_dir: None,
             init_dir: None,
             isolated: false,
+            user: None,
             env: Vec::new(),
             cmd,
             disk_quota: None,
@@ -20178,6 +20238,7 @@ mod tests {
                 secrets_dir: None,
                 init_dir: None,
                 isolated: false,
+                user: None,
                 env: Vec::new(),
                 cmd: Vec::new(),
                 disk_quota: None,
@@ -20262,6 +20323,7 @@ mod tests {
             secrets_dir: None,
             init_dir: None,
             isolated: false,
+            user: None,
             env: Vec::new(),
             cmd: Vec::new(),
             disk_quota: None,
@@ -20905,6 +20967,7 @@ mod container_config_tests {
             secrets_dir: None,
             init_dir: None,
             isolated: false,
+            user: None,
             env: Vec::new(),
             cmd: Vec::new(),
             disk_quota: None,
@@ -20935,6 +20998,7 @@ mod container_config_tests {
             secrets_dir: None,
             init_dir: None,
             isolated: false,
+            user: None,
             env: vec!["A=1".to_string()],
             cmd: vec!["run".to_string()],
             disk_quota: None,
@@ -21984,5 +22048,66 @@ mod subnet_docker_tests {
             .await;
         let _ = engine.docker.remove_network(&network).await;
         assert_eq!(subnet.expect("the subnet"), "10.250.7.0/24");
+    }
+}
+
+#[cfg(test)]
+mod run_as_config_tests {
+    use super::*;
+
+    fn spec(label: Option<&str>, user: Option<&str>) -> ContainerSpec {
+        let mut labels = HashMap::new();
+        if let Some(kind) = label {
+            labels.insert("openinfra.kind".to_string(), kind.to_string());
+        }
+        ContainerSpec {
+            network: None,
+            name: "run-as-test".to_string(),
+            image: "example.invalid/image@sha256:0000000000000000000000000000000000000000000000000000000000000000".to_string(),
+            labels,
+            memory_bytes: 64 * 1024 * 1024,
+            nano_cpus: 1_000_000_000,
+            pids_limit: 64,
+            egress_mbps: 0,
+            volume_mounts: Vec::new(),
+            security_group_rules: None,
+            secrets_dir: None,
+            init_dir: None,
+            isolated: false,
+            gpu_device_ids: Vec::new(),
+            env: Vec::new(),
+            cmd: Vec::new(),
+            user: user.map(String::from),
+            disk_quota: None,
+        }
+    }
+
+    fn dropped_all() -> HostConfig {
+        HostConfig {
+            cap_drop: Some(vec!["ALL".to_string()]),
+            ..Default::default()
+        }
+    }
+
+    /// A database container runs as the uid the Agent read from its image, with every capability dropped
+    /// and none added.
+    #[test]
+    fn a_database_container_runs_as_its_image_uid_with_no_added_capability() {
+        let config = container_config(
+            &spec(Some("managed-postgres"), Some("999:999")),
+            dropped_all(),
+        );
+        assert_eq!(config.user.as_deref(), Some("999:999"));
+        let host = config.host_config.expect("a host config");
+        assert_eq!(host.cap_drop, Some(vec!["ALL".to_string()]));
+        assert_eq!(host.cap_add, None);
+    }
+
+    /// A label is never a grant: an ordinary container carrying the database's label keeps the image's user.
+    #[test]
+    fn a_forged_database_label_grants_no_user_and_no_capability() {
+        let config = container_config(&spec(Some("managed-postgres"), None), dropped_all());
+        assert_eq!(config.user, None);
+        assert_eq!(config.host_config.expect("a host config").cap_add, None);
     }
 }

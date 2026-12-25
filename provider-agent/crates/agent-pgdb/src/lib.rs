@@ -293,6 +293,29 @@ pub enum PgError {
     Engine(#[from] ExecutorError),
     #[error("not implemented: {0}")]
     NotImplemented(&'static str),
+    /// The setup run exited with a status other than 0. Display carries the status only; the masked tail of
+    /// its output is in the Debug form, which the test output prints, never the provider's message.
+    #[error("the database setup exited with status {code}: nothing is served")]
+    SetupExited { code: i64, tail: String },
+}
+
+/// The masked, shortened output of a setup run: lines that could hold a secret are replaced, and each line
+/// and the whole are cut, so a provider's logs never carry a secret or an unbounded text.
+pub(crate) fn masked_tail(output: &str) -> String {
+    const SECRET_WORDS: [&str; 5] = ["password", "secret", "scram", "token", "passwd"];
+    let lines: Vec<String> = output
+        .lines()
+        .map(|line| {
+            let lower = line.to_ascii_lowercase();
+            if SECRET_WORDS.iter().any(|word| lower.contains(word)) {
+                "[masked]".to_string()
+            } else {
+                line.chars().take(200).collect()
+            }
+        })
+        .collect();
+    let start = lines.len().saturating_sub(40);
+    lines[start..].join("\n")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -373,8 +396,29 @@ pub async fn run_setup(
             return Err(PgError::Refused(UNCONFIRMED_SETUP.into()));
         }
     }
+    // The output is read before the container is removed, and only for a run that failed.
+    let failure = match &status {
+        Ok(Some(code)) if *code != 0 => Some((
+            *code,
+            format!(
+                "run as {}\n{}",
+                setup.user.as_deref().unwrap_or("the image's default user"),
+                engine
+                    .log_tail(&setup_id, 40)
+                    .await
+                    .unwrap_or_else(|error| format!("(logs unavailable: {error})")),
+            ),
+        )),
+        _ => None,
+    };
     // FS11: a removal that fails is not hidden: nothing else touches the volume while the run may exist.
     engine.remove(&setup_id).await?;
+    if let Some((code, output)) = failure {
+        return Err(PgError::SetupExited {
+            code,
+            tail: masked_tail(&output),
+        });
+    }
     match status {
         Ok(Some(0)) => Ok(()),
         Ok(Some(_)) => Err(PgError::Refused(
@@ -417,6 +461,30 @@ pub struct PreparedDatabase {
     pub serving: ContainerSpec,
     pub volume_name: String,
     pub workload_id: Uuid,
+}
+
+/// The user a database container runs as, from the image's postgres user read by its numeric ids. Its
+/// entrypoint then skips the root-only steps, so no container needs a capability. Root is refused.
+pub(crate) fn run_as(ids: Option<(u32, u32)>) -> Result<String, PgError> {
+    match ids {
+        Some((0, _)) | Some((_, 0)) => Err(PgError::Refused(
+            "the image's postgres user is root: nothing is created".into(),
+        )),
+        Some((uid, gid)) => Ok(format!("{uid}:{gid}")),
+        None => Err(PgError::Refused(
+            "the image has no postgres user: nothing is created".into(),
+        )),
+    }
+}
+
+/// The run-as user of an image's postgres user, read by both ids. A missing id refuses.
+pub(crate) async fn database_run_as(
+    engine: &dyn ContainerEngine,
+    image: &str,
+) -> Result<String, PgError> {
+    let uid = engine.image_user_uid(image, DATABASE_SERVER_USER).await?;
+    let gid = engine.image_user_gid(image, DATABASE_SERVER_USER).await?;
+    run_as(uid.zip(gid))
 }
 
 /// Runs the setup of a prepared database. The init folder is erased whatever the outcome.
@@ -475,8 +543,9 @@ fn setup_container_spec(
     secrets_dir: std::path::PathBuf,
     init_dir: std::path::PathBuf,
     network: &TenantNetwork,
+    run_as: &str,
 ) -> ContainerSpec {
-    let mut setup = container_spec(spec, secrets_dir, network);
+    let mut setup = container_spec(spec, secrets_dir, network, run_as);
     setup.name = format!("openinfra-pgsetup-{}", spec.workload_id);
     setup.network = None;
     setup.isolated = true;
@@ -543,6 +612,7 @@ pub fn container_spec(
     spec: &PgSpec,
     secrets_dir: std::path::PathBuf,
     network: &TenantNetwork,
+    run_as: &str,
 ) -> ContainerSpec {
     let mut labels = HashMap::new();
     labels.insert("openinfra.kind".to_string(), "managed-postgres".to_string());
@@ -581,6 +651,7 @@ pub fn container_spec(
         ],
         cmd: server_command(),
         disk_quota: Some(spec.disk_limits),
+        user: Some(run_as.to_string()),
     }
 }
 
@@ -733,6 +804,7 @@ pub(crate) async fn create_database_stepped<'a>(
         .ok_or_else(|| {
             PgError::Refused("the image has no postgres user: nothing is created".into())
         })?;
+    let run_as = database_run_as(engine, &spec.image).await?;
     let tenant_files = database_material(material)?;
     let network = engine.ensure_tenant_network(&placement.grant).await?;
     // DP103: the access file names the subnet Docker gave the tenant's network, read back from the network.
@@ -799,8 +871,8 @@ pub(crate) async fn create_database_stepped<'a>(
         )
         .map_err(PgError::Engine)?;
     let prepared = PreparedDatabase {
-        setup: setup_container_spec(spec, secrets_dir.clone(), init_dir, &network),
-        serving: container_spec(spec, secrets_dir, &network),
+        setup: setup_container_spec(spec, secrets_dir.clone(), init_dir, &network, &run_as),
+        serving: container_spec(spec, secrets_dir, &network, &run_as),
         volume_name: spec.volume_name.clone(),
         workload_id: spec.workload_id,
     };
@@ -836,6 +908,7 @@ pub(crate) async fn create_database_stepped<'a>(
             &spec.volume_name,
             expected_dir,
             &format!("openinfra-pgmarker-{}", spec.workload_id),
+            &run_as,
         );
         let written = marker::write(engine, &write, &spec.volume_name).await;
         let _ = store.erase(&database_marker_secret_key(spec.workload_id));
@@ -1265,6 +1338,40 @@ mod reserved_names_tests {
         assert_eq!(
             crate::ca::database_ca_secret_key(uuid),
             agent_core::local_state::database_ca_folder(&uuid.to_string())
+        );
+    }
+}
+
+#[cfg(test)]
+mod setup_failure_tests {
+    use super::{masked_tail, PgError};
+
+    #[test]
+    fn a_setup_failure_names_its_status_and_masks_lines_that_could_hold_a_secret() {
+        let tail = masked_tail("initdb ok\nPASSWORD_FILE=/run/x\nsecond line");
+        assert_eq!(tail, "initdb ok\n[masked]\nsecond line");
+        let error = PgError::SetupExited {
+            code: 3,
+            tail: "a line the provider must never see".into(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "the database setup exited with status 3: nothing is served"
+        );
+    }
+}
+
+#[cfg(test)]
+mod run_as_tests {
+    use super::run_as;
+
+    #[test]
+    fn a_database_runs_as_its_numeric_image_uid_and_never_as_root() {
+        assert_eq!(run_as(Some((999, 999))).unwrap(), "999:999");
+        assert!(run_as(Some((0, 999))).is_err(), "root is refused");
+        assert!(
+            run_as(None).is_err(),
+            "an image with no postgres user is refused"
         );
     }
 }
