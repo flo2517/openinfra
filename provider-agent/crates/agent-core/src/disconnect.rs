@@ -8,8 +8,9 @@
 //! the loop that observes heartbeat outcomes (writer) and the `Deploy`
 //! handler that must refuse new work once disconnected (reader).
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// ADR-028 §1: 3 consecutive failed heartbeat attempts (~45s at the
@@ -31,6 +32,8 @@ struct Inner {
     /// `enforce_lease_expiry` is deliberately unconditional, connected or
     /// not, per ADR-028 §3).
     disconnected_since_unix: AtomicU64,
+    /// ADR-064 Amendment 2: one state per Portal, by its account.
+    portals: Mutex<HashMap<[u8; 32], DisconnectState>>,
 }
 
 /// A cheap, `Clone`-able, `Send + Sync` handle onto one Agent process's
@@ -45,6 +48,18 @@ pub struct DisconnectState {
 impl DisconnectState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The state of one Portal's heartbeat (ADR-064 Amendment 2), the same
+    /// handle for every caller that names the account.
+    pub fn portal(&self, account: [u8; 32]) -> DisconnectState {
+        self.inner
+            .portals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(account)
+            .or_default()
+            .clone()
     }
 
     /// Records a successful heartbeat round trip: resets the failure streak
@@ -93,6 +108,17 @@ impl DisconnectState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_portal_is_connected_or_not_on_its_own() {
+        let state = DisconnectState::new();
+        for _ in 0..DISCONNECT_THRESHOLD {
+            state.portal([1; 32]).record_failure();
+        }
+        assert!(state.portal([1; 32]).is_disconnected());
+        assert!(!state.portal([2; 32]).is_disconnected());
+        assert!(!state.is_disconnected());
+    }
 
     #[test]
     fn stays_connected_below_the_threshold() {

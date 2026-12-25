@@ -178,3 +178,28 @@ Refs #29. Related: #52 (out of scope here, see §5), ADR-011, ADR-012 §6.
 - Reputation and the dispute bond behave as before.
 - The call has a new argument, so a proposal opened before the upgrade no
   longer decodes: upgrade with no ruling pending (`blockchain/MIGRATION.md`).
+
+## Amendment 3: a ruling sets the provider's score
+
+Status: Accepted 2026-12-25 by the repository owner, for a ruling that raises the
+provider's score and for one that lowers it. In force from runtime version 46.
+
+- Upholding a dispute records `corrected_score_bps` as the provider's score in
+  that dimension, if no newer round has closed for it. It may be higher or lower
+  than the score the provider had before the round.
+- If a newer round has closed, its score stays. On a real network that is the
+  usual case: a ruling waits one day after its vote, and a provider can be
+  rated in a new round every five minutes. The ruled score then takes effect
+  only for a provider that nobody has rated in that dimension since. What
+  corrects a wrong score is the next honest round, and what answers for it is
+  the slash.
+- What the provider has lost in the meantime outside the rounds, by losing an
+  escrow dispute, is taken off the score that a dispute restores and the one a
+  ruling sets.
+- A `Storage` challenge round is judged again on `corrected_score_bps`, however
+  many validators had submitted: above 5000 it is passed, below 5000 it is
+  failed, and at 5000 it does not count (ADR-080 §4).
+- Governance reaches a score only through a dispute that someone opened, and
+  only for the round in dispute. `Rounds` keeps the committee's score, and
+  `DisputeResolved` says the score in force afterwards.
+- Rejecting a dispute, and one that nobody ruled on, behave as before.

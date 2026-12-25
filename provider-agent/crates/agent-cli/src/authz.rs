@@ -1083,6 +1083,8 @@ mod tests {
                 account: hex::encode([1; 32]),
                 keys: vec![hex::encode([2; 32])],
                 endpoints: Vec::new(),
+                server_name: None,
+                ca_file: None,
             }];
             config
         };
@@ -1113,6 +1115,8 @@ mod tests {
             account: hex::encode([account; 32]),
             keys: vec![hex::encode([account + 10; 32])],
             endpoints: vec![url.to_string()],
+            server_name: Some(format!("cp-{account}")),
+            ca_file: None,
         };
         let grouped = |portals| {
             let mut config = config(ChainMode::Verify, &[]);

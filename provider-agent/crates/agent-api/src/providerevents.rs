@@ -67,6 +67,13 @@ impl std::error::Error for PermanentRefusal {}
 #[async_trait]
 pub trait EventSubmitter: Send + Sync {
     async fn submit(&self, envelope: sharedv1::EventEnvelope) -> Result<()>;
+
+    /// ADR-064 Amendment 2: the Portal that takes this subject's entries, so
+    /// that only its own entries wait for its slow answers. `None`: there is
+    /// one Control Plane, or the subject belongs to no Portal.
+    fn lane(&self, _subject_id: &[u8]) -> Option<[u8; 32]> {
+        None
+    }
 }
 
 /// Production retry schedule for one entry. It ramps up to a 30 second cap,
@@ -1285,6 +1292,273 @@ impl Default for EmitterSettings {
     }
 }
 
+/// One worker's queue, and how many requests are pending in it.
+#[derive(Clone)]
+struct Lane {
+    jobs: mpsc::UnboundedSender<Job>,
+    queued: Arc<AtomicUsize>,
+}
+
+/// The workers: one for each Portal that entries go to (ADR-064 Amendment 2),
+/// and one when there is a single Control Plane. A worker waits for its own
+/// Portal only, so one that answers late holds back nobody else's entries.
+struct Lanes {
+    signer: Arc<Signer>,
+    runtime: tokio::runtime::Handle,
+    stopped: Arc<AtomicBool>,
+    retry_delays: Vec<Duration>,
+    park_delays: Vec<Duration>,
+    open: StdMutex<HashMap<Option<[u8; 32]>, Lane>>,
+    /// The lane each subject went to first. It never changes, so two workers
+    /// never read and advance one subject's head.
+    of_subject: StdMutex<HashMap<Vec<u8>, Option<[u8; 32]>>>,
+}
+
+impl Lanes {
+    /// The subject's lane. Its worker starts at the first use.
+    fn of(&self, subject: &[u8]) -> Lane {
+        let key = *self
+            .of_subject
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(subject.to_vec())
+            .or_insert_with(|| self.signer.submitter.lane(subject));
+        self.open
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(key)
+            .or_insert_with(|| {
+                let (jobs, queue) = mpsc::unbounded_channel::<Job>();
+                let queued = Arc::new(AtomicUsize::new(0));
+                // A weak handle: the worker must not keep its own queue open,
+                // or it never stops when the emitter is dropped.
+                self.runtime.spawn(drain(
+                    Arc::clone(&self.signer),
+                    queue,
+                    jobs.downgrade(),
+                    Arc::clone(&queued),
+                    Arc::clone(&self.stopped),
+                    self.retry_delays.clone(),
+                    self.park_delays.clone(),
+                ));
+                Lane { jobs, queued }
+            })
+            .clone()
+    }
+}
+
+/// One lane's worker: its queue is drained in order until the emitter is dropped.
+async fn drain(
+    worker: Arc<Signer>,
+    mut queue: mpsc::UnboundedReceiver<Job>,
+    snapshot_jobs: mpsc::WeakUnboundedSender<Job>,
+    worker_queued: Arc<AtomicUsize>,
+    worker_stopped: Arc<AtomicBool>,
+    retry_delays: Vec<Duration>,
+    park_delays: Vec<Duration>,
+) {
+    let mut parked: HashMap<Vec<u8>, Parked> = HashMap::new();
+    loop {
+        let next_due = parked.values().map(|p| p.due).min();
+        tokio::select! {
+            next = queue.recv() => {
+                let Some(job) = next else { break };
+                let subject = worker.subject_id(&job.workload_id);
+                // SN2: a snapshot is optional. It never waits behind a parked
+                // subject, and it never parks one.
+                if job.event_type == SNAPSHOT_JOB && parked.contains_key(&subject) {
+                    worker.drop_snapshot(&job, &subject);
+                    worker_queued.fetch_sub(1, Ordering::SeqCst);
+                    continue;
+                }
+                // A subject parked for a healable refusal keeps its
+                // order: later requests queue behind the parked one.
+                if let Some(entry) = parked.get_mut(&subject) {
+                    // EA9: a per-subject cap keeps one subject from
+                    // filling the shared queue.
+                    if entry.jobs.len() >= PER_SUBJECT_CAP {
+                        error!(
+                            workload_id = %job.workload_id,
+                            cap = PER_SUBJECT_CAP,
+                            "attestation dropped: this workload already has the maximum number of waiting requests"
+                        );
+                        worker_queued.fetch_sub(1, Ordering::SeqCst);
+                        if let Some(reply) = job.reply {
+                            let _ = reply.send(Err("this workload has too many attestations waiting".into()));
+                        }
+                    } else {
+                        entry.jobs.push_back(job);
+                    }
+                    continue;
+                }
+                let stop = match worker.heads.refused(PROVIDER_ATTESTED, &subject) {
+                    Ok(Some(reason)) => Some(format!("this workload is stopped: {reason}")),
+                    Ok(None) => None,
+                    Err(e) => Some(format!("stop record unreadable: {e}")),
+                };
+                if let Some(message) = stop {
+                    // EA9: a stopped subject's request does not keep its
+                    // place in the shared queue.
+                    worker_queued.fetch_sub(1, Ordering::SeqCst);
+                    if job.event_type == SNAPSHOT_JOB {
+                        worker.drop_snapshot(&job, &subject);
+                    }
+                    if let Some(reply) = job.reply {
+                        let _ = reply.send(Err(message));
+                    }
+                    continue;
+                }
+                // One entry, retried in place on the clock. Only a
+                // permanent refusal stops; a healable one parks.
+                let mut attempt = 0usize;
+                let outcome = loop {
+                    match worker.process(&job).await {
+                        Ok(signed) => break Step::Done(Ok(signed)),
+                        Err(Failure::Refused(e)) => break Step::Done(Err(e)),
+                        Err(Failure::Parked(e)) => break Step::Park(e),
+                        Err(Failure::Transient(e)) => {
+                            let delay = retry_delays
+                                .get(attempt)
+                                .or(retry_delays.last())
+                                .copied()
+                                .unwrap_or(Duration::from_secs(30));
+                            attempt = attempt.saturating_add(1);
+                            warn!(
+                                workload_id = %job.workload_id,
+                                attempt,
+                                error = %e,
+                                "attestation not accepted yet; retrying the same entry"
+                            );
+                            if worker_stopped.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            tokio::time::sleep(delay).await;
+                        }
+                    }
+                };
+                match outcome {
+                    Step::Done(Ok(signed)) => {
+                        worker_queued.fetch_sub(1, Ordering::SeqCst);
+                        queue_next_snapshot(&worker, &job, &subject, &snapshot_jobs, &worker_queued);
+                        if let Some(reply) = job.reply {
+                            let _ = reply.send(Ok(signed));
+                        }
+                    }
+                    Step::Done(Err(e))
+                        if job.event_type == SNAPSHOT_JOB
+                            && !worker.snapshot_signed(&job, &subject) =>
+                    {
+                        // SN2: a refused snapshot is dropped. The subject is
+                        // not stopped, and its entries go on.
+                        warn!(
+                            workload_id = %job.workload_id,
+                            error = %e,
+                            "snapshot refused; it is dropped and the workload's entries continue"
+                        );
+                        worker.drop_snapshot(&job, &subject);
+                        worker_queued.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    Step::Park(e)
+                        if job.event_type == SNAPSHOT_JOB
+                            && !worker.snapshot_signed(&job, &subject) =>
+                    {
+                        // SN2: a snapshot never parks its subject.
+                        warn!(
+                            workload_id = %job.workload_id,
+                            error = %e,
+                            "snapshot deferred; it is dropped and the workload's entries continue"
+                        );
+                        worker.drop_snapshot(&job, &subject);
+                        worker_queued.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    Step::Done(Err(e)) => {
+                        error!(
+                            workload_id = %job.workload_id,
+                            event_type = %job.event_type,
+                            error = %e,
+                            "attestation refused; this workload is stopped until an operator clears it"
+                        );
+                        if let Err(record) = worker.heads.mark_refused(
+                            PROVIDER_ATTESTED,
+                            &subject,
+                            &e.to_string(),
+                        ) {
+                            error!(error = %record, "the stop could not be recorded; it holds for this run only");
+                        }
+                        worker_queued.fetch_sub(1, Ordering::SeqCst);
+                        if let Some(reply) = job.reply {
+                            let _ = reply.send(Err(e.to_string()));
+                        }
+                    }
+                    Step::Park(e) => {
+                        warn!(
+                            workload_id = %job.workload_id,
+                            error = %e,
+                            "attestation parked; this workload is retried slowly, other workloads continue"
+                        );
+                        parked.insert(
+                            subject,
+                            Parked {
+                                due: tokio::time::Instant::now() + park_delay(&park_delays, 0),
+                                attempt: 0,
+                                jobs: VecDeque::from([job]),
+                            },
+                        );
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(next_due.unwrap_or_else(tokio::time::Instant::now)), if next_due.is_some() => {
+                let now = tokio::time::Instant::now();
+                let due: Vec<Vec<u8>> = parked
+                    .iter()
+                    .filter(|(_, p)| p.due <= now)
+                    .map(|(subject, _)| subject.clone())
+                    .collect();
+                for subject in due {
+                    let Some(mut entry) = parked.remove(&subject) else { continue };
+                    let mut still_parked = false;
+                    while let Some(job) = entry.jobs.front() {
+                        match worker.process(job).await {
+                            Ok(signed) => {
+                                let job = entry.jobs.pop_front().expect("front exists");
+                                worker_queued.fetch_sub(1, Ordering::SeqCst);
+                                // SN11: a snapshot that waited is finished here too.
+                                queue_next_snapshot(&worker, &job, &subject, &snapshot_jobs, &worker_queued);
+                                if let Some(reply) = job.reply {
+                                    let _ = reply.send(Ok(signed));
+                                }
+                            }
+                            Err(Failure::Refused(e)) => {
+                                error!(error = %e, "parked attestation refused; this workload is stopped until an operator clears it");
+                                if let Err(record) = worker.heads.mark_refused(PROVIDER_ATTESTED, &subject, &e.to_string()) {
+                                    error!(error = %record, "the stop could not be recorded; it holds for this run only");
+                                }
+                                for job in entry.jobs.drain(..) {
+                                    worker_queued.fetch_sub(1, Ordering::SeqCst);
+                                    if let Some(reply) = job.reply {
+                                        let _ = reply.send(Err(e.to_string()));
+                                    }
+                                }
+                                break;
+                            }
+                            Err(Failure::Parked(e)) | Err(Failure::Transient(e)) => {
+                                entry.attempt = entry.attempt.saturating_add(1);
+                                warn!(attempt = entry.attempt, error = %e, "parked attestation not accepted yet; retried later");
+                                entry.due = tokio::time::Instant::now() + park_delay(&park_delays, entry.attempt as usize);
+                                still_parked = true;
+                                break;
+                            }
+                        }
+                    }
+                    if still_parked {
+                        parked.insert(subject, entry);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Signs and sends this Agent's attestations, one chain per workload.
 ///
 /// `record` queues an attestation and returns at once, so a deploy or stop
@@ -1293,8 +1567,9 @@ impl Default for EmitterSettings {
 /// before it is acknowledged, so a subject's entries are sent in the order
 /// they were produced, with no gap.
 pub struct ProviderEventEmitter {
-    jobs: mpsc::UnboundedSender<Job>,
-    queued: Arc<AtomicUsize>,
+    lanes: Lanes,
+    /// Most pending requests of one lane: a Portal whose entries pile up does
+    /// not fill the others' places.
     queue_limit: usize,
     signer: Arc<Signer>,
     /// Set on drop. The worker then stops retrying; what is pending stays
@@ -1351,18 +1626,24 @@ impl ProviderEventEmitter {
             snapshot_state: StdMutex::new(HashMap::new()),
             signed_anchors: StdMutex::new(HashMap::new()),
         });
-        let (jobs, mut queue) = mpsc::unbounded_channel::<Job>();
-        // A weak handle: the worker must not keep its own queue open, or it never stops
-        // when the emitter is dropped.
-        let snapshot_jobs = jobs.downgrade();
-        let queued = Arc::new(AtomicUsize::new(0));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let lanes = Lanes {
+            signer: Arc::clone(&signer),
+            runtime: tokio::runtime::Handle::current(),
+            stopped: Arc::clone(&stopped),
+            retry_delays: settings.retry_delays,
+            park_delays: settings.park_delays,
+            open: StdMutex::new(HashMap::new()),
+            of_subject: StdMutex::new(HashMap::new()),
+        };
         match signer.heads.pending() {
             Ok(items) => {
-                queued.store(items.len(), Ordering::SeqCst);
                 for (id, bytes) in items {
                     match decode_job(id, &bytes) {
                         Ok(job) => {
-                            let _ = jobs.send(job);
+                            let lane = lanes.of(&signer.subject_id(&job.workload_id));
+                            lane.queued.fetch_add(1, Ordering::SeqCst);
+                            let _ = lane.jobs.send(job);
                         }
                         Err(e) => error!(
                             pending = id,
@@ -1374,217 +1655,8 @@ impl ProviderEventEmitter {
             }
             Err(e) => error!(error = %e, "pending attestations could not be read at start"),
         }
-        let worker = Arc::clone(&signer);
-        let worker_queued = Arc::clone(&queued);
-        let stopped = Arc::new(AtomicBool::new(false));
-        let worker_stopped = Arc::clone(&stopped);
-        let retry_delays = settings.retry_delays;
-        let park_delays = settings.park_delays;
-        tokio::spawn(async move {
-            let mut parked: HashMap<Vec<u8>, Parked> = HashMap::new();
-            loop {
-                let next_due = parked.values().map(|p| p.due).min();
-                tokio::select! {
-                    next = queue.recv() => {
-                        let Some(job) = next else { break };
-                        let subject = worker.subject_id(&job.workload_id);
-                        // SN2: a snapshot is optional. It never waits behind a parked
-                        // subject, and it never parks one.
-                        if job.event_type == SNAPSHOT_JOB && parked.contains_key(&subject) {
-                            worker.drop_snapshot(&job, &subject);
-                            worker_queued.fetch_sub(1, Ordering::SeqCst);
-                            continue;
-                        }
-                        // A subject parked for a healable refusal keeps its
-                        // order: later requests queue behind the parked one.
-                        if let Some(entry) = parked.get_mut(&subject) {
-                            // EA9: a per-subject cap keeps one subject from
-                            // filling the shared queue.
-                            if entry.jobs.len() >= PER_SUBJECT_CAP {
-                                error!(
-                                    workload_id = %job.workload_id,
-                                    cap = PER_SUBJECT_CAP,
-                                    "attestation dropped: this workload already has the maximum number of waiting requests"
-                                );
-                                worker_queued.fetch_sub(1, Ordering::SeqCst);
-                                if let Some(reply) = job.reply {
-                                    let _ = reply.send(Err("this workload has too many attestations waiting".into()));
-                                }
-                            } else {
-                                entry.jobs.push_back(job);
-                            }
-                            continue;
-                        }
-                        let stop = match worker.heads.refused(PROVIDER_ATTESTED, &subject) {
-                            Ok(Some(reason)) => Some(format!("this workload is stopped: {reason}")),
-                            Ok(None) => None,
-                            Err(e) => Some(format!("stop record unreadable: {e}")),
-                        };
-                        if let Some(message) = stop {
-                            // EA9: a stopped subject's request does not keep its
-                            // place in the shared queue.
-                            worker_queued.fetch_sub(1, Ordering::SeqCst);
-                            if job.event_type == SNAPSHOT_JOB {
-                                worker.drop_snapshot(&job, &subject);
-                            }
-                            if let Some(reply) = job.reply {
-                                let _ = reply.send(Err(message));
-                            }
-                            continue;
-                        }
-                        // One entry, retried in place on the clock. Only a
-                        // permanent refusal stops; a healable one parks.
-                        let mut attempt = 0usize;
-                        let outcome = loop {
-                            match worker.process(&job).await {
-                                Ok(signed) => break Step::Done(Ok(signed)),
-                                Err(Failure::Refused(e)) => break Step::Done(Err(e)),
-                                Err(Failure::Parked(e)) => break Step::Park(e),
-                                Err(Failure::Transient(e)) => {
-                                    let delay = retry_delays
-                                        .get(attempt)
-                                        .or(retry_delays.last())
-                                        .copied()
-                                        .unwrap_or(Duration::from_secs(30));
-                                    attempt = attempt.saturating_add(1);
-                                    warn!(
-                                        workload_id = %job.workload_id,
-                                        attempt,
-                                        error = %e,
-                                        "attestation not accepted yet; retrying the same entry"
-                                    );
-                                    if worker_stopped.load(Ordering::SeqCst) {
-                                        return;
-                                    }
-                                    tokio::time::sleep(delay).await;
-                                }
-                            }
-                        };
-                        match outcome {
-                            Step::Done(Ok(signed)) => {
-                                worker_queued.fetch_sub(1, Ordering::SeqCst);
-                                queue_next_snapshot(&worker, &job, &subject, &snapshot_jobs, &worker_queued);
-                                if let Some(reply) = job.reply {
-                                    let _ = reply.send(Ok(signed));
-                                }
-                            }
-                            Step::Done(Err(e))
-                                if job.event_type == SNAPSHOT_JOB
-                                    && !worker.snapshot_signed(&job, &subject) =>
-                            {
-                                // SN2: a refused snapshot is dropped. The subject is
-                                // not stopped, and its entries go on.
-                                warn!(
-                                    workload_id = %job.workload_id,
-                                    error = %e,
-                                    "snapshot refused; it is dropped and the workload's entries continue"
-                                );
-                                worker.drop_snapshot(&job, &subject);
-                                worker_queued.fetch_sub(1, Ordering::SeqCst);
-                            }
-                            Step::Park(e)
-                                if job.event_type == SNAPSHOT_JOB
-                                    && !worker.snapshot_signed(&job, &subject) =>
-                            {
-                                // SN2: a snapshot never parks its subject.
-                                warn!(
-                                    workload_id = %job.workload_id,
-                                    error = %e,
-                                    "snapshot deferred; it is dropped and the workload's entries continue"
-                                );
-                                worker.drop_snapshot(&job, &subject);
-                                worker_queued.fetch_sub(1, Ordering::SeqCst);
-                            }
-                            Step::Done(Err(e)) => {
-                                error!(
-                                    workload_id = %job.workload_id,
-                                    event_type = %job.event_type,
-                                    error = %e,
-                                    "attestation refused; this workload is stopped until an operator clears it"
-                                );
-                                if let Err(record) = worker.heads.mark_refused(
-                                    PROVIDER_ATTESTED,
-                                    &subject,
-                                    &e.to_string(),
-                                ) {
-                                    error!(error = %record, "the stop could not be recorded; it holds for this run only");
-                                }
-                                worker_queued.fetch_sub(1, Ordering::SeqCst);
-                                if let Some(reply) = job.reply {
-                                    let _ = reply.send(Err(e.to_string()));
-                                }
-                            }
-                            Step::Park(e) => {
-                                warn!(
-                                    workload_id = %job.workload_id,
-                                    error = %e,
-                                    "attestation parked; this workload is retried slowly, other workloads continue"
-                                );
-                                parked.insert(
-                                    subject,
-                                    Parked {
-                                        due: tokio::time::Instant::now() + park_delay(&park_delays, 0),
-                                        attempt: 0,
-                                        jobs: VecDeque::from([job]),
-                                    },
-                                );
-                            }
-                        }
-                    }
-                    _ = tokio::time::sleep_until(next_due.unwrap_or_else(tokio::time::Instant::now)), if next_due.is_some() => {
-                        let now = tokio::time::Instant::now();
-                        let due: Vec<Vec<u8>> = parked
-                            .iter()
-                            .filter(|(_, p)| p.due <= now)
-                            .map(|(subject, _)| subject.clone())
-                            .collect();
-                        for subject in due {
-                            let Some(mut entry) = parked.remove(&subject) else { continue };
-                            let mut still_parked = false;
-                            while let Some(job) = entry.jobs.front() {
-                                match worker.process(job).await {
-                                    Ok(signed) => {
-                                        let job = entry.jobs.pop_front().expect("front exists");
-                                        worker_queued.fetch_sub(1, Ordering::SeqCst);
-                                        // SN11: a snapshot that waited is finished here too.
-                                        queue_next_snapshot(&worker, &job, &subject, &snapshot_jobs, &worker_queued);
-                                        if let Some(reply) = job.reply {
-                                            let _ = reply.send(Ok(signed));
-                                        }
-                                    }
-                                    Err(Failure::Refused(e)) => {
-                                        error!(error = %e, "parked attestation refused; this workload is stopped until an operator clears it");
-                                        if let Err(record) = worker.heads.mark_refused(PROVIDER_ATTESTED, &subject, &e.to_string()) {
-                                            error!(error = %record, "the stop could not be recorded; it holds for this run only");
-                                        }
-                                        for job in entry.jobs.drain(..) {
-                                            worker_queued.fetch_sub(1, Ordering::SeqCst);
-                                            if let Some(reply) = job.reply {
-                                                let _ = reply.send(Err(e.to_string()));
-                                            }
-                                        }
-                                        break;
-                                    }
-                                    Err(Failure::Parked(e)) | Err(Failure::Transient(e)) => {
-                                        entry.attempt = entry.attempt.saturating_add(1);
-                                        warn!(attempt = entry.attempt, error = %e, "parked attestation not accepted yet; retried later");
-                                        entry.due = tokio::time::Instant::now() + park_delay(&park_delays, entry.attempt as usize);
-                                        still_parked = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            if still_parked {
-                                parked.insert(subject, entry);
-                            }
-                        }
-                    }
-                }
-            }
-        });
         Self {
-            jobs,
-            queued,
+            lanes,
             queue_limit: settings.queue_limit,
             signer,
             stopped,
@@ -1596,13 +1668,16 @@ impl ProviderEventEmitter {
         self.signer.subject_id(workload_id)
     }
 
-    /// Reserves one place in the pending queue, or refuses when it is full.
-    fn admit(&self) -> bool {
-        self.queued
+    /// Reserves one place in the pending queue of the workload's lane, or
+    /// refuses when it is full.
+    fn admit(&self, workload_id: &str) -> Option<Lane> {
+        let lane = self.lanes.of(&self.signer.subject_id(workload_id));
+        lane.queued
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                 (n < self.queue_limit).then_some(n + 1)
             })
             .is_ok()
+            .then_some(lane)
     }
 
     /// Persists an attestation request, then queues it. Returns at once. A
@@ -1616,40 +1691,22 @@ impl ProviderEventEmitter {
                 return;
             }
         };
-        if !self.admit() {
+        let Some(lane) = self.admit(workload_id) else {
             error!(
                 workload_id,
                 event_type, "attestation queue is full; not recorded"
             );
             return;
-        }
+        };
         let id = match self.signer.heads.push_pending(&encoded) {
             Ok(id) => id,
             Err(e) => {
-                self.queued.fetch_sub(1, Ordering::SeqCst);
+                lane.queued.fetch_sub(1, Ordering::SeqCst);
                 error!(workload_id, error = %e, "attestation could not be persisted; not recorded");
                 return;
             }
         };
-        self.send(id, workload_id, lease_id, event_type, payload);
-    }
-
-    /// Hands a persisted request to the worker.
-    fn send(&self, id: u64, workload_id: &str, lease_id: u64, event_type: &str, payload: Vec<u8>) {
-        let job = Job {
-            id,
-            workload_id: workload_id.to_string(),
-            lease_id,
-            event_type: event_type.to_string(),
-            payload,
-            reply: None,
-        };
-        if self.jobs.send(job).is_err() {
-            error!(
-                workload_id,
-                "attestation worker has stopped; it stays pending until the next start"
-            );
-        }
+        send(&lane, id, workload_id, lease_id, event_type, payload);
     }
 
     /// Queues one attestation and waits for its outcome. Used by tests and
@@ -1662,18 +1719,18 @@ impl ProviderEventEmitter {
         payload: &[u8],
     ) -> Result<SignedEntry> {
         let encoded = encode_job(workload_id, lease_id, event_type, payload)?;
-        if !self.admit() {
+        let Some(lane) = self.admit(workload_id) else {
             return Err(anyhow!("attestation queue is full"));
-        }
+        };
         let id = match self.signer.heads.push_pending(&encoded) {
             Ok(id) => id,
             Err(e) => {
-                self.queued.fetch_sub(1, Ordering::SeqCst);
+                lane.queued.fetch_sub(1, Ordering::SeqCst);
                 return Err(e);
             }
         };
         let (reply, outcome) = oneshot::channel();
-        self.jobs
+        lane.jobs
             .send(Job {
                 id,
                 workload_id: workload_id.to_string(),
@@ -1687,6 +1744,31 @@ impl ProviderEventEmitter {
             .await
             .map_err(|_| anyhow!("attestation worker has stopped"))?
             .map_err(|e| anyhow!(e))
+    }
+}
+
+/// Hands a persisted request to its lane's worker.
+fn send(
+    lane: &Lane,
+    id: u64,
+    workload_id: &str,
+    lease_id: u64,
+    event_type: &str,
+    payload: Vec<u8>,
+) {
+    let job = Job {
+        id,
+        workload_id: workload_id.to_string(),
+        lease_id,
+        event_type: event_type.to_string(),
+        payload,
+        reply: None,
+    };
+    if lane.jobs.send(job).is_err() {
+        error!(
+            workload_id,
+            "attestation worker has stopped; it stays pending until the next start"
+        );
     }
 }
 
@@ -1745,16 +1827,16 @@ impl crate::termend::TermEndSink for ProviderEventEmitter {
         let payload =
             crate::attestation_payload::stopped(crate::attestation_payload::StopReason::LeaseEnded);
         let encoded = encode_job(workload_id, lease_id, "STOPPED", &payload)?;
-        if !self.admit() {
+        let Some(lane) = self.admit(workload_id) else {
             return Err(anyhow!("attestation queue is full"));
-        }
+        };
         match self.signer.heads.push_term_end(workload_id, &encoded) {
             Ok(Some(id)) => {
-                self.send(id, workload_id, lease_id, "STOPPED", payload);
+                send(&lane, id, workload_id, lease_id, "STOPPED", payload);
                 Ok(())
             }
             outcome => {
-                self.queued.fetch_sub(1, Ordering::SeqCst);
+                lane.queued.fetch_sub(1, Ordering::SeqCst);
                 outcome.map(|_no_mark| ())
             }
         }
@@ -3084,6 +3166,65 @@ mod tests {
         emitter.record("w2", 9, "RUNNING", b"{}".to_vec());
         emitter.record("w3", 9, "RUNNING", b"{}".to_vec());
         assert_eq!(heads.pending.lock().unwrap().len(), 2);
+    }
+
+    /// Two Portals: the workloads named `b-` are Portal B's, which takes its
+    /// entries and never answers.
+    struct SilentSecondPortal(Arc<RecordingSubmitter>);
+
+    #[async_trait]
+    impl EventSubmitter for SilentSecondPortal {
+        async fn submit(&self, envelope: sharedv1::EventEnvelope) -> Result<()> {
+            if self.lane(&envelope.subject_id) == Some([2u8; 32]) {
+                std::future::pending::<()>().await;
+            }
+            self.0.submit(envelope).await
+        }
+
+        fn lane(&self, subject_id: &[u8]) -> Option<[u8; 32]> {
+            let second = subject_id.starts_with(b"provider-a:b-");
+            Some(if second { [2u8; 32] } else { [1u8; 32] })
+        }
+    }
+
+    /// ADR-064 Amendment 2: a Portal that holds its own entries holds nobody
+    /// else's, neither in the worker nor in the pending queue.
+    #[tokio::test]
+    async fn a_portal_that_does_not_answer_holds_its_own_entries_only() {
+        let recorded = Arc::new(RecordingSubmitter::default());
+        let heads = Arc::new(MemoryHeads::default());
+        let emitter = ProviderEventEmitter::with_settings(
+            Arc::new(SeedIdentity(SigningKey::from_bytes(&[0x42u8; 32]))),
+            "provider-a".to_string(),
+            Arc::new(SilentSecondPortal(recorded.clone())),
+            heads.clone(),
+            Arc::new(FixedAnchors { refuse: false }),
+            recorded.clone(),
+            EmitterSettings {
+                park_delays: vec![],
+                retry_delays: vec![],
+                queue_limit: 2,
+                snapshot_policy: None,
+            },
+        );
+        for workload in ["b-1", "b-2", "b-3"] {
+            emitter.record(workload, 9, "RUNNING", b"{}".to_vec());
+        }
+        assert_eq!(
+            heads.pending.lock().unwrap().len(),
+            2,
+            "B's places are full"
+        );
+        for workload in ["a-1", "a-2", "a-3"] {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                emitter.attest(workload, 9, "RUNNING", b"{}"),
+            )
+            .await
+            .expect("Portal A's entry does not wait for Portal B")
+            .unwrap();
+        }
+        assert_eq!(recorded.sent.lock().unwrap().len(), 3);
     }
 
     #[tokio::test]

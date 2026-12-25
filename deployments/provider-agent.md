@@ -27,12 +27,16 @@ The Agent takes commands only from the Portal keys its operator configured, and 
       - account: "<64 hex digits>"
         keys: ["<Portal key>"]
         endpoints: ["https://portal-a:50051"]
+        server_name: "portal-a"
+        ca_file: "/etc/openinfra/portal-a-ca.pem"
       - account: "<64 hex digits>"
         keys: ["<Portal key>"]
         endpoints: ["https://portal-b:50051"]
+        server_name: "portal-b"
+        ca_file: "/etc/openinfra/portal-b-ca.pem"
   ```
 
-  A Portal then deploys, stops and deletes volumes only for leases of its account, and none may stop a workload a tenant leased on chain itself. It also reads the status and usage of its own account's workloads only, and the Agent's heartbeats and provider events tell each address about its account's workloads only. So every entry of `control_plane.endpoints` is named by exactly one Portal. The Agent heartbeats one address at a time, as before, and a Portal that is not the one heartbeated receives no workload report. Giving an address to another Portal, or changing between `portal_keys` and `portals`, needs a restart; a running Agent refuses such a file and takes no Portal command until it is put back or restarted. It needs `chain_mode: verify` or `pull`, does not yet work with `executor.vm_enabled`, and cannot be set beside `portal_keys` or `portal_keys_file` ([ADR-064 Amendment 2](../docs/adr/064-multiple-independent-portals.md)).
+  A Portal then deploys, stops and deletes volumes only for leases of its account, and none may stop a workload a tenant leased on chain itself. It also reads the status and usage of its own account's workloads only, and the Agent's heartbeats and provider events tell each address about its account's workloads only. So every entry of `control_plane.endpoints` is named by exactly one Portal. A Portal's addresses are checked against its `server_name`, which no other group may have, in place of `TLS_SERVER_NAME`; `ca_file` replaces `TLS_CA_FILE` for them and, like `config.yaml`, must not be writable by another account. The Agent joins, heartbeats and renews with each Portal on its own, and each issues its own certificate: after setting `portals`, stop the Agent and run `openinfra-agent join` once, which joins them all. Leave `TLS_CERT_FILE` unset, since one static certificate would be presented to every Portal. A Portal whose heartbeats fail is refused new work (`chain_mode: verify`) without affecting the others. Giving an address to another Portal, or changing between `portal_keys` and `portals`, needs a restart; a running Agent refuses such a file and takes no Portal command until it is put back or restarted. The Agent joins a Portal of a group only over `https://` and only if that Portal binds the join to the TLS connection. Each Portal has its own queue of provider events: one that answers late delays its own only. A group with no `endpoints` is never heartbeated, so with `chain_mode: verify` it is never declared disconnected and its deployments are still taken. It needs `chain_mode: verify` or `pull`, does not yet work with `executor.vm_enabled`, and cannot be set beside `portal_keys` or `portal_keys_file` ([ADR-064 Amendment 2](../docs/adr/064-multiple-independent-portals.md)).
 - A stop names the workload's lease, and the Agent refuses another one ([ADR-064 Amendment 1](../docs/adr/064-multiple-independent-portals.md)). While it pins several keys, it also refuses a stop that names no lease. So upgrade in this order: the Agents while each pins one key, then the Control Plane, then add the second key (the new key of a rotation included). Do not upgrade an Agent in the middle of a rotation while its Control Plane is older: its stops would be refused.
 
 **Upgrading an existing Agent:** add the key before restarting on the new version. Without one, an Agent in `chain_mode: off` or `verify` refuses to start, and one in `pull` mode refuses every Portal command. `AGENT_TLS_CLIENT_CA_FILE` is no longer read. The local Compose stack needs nothing: `make dev-up` writes `deployments/local/certs/portal-public.hex` and the Agents read it.
@@ -51,6 +55,11 @@ refuses to deploy until the policy is loaded on the Docker host.
   ranges with `PROVIDER_AGENT_WORKLOAD_ALLOW` in `.env` (comma-separated CIDRs).
 - **Agent run natively:** `sudo openinfra-agent network-policy apply --watch 10`, under your service
   manager. `--allow CIDR` (repeatable) opens a range; `network-policy print` shows the rules.
+- **A VM host needs the watcher to keep running.** It is a permanent service that restarts on failure
+  (for example `Restart=always` in systemd). A one-shot `apply` followed by a flush of the nftables
+  ruleset stops the VMs: the Agent shuts a VM down when its isolation rules are gone, and keeps the
+  VM's disk. Start the Agent after the watcher has loaded the rules; a VM started while they are
+  missing is refused with a message that names the missing table, and the start is retried.
 - **Check:** `openinfra-agent doctor` prints `Network isolation: OK`.
 
 The Agent probes with a small pinned busybox image (`executor.isolation_probe_image`). It pulls it at
@@ -119,6 +128,8 @@ outside the quota. An image that rewrites them at start fails.
 A deployment mounts only volumes that carry its own lease's consumer. The Agent records that account when it creates the volume. For a volume made earlier, it takes it from the leases of the records that mounted it; when no record shows it, the deployment is refused and the Agent's log names the volume.
 
 Volumes are mounted in containers only. A deployment that names a volume with a VM, a function or a database is refused.
+
+A volume is erased seven days after the last lease that mounted it is over ([ADR-034 Amendment 1](../docs/adr/034-cinder-block-storage.md)). The Agent counts from the moment the finalized chain shows every such lease over, erases only when the chain's clock and the host's have both passed seven days, and keeps the volume whenever it cannot read the chain (with `chain_mode: off` it always keeps it). A new lease that mounts the volume before then drops the count. Each erasure is logged. On an upgrade, volumes whose leases are already over start their seven days then. Before erasing, the Agent asks Docker: a volume that a container names, or that it did not make, is kept. An erasure that is cut is finished at a later pass, and a deployment that names a volume being erased or erased is refused until the volume is deleted.
 
 One deployment names at most 8 volumes (`executor.max_volumes_per_deployment`), and one consumer account keeps at most 16 on an Agent (`executor.max_volumes_per_account`). A new volume is also refused when all the kept volumes, at `executor.max_volume_disk_mb` each, would not fit the disk the Agent offers. An existing volume is mounted as before.
 

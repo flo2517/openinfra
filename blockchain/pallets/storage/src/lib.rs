@@ -952,9 +952,17 @@ pub mod pallet {
             Self::update_challenge_round(node, round, |day| day.dispute(round));
         }
 
-        /// A dispute is over. `overturned`: the round's result was wrong.
-        pub fn round_settled(node: &T::AccountId, round: u64, overturned: bool) {
-            Self::update_challenge_round(node, round, |day| day.settle(round, overturned));
+        /// A dispute is over. `overturned`: the round's result was wrong, and
+        /// `corrected_score_bps` is what the ruling put in its place.
+        pub fn round_settled(
+            node: &T::AccountId,
+            round: u64,
+            overturned: bool,
+            corrected_score_bps: Option<u16>,
+        ) {
+            Self::update_challenge_round(node, round, |day| {
+                day.settle(round, overturned, corrected_score_bps)
+            });
         }
 
         fn update_challenge_round(

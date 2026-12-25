@@ -125,13 +125,20 @@ pub fn resolvers(resolv_conf: &str) -> Vec<IpAddr> {
 /// the previous table in one transaction. `allow` opens ranges to workloads,
 /// both on the host and beyond it; `dns` opens port 53 only.
 pub fn ruleset(allow: &[Cidr], dns: &[IpAddr]) -> String {
-    ruleset_for_vms(allow, dns, None)
+    ruleset_with_legacy_vm_chain(allow, dns, None)
 }
 
 /// `vm_uids` is the id range the VMs' VMMs run as. A VMM runs on the host, so the workload
 /// rules for containers do not cover it: its own traffic is refused by uid. A guest reaches the host
 /// only through its tap, which the forward and input rules already refuse.
-pub fn ruleset_for_vms(allow: &[Cidr], dns: &[IpAddr], vm_uids: Option<(u32, u32)>) -> String {
+/// The shared table never carries a VM rule of its own: each Agent's VM rule is in its own table
+/// (`vm_table_script`). `legacy_vm_uids` is only the rule an older watcher left in this table, kept
+/// by `legacy_vm_range` until that Agent's table is loaded.
+pub fn ruleset_with_legacy_vm_chain(
+    allow: &[Cidr],
+    dns: &[IpAddr],
+    legacy_vm_uids: Option<(u32, u32)>,
+) -> String {
     let mut shared = vec!["ct state established,related accept".to_string()];
     for server in dns {
         shared.push(format!(
@@ -180,7 +187,7 @@ pub fn ruleset_for_vms(allow: &[Cidr], dns: &[IpAddr], vm_uids: Option<(u32, u32
             rules.join("\n    ")
         )
     };
-    let output = vm_uids
+    let output = legacy_vm_uids
         .map(|(first, last)| {
             format!(
                 "  chain output {{\n    type filter hook output priority filter - 10; policy accept;\n    \
@@ -194,6 +201,95 @@ pub fn ruleset_for_vms(allow: &[Cidr], dns: &[IpAddr], vm_uids: Option<(u32, u32
         chain("input", &input),
         output
     )
+}
+
+/// The prefix of the table that holds one Agent's VM rule. Each table is named by its range, so
+/// two Agents of different ranges on one host keep separate rules.
+pub const VM_TABLE_PREFIX: &str = "openinfra_vm_";
+
+/// The name of the table holding the VM rule for the range `first`-`last`.
+pub fn vm_table_name(first: u32, last: u32) -> String {
+    format!("{VM_TABLE_PREFIX}{first}_{last}")
+}
+
+/// The script that loads an Agent's VM table: it is declared, deleted and declared again in one
+/// nft run, so the rule is never absent in between, and only the owning Agent runs it.
+pub fn vm_table_script(first: u32, last: u32) -> String {
+    let name = vm_table_name(first, last);
+    format!(
+        "table inet {name}\ndelete table inet {name}\ntable inet {name} {{\n  chain output {{\n    \
+         type filter hook output priority filter - 10; policy accept;\n    \
+         meta skuid {first}-{last} reject with icmpx admin-prohibited\n  }}\n}}\n"
+    )
+}
+
+/// The range of a VM table name: exactly `openinfra_vm_<first>_<last>` in family inet. The per-slot
+/// guard tables (`openinfra_vm_<slot>` and `openinfra_vm_<slot>_nat`, the NAT one in family ip) do not match.
+pub fn vm_table_range(name: &str) -> Option<(u32, u32)> {
+    let rest = name.strip_prefix(VM_TABLE_PREFIX)?;
+    let (first, last) = rest.split_once('_')?;
+    if first.is_empty()
+        || last.is_empty()
+        || !first
+            .bytes()
+            .chain(last.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((first.parse().ok()?, last.parse().ok()?))
+}
+
+/// The VM tables in the output of `nft list tables`: `table inet <name>` lines of VM table names.
+pub fn vm_table_names_in(listing: &str) -> Vec<String> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            match words.as_slice() {
+                ["table", "inet", name] if vm_table_range(name).is_some() => {
+                    Some((*name).to_string())
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Whether the listing of `nft list tables` has the table `name` in family inet.
+pub fn table_in(listing: &str, name: &str) -> bool {
+    listing
+        .lines()
+        .any(|line| line.split_whitespace().eq(["table", "inet", name]))
+}
+
+/// The range of the VM rule an older watcher left in the shared table, read from its output chain
+/// (`meta skuid <first>-<last>`). None when the listing has no such rule.
+pub fn legacy_rule_range_in(shared_table: &str) -> Option<(u32, u32)> {
+    shared_table.lines().find_map(|line| {
+        let mut words = line.split_whitespace();
+        while let Some(word) = words.next() {
+            if word == "skuid" {
+                let (first, last) = words.next()?.split_once('-')?;
+                return Some((first.parse().ok()?, last.parse().ok()?));
+            }
+        }
+        None
+    })
+}
+
+/// The VM range the shared table keeps for an older watcher's rule (`old`). The rule is kept only
+/// until the VM table of exactly that range is loaded (`own_table_loaded`), and an unreadable
+/// answer refuses the load (Err): a rule is never dropped while nft cannot say.
+#[allow(clippy::result_unit_err)] // the unreadable answer carries no reason: the caller refuses the load
+pub fn legacy_vm_range(
+    old: Option<(u32, u32)>,
+    own_table_loaded: Result<bool, ()>,
+) -> Result<Option<(u32, u32)>, ()> {
+    let Some(range) = old else {
+        return Ok(None);
+    };
+    Ok(if own_table_loaded? { None } else { Some(range) })
 }
 
 /// What the probe container runs. Exit 0 means both chains refused it the way
@@ -291,7 +387,7 @@ mod vm_uid_tests {
     // the VMMs' uid range is refused on the output chain; without the range there is no such chain.
     #[test]
     fn the_vm_uid_range_is_refused_on_output_and_absent_without_it() {
-        let with = ruleset_for_vms(&[], &[], Some((1_500_000_000, 1_500_000_063)));
+        let with = ruleset_with_legacy_vm_chain(&[], &[], Some((1_500_000_000, 1_500_000_063)));
         assert!(with.contains("chain output"));
         assert!(
             with.contains("meta skuid 1500000000-1500000063 reject with icmpx admin-prohibited")
@@ -306,135 +402,78 @@ impl std::fmt::Display for Cidr {
     }
 }
 
-/// The environment variable that names the file the applied allow list is saved in.
-pub const ALLOW_FILE_ENV: &str = "OPENINFRA_AGENT_ISOLATION_ALLOW_FILE";
-
-/// Where the list the shared table was last applied with is saved, unless the environment says
-/// otherwise. `network-policy apply` writes it; the Agent reads it to load the table again.
-pub fn allow_file() -> std::path::PathBuf {
-    std::env::var(ALLOW_FILE_ENV)
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from("/var/lib/openinfra-vm/isolation-allow.json"))
-}
-
-/// Saves the list a table was applied with: written whole to a file of its own, owner-only, then
-/// renamed into place, so a reader sees the old list or the new one, never a part.
-pub fn save_allow(path: &std::path::Path, allow: &[Cidr]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let text = serde_json::json!({
-        "allow": allow.iter().map(|cidr| cidr.to_string()).collect::<Vec<_>>(),
-    })
-    .to_string();
-    let dir = path
-        .parent()
-        .ok_or_else(|| std::io::Error::other("the allow file has no folder"))?;
-    std::fs::create_dir_all(dir)?;
-    let tmp = path.with_extension("json.tmp");
-    let _ = std::fs::remove_file(&tmp);
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)
-}
-
-/// Reads the saved list. The file must be a plain file, owned by `owner` when one is given, and
-/// not writable by group or others: anything else is refused, and the table is not loaded again
-/// with a list nobody can vouch for.
-pub fn load_allow(path: &std::path::Path, owner: Option<u32>) -> Result<Vec<Cidr>, String> {
-    use std::os::unix::fs::MetadataExt as _;
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|error| format!("the allow file {} cannot be read: {error}", path.display()))?;
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "the allow file {} is not a plain file",
-            path.display()
-        ));
-    }
-    if let Some(owner) = owner {
-        if meta.uid() != owner {
-            return Err(format!(
-                "the allow file {} is not owned by uid {owner}",
-                path.display()
-            ));
-        }
-    }
-    if meta.mode() & 0o022 != 0 {
-        return Err(format!(
-            "the allow file {} is writable by group or others",
-            path.display()
-        ));
-    }
-    let text = std::fs::read_to_string(path)
-        .map_err(|error| format!("the allow file {} cannot be read: {error}", path.display()))?;
-    let value: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|error| format!("the allow file is not JSON: {error}"))?;
-    let entries = value
-        .get("allow")
-        .and_then(|entries| entries.as_array())
-        .ok_or_else(|| "the allow file has no `allow` list".to_string())?;
-    entries
-        .iter()
-        .map(|entry| {
-            entry
-                .as_str()
-                .ok_or_else(|| "an allow entry is not text".to_string())
-                .and_then(|text| text.parse::<Cidr>())
-        })
-        .collect()
-}
-
 #[cfg(test)]
-mod allow_file_tests {
+mod vm_table_tests {
     use super::*;
 
     #[test]
-    fn a_saved_list_reads_back_whole() {
-        let dir = tempfile::tempdir().expect("dir");
-        let path = dir.path().join("allow.json");
-        let allow: Vec<Cidr> = vec![
-            "10.1.0.0/16".parse().expect("cidr"),
-            "192.168.1.20/32".parse().expect("cidr"),
-        ];
-        save_allow(&path, &allow).expect("save");
-        let back = load_allow(&path, None).expect("load");
+    fn a_vm_table_is_named_by_its_range_and_holds_the_skuid_rule_only() {
+        assert_eq!(vm_table_name(61000, 61063), "openinfra_vm_61000_61063");
+        let script = vm_table_script(61000, 61063);
+        assert!(script.contains("table inet openinfra_vm_61000_61063\n"));
+        assert!(script.contains("meta skuid 61000-61063 reject with icmpx admin-prohibited"));
+        // declared, deleted, declared: one nft run replaces the table without a moment without the rule.
         assert_eq!(
-            back.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
-            vec!["10.1.0.0/16", "192.168.1.20/32"]
+            script
+                .matches("table inet openinfra_vm_61000_61063")
+                .count(),
+            3
         );
     }
 
     #[test]
-    fn a_file_writable_by_others_is_refused() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::tempdir().expect("dir");
-        let path = dir.path().join("allow.json");
-        save_allow(&path, &[]).expect("save");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).expect("chmod");
-        assert!(load_allow(&path, None).is_err());
+    fn the_vm_tables_are_found_in_the_listing() {
+        let listing = "table inet openinfra_isolation\ntable inet openinfra_vm_61000_61063\ntable inet openinfra_vm_70000_70063\n";
+        assert_eq!(
+            vm_table_names_in(listing),
+            vec!["openinfra_vm_61000_61063", "openinfra_vm_70000_70063"]
+        );
+        assert!(vm_table_names_in("table inet openinfra_isolation\n").is_empty());
+    }
+
+    // The per-slot guards (openinfra_vm_3 and openinfra_vm_3_nat, the NAT one in family ip) are not VM tables.
+    #[test]
+    fn the_guard_tables_are_not_vm_tables() {
+        let listing = "table ip openinfra_vm_3\ntable ip openinfra_vm_3_nat\ntable inet openinfra_vm_3_nat\ntable inet openinfra_vm_61000_61063\n";
+        assert_eq!(vm_table_names_in(listing), vec!["openinfra_vm_61000_61063"]);
+        assert_eq!(vm_table_range("openinfra_vm_3"), None);
+        assert_eq!(vm_table_range("openinfra_vm_3_nat"), None);
+        assert_eq!(
+            vm_table_range("openinfra_vm_61000_61063"),
+            Some((61000, 61063))
+        );
+        assert!(table_in(
+            "table inet openinfra_vm_61000_61063\n",
+            "openinfra_vm_61000_61063"
+        ));
+        assert!(!table_in(
+            "table ip openinfra_vm_61000_61063\n",
+            "openinfra_vm_61000_61063"
+        ));
+    }
+
+    // VH82: the old shared rule's range is read from the loaded table, not guessed from the environment.
+    #[test]
+    fn the_old_rule_range_is_read_from_the_shared_table() {
+        let old = "table inet openinfra_isolation {\n  chain output {\n    meta skuid 61000-61063 reject with icmpx admin-prohibited\n  }\n}\n";
+        assert_eq!(legacy_rule_range_in(old), Some((61000, 61063)));
+        assert_eq!(
+            legacy_rule_range_in("table inet openinfra_isolation {}\n"),
+            None
+        );
     }
 
     #[test]
-    fn a_file_that_is_not_the_saved_list_is_refused() {
-        let dir = tempfile::tempdir().expect("dir");
-        let path = dir.path().join("allow.json");
-        std::fs::write(&path, "{\"allow\": [\"10.0.0.0/8; flush ruleset\"]}").expect("write");
-        assert!(load_allow(&path, None).is_err());
-        std::fs::write(&path, "not json").expect("write");
-        assert!(load_allow(&path, None).is_err());
-    }
-
-    #[test]
-    fn a_file_with_another_owner_is_refused() {
-        let dir = tempfile::tempdir().expect("dir");
-        let path = dir.path().join("allow.json");
-        save_allow(&path, &[]).expect("save");
-        assert!(load_allow(&path, Some(u32::MAX)).is_err());
+    fn the_old_rule_is_kept_until_the_table_of_its_own_range_is_loaded() {
+        let range = Some((61000, 61063));
+        // no old rule: nothing to keep, whatever the tables
+        assert_eq!(legacy_vm_range(None, Ok(false)), Ok(None));
+        assert_eq!(legacy_vm_range(None, Err(())), Ok(None));
+        // an old rule and its own table not loaded yet: kept
+        assert_eq!(legacy_vm_range(range, Ok(false)), Ok(range));
+        // its own table loaded: the shared table keeps no VM rule
+        assert_eq!(legacy_vm_range(range, Ok(true)), Ok(None));
+        // nft cannot say: the load is refused rather than dropping a VM's protection
+        assert_eq!(legacy_vm_range(range, Err(())), Err(()));
     }
 }

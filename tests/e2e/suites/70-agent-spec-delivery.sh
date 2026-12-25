@@ -701,7 +701,7 @@ else
   row1_min_charge=20
   row1_usage_reached() {
     local certs="$repo_root/deployments/local/certs" charge
-    "$E2E_BIN_DIR/killchain" fetch-usage -agent "https://127.0.0.1:${agent_port}" -provider "$row1_provider" \
+    "$E2E_BIN_DIR/killchain" fetch-usage -rpc "$chain_rpc" -agent "https://127.0.0.1:${agent_port}" -provider "$row1_provider" \
       -workload "$row1_workload" -cert "$certs/client.crt" -client-key "$certs/client.key" -ca "$certs/ca.crt" \
       -summary "$test_dir/row1-usage.json" >"$test_dir/row1-usage.out" 2>&1 || return 1
     charge="$(summary_charge "$test_dir/row1-usage.json")"

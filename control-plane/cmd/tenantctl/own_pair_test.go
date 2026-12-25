@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -108,4 +109,49 @@ func TestPairBodyFramesBothParts(t *testing.T) {
 	if !bytes.Equal(g1, v1) || !bytes.Equal(g2, v2) {
 		t.Fatalf("the pair does not round-trip: %q %q", g1, g2)
 	}
+}
+
+// The real intake takes a pair from the tool's bytes in three steps, each at 204: a renewal, the
+// same version 1 again with a fresh version 2 revision (the finish), then a new expiry. The gateway
+// counts the version 1 revision in milliseconds and the version 2 revision in seconds, so the two
+// are not tied to each other.
+func TestAFinishedRenewalThenANewExpiryGetsTheRealIntakeAt204(t *testing.T) {
+	r := newOwnTestRigWith(t, true)
+	const name = "tenant.example.org"
+	// A version 1 is signed once and then sent as the same bytes, as the tool does for a saved renewal.
+	signV1 := func(v1rev, expiry uint64) []byte {
+		t.Helper()
+		d1, err := gateway.Sign(r.wallet, gateway.IngressDeclaration{
+			Label: pairLabel, Lease: 7, Port: 8080, Genesis: r.genesis, Gateway: r.gateway, Revision: v1rev, Expiry: expiry,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f1, err := encodeIngressFile(d1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f1
+	}
+	send := func(step string, f1 []byte, v2rev, expiry uint64) {
+		t.Helper()
+		sealed, _, err := ownDeclaration(r.wallet, name, [32]byte{0x5a}, 7, 8080, r.gateway, r.genesis, v2rev, expiry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := gateway.EncodeOwnPair(f1, sealed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		status, reply, err := postOwnPair(r.intake.URL, body)
+		if err != nil || status != http.StatusNoContent {
+			t.Fatalf("%s: intake answered %d %q, %v; want 204", step, status, reply, err)
+		}
+	}
+	ms := uint64(time.Now().UnixMilli())
+	sec := uint64(time.Now().Unix())
+	renewal := signV1(ms, 1100)
+	send("renewal", renewal, sec, 1100)
+	send("finish the saved renewal", renewal, sec+1, 1100)
+	send("new expiry", signV1(ms+1, 1200), sec+2, 1200)
 }

@@ -674,3 +674,12 @@ func trimSlash(s string) string {
 	}
 	return s
 }
+
+// HTTPClient is the client that talks to this mailbox: one that verifies an https mailbox against the certificates
+// it was given (TrustCAs), and the default client for a plain http development mailbox.
+func (m Mailbox) HTTPClient() *http.Client {
+	if m.http == nil {
+		return &http.Client{Timeout: 15 * time.Second}
+	}
+	return m.http
+}

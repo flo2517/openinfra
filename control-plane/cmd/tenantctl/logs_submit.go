@@ -1,11 +1,18 @@
 package main
 
 import (
+	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 
+	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/networkvalidator"
+	"github.com/openinfra/network/pkg/tenantclient"
+	"github.com/openinfra/network/pkg/tenantobjects"
 )
 
 // logsSwitchVar turns the tenant's logs on for submit. It stays off until the log reader's checks are
@@ -40,4 +47,56 @@ func logsMailboxCheck(mailboxes string, allowHTTP bool) error {
 		}
 	}
 	return nil
+}
+
+// logsGrantPreflight runs every check of the log grant that needs no chain answer and no payment: the chain's
+// trust, the mailboxes (with their certificates for https), the storage key and its grant key, and a place to
+// save the copy. A failure here refuses the submit before it pays.
+func logsGrantPreflight(chain string, trustRPC bool, mailboxes, mailboxCA string, allowHTTP bool,
+	key, copyPath string, warn io.Writer) error {
+	endpoints, err := tenantclient.ParseEndpoints(chain)
+	if err != nil {
+		return fmt.Errorf("--chain: %w (refused before paying)", err)
+	}
+	if err := checkChainTrust(endpoints, trustRPC, warn); err != nil {
+		return fmt.Errorf("%w (refused before paying)", err)
+	}
+	if _, err := tenantMailboxes(objectFlags{mailboxes: mailboxes, mailboxCA: mailboxCA, allowHTTP: allowHTTP}); err != nil {
+		return fmt.Errorf("%w (refused before paying)", err)
+	}
+	storageSeed, err := loadWalletSeed(key)
+	if err != nil {
+		return fmt.Errorf("--log-key: %w (refused before paying)", err)
+	}
+	defer zeroBytes(storageSeed)
+	mldsaSeed, err := compositesig.ReadSeedFile(grantSeedPath(key))
+	if err != nil {
+		return fmt.Errorf("%s: run `tenantctl object grant-key --key %s` first (refused before paying): %w", grantSeedPath(key), key, err)
+	}
+	if _, err := tenantobjects.NewGrantKey(ed25519.NewKeyFromSeed(storageSeed), mldsaSeed); err != nil {
+		return fmt.Errorf("--log-key: the grant key is not valid (refused before paying): %w", err)
+	}
+	if _, statErr := os.Stat(copyPath); statErr == nil {
+		// A copy that parses belongs to an earlier lease, and this submit would overwrite it: refuse it now.
+		if _, _, err := readGrantCopy(copyPath); err != nil {
+			return fmt.Errorf("the grant copy %s is damaged (refused before paying): %w", copyPath, err)
+		}
+		return fmt.Errorf("the grant copy %s already exists and would be overwritten (refused before paying): choose another --log-copy path", copyPath)
+	}
+	dir := filepath.Dir(copyPath)
+	probe, err := os.CreateTemp(dir, ".preflight-*")
+	if err != nil {
+		return fmt.Errorf("the grant copy cannot be saved in %s (refused before paying): %w", dir, err)
+	}
+	_ = probe.Close()
+	_ = os.Remove(probe.Name())
+	return nil
+}
+
+// preflightCopyPath is where the copy will be saved: the given path, or the folder the command runs from.
+func preflightCopyPath(copyPath string) string {
+	if copyPath != "" {
+		return copyPath
+	}
+	return "logs-grant.json"
 }
