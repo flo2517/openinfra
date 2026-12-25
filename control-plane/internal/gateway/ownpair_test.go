@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -257,5 +259,50 @@ func TestThePairFeatureNeedsTheGroupAccount(t *testing.T) {
 		Table: f.table, PairEnabled: true})
 	if err == nil {
 		t.Fatal("the pair feature started without the group's account")
+	}
+}
+
+// A renewal keeps the digest it replaced, with its expiry, for the listener's one more dial; a
+// first declaration has none to keep.
+func TestARenewalKeepsThePreviousDigest(t *testing.T) {
+	f := newOwnFixture(t)
+	f.pairOn = true
+	in := f.intake(t, true)
+	name := "shop.example.com"
+	if _, _, ok := in.PreviousDigest(name, 7); ok {
+		t.Fatal("a previous digest before any declaration")
+	}
+	if code := postTo(t, in.Handler(), "/v2/pair", pairOf(t, f, name, 1, 4000, 1, 5000)); code != http.StatusNoContent {
+		t.Fatalf("first pair: want 204, got %d", code)
+	}
+	in.mu.Lock()
+	first := in.v1[7].Digest
+	in.mu.Unlock()
+	if code := postTo(t, in.Handler(), "/v2/pair", pairOf(t, f, name, 2, 4500, 2, 5000)); code != http.StatusNoContent {
+		t.Fatalf("renewal: want 204, got %d", code)
+	}
+	prev, expiry, ok := in.PreviousDigest(name, 7)
+	if !ok {
+		t.Fatal("the renewal kept no previous digest")
+	}
+	if hex.EncodeToString(prev[:]) != first || expiry != 4000 {
+		t.Fatalf("previous digest %x expiry %d: want %s expiry 4000", prev, expiry, first)
+	}
+}
+
+// A refused pair writes one log line for its lease a minute, not one per request.
+func TestARefusedPairLogsOnceAMinutePerLease(t *testing.T) {
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+	f := newOwnFixture(t)
+	f.pairOn = true
+	in := f.intake(t, true)
+	in.logPairRefusal(7, "refused")
+	in.logPairRefusal(7, "refused")
+	in.logPairRefusal(8, "refused")
+	if n := strings.Count(buf.String(), "\n"); n != 2 {
+		t.Fatalf("want one line per lease, got %d lines:\n%s", n, buf.String())
 	}
 }
