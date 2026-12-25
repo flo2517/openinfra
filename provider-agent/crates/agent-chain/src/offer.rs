@@ -293,6 +293,10 @@ pub enum OfferError {
     },
     #[error(transparent)]
     Codec(#[from] CodecError),
+    /// The pause was lifted while a retry was waiting: nothing is sent, and an offer that stands is the
+    /// running Agent's to withdraw again.
+    #[error("the pause was lifted before the withdrawal was retried, so nothing was sent")]
+    WithdrawAbandoned,
     #[error(transparent)]
     Chain(#[from] ChainError),
 }
@@ -368,6 +372,18 @@ pub async fn withdraw_and_confirm(
     account: &[u8; 32],
     timing: &SubmitTiming,
 ) -> Result<bool, OfferError> {
+    withdraw_and_confirm_while(verifier, identity, account, timing, &|| true).await
+}
+
+/// [`withdraw_and_confirm`], for a withdrawal that may be retried: `still_wanted` is asked before each
+/// retry, so a `resume` during the wait stops the withdrawal instead of acting on a pause that is over.
+pub async fn withdraw_and_confirm_while(
+    verifier: &dyn ChainVerifier,
+    identity: &dyn IdentityManager,
+    account: &[u8; 32],
+    timing: &SubmitTiming,
+    still_wanted: &(dyn Fn() -> bool + Sync),
+) -> Result<bool, OfferError> {
     let mut tries = 0;
     loop {
         tries += 1;
@@ -375,9 +391,12 @@ pub async fn withdraw_and_confirm(
             Ok(withdrawn) => return Ok(withdrawn),
             Err(error) if withdraw_is_worth_retrying(tries, &error) => {
                 // A stopped Agent's last extrinsic can still be in the best block: the nonce read from the
-                // finalized head is then stale, and the chain never answers this one. The next try reads
-                // the offer and the nonce again, after the wait that finality needs.
+                // finalized head is then stale, and the chain never answers, or answers "Stale". The next
+                // try reads the offer and the nonce again, after the wait that finality needs.
                 tokio::time::sleep(timing.finality_wait).await;
+                if !still_wanted() {
+                    return Err(OfferError::WithdrawAbandoned);
+                }
             }
             Err(error) => return Err(error),
         }
@@ -387,10 +406,18 @@ pub async fn withdraw_and_confirm(
 /// How many times the operator's withdrawal is tried when the chain does not answer in time.
 pub const WITHDRAW_TRIES: u32 = 3;
 
-/// Whether a failed withdrawal is tried again: only a chain that did not answer in time, and only
-/// while tries are left. A refusal, a codec failure or a bad zone is final.
+/// Whether a failed withdrawal is tried again: a chain that did not answer in time, or a node that
+/// refused the extrinsic as stale (its nonce was used by an extrinsic still in the best block), and only
+/// while tries are left. Any other refusal, a codec failure or a bad zone is final.
 pub fn withdraw_is_worth_retrying(tries: u32, error: &OfferError) -> bool {
-    tries < WITHDRAW_TRIES && matches!(error, OfferError::Chain(ChainError::Timeout))
+    if tries >= WITHDRAW_TRIES {
+        return false;
+    }
+    match error {
+        OfferError::Chain(ChainError::Timeout) => true,
+        OfferError::Chain(ChainError::Rpc(message)) => message.contains("Stale"),
+        _ => false,
+    }
 }
 
 async fn withdraw_and_confirm_once(
@@ -412,7 +439,7 @@ mod withdraw_retry_tests {
     use super::*;
 
     #[test]
-    fn only_a_chain_timeout_is_tried_again_and_only_while_tries_are_left() {
+    fn a_timeout_is_tried_again_and_only_while_tries_are_left() {
         let timeout = OfferError::Chain(ChainError::Timeout);
         assert!(withdraw_is_worth_retrying(1, &timeout));
         assert!(withdraw_is_worth_retrying(WITHDRAW_TRIES - 1, &timeout));
@@ -423,6 +450,27 @@ mod withdraw_retry_tests {
             1,
             &OfferError::ZoneTooLong { len: 999 }
         ));
+        assert!(!withdraw_is_worth_retrying(
+            1,
+            &OfferError::WithdrawAbandoned
+        ));
+    }
+
+    #[test]
+    fn a_stale_answer_from_the_node_is_tried_again() {
+        // The text an operator node returns for an extrinsic whose nonce is already used (the RPC layer
+        // wraps the node's error object as `author_submitExtrinsic: {...}`).
+        let stale = OfferError::Chain(ChainError::Rpc(
+            r#"author_submitExtrinsic: {"code":1010,"message":"Invalid Transaction","data":"Stale"}"#
+                .into(),
+        ));
+        assert!(withdraw_is_worth_retrying(1, &stale));
+        assert!(!withdraw_is_worth_retrying(WITHDRAW_TRIES, &stale));
+        // Another refusal from the node is not a stale nonce, and is not tried again.
+        let priority = OfferError::Chain(ChainError::Rpc(
+            r#"author_submitExtrinsic: {"code":1014,"message":"Priority is too low"}"#.into(),
+        ));
+        assert!(!withdraw_is_worth_retrying(1, &priority));
     }
 }
 
