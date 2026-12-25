@@ -7,8 +7,8 @@
 # issued (OPENINFRA_LEAF_CERTIFICATE_TTL), so the suite sees renewals.
 #
 # Proves, in order:
-#   1. one Agent joins both Portals, and a workload from each runs on it; each database holds only its own
-#      workload's heartbeat entry and signed events;
+#   1. one Agent joins both Portals, and a workload from each runs on it, although B's is first given the lease id
+#      A's account holds; each database holds only its own workload's heartbeat entry and signed events;
 #   2. neither Portal can read, stop or bill the other's workload, whichever lease the command names, nor delete the
 #      other's volume, while each reads and bills its own with the same key;
 #   3. the Agent renews its certificate with each Portal;
@@ -208,9 +208,9 @@ set_two_portals() {
   unset OPENINFRA_AGENT_PORTAL_KEYS_FILE
 }
 
-# The environment the Agent runs in: no key file of the single-Portal stack, and no shared client identity (each
-# Portal issues the Agent its own certificate).
-agent_env_edit='unset OPENINFRA_AGENT_PORTAL_KEYS_FILE TLS_CERT_FILE TLS_KEY_FILE'
+# The environment the Agent runs in: no key file of the single-Portal stack, no shared client identity (each
+# Portal issues the Agent its own certificate), and its signed events on, which are off by default.
+agent_env_edit='unset OPENINFRA_AGENT_PORTAL_KEYS_FILE TLS_CERT_FILE TLS_KEY_FILE; export OPENINFRA_AGENT_ATTESTATION_ENABLED=true'
 
 zone="e2e-113-$(date +%s)-$RANDOM"
 agent_dir="$(mktemp -d)"
@@ -341,10 +341,28 @@ register_cleanup "release_workload \"$a_api_key\" \"$a_workload\"; psql_exec \"D
 register_cleanup "psql_exec \"DELETE FROM cinder_volumes WHERE volume_id='$volume_id';\" >/dev/null 2>&1 || true"
 running a "$a_workload" || fail "Portal A's workload does not run"
 
+# psql_script <database> -- runs the SQL on stdin. psql_exec passes its SQL through a second shell, which would expand
+# a function's $$.
+psql_script() {
+  "${compose[@]}" exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$0" -v ON_ERROR_STOP=1 -q' "$1"
+}
+# Portal B's first workload is given the lease id of A's workload, which the chain holds for A's account: B has to
+# take another one.
+psql_script "$b_db" >/dev/null <<SQL || fail "could not give Portal B's next workload a taken lease id"
+CREATE FUNCTION e2e_113_taken_lease() RETURNS trigger LANGUAGE plpgsql AS \$\$ BEGIN
+  NEW.lease_id := $(workload_column_a "$a_workload" lease_id); RETURN NEW; END \$\$;
+CREATE TRIGGER e2e_113_taken_lease BEFORE UPDATE ON workloads FOR EACH ROW
+  WHEN (OLD.state = 'SCHEDULING' AND NEW.state = 'LEASE_PENDING') EXECUTE FUNCTION e2e_113_taken_lease();
+SQL
+
 b_workload="$(submit_b)" || fail "Portal B did not take the workload"
 [[ "$b_workload" =~ ^[0-9a-f-]{36}$ ]] || fail "Portal B returned no workload_id"
 register_cleanup "docker unpause $b_container >/dev/null 2>&1 || true; stop_b \"$b_workload\" 2>/dev/null || true; sleep 10; b_left=\"\$(workload_column_b $b_workload container_id 2>/dev/null)\"; [[ -z \"\$b_left\" ]] || docker rm -f \"\$b_left\" >/dev/null 2>&1 || true"
 running b "$b_workload" || fail "Portal B's workload does not run"
+psql_script "$b_db" >/dev/null <<<'DROP TRIGGER e2e_113_taken_lease ON workloads; DROP FUNCTION e2e_113_taken_lease();' \
+  || fail "could not drop the lease id trigger"
+docker logs "$b_container" 2>&1 | grep -q 'LEASE_NUMBER_TAKEN' \
+  || fail "Portal B's log does not say its lease id was taken"
 
 a_lease="$(workload_column_a "$a_workload" lease_id)"
 b_lease="$(workload_column_b "$b_workload" lease_id)"
@@ -352,6 +370,7 @@ a_container_id="$(workload_column_a "$a_workload" container_id)"
 b_container_id="$(workload_column_b "$b_workload" container_id)"
 [[ "$a_lease" =~ ^[0-9]+$ && "$b_lease" =~ ^[0-9]+$ && "$a_lease" != "$b_lease" ]] \
   || fail "the two workloads do not have a lease each ($a_lease, $b_lease)"
+log "Portal B was given A's lease id $a_lease, and took $b_lease instead"
 docker volume inspect "$volume_name" >/dev/null 2>&1 || fail "Portal A's workload was not given its volume"
 for pair in "a $a_workload 0 $b_workload" "b $b_workload $b_redis_db $a_workload"; do
   read -r portal own redis_db other <<<"$pair"
