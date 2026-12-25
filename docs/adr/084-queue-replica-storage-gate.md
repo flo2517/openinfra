@@ -346,3 +346,43 @@ Further precision:
 - A replica refuses any request that names another queue version than its own.
 - For messages delivered again, the reference is the consumer's record, not the producer's.
 - Between "the two sets are both stopped" and the commit, neither set can confirm. That is the aim of the freeze.
+
+## Amendment 5: settled state across replicas (proposed, no decision applied yet)
+
+Proposed. Nothing here is accepted. It adds a route and a rule for entries a replica holds but missed the consumer's
+acknowledgement of, and for entries the other replicas have already removed.
+
+**Problem.** An acknowledgement reaches a replica only with a repair answer for a missing entry. A replica that holds
+the entry and was down when the consumer acknowledged it asks nothing, so it never frees the segment, and its quota
+fills. A consumer's signed ack cannot be passed on: the signed request is bound to one provider and one time, and a key
+rotation makes an old ack unverifiable. A replica that removed an entry answers "expired" with no state.
+
+**Decision (proposed).**
+
+1. **A new route `SettledState`.** It has the same gate as the repair answer: the caller must be a provider of the
+   queue's replica set with its certificate, and the same limits and replay record. A question names up to 64
+   sequences from one sequence, the asker's challenge and the hash it holds for each. An older node has no such route
+   and answers Unimplemented, which the asker counts as undecided.
+2. **The answer is a statement by a replica.** It is signed by the node key over its own domain
+   (`openinfra-queue-settled-v1`), and names the provider, the queue, the producer, the challenge, the finalized height,
+   the first sequence still kept, the listed consumers in account-byte order, and for each sequence: whether it is held,
+   its hash, and each consumer's state (open, acked, dead-lettered). A node that is not caught up, cannot read the
+   admission or has no signer answers an error, never "open".
+3. **Settled.** An entry is settled for a consumer when three distinct providers, each with its own node key, state the
+   same settled value for the same hash, which must be the hash this replica holds. If acked and dead-lettered disagree,
+   the value with three wins; if neither has three, the entry is dead-lettered, so it stays readable here.
+   A state this replica already holds is never changed by an answer.
+4. **Freed elsewhere.** Three providers whose first retained sequence is above a sequence say that it is gone there.
+   The entry then counts as settled for the free only, and only past this replica's own retention. No state is written
+   for it.
+5. **Walk and limits.** The asker walks the whole queue, a window at a time, not the same oldest sequences each round
+   (so that a replica that is far behind is not starved). Each answer is limited and checked before any of it is kept:
+   the sequence range, the count, the signature, the node key, the provider and the challenge.
+6. **Fewer than three.** With fewer than three agreeing providers nothing is freed and nothing is written, and the
+   replica reports itself behind for that sequence. An entry is never dropped on fewer than three answers.
+
+**Limits to state.** Three replicas out of five that lie together can settle an entry. They could already lose it.
+A replica can still be behind for a time after an upgrade; old acknowledgements are counted like any other.
+
+**Consequences.** One route is added to the queue protocol (additive; older nodes ignore it). The asker's decision and
+its tests are a second change; this amendment is accepted only after the route's review.
