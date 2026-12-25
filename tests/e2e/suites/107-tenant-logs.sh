@@ -272,7 +272,12 @@ row4_agent_restart() {
 row5_key_rotation() {
   # Needs row 2. The log Agent rotates its key with the Control Plane up (as suite 112 does). The read afterwards
   # accepts the changed key only with the statement kept from before the rotation.
-  local rotate_out
+  local rotate_out before_last during
+  # The shared dev client identity is exported for every suite process. An Agent that presents it never uses the leaf its
+  # join stores, so it could not join again after the rotation (run 51835934382). The log Agent runs without it from here,
+  # as a provider's Agent does; nothing else in this suite depends on it.
+  unset TLS_CERT_FILE TLS_KEY_FILE
+  before_last="$(line_numbers "$test_dir/row4.out" | tail -n 1)"
   cp "$test_dir/statement" "$test_dir/statement-old" || return 1
   # provider-key-statement refuses to overwrite: row 2 wrote this file, and the new statement replaces it below.
   rm -f "$test_dir/statement" || return 1
@@ -300,9 +305,13 @@ row5_key_rotation() {
   read_logs "$test_dir/row5.out" --accept-changed-key --old-statement "$test_dir/statement-old" \
     || { cat "$test_dir/row5.out" >&2; log "row 5: the read after the rotation failed"; return 1; }
   grep -q "stdout" "$test_dir/row5.out" || { cat "$test_dir/row5.out" >&2; log "row 5: no stdout after the rotation"; return 1; }
+  # The lines written while the rotation and the rejoin were going on: each must be read, and none may be missing.
+  during="$(line_numbers "$test_dir/row5.out" | awk -v b="${before_last:-0}" '$1 > b' | wc -l)"
+  (( during > 0 )) || { cat "$test_dir/row5.out" >&2; log "row 5: no line was written from the rotation on"; return 1; }
   check_sequence "$test_dir/row5.out" 3 || { log "row 5: the lines read after the rotation are not complete"; return 1; }
   check_prefix "$test_dir/row4.out" "$test_dir/row5.out" || { log "row 5: the read lost or repeated lines read before the rotation"; return 1; }
   check_grew "$test_dir/row4.out" "$test_dir/row5.out" 10 || { log "row 5: no new lines after the rotation"; return 1; }
+  log "row 5: $during lines were written from the rotation on (after sequence ${before_last:-0}); none is missing, the sequence check covers them"
   # The reader names each key counter only when it read batches under more than one.
   (( $(grep -c 'are signed under key counter' "$test_dir/row5.out") >= 2 )) \
     || { cat "$test_dir/row5.out" >&2; log "row 5: no batch under the new key was read"; return 1; }
