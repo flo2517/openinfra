@@ -766,7 +766,8 @@ start_provider_agent() {
   # `exec` replaces the subshell's own process image with agent-cli, so
   # $! is agent-cli's real pid and `kill $!` reaches it directly.
   ( cd "$work_dir" || exit 1
-    exec "$E2E_BIN_DIR/agent-cli" start >"$work_dir/start.log" 2>&1
+    # Suite 108: a host Agent that runs VMs must be root; its wrapper (sudo -E) is given here.
+    exec ${E2E_AGENT_WRAPPER:-} "$E2E_BIN_DIR/agent-cli" start >"$work_dir/start.log" 2>&1
   ) &
   local agent_pid=$!
   echo "$agent_pid" >"$work_dir/agent.pid"
