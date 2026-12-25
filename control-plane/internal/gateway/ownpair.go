@@ -200,6 +200,10 @@ func (in *OwnIntake) checkV1(ctx context.Context, d1 IngressDeclaration, d2 ownn
 		if !held {
 			return http.StatusAccepted, "withdrawal of a lease with no version 1 declaration: nothing written", false
 		}
+		if d1.Revision == cur.Revision && hex.EncodeToString(digest1[:]) == cur.Digest {
+			// The same withdrawal again (a rerun of the tool) is settled, not refused.
+			return http.StatusAccepted, "withdrawal already settled: nothing written", false
+		}
 		if d1.Revision <= cur.Revision {
 			return http.StatusConflict, "withdrawal is not above the revision floor", false
 		}
@@ -304,6 +308,9 @@ func (in *OwnIntake) withdrawV1(d IngressDeclaration, digest [32]byte) int {
 	in.mu.Unlock()
 	if !held {
 		return http.StatusAccepted
+	}
+	if d.Revision == cur.Revision && hex.EncodeToString(digest[:]) == cur.Digest {
+		return http.StatusAccepted // the same withdrawal again is settled
 	}
 	if d.Revision <= cur.Revision {
 		return http.StatusConflict
