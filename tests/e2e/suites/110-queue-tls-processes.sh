@@ -10,8 +10,13 @@
 # TLS yet, so a replica on another machine is refused by design. Receive and ack from another machine are not
 # tested here (see the design page on receive and ack over TLS, audit-341/designs).
 #
-# Rows reported in order: chain, providers, queue, admission, send, receive, ack, one node down, send with it
-# down, node back and caught up. On failure every node's log is printed.
+# Step A (this dispatch): five pull-mode Agents, each in its own zone, each running one tenant workload from the
+# queue owner's wallet with a real lease (escrow funded). Those five real lease ids go into the replicas file,
+# and one send must reach its write quorum. Each row prints PASS on its own, so a run says how far it got.
+# On failure every node's log and each lease's state and provider are printed.
+#
+# Rows reported in order: chain, funds, providers, leases, queue, admission, send, receive, ack, one node down,
+# send with it down, node back and caught up. On failure every node's log is printed.
 #
 # Skips cleanly (exit 0, a SKIPPED line) when the chain has no QueueRegistry pallet.
 # Needs a chain node at SUBSTRATE_RPC_URL (default http://127.0.0.1:9944).
@@ -32,7 +37,9 @@ if ! grep -qi "$pallet_hex" <<<"$metadata"; then
   exit 0
 fi
 
+require_stack_up postgres redis blockchain-node control-plane docker-socket-proxy provider-agent
 ensure_shared_binaries
+ensure_chainverify_tool
 log "building tenantctl, queuenode and agent-cli"
 go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/tenantctl" ./cmd/tenantctl
 go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/queuenode" ./cmd/queuenode
@@ -59,14 +66,63 @@ genesis="$(node_genesis_hash)"
 genesis_hex="${genesis#0x}"
 not_after=$(( $(date +%s) + 3600 ))
 
-# Row: providers. Five bonded providers, each with its node key and its replica certificate (as suite 103).
+# Row: funds. The tenant (the queue owner) is funded; its lease escrows come from the same wallet.
+tenant_seed="$work/tenant.key"
+(umask 077 && head -c 32 /dev/urandom >"$tenant_seed")
+owner="$("$tenantctl" account --wallet "$tenant_seed")" || fail "tenantctl account failed"
+[[ "$owner" =~ ^[0-9a-f]{64}$ ]] || fail "tenantctl account did not print 64 hex: '$owner'"
+producer_info="$("$tenantctl" account public-key --wallet "$tenant_seed")"
+producer_pub_hex="$(sed -n 's/^composite_public_key: //p' <<<"$producer_info")"
+producer_short="$(sed -n 's/^producer_id: //p' <<<"$producer_info")"
+[[ "$producer_pub_hex" =~ ^[0-9a-f]+$ ]] || fail "the producer's composite public key was not printed by account public-key"
+fund_out="$(SUBSTRATE_RPC_URL="$chain" "$repo_root/deployments/scripts/fund-dev-providers.sh" "$owner:tenant-110" 2>&1)" \
+  || fail "the tenant account could not be funded: $fund_out"
+row funds "PASS: the queue owner is funded: $owner"
+
+# One mailbox serves all five Agents (as suite 99 and suite 112 do).
+mailbox_port=$((28110 + ${OPENINFRA_PORT_OFFSET:-0}))
+mailbox_log="$work/mailbox.log"
+"$E2E_BIN_DIR/mailbox" --chain "$chain" --listen "127.0.0.1:${mailbox_port}" --max-leases 64 --sweep-secs 10 \
+  >"$mailbox_log" 2>&1 &
+pids+=("$!")
+mailbox_ready=0
+for _ in $(seq 1 15); do
+  if curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${mailbox_port}/envelopes/1" | grep -qE '404|400'; then
+    mailbox_ready=1; break
+  fi
+  sleep 1
+done
+[[ "$mailbox_ready" == "1" ]] || fail "the mailbox never answered (see $mailbox_log)"
+
+# The chain spec of this dev chain, for the Agents (as suite 112).
+peer_id="$(blockchain_node_peer_id)" || fail "cannot discover blockchain-node's p2p peer id"
+chain_spec_path="$work/chain-spec-dev.json"
+export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/$(e2e_port BLOCKCHAIN_P2P_PORT 30333)/p2p/$peer_id" \
+  || fail "chain spec export failed"
+
+docker pull -q registry.k8s.io/pause:3.9 >/dev/null
+image_ref="$(docker inspect --format='{{index .RepoDigests 0}}' registry.k8s.io/pause:3.9)"
+
+# Row: providers. Five pull-mode Agents, each joined through the Control Plane in its own zone, each with its node
+# key and replica certificate. The Agent's chain account is the provider's account.
+declare -a zones=() accounts=() provider_ids=() leases=()
 for i in $(seq 1 "$replicas"); do
   dir="$work/provider-$i"; mkdir -p "$dir"
-  (cd "$dir" && "$E2E_BIN_DIR/agent-cli" init --chain-mode off >/dev/null) || fail "agent init for provider $i failed"
-  prepare_agent_for_bonded_join "$dir" "e2e-queue110-$i" || fail "provider $i could not be bonded and registered"
+  zones[$i]="e2e-110-$i-$(date +%s)-$RANDOM"
+  provider_ids[$i]="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_MIN_FUNDED_SECS=1 E2E_AGENT_ZONE="${zones[$i]}" E2E_AGENT_ENROLL=1 \
+    start_chain_mode_agent "$dir" "$((50190 + i))" "$chain_spec_path" "$dir/agent.pid" "pull" "http://127.0.0.1:${mailbox_port}")" \
+    || fail "provider $i: the Agent did not join and start (see $dir/start.log)"
+  pids+=("$(cat "$dir/agent.pid" 2>/dev/null || true)")
+  wait_until 120 2 "provider $i's encryption key publication" \
+    grep -qE "encryption key published on chain|already carries this Agent's encryption key" "$dir/start.log" \
+    || fail "provider $i never published its encryption key (see $dir/start.log)"
   account="$(cd "$dir" && "$E2E_BIN_DIR/agent-cli" account)" || fail "agent-cli account failed for provider $i"
   [[ "$account" =~ ^[0-9a-f]{64}$ ]] || fail "provider $i: account is not 64 hex: '$account'"
+  accounts[$i]="$account"
   echo "$account" >"$dir/account"
+  wait_until_reporting 180 5 "provider $i's on-chain resource offer in ${zones[$i]}" --fatal 3 -- \
+    "$E2E_BIN_DIR/chainverify" offer --rpc "$chain" --account "$account" \
+    || fail "provider $i: the on-chain resource offer never landed (account $account)"
   rdir="$work/replica-$i"
   node_out="$("$queuenode" init-replica --store-dir "$rdir/store" --state-dir "$rdir/state")" \
     || fail "queuenode init-replica failed for replica $i"
@@ -78,19 +134,43 @@ for i in $(seq 1 "$replicas"); do
       --not-after "$not_after" --out "$rdir/certificate.json") >/dev/null \
     || fail "agent-cli replica-certificate failed for provider $i"
 done
-row providers "PASS: five providers bonded, five replica certificates written"
+row providers "PASS: five pull-mode Agents joined, each in its own zone, with its offer on chain and its replica certificate written"
+
+# Row: leases. One tiny workload per zone, from the owner's wallet, with its escrow funded. The lease id printed by
+# submit is the lease the replicas file names. Each lease must be on its own provider and be running there.
+submit_lease() { # provider index, workload id, output file
+  local i="$1" wid="$2" out="$3"
+  "$tenantctl" submit --wallet "$tenant_seed" --chain "$chain" --mailboxes "http://127.0.0.1:${mailbox_port}" \
+    --image "$image_ref" --workload-id "$wid" --cpu-millicores 250 --ram-mb 64 --storage-gb 1 \
+    --zone "${zones[$i]}" --duration-blocks 20000 --wait-secs 120 >"$out" 2>&1 \
+    || { cat "$out" >&2; fail "lease submission for provider $i failed"; }
+  leases[$i]="$(sed -n 's/^lease: *//p' "$out" | head -1)"
+  [[ "${leases[$i]}" =~ ^[0-9]+$ ]] || { cat "$out" >&2; fail "provider $i: no lease id printed"; }
+  grep -qE "^provider: *${accounts[$i]}\$" "$out" && grep -q "delivery:.*HTTP 200" "$out" \
+    || { cat "$out" >&2; fail "provider $i: the lease ${leases[$i]} is not on its Agent, or its spec was not delivered"; }
+  "$tenantctl" escrow fund --wallet "$tenant_seed" --chain "$chain" --lease "${leases[$i]}" --provider "${accounts[$i]}" \
+    --max-charge 600 --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 --schema 1 \
+    --cpu-millicores 250 --ram-mb 64 --storage-gb 1 --network-mb-per-second 0 --yes >"$out.escrow" 2>&1 \
+    || { cat "$out.escrow" >&2; fail "provider $i: the escrow of lease ${leases[$i]} could not be funded"; }
+  echo "${leases[$i]}" >"$work/provider-$i/lease"
+}
+for i in $(seq 1 "$replicas"); do
+  wid="$(uuidgen)"
+  submit_lease "$i" "$wid" "$work/submit-$i.out"
+  dir="$work/provider-$i"
+  wait_until 240 3 "provider $i: workload $wid deployed from its sealed spec" \
+    bash -c "grep 'pull-path deploy succeeded from a verified tenant-signed spec' '$dir/start.log' | grep -qF '$wid'" \
+    || fail "provider $i: workload $wid did not deploy (lease ${leases[$i]}, provider ${accounts[$i]}; see $dir/start.log)"
+  wait_until 120 3 "provider $i: workload $wid active on its Agent" \
+    bash -c "agent_active_workloads '${provider_ids[$i]}' 2>/dev/null | grep -qxF '$wid'" \
+    || fail "provider $i: workload $wid is not active on its Agent (lease ${leases[$i]})"
+done
+for i in $(seq 1 "$replicas"); do
+  printf 'provider %s zone %s lease %s\n' "${accounts[$i]}" "${zones[$i]}" "${leases[$i]}"
+done
+row leases "PASS: five leases, one per provider, each active on its own Agent, escrow funded"
 
 # Row: queue. The tenant wallet is funded, then the queue is created on the chain and set up for the nodes.
-tenant_seed="$work/tenant.key"
-(umask 077 && head -c 32 /dev/urandom >"$tenant_seed")
-owner="$("$tenantctl" account --wallet "$tenant_seed")" || fail "tenantctl account failed"
-[[ "$owner" =~ ^[0-9a-f]{64}$ ]] || fail "tenantctl account did not print 64 hex: '$owner'"
-producer_info="$("$tenantctl" account public-key --wallet "$tenant_seed")"
-producer_pub_hex="$(sed -n 's/^composite_public_key: //p' <<<"$producer_info")"
-producer_short="$(sed -n 's/^producer_id: //p' <<<"$producer_info")"
-[[ "$producer_pub_hex" =~ ^[0-9a-f]+$ ]] || fail "the producer's composite public key was not printed by account public-key"
-fund_out="$(SUBSTRATE_RPC_URL="$chain" "$repo_root/deployments/scripts/fund-dev-providers.sh" "$owner:tenant-110" 2>&1)" \
-  || fail "the tenant account could not be funded: $fund_out"
 # Consumer keys, and the producer's composite public key (printed by account public-key).
 producer_pub="$work/producer.pub"
 echo "$producer_pub_hex" >"$producer_pub"
@@ -107,7 +187,8 @@ lines = []
 for i in range(1, n + 1):
     provider = open(f"{work}/provider-{i}/account").read().strip()
     cert = json.load(open(f"{work}/replica-{i}/certificate.json"))
-    lines.append({"provider": provider, "url": f"127.0.0.1:{9400 + i}", "lease_id": i, "certificate": cert})
+    lease = int(open(f"{work}/provider-{i}/lease").read().strip())
+    lines.append({"provider": provider, "url": f"127.0.0.1:{9400 + i}", "lease_id": lease, "certificate": cert})
 json.dump({"replicas": lines}, open(f"{work}/replicas.json", "w"), indent=2)
 ids = "\n".join(l["provider"] for l in lines) + "\n"
 open(f"{work}/replica-ids.txt", "w").write(ids)
