@@ -58,6 +58,8 @@ for _ in $(seq 1 30); do
   curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${registry_port}/v2/" | grep -q 200 && break
   sleep 1
 done
+# A CI runner has no busybox image until it is pulled: pull it when it is absent.
+docker image inspect busybox:1.36 >/dev/null 2>&1 || docker pull busybox:1.36 >/dev/null || fail "could not pull busybox:1.36"
 docker tag busybox:1.36 "127.0.0.1:${registry_port}/suite115/busybox:1.36" || fail "could not tag busybox"
 push_out="$(docker push "127.0.0.1:${registry_port}/suite115/busybox:1.36" 2>&1)" || { printf '%s\n' "$push_out" >&2; fail "could not push busybox"; }
 digest="$(printf '%s\n' "$push_out" | sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\).*/\1/p' | head -1)"
