@@ -21,3 +21,26 @@ func (s *Store) WindowSettled(queueID []byte, producer [32]byte, consumers [][32
 	}
 	return true
 }
+
+// SkipSettledWindows moves *cursor past the windows of window sequences already settled here (WindowSettled),
+// one window at a time, up to limit windows. It stops at the first window that needs asking, and wraps the cursor
+// to first when it passes tip. It returns how many windows it crossed. It asks nobody.
+func (s *Store) SkipSettledWindows(queueID []byte, producer [32]byte, consumers [][32]byte, cursor *uint64,
+	tip, first uint64, window uint64, limit int) int {
+	crossed := 0
+	for crossed < limit {
+		if *cursor < first || *cursor > tip {
+			*cursor = first
+		}
+		count := window
+		if tip-*cursor+1 < count {
+			count = tip - *cursor + 1
+		}
+		if !s.WindowSettled(queueID, producer, consumers, *cursor, int(count)) {
+			break
+		}
+		*cursor += count
+		crossed++
+	}
+	return crossed
+}
