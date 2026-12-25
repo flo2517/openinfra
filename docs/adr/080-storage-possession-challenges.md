@@ -154,8 +154,8 @@ with at least 4 submissions, a median above 5000 is **passed**, below 5000 is **
 **A window** passes when at least 2 of its 3 rounds pass, fails when at least 2 fail, and otherwise does not
 count. A day is 288 rounds (`day = round / 288`, about 24 hours), whenever its rounds are closed.
 
-**A dispute.** A round under dispute is neither passed nor failed. An upheld dispute takes the round out,
-whether it had passed or failed; a rejected one, or one not ruled within `DisputeResolutionPeriod`, leaves
+**A dispute.** A round under dispute is neither passed nor failed. An upheld dispute judges the round again
+on the score the ruling gives it (ADR-018 Amendment 3); a rejected one, or one not ruled within `DisputeResolutionPeriod`, leaves
 it as it was. A day therefore waits for the disputes of its rounds. A committee member can delay a day this
 way at no cost, since the bond returns when nobody rules.
 
@@ -349,7 +349,7 @@ A penalty on the bond can be proposed again later, with whether it grows with th
 - no acceptance, no challenge; a replaced commitment is challenged until the window ends;
 - a window passes on 2 passed rounds, fails on 2 failed ones, and otherwise does not count;
 - a median of exactly 5000 is not counted;
-- a disputed round counts as neither; an upheld dispute removes a pass as well as a failure;
+- a disputed round counts as neither; an upheld dispute judges the round again on the ruled score;
 - the history answers, for a past window, whether a tenant's commitment of a given size was in force,
   after the record is removed;
 - a proposal expires and can be removed; the node can refuse it;

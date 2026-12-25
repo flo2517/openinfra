@@ -817,14 +817,23 @@ fn a_day_says_what_each_challenge_round_came_to() {
                     .unwrap()
                     .is_disputed(round)
             };
-            for overturned in [false, true] {
+            for (overturned, corrected, expected) in [
+                (false, None, before),
+                (false, Some(5_000), before),
+                (true, Some(5_001), (true, false)),
+                (true, Some(4_999), (false, true)),
+                (true, Some(5_000), (false, false)),
+                (true, Some(0), (false, true)),
+                (true, None, (false, false)),
+            ] {
+                let before = results(round);
                 BucketStorage::round_disputed(&NODE, round);
                 assert!(disputed());
                 assert_eq!(results(round), before);
-                BucketStorage::round_settled(&NODE, round, overturned);
+                BucketStorage::round_settled(&NODE, round, overturned, corrected);
                 assert!(!disputed());
+                assert_eq!(results(round), expected);
             }
-            assert_eq!(results(round), (false, false));
             assert!(!BucketStorage::is_ordinary_round(&NODE, round));
         }
         // A dispute about a round that challenged nobody leaves no trace.

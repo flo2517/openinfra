@@ -3,10 +3,12 @@ package workloadapi
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"strconv"
 	"strings"
 	"time"
@@ -903,6 +905,26 @@ func (r *PostgresRepository) AssignOnChainLease(ctx context.Context, item Worklo
 // off-chain (Postgres-sequence) lease below. The migration's partial index
 // hard-codes the same number.
 const OnChainLeaseFirstID uint64 = 1 << 32
+
+// StartLeaseNumbers moves a lease sequence that has given out no number yet to
+// a random point in the lower half of the ids a caller may choose. The chain
+// keys leases by id across all accounts, and Portals that share a chain do not
+// coordinate (ADR-064): databases that all count from 1 would ask for each
+// other's ids, which the chain refuses. A sequence already in use is left as
+// it is.
+func (r *PostgresRepository) StartLeaseNumbers(ctx context.Context) error {
+	offset, err := rand.Int(rand.Reader, big.NewInt(int64(OnChainLeaseFirstID/2)))
+	if err != nil {
+		return fmt.Errorf("draw the first lease number: %w", err)
+	}
+	_, err = r.pool.Exec(ctx, `
+		SELECT setval('workload_lease_id_seq', $1::bigint, false)
+		WHERE NOT (SELECT is_called FROM workload_lease_id_seq)`, offset.Int64()+1)
+	if err != nil {
+		return fmt.Errorf("start the lease numbers: %w", err)
+	}
+	return nil
+}
 
 // OpenLease is the lease of a workload that no longer runs, not known to have
 // ended on chain.

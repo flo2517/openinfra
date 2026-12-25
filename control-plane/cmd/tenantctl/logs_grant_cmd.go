@@ -1,0 +1,236 @@
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"syscall"
+	"time"
+
+	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/internal/compositesig"
+	"github.com/openinfra/network/internal/hybridkem"
+	"github.com/openinfra/network/internal/queueregistry"
+	"github.com/openinfra/network/pkg/tenantclient"
+	"github.com/openinfra/network/pkg/tenantobjects"
+)
+
+const logsGrantUsage = `usage: tenantctl logs-grant --wallet <seed> --key <storage key seed> --chain <json-rpc> --lease <n> --mailboxes <urls> --log-day-bytes <n> --log-total-bytes <n> [--copy <file>] [--renew]
+  Issues the write grant for a lease's logs. It names two or three storage nodes run by different operators,
+  saves its copy to --copy before anything is sent, and PUTs it to every mailbox.
+  --log-day-bytes and --log-total-bytes are required and above zero. When a limit is reached, writing stops; the workload goes on.
+  --renew signs a new grant when the copy holds one that is still valid.
+  The grant key is the one from "tenantctl object grant-key --key <key>".`
+
+// logsGrantOptions are the inputs of one grant, from `logs-grant` or from `submit --logs`.
+type logsGrantOptions struct {
+	wallet, key, chain, mailboxes, copyPath string
+	lease, dayBytes, totalBytes             uint64
+	renew, trustRPC, allowHTTP              bool
+	mailboxCA                               string
+}
+
+// logsGrantLimits requires both byte limits above zero: a grant is never unlimited.
+func logsGrantLimits(day, total uint64) error {
+	if day == 0 || total == 0 {
+		return errors.New("--log-day-bytes and --log-total-bytes are required and above zero: a grant is never unlimited, and writing stops when a limit is reached")
+	}
+	return nil
+}
+
+// refuseOverValidCopy refuses to sign a new grant while the copy holds one still valid at the finalized
+// height, unless renewal was asked for (the renewal replaces the copy).
+func refuseOverValidCopy(copyPath string, finalized uint64, renew bool) error {
+	prev, found, err := readGrantCopy(copyPath)
+	if err != nil {
+		return err
+	}
+	if found && prev.Expiry > finalized && !renew {
+		return fmt.Errorf("%s holds a grant valid until block %d: pass --renew to sign a new one", copyPath, prev.Expiry)
+	}
+	return nil
+}
+
+func readGrantCopy(path string) (logGrantCopy, bool, error) {
+	var cp logGrantCopy
+	blob, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return cp, false, nil
+	}
+	if err != nil {
+		return cp, false, fmt.Errorf("read the grant copy %s: %w", path, err)
+	}
+	if err := json.Unmarshal(blob, &cp); err != nil {
+		return cp, false, fmt.Errorf("the grant copy %s is not valid: %w", path, err)
+	}
+	return cp, true, nil
+}
+
+// runLogsGrant is `tenantctl logs-grant`: the grant for a lease's logs, issued after the lease exists.
+func runLogsGrant(args []string, stdout, stderr io.Writer) error {
+	var o logsGrantOptions
+	flags := flag.NewFlagSet("tenantctl logs-grant", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	flags.StringVar(&o.wallet, "wallet", "", "the tenant's 32-byte Ed25519 seed file (the lease's consumer, the signer)")
+	flags.StringVar(&o.key, "key", "", "the storage client key seed file (its grant key comes from `tenantctl object grant-key`)")
+	flags.StringVar(&o.chain, "chain", "", "the chain's JSON-RPC endpoint")
+	flags.BoolVar(&o.trustRPC, "trust-rpc", false, "accept a non-loopback --chain endpoint (prints a warning)")
+	flags.Uint64Var(&o.lease, "lease", 0, "the lease id")
+	flags.StringVar(&o.mailboxes, "mailboxes", "", "mailbox base URLs to PUT the grant to, comma-separated")
+	flags.StringVar(&o.mailboxCA, "mailbox-ca", "", "with https:// mailboxes: the PEM certificate of each mailbox, one file or one per mailbox in order")
+	flags.BoolVar(&o.allowHTTP, "allow-http-mailboxes", false, "development only: accept plain http mailboxes (off by default)")
+	flags.Uint64Var(&o.dayBytes, "log-day-bytes", 0, "the most bytes the logs may write per day (required, above zero)")
+	flags.Uint64Var(&o.totalBytes, "log-total-bytes", 0, "the most bytes the logs may write in total (required, above zero)")
+	flags.StringVar(&o.copyPath, "copy", "", "where the grant copy is saved (default logs-grant-<lease>.json)")
+	flags.BoolVar(&o.renew, "renew", false, "sign a new grant even though the copy holds one still valid")
+	genesis := genesisFlags(flags)
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q", flags.Arg(0))
+	}
+	required := map[string]string{"wallet": o.wallet, "key": o.key, "chain": o.chain, "mailboxes": o.mailboxes}
+	for name, value := range required {
+		if value == "" {
+			fmt.Fprintln(stderr, logsGrantUsage)
+			return fmt.Errorf("missing required flag: --%s", name)
+		}
+	}
+	if o.lease == 0 {
+		fmt.Fprintln(stderr, logsGrantUsage)
+		return errors.New("missing required flag: --lease")
+	}
+	if err := logsGrantLimits(o.dayBytes, o.totalBytes); err != nil {
+		return err
+	}
+	if o.copyPath == "" {
+		o.copyPath = "logs-grant-" + strconv.FormatUint(o.lease, 10) + ".json"
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return issueLeaseLogGrant(ctx, o, *genesis, stdout, stderr)
+}
+
+// issueLeaseLogGrant reads the lease and the directory, refuses an ended lease, another account's lease, or
+// a copy that holds a valid grant, then issues the grant. It is the one function both commands call.
+func issueLeaseLogGrant(ctx context.Context, o logsGrantOptions, pin genesisOptions, stdout, stderr io.Writer) error {
+	endpoints, err := tenantclient.ParseEndpoints(o.chain)
+	if err != nil {
+		return fmt.Errorf("--chain: %w", err)
+	}
+	if err := checkChainTrust(endpoints, o.trustRPC, stderr); err != nil {
+		return err
+	}
+	seed, err := loadWalletSeed(o.wallet)
+	if err != nil {
+		return err
+	}
+	defer zeroBytes(seed)
+	consumerKey := ed25519.NewKeyFromSeed(seed)
+	var consumer [32]byte
+	copy(consumer[:], consumerKey.Public().(ed25519.PublicKey))
+
+	storageSeed, err := loadWalletSeed(o.key)
+	if err != nil {
+		return err
+	}
+	storageKey := ed25519.NewKeyFromSeed(storageSeed)
+	zeroBytes(storageSeed)
+	mldsaSeed, err := compositesig.ReadSeedFile(grantSeedPath(o.key))
+	if err != nil {
+		return fmt.Errorf("%s: run `tenantctl object grant-key --key %s` first: %w", grantSeedPath(o.key), o.key, err)
+	}
+	grantKey, err := tenantobjects.NewGrantKey(storageKey, mldsaSeed)
+	zeroBytes(mldsaSeed)
+	if err != nil {
+		return err
+	}
+	defer grantKey.Wipe()
+
+	rpc, err := blockchainbridge.NewRPCClient(endpoints[0], &http.Client{Timeout: 15 * time.Second})
+	if err != nil {
+		return err
+	}
+	client, err := tenantclient.NewClient(endpoints[0], seed, &http.Client{Timeout: 15 * time.Second})
+	if err != nil {
+		return err
+	}
+	genesis, err := resolveSigningGenesis(ctx, client, o.wallet, pin, stderr)
+	if err != nil {
+		return err
+	}
+
+	lease, err := tenantobjects.Registry{RPC: rpc}.Lease(ctx, o.lease)
+	if err != nil {
+		return err
+	}
+	if lease.Consumer != consumer {
+		return fmt.Errorf("lease %d belongs to account %x, not to --wallet: no grant made", o.lease, lease.Consumer)
+	}
+	finalized, err := queueregistry.NewChainReader(queueregistry.NewHTTPRPC(endpoints[0]), "").FinalizedHeight()
+	if err != nil {
+		return fmt.Errorf("read the finalized height: %w", err)
+	}
+	if expiry := tenantobjects.ExpiryForLeaseEnd(lease.End); finalized >= expiry {
+		return fmt.Errorf("lease %d has ended (its grant would expire at block %d, the chain is at %d): no grant made", o.lease, expiry, finalized)
+	}
+	if err := refuseOverValidCopy(o.copyPath, finalized, o.renew); err != nil {
+		return err
+	}
+
+	directory, err := directoryFor(ctx, rpc, objectFlags{mailboxes: o.mailboxes, mailboxCA: o.mailboxCA, allowHTTP: o.allowHTTP}, pin)
+	if err != nil {
+		return err
+	}
+	listing, err := directory.List(ctx)
+	if err != nil {
+		return fmt.Errorf("read the storage nodes: %w", err)
+	}
+	for _, problem := range listing.Problems {
+		fmt.Fprintf(stderr, "note: %s\n", problem)
+	}
+	encryptionKey, found, err := client.EncryptionKey(ctx, lease.Provider)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("%w: provider %x (lease %d)", tenantclient.ErrNoEncryptionKey, lease.Provider, o.lease)
+	}
+	recipient, err := hybridkem.NewPublicKey(encryptionKey)
+	if err != nil {
+		return fmt.Errorf("the provider's published encryption key is malformed: %w", err)
+	}
+
+	err = issueLogGrant(ctx, logGrantPlan{
+		Genesis:    genesis,
+		Lease:      o.lease,
+		Provider:   lease.Provider,
+		LeaseEnd:   lease.End,
+		Finalized:  finalized,
+		Now:        time.Now(),
+		Records:    listing.Records,
+		Want:       maxLogNodes,
+		DayBytes:   o.dayBytes,
+		TotalBytes: o.totalBytes,
+		Key:        grantKey,
+		Consumer:   consumerKey,
+		Recipient:  recipient,
+		Mailboxes:  splitLocators(o.mailboxes),
+		CopyPath:   o.copyPath,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "log grant issued for lease %d: copy %s, valid until block %d, %d mailbox(es)\n",
+		o.lease, o.copyPath, tenantobjects.ExpiryForLeaseEnd(lease.End), len(splitLocators(o.mailboxes)))
+	return nil
+}
