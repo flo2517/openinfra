@@ -178,6 +178,11 @@ wait_until 60 1 "the Agent to exit" bash -c "! kill -0 $old_pid 2>/dev/null || g
 old_dir="$test_dir/agent-before-rotation"
 cp -a "$agent_dir" "$old_dir" || fail "could not keep the state folder from before the rotation"
 cp "$agent_dir/start.log" "$agent_dir/start-before-rotation.log"
+# The library exports the shared dev client identity at its top level, and the enrolling join unset it only in its own
+# subshell. So every later start and join here would present that identity, and an enrolled Agent with TLS_CERT_FILE set
+# presents its old stored leaf and never rejoins (run 51719716014). The restarts below run as the first join did: no
+# shared identity, the stored certificate is the Agent's.
+unset TLS_CERT_FILE TLS_KEY_FILE
 
 # -- 3. the rotation, with the Control Plane up ------------------------------------
 
