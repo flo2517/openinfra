@@ -38,18 +38,10 @@ type replicaRef struct {
 func (r *replicaList) String() string { return fmt.Sprint(len(*r)) }
 
 func (r *replicaList) Set(v string) error {
-	at := strings.LastIndex(v, "@")
-	if at < 0 {
-		return errors.New("--replica must be provider-hex@host:port")
+	ref, err := parseReplicaRef(v)
+	if err != nil {
+		return err
 	}
-	var ref replicaRef
-	ref.providerHex = strings.ToLower(v[:at])
-	b, err := hex.DecodeString(ref.providerHex)
-	if err != nil || len(b) != 32 {
-		return errors.New("--replica: the provider must be 32 bytes of hex")
-	}
-	copy(ref.provider[:], b)
-	ref.addr = v[at+1:]
 	host, _, err := net.SplitHostPort(ref.addr)
 	if err != nil {
 		return fmt.Errorf("--replica: %w", err)
@@ -59,6 +51,55 @@ func (r *replicaList) Set(v string) error {
 	}
 	*r = append(*r, ref)
 	return nil
+}
+
+// remoteReplicaList takes replica addresses that need not be on loopback: recover dials those over TLS, checked
+// against the finalized chain (setReplicaDial), so the loopback-only rule does not apply to it.
+type remoteReplicaList replicaList
+
+func (r *remoteReplicaList) String() string { return fmt.Sprint(len(*r)) }
+
+func (r *remoteReplicaList) Set(v string) error {
+	ref, err := parseReplicaRef(v)
+	if err != nil {
+		return err
+	}
+	*r = append(*r, ref)
+	return nil
+}
+
+// parseReplicaRef reads provider-hex@host:port.
+func parseReplicaRef(v string) (replicaRef, error) {
+	at := strings.LastIndex(v, "@")
+	if at < 0 {
+		return replicaRef{}, errors.New("--replica must be provider-hex@host:port")
+	}
+	var ref replicaRef
+	ref.providerHex = strings.ToLower(v[:at])
+	b, err := hex.DecodeString(ref.providerHex)
+	if err != nil || len(b) != 32 {
+		return replicaRef{}, errors.New("--replica: the provider must be 32 bytes of hex")
+	}
+	copy(ref.provider[:], b)
+	ref.addr = v[at+1:]
+	if _, _, err := net.SplitHostPort(ref.addr); err != nil {
+		return replicaRef{}, fmt.Errorf("--replica: %w", err)
+	}
+	return ref, nil
+}
+
+// anyRemote reports whether a replica address is off loopback, which needs the TLS dialer.
+func anyRemote(refs []replicaRef) bool {
+	for _, r := range refs {
+		host, _, err := net.SplitHostPort(r.addr)
+		if err != nil {
+			return true
+		}
+		if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+			return true
+		}
+	}
+	return false
 }
 
 // defaultRecoverTTL is the lifetime of each signed query. It must leave room
@@ -166,7 +207,7 @@ func runQueueRecover(args []string, out io.Writer) error {
 	chainURL := fs.String("chain-rpc", "", "the chain's JSON-RPC URL, to confirm the bundle at the finalized head")
 	pallet := fs.String("pallet", queueregistry.DefaultPallet, "the queue-registry pallet's name in the runtime")
 	ttl := fs.Duration("ttl", defaultRecoverTTL, "how long each signed request may live (at most 300 seconds)")
-	var addresses replicaList
+	var addresses remoteReplicaList
 	fs.Var(&addresses, "replica", "the address of a replica of the policy: provider-hex@host:port (one per replica; no quorum or list here)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -192,9 +233,15 @@ func runQueueRecover(args []string, out io.Writer) error {
 	if pol.quorum < 1 || pol.quorum > len(pol.replicas) {
 		return fmt.Errorf("refusing: the policy's write quorum %d must satisfy 1 <= W <= %d", pol.quorum, len(pol.replicas))
 	}
-	replicas, err := bindReplicas(pol.replicas, addresses)
+	replicas, err := bindReplicas(pol.replicas, replicaList(addresses))
 	if err != nil {
 		return fmt.Errorf("refusing: %w", err)
+	}
+	var dial replicaDial
+	if anyRemote(replicas) {
+		if dial, err = newReplicaDial(*chainURL, genesis, pol.replicas); err != nil {
+			return fmt.Errorf("refusing: %w", err)
+		}
 	}
 	quorum := pol.quorum
 	statePath := *walletPath + ".queue-" + hex.EncodeToString(queueID) + ".state"
@@ -293,7 +340,7 @@ func runQueueRecover(args []string, out io.Writer) error {
 			for _, name := range d.Nothing {
 				r := byName[name]
 				f := &queueFlags{wallet: *walletPath, agent: r.addr, genesisHex: *genesisHex, acceptGenesis: *acceptGenesis, providerHex: r.providerHex,
-					leaseID: *leaseID, queueID: *queueIDHex, producerHex: hex.EncodeToString(producer[:]), ttl: *ttl}
+					leaseID: *leaseID, queueID: *queueIDHex, producerHex: hex.EncodeToString(producer[:]), ttl: *ttl, dial: dial}
 				var resp queuev1.AppendResponse
 				if err := callQueue(f, "Append", &pending, &resp); err != nil {
 					fmt.Fprintf(out, "resend to %s: %v\n", name, err)
