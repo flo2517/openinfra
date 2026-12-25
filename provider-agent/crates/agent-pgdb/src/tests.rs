@@ -5003,6 +5003,42 @@ mod start_pass_tests {
         );
     }
 
+    /// The start loop starts nothing while the chain cannot be read: the database stays down, and the
+    /// engine is never asked to start it.
+    #[tokio::test]
+    async fn a_database_is_not_started_while_the_chain_cannot_be_read() {
+        let h = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: true,
+        });
+        let pass = h
+            .admission
+            .start_pass(&mut Default::default(), &gate_allowing(), Instant::now())
+            .await;
+        assert!(pass.started.is_empty(), "started while the chain was unreadable");
+        assert_eq!(starts(&h.engine), 0);
+        assert!(!pass.refused.is_empty(), "the refusal must say why");
+    }
+
+    /// A database whose container stopped is started again by the start loop once the chain can be read.
+    /// The start loop keeps nothing in memory that a restart would lose: this pass starts with a fresh
+    /// memory, as the Agent's start loop does after its own restart, and the database record is on disk.
+    #[tokio::test]
+    async fn a_stopped_database_is_started_again_by_a_fresh_start_loop_once_the_chain_reads() {
+        let h = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+        });
+        let pass = h
+            .admission
+            .start_pass(&mut Default::default(), &gate_allowing(), Instant::now())
+            .await;
+        assert_eq!(pass.started, vec![DATABASE_ID.to_string()]);
+        assert_eq!(starts(&h.engine), 1);
+    }
+
     /// a database of another chain is not started, and not written to by the gate, until the
     /// operator confirms the change.
     #[tokio::test]
