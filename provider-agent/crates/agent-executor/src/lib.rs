@@ -3107,6 +3107,39 @@ impl ContainerEngine for BollardEngine {
             }) => return Ok(()),
             Err(error) => return Err(ExecutorError::Engine(error.to_string())),
         };
+        // DP21: a container that still mounts the volume is never left in
+        // place, and never removed with the volume. Only a stopped
+        // managed-database container of this Agent goes, and only without
+        // its volumes (`v: false`). Anything else that mounts it refuses
+        // and keeps the data. The holders are read again after the
+        // removal and again before the overwrite, so a container started
+        // in between is seen before any byte is zeroed.
+        let stopped = self.volume_holders_to_remove(name).await?;
+        for id in &stopped {
+            match self
+                .docker
+                .remove_container(
+                    id,
+                    Some(RemoveContainerOptions {
+                        force: false,
+                        v: false,
+                        ..Default::default()
+                    }),
+                )
+                .await
+            {
+                Ok(())
+                | Err(bollard::errors::Error::DockerResponseServerError {
+                    status_code: 404, ..
+                }) => {}
+                Err(error) => return Err(ExecutorError::Engine(error.to_string())),
+            }
+        }
+        if !self.volume_holders_to_remove(name).await?.is_empty() {
+            return Err(ExecutorError::Engine(
+                "the volume is still in use: its data is kept".to_string(),
+            ));
+        }
         let mountpoint = volume.mountpoint.clone();
         // File IO is blocking; this crate's Docker calls are otherwise
         // all async over bollard's HTTP client, so the overwrite pass
@@ -3120,6 +3153,11 @@ impl ContainerEngine for BollardEngine {
             .map_err(|error| {
                 ExecutorError::Engine(format!("secure delete overwrite failed: {error}"))
             })?;
+        if !self.volume_holders_to_remove(name).await?.is_empty() {
+            return Err(ExecutorError::Engine(
+                "the volume came into use during the delete: its data is kept".to_string(),
+            ));
+        }
         self.docker
             .remove_volume(
                 name,
@@ -3128,6 +3166,71 @@ impl ContainerEngine for BollardEngine {
             .await
             .map_err(|error| ExecutorError::Engine(error.to_string()))
     }
+}
+
+impl BollardEngine {
+    /// The containers that mount `name`, read now (DP21), with the state and
+    /// labels that decide what may be removed. Fails closed on a read error.
+    async fn volume_holders(&self, name: &str) -> Result<Vec<HolderView>, ExecutorError> {
+        let filters = HashMap::from([("volume".to_string(), vec![name.to_string()])]);
+        let containers = self
+            .docker
+            .list_containers(Some(bollard::container::ListContainersOptions::<String> {
+                all: true,
+                filters,
+                ..Default::default()
+            }))
+            .await
+            .map_err(|error| ExecutorError::Engine(error.to_string()))?;
+        Ok(containers
+            .into_iter()
+            .map(|container| HolderView {
+                id: container.id.unwrap_or_default(),
+                state: container.state.unwrap_or_default(),
+                managed_database: container
+                    .labels
+                    .unwrap_or_default()
+                    .get("openinfra.kind")
+                    .map(String::as_str)
+                    == Some("managed-postgres"),
+            })
+            .collect())
+    }
+
+    /// Returns the ids to remove before the volume goes (DP21), or refuses
+    /// with the volume kept. Only a stopped managed-database container of
+    /// this Agent may be removed; a running or unknown holder refuses.
+    async fn volume_holders_to_remove(&self, name: &str) -> Result<Vec<String>, ExecutorError> {
+        let holders = self.volume_holders(name).await?;
+        plan_volume_holders(&holders).map_err(ExecutorError::Engine)
+    }
+}
+
+/// What the volume-removal decision needs to know about one container that mounts a volume.
+#[derive(Debug, Clone, PartialEq)]
+struct HolderView {
+    id: String,
+    state: String,
+    managed_database: bool,
+}
+
+/// DP21: the ids of the stopped managed-database containers among `holders`,
+/// or an error when any holder is not one (a running container, a container
+/// that is not this Agent's database, or an unknown state). An error keeps
+/// the volume and its data.
+fn plan_volume_holders(holders: &[HolderView]) -> Result<Vec<String>, String> {
+    let mut ids = Vec::with_capacity(holders.len());
+    for holder in holders {
+        let stopped = matches!(holder.state.as_str(), "exited" | "created");
+        if !(holder.managed_database && stopped) || holder.id.is_empty() {
+            return Err(
+                "the volume is in use by a container that is not a stopped database container of this Agent: its data is kept"
+                    .to_string(),
+            );
+        }
+        ids.push(holder.id.clone());
+    }
+    Ok(ids)
 }
 
 /// Overwrites every regular file under `root` with zero-bytes, in place --
@@ -14352,6 +14455,52 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{path}: {error}"));
             assert_eq!(record.volume_mounts[0].mount_path, normalised);
         }
+    }
+
+    fn holder(id: &str, state: &str, managed_database: bool) -> HolderView {
+        HolderView {
+            id: id.to_string(),
+            state: state.to_string(),
+            managed_database,
+        }
+    }
+
+    #[test]
+    fn dp21_a_stopped_database_container_is_the_only_one_removed() {
+        let holders = [holder("a", "exited", true), holder("b", "created", true)];
+        assert_eq!(
+            plan_volume_holders(&holders).unwrap(),
+            vec!["a".to_string(), "b".to_string()]
+        );
+    }
+
+    #[test]
+    fn dp21_no_holder_needs_no_removal() {
+        assert!(plan_volume_holders(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn dp21_a_running_database_container_keeps_the_volume() {
+        for state in ["running", "restarting", "paused"] {
+            assert!(plan_volume_holders(&[holder("a", state, true)]).is_err());
+        }
+    }
+
+    #[test]
+    fn dp21_a_container_that_is_not_this_agents_database_keeps_the_volume() {
+        assert!(plan_volume_holders(&[holder("a", "exited", false)]).is_err());
+    }
+
+    #[test]
+    fn dp21_one_refused_holder_keeps_the_volume_even_with_stopped_ones() {
+        let holders = [holder("a", "exited", true), holder("b", "running", true)];
+        assert!(plan_volume_holders(&holders).is_err());
+    }
+
+    #[test]
+    fn dp21_an_unknown_state_or_id_keeps_the_volume() {
+        assert!(plan_volume_holders(&[holder("a", "dead", true)]).is_err());
+        assert!(plan_volume_holders(&[holder("", "exited", true)]).is_err());
     }
 
     #[tokio::test]
