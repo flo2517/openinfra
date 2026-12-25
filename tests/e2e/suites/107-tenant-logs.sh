@@ -404,7 +404,19 @@ row7_metrics_with_control_plane_stopped() {
   # Every sample read before the stop is still there after it.
   awk -F'\t' 'NR==FNR && /^[0-9]+\t/ { seen[$1]=1; next } /^[0-9]+\t/ && !($1 in seen) { exit 1 }' "$dir/up.out" "$dir/down.out" \
     || { log "row 7: a sample read before the stop is missing from the read after it"; return 1; }
-  log "row 7: $(metric_samples "$dir/up.out") samples with the Control Plane up, $(metric_samples "$dir/down.out") with it stopped"
+  # The load is the workload's own: the writer prints a line each second, so its CPU counter must move. A stream of
+  # zeros, or a counter that never moves, fails here. Memory, when the engine reports it, must be held (above zero).
+  local -a cpu_values
+  mapfile -t cpu_values < <(awk -F'\t' '/cpu_ns_total=/ { split($2, a, "[= ]"); print a[2] }' "$dir/down.out")
+  (( ${#cpu_values[@]} >= 2 )) || { cat "$dir/down.out" >&2; log "row 7: fewer than two CPU samples"; return 1; }
+  local cpu_first="${cpu_values[0]}" cpu_last="${cpu_values[${#cpu_values[@]}-1]}"
+  (( cpu_last > cpu_first && cpu_last > 0 )) \
+    || { cat "$dir/down.out" >&2; log "row 7: the CPU counter did not move under the workload ($cpu_first to $cpu_last)"; return 1; }
+  if grep -qE '^[0-9]+	memory_bytes=' "$dir/down.out"; then
+    awk -F'\t' '/memory_bytes=/ { split($2, a, "[= ]"); if (a[2]+0 <= 0) bad=1 } END { exit bad }' "$dir/down.out" \
+      || { cat "$dir/down.out" >&2; log "row 7: a memory sample is zero while the workload runs"; return 1; }
+  fi
+  log "row 7: $(metric_samples "$dir/up.out") samples with the Control Plane up, $(metric_samples "$dir/down.out") with it stopped; CPU $cpu_first to $cpu_last"
 }
 
 row "row 1" row1_submit_with_logs
