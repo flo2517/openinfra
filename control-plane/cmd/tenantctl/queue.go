@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
@@ -46,6 +47,9 @@ type queueFlags struct {
 	acceptGenesis bool
 	// perReplicaLease is set with --replicas-file: each replica is asked with its own lease, so --lease-id is not needed.
 	perReplicaLease bool
+	// dial, when set by a quorum read or ack, gives the transport for a replica: TLS checked as send checks it, or
+	// plaintext on loopback.
+	dial replicaDial
 }
 
 func registerQueueFlags(fs *flag.FlagSet, f *queueFlags) {
@@ -405,7 +409,18 @@ func callQueue(f *queueFlags, method string, msg proto.Message, resp proto.Messa
 		pairs = append(pairs, k, v)
 	}
 	md := metadata.Pairs(pairs...)
-	conn, err := grpc.NewClient(f.agent, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	var creds credentials.TransportCredentials = insecure.NewCredentials()
+	if f.dial != nil {
+		provider, err := queueHex32("--provider-hex", f.providerHex)
+		if err != nil {
+			return err
+		}
+		creds, err = f.dial(f.agent, provider)
+		if err != nil {
+			return fmt.Errorf("replica %s: %w", f.agent, err)
+		}
+	}
+	conn, err := grpc.NewClient(f.agent, grpc.WithTransportCredentials(creds))
 	if err != nil {
 		return err
 	}
