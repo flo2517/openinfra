@@ -1,6 +1,8 @@
 package gateway
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
 	"io"
 	"net"
 	"sync"
@@ -232,5 +234,43 @@ func TestOwnNameReachesItsLiveLeaseWhenAnotherIsUnreachable(t *testing.T) {
 		if err != nil || got != "live:"+string(raw[:5]) {
 			t.Fatalf("visitor %d: got %q, %v; want the live lease's replica", i, got, err)
 		}
+	}
+}
+
+// A lease that accepts the connection and never answers the opening ends at the visitor's
+// budget, not at the opening's own accept window, so the next lease can be tried in time.
+func TestAnOpeningThatNeverAnswersEndsAtTheBudget(t *testing.T) {
+	clk := &clock{now: time.Unix(1_700_000_000, 0)}
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { silent.Close() })
+	go func() {
+		for {
+			c, err := silent.Accept()
+			if err != nil {
+				return
+			}
+			t.Cleanup(func() { c.Close() })
+		}
+	}()
+	gw := ownSNIGateway(t, clk, map[uint64]*sniReplica{1: {ln: silent}})
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw.cfg.TransportKey = priv
+	client, peer := net.Pipe()
+	t.Cleanup(func() { client.Close(); peer.Close() })
+	target := Target{Endpoint: silent.Addr().String(), ContainerPort: 8080, Digest: [32]byte{1}}
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+	start := time.Now()
+	_, _, refused, err := dialOpened(gw, dialer, client, 1, 0, target, time.Now().Add(300*time.Millisecond))
+	if err == nil || !refused {
+		t.Fatalf("a silent opening: err %v, refused %v; want a refused opening", err, refused)
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("the silent opening took %v; the budget was 300ms", took)
 	}
 }
