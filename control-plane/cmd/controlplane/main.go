@@ -356,6 +356,15 @@ func run() error {
 		// ADR-027 §2/§3: CompleteJoin issues an enrollment certificate when
 		// asked (tls_public_key set), and RenewCertificate becomes callable.
 		service.SetCertificateAuthority(ca)
+		// For a test stack that has to see a renewal: the lifetime can only be shortened.
+		leafTTL, err := pki.ParseLeafTTL(os.Getenv("OPENINFRA_LEAF_CERTIFICATE_TTL"))
+		if err != nil {
+			return fmt.Errorf("OPENINFRA_LEAF_CERTIFICATE_TTL: %w", err)
+		}
+		if leafTTL != pki.DefaultLeafTTL {
+			slog.Warn("certificates are issued with a shortened lifetime", "lifetime", leafTTL)
+		}
+		service.SetCertificateLifetime(leafTTL)
 		service.SetRenewalNonceStore(providerjoin.NewRedisRenewalNonceStore(redisClient))
 	}
 	// Independently drives provider_chain_registrations rows left in
