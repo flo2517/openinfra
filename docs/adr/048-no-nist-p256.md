@@ -183,9 +183,9 @@ Checked on `main`:
 - `blockchain/Cargo.lock` (`libp2p-quic`, `libp2p-tls`, `litep2p`).
 - `control-plane/go.mod` (Go 1.25, where `tls.X25519MLKEM768` is available).
 
-## Amendment 1: public image hosts (Proposed)
+## Amendment 1: public image hosts (Accepted, 2026-12-25)
 
-Status: Proposed, for the repository owner. Not in force until accepted.
+Status: Accepted by the repository owner on 2026-12-25, after the security review. In force from that date.
 
 **What the owner decides.** §1 allows RSA for browser-facing certificates only, with 3072 bits or more. This amendment adds one more use of RSA, from 2048 bits, for one client. P-256, P-384 and P-521 stay prohibited everywhere, this client included.
 
