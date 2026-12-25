@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/queuenode"
 	"github.com/openinfra/network/internal/queueregistry"
 	"github.com/openinfra/network/internal/queuereplica"
@@ -39,6 +40,8 @@ type nodeSetup struct {
 	NodeKeyFile  string // with CertFile: the node signs its confirmations; empty: unsigned
 	CertFile     string
 	Registry     queueregistry.Chain
+	// AccountKey is the key in force for a consumer account. Nil checks the account bytes.
+	AccountKey func(account [32]byte) ([32]byte, error)
 	// PresentKey reads the key that signs for the account at the finalized head (ADR-049
 	// Amendment 6). A signing node uses it to check its certificate (QG73); it never falls back to
 	// the account key when the read fails.
@@ -109,13 +112,17 @@ func openNode(s nodeSetup) (*queuenode.Node, *queuestore.Store, error) {
 	}
 	store, err := queuestore.Open(queuestore.Config{
 		Enabled: true, Dir: filepath.Clean(s.StoreDir), StateDir: stateDir, Now: time.Now,
-		// Space is freed only after every consumer on the policy's list acks (Amendment 5).
-		Consumers: func(queueID []byte) [][32]byte {
+		// Space is freed only after every consumer on the policy's list acks (Amendment 5). The consumers and
+		// the producers come from one read of the admission; a queue not admitted lists nobody.
+		Policy: func(queueID []byte) (consumers, producers [][32]byte) {
 			a, ok := s.Admissions.Admitted(queueID)
 			if !ok {
-				return nil
+				return nil, nil
 			}
-			return a.Policy.Consumers
+			for _, p := range a.Policy.Producers {
+				producers = append(producers, compositesig.ShortID(p))
+			}
+			return a.Policy.Consumers, producers
 		},
 		BlockHeight: func() uint64 {
 			if h, err := s.Registry.FinalizedHeight(); err == nil {
@@ -131,7 +138,7 @@ func openNode(s nodeSetup) (*queuenode.Node, *queuestore.Store, error) {
 		Enabled: true, ListenAddr: s.ListenAddr, TLS: s.TLS, PublicListen: s.PublicListen, Store: store, Leases: s.Leases,
 		MaxQueueBytes: s.MaxQueueBytes, MaxTotalBytes: s.MaxTotalBytes,
 		Genesis: s.Genesis, Provider: s.Provider, ReplayDir: filepath.Clean(s.ReplayDir),
-		Admissions: s.Admissions, Registry: s.Registry, Signer: signer, Certificate: cert,
+		Admissions: s.Admissions, Registry: s.Registry, Signer: signer, Certificate: cert, AccountKey: s.AccountKey,
 		PresentKey: s.PresentKey,
 		Repair:     s.Repair,
 	})

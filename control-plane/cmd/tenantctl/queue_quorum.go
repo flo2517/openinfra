@@ -1,15 +1,25 @@
 package main
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"os"
 	"time"
 
+	"google.golang.org/grpc/credentials"
+
+	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/hybridkem"
 	"github.com/openinfra/network/internal/queueconsume"
+	"github.com/openinfra/network/internal/queuequorum"
+	"github.com/openinfra/network/internal/queueregistry"
+	"github.com/openinfra/network/internal/queuetls"
+	"github.com/openinfra/network/pkg/tenantclient"
 	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
 )
 
@@ -51,7 +61,8 @@ func (src *quorumSource) useReplicasFile(f *queueFlags) error {
 }
 
 // replicasFor binds the replicas of the confirmed policy: from --replica addresses, or from --replicas-file.
-func (src quorumSource) replicasFor(policy [][32]byte) ([]replicaRef, error) {
+// tls is true where the call dials every replica over TLS (receive and ack); the other calls stay on loopback.
+func (src quorumSource) replicasFor(policy [][32]byte, tls bool) ([]replicaRef, error) {
 	if src.replicasPath == "" {
 		return bindReplicas(policy, src.addresses)
 	}
@@ -59,14 +70,14 @@ func (src quorumSource) replicasFor(policy [][32]byte) ([]replicaRef, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The tenant path has no TLS yet: every replica the read or ack dials is on loopback, as --replica requires.
+	// Without TLS (dead-letter, recover) every replica must be on loopback, as --replica requires.
 	seenAddr := map[string]bool{}
 	for _, r := range routes {
 		host, _, err := net.SplitHostPort(r.url)
 		if err != nil {
 			return nil, fmt.Errorf("--replicas-file: %w", err)
 		}
-		if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+		if ip := net.ParseIP(host); !tls && (ip == nil || !ip.IsLoopback()) {
 			return nil, fmt.Errorf("--replicas-file: replica %x address %s must be a loopback address: the tenant path has no TLS yet", r.entry.Provider[:4], r.url)
 		}
 		if seenAddr[r.url] {
@@ -77,21 +88,29 @@ func (src quorumSource) replicasFor(policy [][32]byte) ([]replicaRef, error) {
 	return bindRoutes(policy, routes)
 }
 
-// bindRoutes matches a replicas file to the policy's replica set. Each policy replica has exactly one entry,
-// and a node key counts once: two entries that share a node key are refused, not counted twice.
+// bindRoutes matches a replicas file to the policy's replica set. Each policy replica has exactly one entry.
+// Two entries that share a node key are tolerated only when both are off loopback: the TLS handshake counts
+// the node key of each, so the second provider is unavailable on its own. A loopback replica has no handshake,
+// so a shared key with a loopback entry refuses the file, as before.
 func bindRoutes(policy [][32]byte, routes []replicaRoute) ([]replicaRef, error) {
 	byProvider := map[[32]byte]replicaRoute{}
-	providerOfKey := map[[32]byte][32]byte{}
+	ownerOfKey := map[[32]byte][32]byte{}
+	remoteOf := map[[32]byte]bool{}
 	for _, r := range routes {
 		p := r.entry.Provider
 		if _, dup := byProvider[p]; dup {
 			return nil, fmt.Errorf("--replicas-file lists %x twice", p[:4])
 		}
-		if other, dup := providerOfKey[r.entry.Key]; dup {
-			return nil, fmt.Errorf("--replicas-file: %x and %x share one node key; a node counts once", other[:4], p[:4])
+		rem := anyRemote([]replicaRef{{addr: r.url}})
+		if other, dup := ownerOfKey[r.entry.Key]; dup {
+			if !(rem && remoteOf[other]) {
+				return nil, fmt.Errorf("--replicas-file: %x and %x share one node key; a node counts once", other[:4], p[:4])
+			}
+		} else {
+			ownerOfKey[r.entry.Key] = p
 		}
 		byProvider[p] = r
-		providerOfKey[r.entry.Key] = p
+		remoteOf[p] = rem
 	}
 	inPolicy := map[[32]byte]bool{}
 	for _, id := range policy {
@@ -337,7 +356,10 @@ func receiveQuorum(out io.Writer, f *queueFlags, queueBytes []byte, req *queuev1
 	if err != nil {
 		return fmt.Errorf("refusing: the replica set and quorum are not confirmed by the finalized chain: %w", err)
 	}
-	replicas, err := src.replicasFor(pol.replicas)
+	if err := setReplicaDial(f, src, pol.replicas); err != nil {
+		return fmt.Errorf("refusing: %w", err)
+	}
+	replicas, err := src.replicasFor(pol.replicas, f.dial != nil)
 	if err != nil {
 		return fmt.Errorf("refusing: %w", err)
 	}
@@ -439,7 +461,10 @@ func ackQuorum(out io.Writer, f *queueFlags, queueBytes []byte, producer [32]byt
 	if err != nil {
 		return fmt.Errorf("refusing: the replica set and quorum are not confirmed by the finalized chain: %w", err)
 	}
-	replicas, err := src.replicasFor(pol.replicas)
+	if err := setReplicaDial(f, src, pol.replicas); err != nil {
+		return fmt.Errorf("refusing: %w", err)
+	}
+	replicas, err := src.replicasFor(pol.replicas, f.dial != nil)
 	if err != nil {
 		return fmt.Errorf("refusing: %w", err)
 	}
@@ -471,4 +496,72 @@ func markQuorum(recPath string, queueBytes []byte, producer [32]byte) error {
 	}
 	rec.Quorum = true
 	return saveConsumerRecord(recPath, rec)
+}
+
+// replicaDial is the transport for one replica of the confirmed policy.
+type replicaDial func(addr string, provider [32]byte) (credentials.TransportCredentials, error)
+
+// newReplicaDial builds the dialer for a quorum read or ack: TLS off loopback, with the replica's certificate checked
+// under the provider's present key at the finalized head and the policy's replica set, exactly as send checks it.
+func newReplicaDial(chainURL string, genesis [32]byte, replicaSet [][32]byte) (replicaDial, error) {
+	endpoints, err := tenantclient.ParseEndpoints(chainURL)
+	if err != nil {
+		return nil, fmt.Errorf("--chain-rpc: %w", err)
+	}
+	if err := checkChainTrust(endpoints, false, os.Stderr); err != nil {
+		return nil, err
+	}
+	// The node behind --chain-rpc must be the chain the command was given (as send checks it): receive and ack
+	// read the policy's record and the leases from it, so a node of another chain must be refused here.
+	if err := checkRPCGenesis(queueregistry.NewHTTPRPC(endpoints[0]), genesis); err != nil {
+		return nil, err
+	}
+	rpc, err := blockchainbridge.NewRPCClient(endpoints[0], &http.Client{Timeout: 10 * time.Second})
+	if err != nil {
+		return nil, err
+	}
+	reg, err := blockchainbridge.NewReadOnlyRegistrar(rpc)
+	if err != nil {
+		return nil, err
+	}
+	reader := queuequorum.RegistrarReader{R: reg}
+	presentKeyAt := func(ctx context.Context, p [32]byte) ([32]byte, error) {
+		head, err := reader.R.ReadHead(ctx)
+		if err != nil {
+			return [32]byte{}, err
+		}
+		return reader.R.PresentKeyAt(ctx, head, p)
+	}
+	keys := newNodeKeys()
+	return func(addr string, provider [32]byte) (credentials.TransportCredentials, error) {
+		p := provider
+		creds, err := replicaCredentials(addr, queuetls.Expect{
+			Genesis: genesis, ReplicaSet: replicaSet, Provider: &p,
+			PresentKey: func(x [32]byte) ([32]byte, error) { return presentKeyAt(context.Background(), x) },
+			Now:        time.Now,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return countedCredentials{TransportCredentials: creds, keys: keys, provider: provider}, nil
+	}, nil
+}
+
+// setReplicaDial makes the quorum's calls TLS to every replica off loopback, checked as send checks them.
+// Without a chain endpoint there is nothing to check a certificate against, so no dialer is set: the replicas
+// must then all be on loopback, which the replicas-file guard enforces.
+func setReplicaDial(f *queueFlags, src quorumSource, replicaSet [][32]byte) error {
+	if src.chainURL == "" {
+		return nil
+	}
+	genesis, err := queueHex32("--genesis-hex", f.genesisHex)
+	if err != nil {
+		return err
+	}
+	dial, err := newReplicaDial(src.chainURL, genesis, replicaSet)
+	if err != nil {
+		return err
+	}
+	f.dial = dial
+	return nil
 }

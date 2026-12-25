@@ -17,9 +17,11 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/openinfra/network/internal/blockchainbridge"
@@ -361,7 +363,7 @@ func quorumTransport(p *queuequorum.SignedProducer, out io.Writer) func(context.
 				reason = "no answer within the replica timeout, not counted"
 			}
 			if err, ok := res.Failed[r.Name]; ok && err != nil {
-				reason = err.Error()
+				reason = replicaReason(err)
 			}
 			missing = append(missing, fmt.Sprintf("%s (%s)", r.Name, reason))
 		}
@@ -480,4 +482,16 @@ func runQueueCheckReplicas(args []string, out io.Writer) error {
 	}
 	fmt.Fprintf(out, "replicas: %d ok (form, genesis, dates and signature checked)\n", len(routes))
 	return nil
+}
+
+// fullReplicaReason is what the send says for a replica whose queue is full. It is not a failure of the node: the
+// space comes back after acknowledgement and retention (ADR-060 Amendment 8).
+const fullReplicaReason = "queue full on this replica: space comes back after the messages are acknowledged and retention has passed"
+
+// replicaReason is what the send says for one replica's error. A full queue is not a failure of the node.
+func replicaReason(err error) string {
+	if status.Code(err) == codes.ResourceExhausted {
+		return fullReplicaReason
+	}
+	return err.Error() + proxyHint(err)
 }

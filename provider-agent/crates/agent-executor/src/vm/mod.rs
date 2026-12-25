@@ -21,7 +21,7 @@
 //! request shape, deliberately not `agent_api::proto::DeployRequest` --
 //! the next PR's job is threading a real wire request through to it.
 
-/// VH37: refuses to start the VM backend under settings other than the ones its VMs were started
+/// refuses to start the VM backend under settings other than the ones its VMs were started
 /// under, while one of them still holds capacity (it may still run). With no such VM, the new
 /// settings are recorded.
 fn effective_vm_settings(
@@ -54,7 +54,7 @@ fn effective_vm_settings(
                 state.store_vm_settings(&wanted).map_err(recording)?;
                 return Ok(settings.clone());
             }
-            // VH43: the VMs that run keep the settings they were started with; the Agent goes on with
+            // the VMs that run keep the settings they were started with; the Agent goes on with
             // the recorded ones and says so at each start, until no VM is left.
             error!(
                 ?holding,
@@ -69,7 +69,7 @@ fn effective_vm_settings(
     }
 }
 
-/// VH38: the workloads of VMs that still hold capacity (they may run), by workload id. The Agent
+/// the workloads of VMs that still hold capacity (they may run), by workload id. The Agent
 /// with the VM option off refuses to start while there are any: nothing else would stop them.
 /// A Failed record without a handle holds only while a name file says a VMM may run under its
 /// key; a deploy that failed before any VM existed holds nothing.
@@ -87,7 +87,7 @@ pub fn vms_holding_capacity(
     let sockets_dir = sockets_dir.as_path();
     let mut held = Vec::new();
     for record in state.workloads()? {
-        // VH44: every VM record that is not Stopped counts (room and disk): a Failed one may still
+        // every VM record that is not Stopped counts (room and disk): a Failed one may still
         // run its VMM or keep its disk until its term.
         if record.runtime != WorkloadRuntime::Vm || record.phase == WorkloadPhase::Stopped {
             continue;
@@ -219,7 +219,7 @@ pub struct VmDeployRequest {
     pub egress_mbps: i32,
 }
 
-/// VH12: the handle a VM of this workload has, from the workload id alone: the VM key of its name.
+/// the handle a VM of this workload has, from the workload id alone: the VM key of its name.
 /// For tests of the router: the name file a VM under this workload's key would leave in `root`.
 #[cfg(test)]
 pub(crate) fn write_name_file_for_tests(root: &std::path::Path, workload_id: &str) {
@@ -284,7 +284,7 @@ pub struct VmExecutor {
     state: Arc<LocalState>,
     settings: ExecutorSettings,
     image_fetcher: Arc<dyn ImageFetcher>,
-    /// One lock per LocalState, shared by every VM executor on it (VH57): a full start that
+    /// One lock per LocalState, shared by every VM executor on it: a full start that
     /// replaces the stop-only executor cannot run beside it.
     operation_lock: Arc<Mutex<()>>,
     /// Bytes promised to the downloads under way, each one the VM disk limit.
@@ -292,7 +292,7 @@ pub struct VmExecutor {
     /// Tests only: a download's promise in place of the real one, so the tests run on a small disk.
     #[cfg(test)]
     test_reservation: Option<u64>,
-    /// VH43: false when the VM option is off and VMs are left: the executor stops them and ends
+    /// false when the VM option is off and VMs are left: the executor stops them and ends
     /// their leases, and refuses every new VM.
     accepts_new: bool,
     /// The isolation table is looked at on every lease pass, with the runner and the range
@@ -528,7 +528,7 @@ impl VmExecutor {
 }
 
 impl VmExecutor {
-    /// VH43: with the VM option off but VMs left, the executor only stops them and ends their
+    /// with the VM option off but VMs left, the executor only stops them and ends their
     /// leases; it refuses any new VM.
     pub async fn connect_stop_only(
         state: Arc<LocalState>,
@@ -551,9 +551,9 @@ impl VmExecutor {
         settings: ExecutorSettings,
         stop_only: bool,
     ) -> Result<Self, ExecutorError> {
-        // VH2: hands each VM's files to the VMM account, which only root can do.
+        // hands each VM's files to the VMM account, which only root can do.
         check_agent_privilege(unsafe_effective_uid())?;
-        // VH37, VH43: the settings the VMs run under must not change while one of them is not stopped.
+        // the settings the VMs run under must not change while one of them is not stopped.
         let settings = effective_vm_settings(&state, &settings)?;
         // ADR-079 amendment 1: the VMs' addresses come from an operator subnet, and their
         // traffic is confined by the shared isolation table, which must be loaded.
@@ -562,7 +562,7 @@ impl VmExecutor {
                 "the VM backend is refused: OPENINFRA_AGENT_VM_SUBNET is not set".to_string(),
             )
         })?;
-        // VH2: the VMM's folders must lie outside the Agent's state directory, which only root reads.
+        // the VMM's folders must lie outside the Agent's state directory, which only root reads.
         if settings
             .vm_sockets_dir
             .components()
@@ -800,8 +800,8 @@ impl VmExecutor {
             // ADR-034 §5: Cinder volumes and VM boot disks are
             // deliberately separate mechanisms -- attaching a Cinder
             // volume to a VM workload is out of scope (ADR-034 §8), and
-            // `DeployRequest.volumes` is ignored entirely on this path,
-            // the same way `vm` is already ignored on the Docker path.
+            // a VM request with `DeployRequest.volumes` is refused before
+            // it reaches this path.
             volume_mounts: Vec::new(),
             // ADR-035 §5: this ADR says nothing about VM-workload
             // security groups (out of scope); a VM record never carries
@@ -853,7 +853,7 @@ impl VmExecutor {
     /// any validation, image fetch, or capacity reservation runs -- never
     /// a silent no-op, and never something a malformed request could
     /// short-circuit past.
-    /// VH4: refuses a fresh VM when the disks already reserved for the Agent's VMs, each
+    /// refuses a fresh VM when the disks already reserved for the Agent's VMs, each
     /// at the operator's limit, do not fit the free space. The reservation counts every VM
     /// that holds capacity, including the one being deployed (it is already recorded as
     /// starting), so several VMs cannot together fill the disk.
@@ -925,12 +925,12 @@ impl VmExecutor {
             )));
         }
 
-        // VH25: a repeated deploy never acts on a handle another workload's name holds.
+        // a repeated deploy never acts on a handle another workload's name holds.
         if reservation == Reservation::Existing {
             self.disown_stale_handle(&mut record)?;
         }
 
-        // VH30: a repeated deploy does not cancel a stop in progress, as the container path refuses.
+        // a repeated deploy does not cancel a stop in progress, as the container path refuses.
         if record.phase == WorkloadPhase::Stopping {
             return Err(ExecutorError::InvalidRequest(format!(
                 "workload {} is being stopped",
@@ -971,7 +971,7 @@ impl VmExecutor {
 
         // The download's own disk is promised before the space is checked, so the check counts it.
         let promise = self.promise_download(self.download_reservation());
-        // VH4: the disk every VM may grow to is reserved against the free
+        // the disk every VM may grow to is reserved against the free
         // space before any image is downloaded. Checked for a fresh VM only.
         if record.vm_handle.is_none() {
             if let Err(error) = self.check_disk_reservation() {
@@ -1028,7 +1028,7 @@ impl VmExecutor {
             }
         };
 
-        // VH4: the image's declared virtual size must fit the operator's limit, and
+        // the image's declared virtual size must fit the operator's limit, and
         // that limit is what was reserved above.
         if record.vm_handle.is_none() {
             let limit = self.settings.vm_disk_limit_bytes;
@@ -1065,7 +1065,7 @@ impl VmExecutor {
                     }
                 };
                 record.vm_handle = Some(handle.clone());
-                // VH26: a new VM has no limit yet, whatever the dropped one had.
+                // a new VM has no limit yet, whatever the dropped one had.
                 record.rate_limited = false;
                 record.phase = WorkloadPhase::Starting;
                 if let Err(error) = self.state.store_workload(&record) {
@@ -1087,14 +1087,14 @@ impl VmExecutor {
             self.state.store_workload(&record)?;
         }
         if let Err(error) = self.engine.start(&handle).await {
-            // VH14: with cloud-hypervisor the VM boots as its VMM starts, so a start that failed to
+            // with cloud-hypervisor the VM boots as its VMM starts, so a start that failed to
             // answer may still have a running VM. Remove it now if we can; the handle stays on the
             // record, so a later stop or retire removes it if we cannot.
             match self.remove_recorded(&record.workload_id, &handle).await {
-                // VH20: a removed VM leaves no handle, so a retried deploy creates a new one.
+                // a removed VM leaves no handle, so a retried deploy creates a new one.
                 Ok(()) | Err(ExecutorError::NotFound(_)) => {
                     record.vm_handle = None;
-                    // VH26: with no handle there is no limit on a VM; the next one is set again.
+                    // with no handle there is no limit on a VM; the next one is set again.
                     record.rate_limited = false;
                 }
                 Err(cleanup) => {
@@ -1152,10 +1152,10 @@ impl VmExecutor {
             return Ok(());
         }
         self.disown_stale_handle(&mut record)?;
-        // VH12: a VM record without a handle may still have a VMM (an Agent killed between spawn and
+        // a VM record without a handle may still have a VMM (an Agent killed between spawn and
         // record), so the VM is removed by its key, which the workload id gives without the record.
         let Some(handle) = record.vm_handle.clone() else {
-            // VH19: without a recorded handle, only a VM whose key names this workload is removed.
+            // without a recorded handle, only a VM whose key names this workload is removed.
             self.remove_unrecorded(workload_id).await?;
             record.phase = WorkloadPhase::Stopped;
             self.state.store_workload(&record)?;
@@ -1173,7 +1173,7 @@ impl VmExecutor {
         // A failed VM too: its disk goes with the stop.
         record.phase = WorkloadPhase::Stopping;
         self.state.store_workload(&record)?;
-        // VH14: a VMM that refuses or does not answer the shutdown is removed all the same. The
+        // a VMM that refuses or does not answer the shutdown is removed all the same. The
         // remove kills it; a stop that stops here would hold the lease for ever.
         if let Err(error) = self.shut_down(&handle).await {
             warn!(%workload_id, %handle, %error, "shutdown failed; the VM is removed instead");
@@ -1188,7 +1188,7 @@ impl VmExecutor {
         Ok(())
     }
 
-    /// VH19: removes a VM of a workload whose record has no handle, but only when the name recorded for
+    /// removes a VM of a workload whose record has no handle, but only when the name recorded for
     /// its key is this workload's own name. Another name, or none, means nothing here is this
     /// workload's, and nothing is removed. Called under the operation lock.
     async fn remove_unrecorded(&self, workload_id: &str) -> Result<(), ExecutorError> {
@@ -1203,7 +1203,7 @@ impl VmExecutor {
         }
     }
 
-    /// VH21: the name the key's name file holds, if any. A file that cannot be read is an error,
+    /// the name the key's name file holds, if any. A file that cannot be read is an error,
     /// not "nothing here": a VMM may still run under that key.
     fn name_held_by(&self, key: &str) -> Result<Option<String>, ExecutorError> {
         // A recorded handle is always a VM key, since the engine makes only keys. Anything else is a
@@ -1225,7 +1225,7 @@ impl VmExecutor {
         }
     }
 
-    /// VH24: a recorded handle is this workload's only while the name its key holds is this
+    /// a recorded handle is this workload's only while the name its key holds is this
     /// workload's, or none is held. Another name means the key is another VM's now, so the record
     /// drops the handle and stores that, and the path goes on as for a record without one. This runs
     /// before any shutdown, so no other workload's VM is shut down through a stale handle.
@@ -1236,14 +1236,14 @@ impl VmExecutor {
         if !self.handle_is_ours(&record.workload_id, &handle)? {
             warn!(workload_id = %record.workload_id, %handle, "the recorded VM key holds another workload's name; the handle is dropped");
             record.vm_handle = None;
-            // VH26: the limit went with the dropped handle, so the next VM's is set again.
+            // the limit went with the dropped handle, so the next VM's is set again.
             record.rate_limited = false;
             self.state.store_workload(&*record)?;
         }
         Ok(())
     }
 
-    /// VH25: whether a recorded handle is this workload's, read without writing anything: the name
+    /// whether a recorded handle is this workload's, read without writing anything: the name
     /// its key holds is this workload's, or none is held. Shared by every path that reads a handle.
     fn handle_is_ours(&self, workload_id: &str, handle: &str) -> Result<bool, ExecutorError> {
         Ok(self
@@ -1251,7 +1251,7 @@ impl VmExecutor {
             .is_none_or(|held| held == format!("openinfra-{workload_id}")))
     }
 
-    /// VH21: the one check before a recorded handle is removed, for every path that removes one. A
+    /// the one check before a recorded handle is removed, for every path that removes one. A
     /// name file that holds another workload's name means the key is another VM's, so nothing is
     /// removed here.
     async fn remove_recorded(&self, workload_id: &str, handle: &str) -> Result<(), ExecutorError> {
@@ -1288,7 +1288,7 @@ impl VmExecutor {
             _ => return Ok(false),
         }
         self.state.retire_workload(workload_id)?;
-        // VH12/VH14: a record without a handle is removed by its key, and a shutdown that fails
+        // a record without a handle is removed by its key, and a shutdown that fails
         // does not stop the remove.
         match record.vm_handle.clone() {
             Some(handle) => {
@@ -1300,7 +1300,7 @@ impl VmExecutor {
                     Err(error) => return Err(error),
                 }
             }
-            // VH19: without a recorded handle, only a VM whose key names this workload is removed.
+            // without a recorded handle, only a VM whose key names this workload is removed.
             None => self.remove_unrecorded(workload_id).await?,
         }
         record.vm_handle = None;
@@ -1352,7 +1352,7 @@ impl VmExecutor {
     async fn stop_keeping_volumes(&self, workload_id: &str) -> Result<bool, ExecutorError> {
         let _guard = self.operation_lock.lock().await;
         let mut record = self.state.workload(workload_id)?;
-        // VH32: a handle another workload's name holds is never shut down.
+        // a handle another workload's name holds is never shut down.
         self.disown_stale_handle(&mut record)?;
         let ran = record.phase.consumes_capacity();
         if record.phase.is_over() || record.phase == WorkloadPhase::Stopping {
@@ -1383,7 +1383,7 @@ impl VmExecutor {
         self.disown_stale_handle(&mut record)?;
         record.rate_limited = false;
         if let Some(handle) = record.vm_handle.take() {
-            // VH33: a VM stop_keeping_data already shut down answers a second shutdown with an error. As
+            // a VM stop_keeping_data already shut down answers a second shutdown with an error. As
             // in stop, that failure is logged and the removal goes on, so the disk and slot are freed.
             if let Err(error) = self.shut_down(&handle).await {
                 warn!(%workload_id, %handle, %error, "shutdown failed; the VM is removed instead");
@@ -1436,7 +1436,7 @@ impl VmExecutor {
     /// of `ContainerEngine::inspect`/`container_id`, and scoped to
     /// `runtime == Vm` records only so a Docker-workload record recovered
     /// by `DockerExecutor::recover` is never touched twice.
-    /// VH35: a slot record with no name record and no VM folder is left by a create that stopped
+    /// a slot record with no name record and no VM folder is left by a create that stopped
     /// before it named the VM (the slot is written first). No guard or VMM can use that slot, so
     /// a restart frees it instead of keeping it taken forever. A record whose name or folder is
     /// there is left alone.
@@ -1463,7 +1463,7 @@ impl VmExecutor {
             let Some(key) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            // VH36 (low): a path that cannot be looked at is held, not absent.
+            // (low): a path that cannot be looked at is held, not absent.
             let held = |path: &std::path::Path| path.try_exists().unwrap_or(true);
             if !cloud_hypervisor::is_vm_key(key)
                 || held(&cloud_hypervisor::name_file(root, key))
@@ -1481,7 +1481,7 @@ impl VmExecutor {
         Ok(())
     }
 
-    /// VH40: a VM on disk (a name record) that no workload record holds is seen by nothing. It is
+    /// a VM on disk (a name record) that no workload record holds is seen by nothing. It is
     /// logged with its key, and left for an operator: the Agent never removes it by itself.
     fn report_unrecorded_vms(&self) -> Result<(), ExecutorError> {
         let root = self.settings.vm_sockets_dir.as_path();
@@ -1541,20 +1541,20 @@ impl VmExecutor {
                 continue;
             }
             let read_phase = record.phase;
-            // VH39: a workload the Agent has closed (retired, or given up) is stopped, whatever its
+            // a workload the Agent has closed (retired, or given up) is stopped, whatever its
             // phase: its lease is over. The lease pass completes the stop, as for a Stopping record.
             if self.state.is_retired(&record.workload_id)? {
                 record.phase = WorkloadPhase::Stopping;
                 self.store_recovered(&record, read_phase).await?;
                 continue;
             }
-            // VH28: a stop the Agent did not finish stays a stop. The lease pass completes it (as for
+            // a stop the Agent did not finish stays a stop. The lease pass completes it (as for
             // containers, KC12), so a VM already shut down is removed, and a running one is shut down.
             if record.phase == WorkloadPhase::Stopping {
                 continue;
             }
             if let Err(error) = self.disown_stale_handle(&mut record) {
-                // VH29: a handle that cannot be checked now is not a stop anybody asked for, so nothing
+                // a handle that cannot be checked now is not a stop anybody asked for, so nothing
                 // is stopped or removed here (the VM and its disk stay). A running or starting VM is
                 // Lost until its lease ends; any other phase keeps its own.
                 warn!(workload_id = %record.workload_id, %error, "a recorded VM handle cannot be checked; nothing is removed");
@@ -1569,11 +1569,11 @@ impl VmExecutor {
             }
             let Some(handle) = record.vm_handle.clone() else {
                 // An Agent killed between spawn and record can leave a VMM with no handle. Its VM is
-                // removed by the name its key holds (VH19), so it does not run past its lease.
+                // removed by the name its key holds, so it does not run past its lease.
                 {
                     let _guard = self.operation_lock.lock().await;
                     if let Err(error) = self.remove_unrecorded(&record.workload_id).await {
-                        // VH22: one VM that cannot be cleaned must not stop the Agent from starting,
+                        // one VM that cannot be cleaned must not stop the Agent from starting,
                         // its other workloads included. It stays Stopping, so the expiry pass and a
                         // stop try again, and recovery goes on with the next record.
                         warn!(workload_id = %record.workload_id, %error, "an orphan VM could not be removed; it is retried");
@@ -1588,7 +1588,7 @@ impl VmExecutor {
                 }
                 continue;
             };
-            // VH42, VH45, VH46: a given-up workload keeps its disk until its term, so it is never set to
+            // a given-up workload keeps its disk until its term, so it is never set to
             // Stopping here (that removes the disk). A VMM still running is shut down with the disk kept,
             // and a Failed record stays Failed. A failure is logged and the restart goes on: the Control
             // Plane asks again, and the lease end removes the VM.
@@ -1613,7 +1613,7 @@ impl VmExecutor {
                         // codebase periodically reconciles tc rules.
                         // Mirrors DockerExecutor::recover's identical
                         // reconciliation.
-                        // VH27: the flag is not proof that the limit is in place after a restart,
+                        // the flag is not proof that the limit is in place after a restart,
                         // so it is set again (`tc qdisc replace` is idempotent), as for containers.
                         record.rate_limited = false;
                         self.apply_rate_limit_if_needed(&mut record, &handle).await;
@@ -1648,7 +1648,7 @@ impl VmExecutor {
             let Some(handle) = lost_vm(&seen) else {
                 continue;
             };
-            // VH32: the handle must be this workload's before it is inspected at all.
+            // the handle must be this workload's before it is inspected at all.
             if !matches!(self.handle_is_ours(&seen.workload_id, handle), Ok(true)) {
                 continue;
             }
@@ -1662,7 +1662,7 @@ impl VmExecutor {
                 Err(LocalStateError::WorkloadNotFound(_)) => continue,
                 Err(error) => return Err(error.into()),
             };
-            // VH32: checked again under the lock, before the inspect below.
+            // checked again under the lock, before the inspect below.
             if self.disown_stale_handle(&mut record).is_err() {
                 continue;
             }
@@ -1782,7 +1782,7 @@ impl VmExecutor {
         Ok(stopped)
     }
 
-    /// VH28: completes the stops an Agent restart or a failed remove left in Stopping, on every
+    /// completes the stops an Agent restart or a failed remove left in Stopping, on every
     /// lease pass, as the container path does. A failure is logged and retried on the next pass.
     async fn finish_stops(&self) {
         let records = match self.state.workloads() {
@@ -1942,7 +1942,7 @@ impl Executor for VmExecutor {
                 details: "stopped".to_string(),
             });
         }
-        // VH25: a handle another workload's name holds is answered as no VM at all.
+        // a handle another workload's name holds is answered as no VM at all.
         let owned = match record.vm_handle.as_deref() {
             Some(handle) => self.handle_is_ours(workload_id, handle)?,
             None => false,
@@ -2028,12 +2028,12 @@ mod tests {
         // Per-handle configured failure for rate_limit(); absent means
         // succeed.
         rate_limit_failures: StdMutex<HashMap<String, String>>,
-        // VH22: per-handle configured failure for remove(); absent means succeed.
+        // per-handle configured failure for remove(); absent means succeed.
         remove_failures: StdMutex<HashMap<String, String>>,
         // Set to make create() / stop() fail.
         fail_create: std::sync::atomic::AtomicBool,
         fail_stop: std::sync::atomic::AtomicBool,
-        // VH46: set to make kill() fail.
+        // set to make kill() fail.
         fail_kill: std::sync::atomic::AtomicBool,
     }
 
@@ -2300,7 +2300,7 @@ mod tests {
         );
     }
 
-    /// VH4: a fresh VM is refused, before any download, when its reservation does not fit.
+    /// a fresh VM is refused, before any download, when its reservation does not fit.
     #[tokio::test]
     async fn a_deploy_is_refused_when_its_disk_reservation_does_not_fit() {
         let directory = tempfile::tempdir().expect("dir");
@@ -2328,7 +2328,7 @@ mod tests {
         assert_eq!(record.phase, WorkloadPhase::Failed);
     }
 
-    /// VH4: an image whose declared virtual size is above the limit is refused before a VM exists.
+    /// an image whose declared virtual size is above the limit is refused before a VM exists.
     #[tokio::test]
     async fn an_image_above_the_disk_limit_is_refused_before_any_vm_is_created() {
         let directory = tempfile::tempdir().expect("dir");
@@ -2477,7 +2477,7 @@ mod tests {
             .expect("free slot");
     }
 
-    // VH19: two workload ids whose VM keys collide (32 bits of a hash, found by a short search).
+    // two workload ids whose VM keys collide (32 bits of a hash, found by a short search).
     fn colliding_workload_ids() -> (String, String) {
         let mut seen = HashMap::new();
         for i in 0..2_000_000u32 {
@@ -2528,7 +2528,7 @@ mod tests {
         assert_eq!(*engine.removed.lock().expect("removed"), vec![key]);
     }
 
-    // VH22: one orphan VM that cannot be removed does not stop recovery of the others. The failing one
+    // one orphan VM that cannot be removed does not stop recovery of the others. The failing one
     // is Stopping, so a later pass tries again; the other is removed and closed.
     #[tokio::test]
     async fn recover_goes_on_past_an_orphan_vm_that_cannot_be_removed() {
@@ -2589,7 +2589,7 @@ mod tests {
         assert_eq!(*engine.removed.lock().expect("removed"), vec![cleared_key]);
     }
 
-    // VH21: a name file that cannot be read is an error, not "nothing here": the VM may still run.
+    // a name file that cannot be read is an error, not "nothing here": the VM may still run.
     #[tokio::test]
     async fn an_unreadable_name_file_is_an_error_and_removes_nothing() {
         let (id_a, _) = colliding_workload_ids();
@@ -2613,7 +2613,7 @@ mod tests {
         assert!(engine.removed.lock().expect("removed").is_empty());
     }
 
-    // VH21: the one check for a recorded handle. A name file that holds another workload's name means
+    // the one check for a recorded handle. A name file that holds another workload's name means
     // the key is another VM's, so a recorded handle of this workload removes nothing there.
     #[tokio::test]
     async fn a_recorded_handle_is_not_removed_when_its_key_holds_another_name() {
@@ -2651,7 +2651,7 @@ mod tests {
         assert_eq!(*engine.removed.lock().expect("removed"), vec![key]);
     }
 
-    // VH24: a stop whose recorded key now holds another workload's VM shuts nothing down, and removes
+    // a stop whose recorded key now holds another workload's VM shuts nothing down, and removes
     // nothing. Before the fix the shutdown ran first, through the stale handle.
     #[tokio::test]
     async fn stop_does_not_shut_down_a_vm_its_recorded_key_no_longer_holds() {
@@ -2742,7 +2742,7 @@ mod tests {
         assert!(engine.removed.lock().expect("removed").is_empty());
     }
 
-    // VH25: a repeated deploy of a record whose key holds another workload's name, in each phase, never
+    // a repeated deploy of a record whose key holds another workload's name, in each phase, never
     // acts on the other's VM. Each test fails without the fix.
     async fn stale_key_record(
         phase: WorkloadPhase,
@@ -2850,7 +2850,7 @@ mod tests {
         assert_eq!(status.details, "no VM yet");
     }
 
-    // VH26: after a handle is dropped, the next deploy's VM gets its own bandwidth limit. Without the
+    // after a handle is dropped, the next deploy's VM gets its own bandwidth limit. Without the
     // fix, rate_limited stays true from the dropped VM, so the new VM is never limited.
     #[tokio::test]
     async fn a_redeploy_after_a_dropped_handle_applies_the_limit_to_the_new_vm() {
@@ -2899,7 +2899,7 @@ mod tests {
         assert_eq!(calls, vec![(new_handle, 5)]);
     }
 
-    // VH28: a stop an Agent restart interrupted, with the VM already shut down, is finished by the
+    // a stop an Agent restart interrupted, with the VM already shut down, is finished by the
     // lease pass: one remove, and the record ends Stopped. Without the fix recover closed it early.
     #[tokio::test]
     async fn a_restart_during_a_stop_of_a_shut_down_vm_is_finished_by_the_lease_pass() {
@@ -2932,7 +2932,7 @@ mod tests {
         assert_eq!(*engine.removed.lock().expect("removed"), vec![handle]);
     }
 
-    // VH28: the same stop with the VM still running: recover leaves it Stopping, and the lease pass
+    // the same stop with the VM still running: recover leaves it Stopping, and the lease pass
     // shuts it down and removes it once.
     #[tokio::test]
     async fn a_restart_during_a_stop_of_a_running_vm_is_finished_by_the_lease_pass() {
@@ -2957,7 +2957,7 @@ mod tests {
         assert_eq!(*engine.removed.lock().expect("removed"), vec![handle]);
     }
 
-    // VH27: a recovered running VM gets its limit set again, even when the flag says it has one.
+    // a recovered running VM gets its limit set again, even when the flag says it has one.
     #[tokio::test]
     async fn recover_sets_the_limit_of_a_running_vm_again_whatever_the_flag_says() {
         let (_d, _c, engine, vm_executor, handle, request) = running_vm().await;
@@ -3038,7 +3038,7 @@ mod tests {
         );
     }
 
-    // VH29: a name record that cannot be read during recover, and readable again before the lease
+    // a name record that cannot be read during recover, and readable again before the lease
     // pass, does not get the VM stopped and removed. Without the fix the recover set Stopping, and
     // the pass stopped the VM and removed its disk.
     #[tokio::test]
@@ -3064,7 +3064,7 @@ mod tests {
         );
     }
 
-    // VH30: a repeated deploy of a record being stopped is refused, and no VM is started or kept.
+    // a repeated deploy of a record being stopped is refused, and no VM is started or kept.
     #[tokio::test]
     async fn a_repeated_deploy_of_a_stopping_record_is_refused() {
         let (_d, _c, engine, vm_executor, _handle, request) = running_vm().await;
@@ -3078,7 +3078,7 @@ mod tests {
         );
     }
 
-    // VH33: a kept VM that was already shut down (stop_keeping_data) is removed by remove_kept, even
+    // a kept VM that was already shut down (stop_keeping_data) is removed by remove_kept, even
     // though a second shutdown answers an error. Without the fix the removal never ran.
     #[tokio::test]
     async fn remove_kept_removes_a_vm_that_a_second_shutdown_refuses() {
@@ -3150,7 +3150,7 @@ mod tests {
 
     #[tokio::test]
     async fn recover_frees_the_slot_of_a_vm_that_was_never_named() {
-        // VH35: a slot with no name and no folder is freed at restart; a slot whose name is
+        // a slot with no name and no folder is freed at restart; a slot whose name is
         // there, or whose folder is, is left alone.
         let directory = tempfile::tempdir().expect("directory");
         let cache = tempfile::tempdir().expect("cache");
@@ -3183,7 +3183,7 @@ mod tests {
 
     #[tokio::test]
     async fn recover_stops_a_workload_that_was_retired_whatever_its_phase() {
-        // VH39: a retired workload's lease is closed, so a VM the Agent finds running after a cut
+        // a retired workload's lease is closed, so a VM the Agent finds running after a cut
         // is stopped, not taken back as Running.
         let directory = tempfile::tempdir().expect("directory");
         let cache = tempfile::tempdir().expect("cache");
@@ -3214,7 +3214,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_given_up_vm_that_still_runs_is_stopped_at_restart_and_keeps_its_disk() {
-        // VH42, rows 6 and 8 of the restart table: a given-up VM whose VMM runs is shut down, its
+        // rows 6 and 8 of the restart table: a given-up VM whose VMM runs is shut down, its
         // record is Failed, and nothing is removed.
         let directory = tempfile::tempdir().expect("directory");
         let cache = tempfile::tempdir().expect("cache");
@@ -3249,7 +3249,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_given_up_vm_that_cannot_be_stopped_does_not_stop_the_restart() {
-        // VH46: a given-up VM whose VMM cannot be stopped or killed is kept as Lost, and the restart
+        // a given-up VM whose VMM cannot be stopped or killed is kept as Lost, and the restart
         // goes on with the other workloads; the lease end removes it later.
         let directory = tempfile::tempdir().expect("directory");
         let cache = tempfile::tempdir().expect("cache");
@@ -3296,7 +3296,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_given_up_workload_without_a_handle_has_its_orphan_removed() {
-        // VH45: an Agent killed between the spawn and the record, after the workload was given up.
+        // an Agent killed between the spawn and the record, after the workload was given up.
         // The orphan is removed by its name, as for a workload that was not given up.
         let directory = tempfile::tempdir().expect("directory");
         let cache = tempfile::tempdir().expect("cache");
@@ -3375,7 +3375,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_vm_record_counts_for_room_until_it_is_stopped() {
-        // VH44, row 9: a Failed VM record that keeps its disk or its VMM holds room; Stopped does not.
+        // row 9: a Failed VM record that keeps its disk or its VMM holds room; Stopped does not.
         let directory = tempfile::tempdir().expect("directory");
         let cache = tempfile::tempdir().expect("cache");
         let engine = Arc::new(FakeVmEngine::default());
@@ -3411,7 +3411,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_stop_only_executor_takes_no_new_vm() {
-        // VH43: with the VM option off but VMs left, the executor refuses every new VM.
+        // with the VM option off but VMs left, the executor refuses every new VM.
         let directory = tempfile::tempdir().expect("directory");
         let cache = tempfile::tempdir().expect("cache");
         let engine = Arc::new(FakeVmEngine::default());
@@ -3436,7 +3436,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_given_up_workload_keeps_its_disk_across_a_restart() {
-        // VH42: give up with the disk kept, restart, and a lease pass: the record stays Failed and
+        // give up with the disk kept, restart, and a lease pass: the record stays Failed and
         // is not taken to Stopping, so its disk is not removed.
         let directory = tempfile::tempdir().expect("directory");
         let cache = tempfile::tempdir().expect("cache");
@@ -3475,7 +3475,7 @@ mod tests {
 
     #[test]
     fn a_running_vm_keeps_the_settings_it_started_with() {
-        // VH43: the uid range, subnet and sockets folder of a VM that is not stopped are not changed
+        // the uid range, subnet and sockets folder of a VM that is not stopped are not changed
         // under it. The Agent goes on with the recorded settings.
         let directory = tempfile::tempdir().expect("directory");
         let state = LocalState::open(directory.path()).expect("state");
@@ -3596,7 +3596,7 @@ mod tests {
                 .phase
         };
 
-        // VH14: a VMM that refuses the shutdown is removed all the same, so the stop completes in
+        // a VMM that refuses the shutdown is removed all the same, so the stop completes in
         // this pass rather than waiting in Stopping for a shutdown that never comes.
         engine
             .fail_stop
@@ -3887,7 +3887,7 @@ mod tests {
         );
     }
 
-    /// VH57: every VM executor on one LocalState takes the same operation lock; another state has its own.
+    /// every VM executor on one LocalState takes the same operation lock; another state has its own.
     #[test]
     fn one_operation_lock_per_state() {
         let first = tempfile::tempdir().expect("dir");
@@ -4974,13 +4974,13 @@ fn unsafe_effective_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// VH2: the VM backend hands each VM's files to the VMM account, which only root can do.
+/// the VM backend hands each VM's files to the VMM account, which only root can do.
 /// A non-root Agent refuses to start the backend and says which right is missing.
 pub(crate) fn check_agent_privilege(effective_uid: u32) -> Result<(), ExecutorError> {
     if effective_uid != 0 {
         return Err(ExecutorError::Engine(format!(
             "the VM backend is refused: the Agent runs as uid {effective_uid}, and it needs root \
-             to hand VM files to the VMM account (VH2); run the Agent as root or leave \
+             to hand VM files to the VMM account; run the Agent as root or leave \
              OPENINFRA_AGENT_VM_ENABLED off"
         )));
     }
@@ -4991,7 +4991,7 @@ pub(crate) fn check_agent_privilege(effective_uid: u32) -> Result<(), ExecutorEr
 mod privilege_tests {
     use super::*;
 
-    /// VH2: a non-root Agent refuses the VM backend and the message names the missing right.
+    /// a non-root Agent refuses the VM backend and the message names the missing right.
     #[test]
     fn a_non_root_agent_refuses_the_vm_backend_and_names_the_right() {
         let error = check_agent_privilege(1001).expect_err("non-root is refused");

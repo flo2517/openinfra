@@ -95,22 +95,35 @@ type nodeProcess struct {
 	stdout *lockedBuffer
 }
 
+// errAddrInUse is a node that exited because its listen address was taken.
+var errAddrInUse = fmt.Errorf("listen address in use")
+
 // start runs the binary and returns once it reports that it serves.
 func (n *nodeProcess) start(t *testing.T, bin string) {
 	t.Helper()
+	if err := n.tryStart(bin); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// tryStart is start without the test failure: a node that exits before it serves returns errAddrInUse when its
+// listen address was taken, and any other error otherwise.
+func (n *nodeProcess) tryStart(bin string) error {
 	n.cmd = exec.Command(bin, n.args...)
 	n.cmd.Dir = n.dir
 	pipe, err := n.cmd.StdoutPipe()
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	n.stdout = &lockedBuffer{}
 	n.cmd.Stderr = n.stdout
 	if err := n.cmd.Start(); err != nil {
-		t.Fatal(err)
+		return err
 	}
 	served := make(chan struct{})
+	exited := make(chan struct{})
 	go func() {
+		defer close(exited)
 		sc := bufio.NewScanner(pipe)
 		once := false
 		for sc.Scan() {
@@ -123,10 +136,17 @@ func (n *nodeProcess) start(t *testing.T, bin string) {
 	}()
 	select {
 	case <-served:
+		return nil
+	case <-exited:
 	case <-time.After(20 * time.Second):
 		n.stop()
-		t.Fatalf("node did not start: %s", n.log())
+		return fmt.Errorf("node did not start: %s", n.log())
 	}
+	n.stop()
+	if strings.Contains(n.log(), "address already in use") {
+		return errAddrInUse
+	}
+	return fmt.Errorf("node exited before it served: %s", n.log())
 }
 
 func (n *nodeProcess) stop() {
@@ -138,6 +158,16 @@ func (n *nodeProcess) stop() {
 
 func (n *nodeProcess) log() string {
 	return n.stdout.String()
+}
+
+// freeLoopbacks returns five loopback addresses that were free a moment ago.
+func freeLoopbacks(t *testing.T) []string {
+	t.Helper()
+	out := make([]string, 5)
+	for i := range out {
+		out[i] = freeLoopback(t)
+	}
+	return out
 }
 
 // freeLoopback returns a loopback address that was free a moment ago.
@@ -228,10 +258,7 @@ func TestQueueRepairAcrossRealProcesses(t *testing.T) {
 	defer srv.Close()
 
 	// Each replica gets a node key from init-replica and a certificate that its account key signs.
-	addrs := make([]string, 5)
-	for i := range addrs {
-		addrs[i] = freeLoopback(t)
-	}
+	addrs := freeLoopbacks(t)
 	nodes := make([]*nodeProcess, 5)
 	certs := make([]map[string]any, 5)
 	for i := range nodes {
@@ -258,6 +285,18 @@ func TestQueueRepairAcrossRealProcesses(t *testing.T) {
 		if err := os.WriteFile(d+"/c.json", certJSON, 0o600); err != nil {
 			t.Fatal(err)
 		}
+		nodes[i] = &nodeProcess{dir: d}
+	}
+	defer func() {
+		for _, n := range nodes {
+			n.stop()
+		}
+	}()
+
+	// A port can be taken by another process between its pick and the node's bind. A bind failure picks five new
+	// ports and starts all five nodes again; the assertions below do not change.
+	argsFor := func(i int) []string {
+		d := nodes[i].dir
 		args := []string{"--enable", "--chain-rpc", srv.URL, "--listen", addrs[i],
 			"--store-dir", d + "/store", "--state-dir", d + "/state", "--replay-dir", d + "/replay",
 			"--genesis-hex", h(genesis[:]), "--provider-hex", h(accounts[i][:]), "--bundle", bundle,
@@ -267,14 +306,31 @@ func TestQueueRepairAcrossRealProcesses(t *testing.T) {
 				args = append(args, "--repair-peer", h(accounts[j][:])+"="+addrs[j])
 			}
 		}
-		nodes[i] = &nodeProcess{dir: d, args: args}
-		nodes[i].start(t, bin)
+		return args
 	}
-	defer func() {
+	for attempt := 1; ; attempt++ {
+		bound := true
+		for i := range nodes {
+			nodes[i].args = argsFor(i)
+			if err := nodes[i].tryStart(bin); err != nil {
+				if err != errAddrInUse {
+					t.Fatal(err)
+				}
+				bound = false
+				break
+			}
+		}
+		if bound {
+			break
+		}
 		for _, n := range nodes {
 			n.stop()
 		}
-	}()
+		if attempt == 5 {
+			t.Fatal("the nodes could not bind after five sets of ports")
+		}
+		addrs = freeLoopbacks(t)
+	}
 
 	replicasPath := filepath.Join(dir, "replicas.json")
 	var entries []map[string]any
@@ -334,8 +390,8 @@ func TestQueueRepairAcrossRealProcesses(t *testing.T) {
 	// Receive and ack through the quorum, from the same replicas file as the send: each replica is asked with its
 	// own lease. The consumer is the wallet's account (listed in the policy) and opens the entry with its key pair.
 	producerShort := compositesig.ShortID(prodPub)
-	quorumArgs := []string{"--wallet", wallet, "--agent", "127.0.0.1:1", "--genesis-hex", h(genesis[:]),
-		"--provider-hex", h(accounts[0][:]), "--queue-id-hex", h(b.QueueID),
+	// With --replicas-file the file names each replica's address, provider and lease: no --agent or --provider-hex.
+	quorumArgs := []string{"--wallet", wallet, "--genesis-hex", h(genesis[:]), "--queue-id-hex", h(b.QueueID),
 		"--producer-hex", h(producerShort[:]), "--bundle", bundle, "--chain-rpc", srv.URL, "--replicas-file", replicasPath}
 	var recv bytes.Buffer
 	if err := runQueueReceive(append(append([]string{}, quorumArgs...),

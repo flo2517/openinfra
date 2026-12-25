@@ -36,7 +36,7 @@ use agent_core::{
     endpoint_pool::EndpointPool,
     identity::{Ed25519IdentityManager, IdentityManager},
     local_state::{LeafCertificate, LocalState, WorkloadPhase},
-    AgentConfig,
+    AgentConfig, EndpointScope,
 };
 use agent_executor::DockerExecutor;
 use agent_inventory::InventoryManager;
@@ -235,6 +235,17 @@ enum Commands {
         /// bytes, hex, with or without 0x.
         #[arg(long)]
         genesis_hex: String,
+    },
+    /// Names the account that may mount a volume, for one made before the Agent
+    /// recorded it and that no record of the Agent shows. Run it with the Agent
+    /// stopped.
+    VolumeAccount {
+        /// The volume's UUID.
+        #[arg(long)]
+        volume_id: String,
+        /// The consumer account of the leases that may mount it: 32 bytes, hex.
+        #[arg(long)]
+        account_hex: String,
     },
     /// ADR-084 amendment 1: writes the replica certificate for this queue node's
     /// key, signed offline by the provider's identity. The provider key never leaves
@@ -799,6 +810,12 @@ async fn handle_account() -> Result<()> {
     Ok(())
 }
 
+/// Whether `rotate-key` may run: an Agent with a Control Plane rotates only in pull or verify mode (ADR-045
+/// Amendment 9 §3). An Agent without one rotates in any mode.
+fn rotation_allowed_with_control_plane(enrolled: bool, mode: agent_core::ChainMode) -> bool {
+    !enrolled || mode != agent_core::ChainMode::Off
+}
+
 /// `agent-cli rotate-key` (ADR-049 Amendment 6). The new key is written to disk
 /// before anything is signed, and becomes the identity key once the finalized
 /// chain shows it.
@@ -808,17 +825,19 @@ async fn handle_rotate_key() -> Result<()> {
     // on signing with the key the chain is about to refuse.
     let state = LocalState::open(&config.executor.state_path)
         .context("open the Agent's state: stop the Agent before rotating its key")?;
+    let enrolled = config.agent.id.is_some()
+        || !config.control_plane.portal_keys.is_empty()
+        || config.control_plane.portal_keys_file.is_some()
+        || !config.control_plane.portals.is_empty()
+        || state.leaf_certificate()?.is_some();
     anyhow::ensure!(
-        config.agent.id.is_none()
-            && config.control_plane.portal_keys.is_empty()
-            && config.control_plane.portal_keys_file.is_none()
-            && state.leaf_certificate()?.is_none(),
-        "this Agent is set up with a Control Plane, which would not know the new key yet: \
-         rotation is not supported there (ADR-049 Amendment 6)"
+        rotation_allowed_with_control_plane(enrolled, config.chain.chain_mode),
+        "this Agent is set up with a Control Plane and its chain mode is off: a rotation is accepted there only \
+         in pull or verify mode (ADR-045 Amendment 9 §3)"
     );
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     let verifier = agent_chain::build_verifier_any_mode(&config.chain).await?;
-    // RA14 (#793): a rotation stopped part way is finished, and this run ends there: a second rotation would be
+    // (#793): a rotation stopped part way is finished, and this run ends there: a second rotation would be
     // a second paid one. A rotation that can no longer land is replaced by a new one below.
     if agent_chain::rotation::finish_unfinished(
         verifier.as_ref(),
@@ -1537,7 +1556,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         .unwrap_or_else(|| std::path::Path::new("."))
         .join("image-layers");
     let pull_mode = matches!(config.chain.chain_mode, agent_core::ChainMode::Pull);
-    // RA8, RA13, RA15 (#793): a rotation stopped part way is finished before the identity is loaded, so the
+    // (#793): a rotation stopped part way is finished before the identity is loaded, so the
     // Agent signs with the key in force and goes on in this run. A rotation that can no longer land starts
     // the Agent with the key in force; while it may still land, the start waits for the chain.
     {
@@ -1940,6 +1959,12 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // process and one Arc<LocalState> handle -- this needs no new
     // cross-task coordination primitive beyond another Arc-backed clone.
     let disconnect_state = DisconnectState::new();
+    // The stored leaf is used only by an Agent that enrols: a --dev Agent or one with TLS_CERT_FILE never stores a new
+    // leaf, so an old one is not a reason to join again. Say so in the log when TLS_CERT_FILE is set.
+    let stored_leaf_used = stored_leaf_is_used(dev, env::var("TLS_CERT_FILE").is_ok());
+    if env::var("TLS_CERT_FILE").is_ok() {
+        info!("TLS_CERT_FILE is set: the stored leaf is not used, so its expiry is not checked");
+    }
     let heartbeat_config = config.clone();
     let heartbeat_state = Arc::clone(&local_state);
     let heartbeat_allowlist = validator_allowlist.clone();
@@ -1950,7 +1975,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         let mut rejoin_attempts: u32 = 0;
         loop {
             // An expired leaf is not sent to the Control Plane, whose answer would never come back.
-            let outcome = if leaf_expired_on_this_clock(&heartbeat_state) {
+            let outcome = if stored_leaf_used && leaf_expired_on_this_clock(&heartbeat_state) {
                 Err(anyhow::Error::new(LeafExpired))
             } else {
                 report_heartbeat_with_state(
@@ -2100,7 +2125,15 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         .with_gpu_devices(enumerated_gpu_refs(
             &config.executor,
             &agent_inventory::NvidiaSmiProbe,
-        ));
+        ))
+        // Unreadable at start, no room is offered: no new volume until a restart.
+        .with_offered_disk(match storage::host_inventory(&inventory_manager, &config) {
+            Ok(inventory) => inventory.total_storage_gb.saturating_mul(1 << 30),
+            Err(error) => {
+                warn!(%error, "the offered disk is not known: no new volume is made");
+                0
+            }
+        });
         // ADR-053 OW1b: with the switch on, the executor tells the log observer about each container.
         let executor = if log_switch {
             executor
@@ -2196,14 +2229,14 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // KVM-capable host with vm_enabled=false must still never be offered
     // a VM deploy locally, which RoutingExecutor enforces by simply never
     // holding a VmExecutor to route to (see ExecutorError::VmDisabled).
-    // VH43: a VM the Agent cannot manage never takes the containers down with it. With the option
+    // a VM the Agent cannot manage never takes the containers down with it. With the option
     // on, the VM executor starts; with it off but VMs left, a stop-only executor takes their lease
     // ends and refuses new VMs. If it cannot start, the containers go on, and each pass logs the
     // VMs that may still run.
-    // VH49: the VMs left are listed whatever the option says, so a failed start names them too.
+    // the VMs left are listed whatever the option says, so a failed start names them too.
     let holding =
         agent_executor::vm::vms_holding_capacity(&local_state, &config.executor.vm_sockets_dir)?;
-    // VH49: the VM executor is bound when it comes up. Until then, a VM request is refused with its
+    // the VM executor is bound when it comes up. Until then, a VM request is refused with its
     // final reason, and the start is retried at each pass: an isolation table or a firmware that
     // appears after the Agent started is enough to bring the VMs under control.
     let late_vm = agent_executor::LateVmExecutor::default();
@@ -2213,7 +2246,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         let vm_state = Arc::clone(&local_state);
         let late = late_vm.clone();
         let vm_option_on = config.executor.vm_enabled;
-        // VH53: the VM executor the lease pass follows. It is replaced in place when the full start
+        // the VM executor the lease pass follows. It is replaced in place when the full start
         // succeeds, so the lease pass runs once, whichever executor is bound.
         let current_vm: Arc<std::sync::Mutex<Option<Arc<agent_executor::vm::VmExecutor>>>> =
             Arc::new(std::sync::Mutex::new(None));
@@ -2226,7 +2259,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     tokio::time::sleep(Duration::from_secs(15)).await;
                 }
                 first = false;
-                // VH54: a state that cannot be read is a failed pass, not "no VM left".
+                // a state that cannot be read is a failed pass, not "no VM left".
                 let holding =
                     match agent_executor::vm::vms_holding_capacity(&vm_state, &vm_sockets_dir) {
                         Ok(holding) => holding,
@@ -2293,7 +2326,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                         let vm = Arc::new(vm);
                         let full = vm_option_on;
                         bind(vm);
-                        // VH55: with the option off, the stop-only executor is bound once and the task ends;
+                        // with the option off, the stop-only executor is bound once and the task ends;
                         // looping would bind a new one every pass beside the lease pass.
                         if full {
                             VM_BACKEND_UP.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2307,7 +2340,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                             ?holding,
                             "the VM executor could not start; the containers go on and no VM is taken, and the start is retried"
                         );
-                        // VH53: VMs left while the full start fails are still followed: a stop-only
+                        // VMs left while the full start fails are still followed: a stop-only
                         // executor takes their lease ends, and the full start is retried.
                         if vm_option_on && !holding.is_empty() && !stop_only_bound {
                             match agent_executor::vm::VmExecutor::connect_stop_only(
@@ -2870,7 +2903,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     let publisher_key_path = config.security.key_path.clone();
     let publisher_state_path = config.executor.state_path.clone();
     let server = AgentGrpcServer {
-        config,
+        config: config.clone(),
         event_bus,
         identity_manager,
         inventory_manager,
@@ -2884,11 +2917,9 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         confirmations: confirmation_submitter.clone(),
         local_state: Arc::clone(&local_state),
         provider_events,
-        // With several Portal keys pinned, a stop names its lease.
-        pinned_portals: Some({
-            let portals = portals.clone();
-            Arc::new(move || portals.len())
-        }),
+        // With several Portal keys pinned, a stop names its lease; with key
+        // groups, a Portal acts on its account's leases only.
+        pinned_portals: authz::keys_view(dev, &portals),
     };
 
     // tonic's default per-message limit (4 MiB, both directions) predates
@@ -3034,8 +3065,9 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             },
         }
         // A removed or added key applies without a restart.
-        authz::spawn_reload(portals.clone(), || {
-            Ok(load_trusted_config()?.control_plane.load_portal_keys()?)
+        let running = config.clone();
+        authz::spawn_reload(portals.clone(), move || {
+            authz::reread_portal_keys(&running, &load_trusted_config()?)
         });
         info!(%addr, portal_keys = portals.len(), "gRPC server listening with mandatory mTLS (pinned Portal keys and active Network Validator keys)");
         // One gate around the whole router: every registered service sits behind
@@ -3197,25 +3229,27 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     {
                         let view_waiting = Arc::clone(&waiting);
                         let view_preparing = Arc::clone(&preparing);
+                        // IL55: both sets are read under both locks, in the sweep's order (waiting, then
+                        // preparing), so an entry moving between them is seen in one of the two.
                         tie_queue.set_sweep_view(Arc::new(move |lease| {
-                            let waiting_has = view_waiting
-                                .lock()
-                                .map(|queued| queued.contains_key(&lease))
-                                .unwrap_or(true);
-                            let preparing_has = view_preparing
-                                .lock()
-                                .map(|in_progress| in_progress.contains_key(&lease))
-                                .unwrap_or(true);
-                            waiting_has || preparing_has
+                            match (view_waiting.lock(), view_preparing.lock()) {
+                                (Ok(queued), Ok(in_progress)) => {
+                                    queued.contains_key(&lease) || in_progress.contains_key(&lease)
+                                }
+                                _ => true,
+                            }
                         }));
                     }
                     let mut last_housekeeping: u64 = 0;
                     // FN21: where the next refused-lease window starts, so every refusal is reached.
                     let mut refused_offset: usize = 0;
                     loop {
-                        let incoming = tie_queue.take();
-                        let preparing_now = preparing.lock().map(|p| p.clone()).unwrap_or_default();
+                        // IL55: the waiting lock is taken before the queue is emptied, so a delivery
+                        // is in the queue or in waiting at every moment a reader looks.
+                        let mut preparing_now = Default::default();
                         if let Ok(mut queued) = waiting.lock() {
+                            let incoming = tie_queue.take();
+                            preparing_now = preparing.lock().map(|p| p.clone()).unwrap_or_default();
                             agent_api::functionsweep::merge_delivery(
                                 &mut queued,
                                 &preparing_now,
@@ -3571,11 +3605,6 @@ async fn join_with_state(
     // registers, bonds or activates the provider, and it leaves the offer to the
     // daemon's own loop: those are the operator's steps.
     let certificate_only = open_state.is_some();
-    anyhow::ensure!(
-        identity.acts_for().await?.is_none(),
-        "this Agent's key was rotated: joining a Control Plane with a rotated key is not supported \
-         yet (ADR-049 Amendment 6)"
-    );
     let public_key = hex::decode(identity.get_public_key().await?)?;
     // ADR-050 stage 1: the composite Ed25519 + ML-DSA-65 identity built on
     // the same Ed25519 key (provider id unchanged). A Control Plane that
@@ -4189,6 +4218,11 @@ fn leaf_expired_on_this_clock(state: &LocalState) -> bool {
     pki::leaf_expired(&leaf.certificate_pem, now.as_secs() as i64).unwrap_or(false)
 }
 
+/// Whether the stored leaf is used at all: not by a --dev Agent, and not by one that has TLS_CERT_FILE set.
+fn stored_leaf_is_used(dev: bool, tls_cert_file_set: bool) -> bool {
+    !dev && !tls_cert_file_set
+}
+
 /// Whether a failed heartbeat asks this Agent to join again by itself: a refusal the Control Plane marked with its
 /// trailer, or the Agent's own expired leaf.
 fn asks_to_join_again(error: &anyhow::Error) -> bool {
@@ -4245,7 +4279,7 @@ fn is_activation_bond_precondition(status: &tonic::Status) -> bool {
 
 /// What this Agent publishes as its on-chain offer, from its host inventory and
 /// zone (ADR-049 §2): shared by the daemon's offer loop and the join's one-shot.
-/// VH50: the offer is read at each pass, since the VM backend may start after the Agent did.
+/// the offer is read at each pass, since the VM backend may start after the Agent did.
 fn offer_reader(
     config: &AgentConfig,
     inventory: &agent_inventory::SystemResources,
@@ -4270,7 +4304,7 @@ fn inventory_offer(
         inventory.total_memory_mb,
         inventory.total_storage_gb,
         &config.agent.zone,
-        // VH50: a VM-capable offer needs the VM option too; the KVM probe alone is not that.
+        // a VM-capable offer needs the VM option too; the KVM probe alone is not that.
         inventory.virtualization_capable
             && config.executor.vm_enabled
             && VM_BACKEND_UP.load(std::sync::atomic::Ordering::SeqCst),
@@ -4559,6 +4593,25 @@ fn handle_confirm_chain(genesis_hex: &str) -> Result<()> {
     Ok(())
 }
 
+/// Only a volume that has no account takes one.
+fn give_volume_account(
+    state_path: &std::path::Path,
+    volume_id: &str,
+    account: [u8; 32],
+) -> Result<()> {
+    if volume_id.len() != 36 || uuid::Uuid::parse_str(volume_id).is_err() {
+        anyhow::bail!("--volume-id must be a UUID");
+    }
+    let state = LocalState::open(state_path).map_err(|error| {
+        anyhow::anyhow!("could not open the Agent's state (is the Agent stopped?): {error}")
+    })?;
+    let name = agent_core::local_state::docker_volume_name(volume_id);
+    if !state.claim_volume(&name, account)? {
+        anyhow::bail!("{name} already belongs to another account");
+    }
+    Ok(())
+}
+
 fn parse_hex32(flag: &str, value: &str) -> Result<[u8; 32]> {
     let bytes = hex::decode(value.trim_start_matches("0x"))
         .map_err(|error| anyhow::anyhow!("{flag} is not hex: {error}"))?;
@@ -4689,6 +4742,24 @@ async fn report_heartbeat_with_state(
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     let inventory = storage::host_inventory(&InventoryManager::new(), config)?;
     let sequence = state.next_heartbeat_sequence()?;
+    // ADR-027 §3: present the persisted Control-Plane-issued leaf
+    // certificate once enrolled, instead of the static TLS_CERT_FILE
+    // identity every earlier Agent still falls back to.
+    let identity_override = control_plane_client_identity(state)?;
+    // Connected before the payload is built: what it lists depends on whose
+    // address answers (ADR-064 Amendment 2).
+    let (channel, index) = connect_control_plane_with_failover(config, |url| {
+        let identity_override = identity_override.clone();
+        async move { connect_control_plane_with_identity(&url, dev, identity_override).await }
+    })
+    .await?;
+    let url = with_pool(config, |pool| pool.url(index).map(str::to_owned)).unwrap_or_default();
+    let shown = workloads_shown_to(config, &url, state);
+    let is_shown = |id: &str| shown.as_ref().is_none_or(|ids| ids.contains(id));
+    let mut workload_bandwidth = workload_bandwidth_usage(state).await;
+    workload_bandwidth.retain(|usage| is_shown(&usage.workload_id));
+    let mut workload_status = workload_status_summary(state);
+    workload_status.retain(|summary| is_shown(&summary.workload_id));
     let observed_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
     let payload = controlplanev1::HeartbeatSigningPayload {
         request_id: Uuid::new_v4().to_string(),
@@ -4699,22 +4770,13 @@ async fn report_heartbeat_with_state(
             nanos: observed_at.subsec_nanos().try_into()?,
         }),
         capabilities: Some(resource_capability(config, &inventory)),
-        workload_bandwidth: workload_bandwidth_usage(state).await,
-        workload_status: workload_status_summary(state),
+        workload_bandwidth,
+        workload_status,
     };
     let mut signed = Vec::with_capacity(HEARTBEAT_DOMAIN.len() + payload.encoded_len());
     signed.extend_from_slice(HEARTBEAT_DOMAIN);
     payload.encode(&mut signed)?;
     let signature = identity.sign(&signed).await?;
-    // ADR-027 §3: present the persisted Control-Plane-issued leaf
-    // certificate once enrolled, instead of the static TLS_CERT_FILE
-    // identity every earlier Agent still falls back to.
-    let identity_override = control_plane_client_identity(state)?;
-    let (channel, index) = connect_control_plane_with_failover(config, |url| {
-        let identity_override = identity_override.clone();
-        async move { connect_control_plane_with_identity(&url, dev, identity_override).await }
-    })
-    .await?;
     let mut client =
         controlplanev1::control_plane_service_client::ControlPlaneServiceClient::new(channel);
     let mut request = tonic::Request::new(controlplanev1::ReportHeartbeatRequest {
@@ -4979,6 +5041,25 @@ async fn workload_bandwidth_usage(
         .collect()
 }
 
+/// ADR-064 Amendment 2: the workloads a heartbeat sent to `url` may list.
+/// `None`: all of them. A state that cannot be read lists none.
+fn workloads_shown_to(
+    config: &AgentConfig,
+    url: &str,
+    state: &LocalState,
+) -> Option<std::collections::HashSet<String>> {
+    match config.control_plane.endpoint_scope(url) {
+        EndpointScope::Everything => None,
+        EndpointScope::Nothing => Some(Default::default()),
+        EndpointScope::Account(account) => {
+            Some(state.workload_ids_of(account).unwrap_or_else(|error| {
+                warn!(%error, "cannot tell whose workloads are held: this heartbeat lists none");
+                Default::default()
+            }))
+        }
+    }
+}
+
 /// ADR-028 §4: this heartbeat's `workload_status` snapshot -- every
 /// locally-known workload, always, not a special "resuming after
 /// disconnect" message. Bounded by exactly the same set `LocalState`
@@ -5076,7 +5157,7 @@ fn resource_capability(
         // ADR-033 §7: sourced straight from the same fail-closed
         // KVM_GET_API_VERSION probe InventoryManager::get_inventory just
         // ran -- never separately re-derived or defaulted true here.
-        // VH50: VM-capable only with the VM option on; the KVM probe alone says nothing about it.
+        // VM-capable only with the VM option on; the KVM probe alone says nothing about it.
         virtualization_capable: inventory.virtualization_capable
             && config.executor.vm_enabled
             && VM_BACKEND_UP.load(std::sync::atomic::Ordering::SeqCst),
@@ -5388,13 +5469,11 @@ fn record_endpoint_failure(config: &AgentConfig, index: usize) {
     with_pool(config, |pool| pool.record_failure(index, Instant::now()));
 }
 
-/// ADR-064 §4: tries the configured endpoints in order, at most once each per
-/// call, and returns the first connection `connect` establishes together with
-/// its index. A failed connection is recorded against its endpoint, which
-/// quarantines it after repeated failures. Callers record the outcome of the
-/// request that follows: success clears the endpoint's streak, failure counts.
-async fn connect_control_plane_with_failover<T, F, Fut>(
+/// [`connect_control_plane_with_failover`] among the endpoints of one
+/// Portal's account (ADR-064 Amendment 2), or among all of them with `None`.
+async fn connect_control_plane_of<T, F, Fut>(
     config: &AgentConfig,
+    account: Option<[u8; 32]>,
     mut connect: F,
 ) -> Result<(T, usize)>
 where
@@ -5407,6 +5486,11 @@ where
         let Some(url) = with_pool(config, |pool| pool.url(index).map(str::to_owned)) else {
             continue;
         };
+        if account.is_some_and(|account| {
+            config.control_plane.endpoint_scope(&url) != EndpointScope::Account(account)
+        }) {
+            continue;
+        }
         match connect(url.clone()).await {
             Ok(connected) => return Ok((connected, index)),
             Err(error) => {
@@ -5417,6 +5501,22 @@ where
         }
     }
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no Control Plane endpoint configured")))
+}
+
+/// ADR-064 §4: tries the configured endpoints in order, at most once each per
+/// call, and returns the first connection `connect` establishes together with
+/// its index. A failed connection is recorded against its endpoint, which
+/// quarantines it after repeated failures. Callers record the outcome of the
+/// request that follows: success clears the endpoint's streak, failure counts.
+async fn connect_control_plane_with_failover<T, F, Fut>(
+    config: &AgentConfig,
+    connect: F,
+) -> Result<(T, usize)>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    connect_control_plane_of(config, None, connect).await
 }
 
 /// Connects to the Control Plane. `identity_override`, when set to
@@ -5943,6 +6043,14 @@ async fn main() -> Result<()> {
             .await?
         }
         Commands::ConfirmChain { genesis_hex } => handle_confirm_chain(&genesis_hex)?,
+        Commands::VolumeAccount {
+            volume_id,
+            account_hex,
+        } => {
+            let account = parse_hex32("--account-hex", &account_hex)?;
+            give_volume_account(&load_config()?.executor.state_path, &volume_id, account)?;
+            println!("volume {volume_id} now belongs to account {account_hex}");
+        }
         Commands::Pause => handle_pause().await?,
         Commands::Resume => handle_resume().await?,
         Commands::Start { lease_records } => handle_start(cli.dev, lease_records).await?,
@@ -6046,6 +6154,16 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn only_a_volume_without_an_account_takes_one() {
+        let directory = tempfile::tempdir().expect("directory");
+        let id = "6f0e3f0a-0000-4000-8000-000000000000";
+        give_volume_account(directory.path(), id, [1; 32]).expect("no account yet");
+        give_volume_account(directory.path(), id, [1; 32]).expect("the same one");
+        assert!(give_volume_account(directory.path(), id, [2; 32]).is_err());
+        assert!(give_volume_account(directory.path(), "data", [1; 32]).is_err());
+    }
     use std::sync::Mutex;
 
     fn write_spec(dir: &std::path::Path) -> PathBuf {
@@ -7624,6 +7742,37 @@ mod join_probe_order {
         }
     }
 
+    // The stored leaf is checked only where it is used: never by --dev, never with TLS_CERT_FILE set.
+    #[test]
+    fn the_stored_leaf_is_used_only_by_an_enrolling_agent() {
+        assert!(crate::stored_leaf_is_used(false, false));
+        assert!(!crate::stored_leaf_is_used(true, false));
+        assert!(!crate::stored_leaf_is_used(false, true));
+        assert!(!crate::stored_leaf_is_used(true, true));
+    }
+
+    // A rotation with a Control Plane needs pull or verify mode; without one, any mode.
+    #[test]
+    fn rotate_key_with_a_control_plane_needs_pull_or_verify() {
+        use agent_core::ChainMode;
+        assert!(!crate::rotation_allowed_with_control_plane(
+            true,
+            ChainMode::Off
+        ));
+        assert!(crate::rotation_allowed_with_control_plane(
+            true,
+            ChainMode::Pull
+        ));
+        assert!(crate::rotation_allowed_with_control_plane(
+            true,
+            ChainMode::Verify
+        ));
+        assert!(crate::rotation_allowed_with_control_plane(
+            false,
+            ChainMode::Off
+        ));
+    }
+
     // An expired leaf asks for a join again too, though no trailer can come back for it.
     #[test]
     fn an_expired_own_leaf_asks_to_join_again() {
@@ -7701,6 +7850,6 @@ mod join_probe_order {
     }
 }
 
-/// VH50: set once the VM backend has started. An offer or a capability says VM-capable only with
+/// set once the VM backend has started. An offer or a capability says VM-capable only with
 /// the option on AND this set, so a provider whose backend has not come up says so.
 pub static VM_BACKEND_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

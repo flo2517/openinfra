@@ -64,10 +64,13 @@ const RUNNING_SINCE_TREE: &str = "running-since-v1";
 /// Workloads the Control Plane gave up on: no deployment may start them, not
 /// even one that was waiting. Key = workload id, with or without a record.
 const GIVEN_UP_TREE: &str = "given-up-workloads-v1";
-/// VH37: the key of the VM settings record in the database.
+const GIVEN_UP_LEASE_TREE: &str = "given-up-lease-workloads-v1";
+const VOLUME_CONSUMER_TREE: &str = "volume_consumers";
+const LEASE_CONSUMER_TREE: &str = "lease_consumers";
+/// the key of the VM settings record in the database.
 const VM_SETTINGS_KEY: &[u8] = b"vm_settings";
 
-/// VH37: the VM settings a VM's uid, address and folder come from.
+/// the VM settings a VM's uid, address and folder come from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmSettingsRecord {
     pub id_range: Option<String>,
@@ -96,6 +99,12 @@ const LEASE_MISSING_TREE: &str = "lease-missing-v1";
 const RETENTION_TREE: &str = "database-volume-retention-v1";
 /// DP76: a database whose container was ever created. Kept apart from the retention entries.
 const CREATED_TREE: &str = "database-container-created-v1";
+/// The mesh role of a container, from the signed spec at its deploy (ADR-058 Amendment 6, point 6). Key = workload id;
+/// value = one byte (see `MeshRoleRecord`). A record without a value predates the role.
+const MESH_ROLE_TREE: &str = "mesh-role-v1";
+/// A managed database whose first start completed on this Agent. Key = workload id. Read from disk each pass,
+/// so a restarted Agent keeps the flag and its server stays ready only if this record is there.
+const DATABASE_STARTED_TREE: &str = "database-started-v1";
 /// Databases that ended with no tenant known and no retention entry: their volumes are kept, and each start says so.
 const UNOWNED_TREE: &str = "database-volume-unowned-v1";
 /// DP15: databases the write gate stopped (ADR-076). Key = workload id; the reason is kept apart
@@ -107,6 +116,8 @@ const GROUP_CLAIM_TREE: &str = "database-group-claims-v1";
 
 #[derive(Debug, Error)]
 pub enum LocalStateError {
+    #[error("the mesh role stored for workload {0} cannot be read")]
+    CorruptMeshRole(String),
     #[error("a rotation binding is stored under a key that is not a lease id")]
     CorruptRotationKey,
     #[error("a different rotation binding is already stored for lease {0}")]
@@ -301,6 +312,36 @@ pub struct SecurityGroupRule {
     pub port_range_min: Option<u16>,
     pub port_range_max: Option<u16>,
     pub remote_ip_prefix: String,
+}
+
+/// The mesh role the Agent recorded for a container from its signed spec (ADR-058 Amendment 6, point 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeshRoleRecord {
+    /// An ordinary workload of a tenant.
+    Workload,
+    /// A managed database's server container, which may be attached only once it is ready.
+    DatabaseServer,
+    /// A database's helper container (init, backup, probe): never attached.
+    DatabaseHelper,
+}
+
+impl MeshRoleRecord {
+    fn byte(self) -> u8 {
+        match self {
+            Self::Workload => 1,
+            Self::DatabaseServer => 2,
+            Self::DatabaseHelper => 3,
+        }
+    }
+
+    fn from_byte(bytes: &[u8]) -> Option<Self> {
+        match bytes {
+            [1] => Some(Self::Workload),
+            [2] => Some(Self::DatabaseServer),
+            [3] => Some(Self::DatabaseHelper),
+            _ => None,
+        }
+    }
 }
 
 /// The new end of a lease, and whether it moved for the first time.
@@ -506,7 +547,7 @@ impl WorkloadRecord {
     pub fn holds_slot(&self) -> bool {
         self.phase.consumes_capacity()
             || (self.phase == WorkloadPhase::Failed && self.container_id.is_some())
-            // VH34: a Lost VM still has a handle until its lease ends; its VMM may run and its
+            // a Lost VM still has a handle until its lease ends; its VMM may run and its
             // disk is still on the host, so it keeps its slot and its disk reservation.
             || (self.phase == WorkloadPhase::Lost && self.vm_handle.is_some())
     }
@@ -738,6 +779,28 @@ fn group_claim_key(tenant: &[u8; 32], group: &[u8; 32]) -> Vec<u8> {
     key
 }
 
+/// ADR-034 §1/§7: the Docker named volume backing a Cinder block volume
+/// is named deterministically from the Cinder `volume_id` (always a
+/// UUID -- validated in `DockerExecutor::deployment` before this is ever
+/// called), so repeated calls -- a retried `deploy()`, or a fresh
+/// `ensure_volume` on every deploy that references it -- always resolve
+/// to the exact same Docker volume name for the same Cinder volume,
+/// without a separate mapping table anywhere in this crate. Prefixed to
+/// make it obviously OpenInfra-managed among unrelated Docker volumes on
+/// the same host, the same convention `ContainerSpec::name`'s
+/// `openinfra-{workload_id}` already uses.
+pub fn docker_volume_name(volume_id: &str) -> String {
+    format!("{VOLUME_NAME_PREFIX}{volume_id}")
+}
+
+/// What every name made by [`docker_volume_name`] starts with.
+pub const VOLUME_NAME_PREFIX: &str = "openinfra-volume-";
+
+/// A stored account. One of another length is not one: it names nobody.
+fn account(stored: Option<sled::IVec>) -> Result<Option<[u8; 32]>, LocalStateError> {
+    Ok(stored.map(|bytes| <[u8; 32]>::try_from(&bytes[..]).unwrap_or_default()))
+}
+
 pub struct LocalState {
     database: sled::Db,
     workloads: sled::Tree,
@@ -759,6 +822,11 @@ pub struct LocalState {
     retired: sled::Tree,
     running_since: sled::Tree,
     given_up: sled::Tree,
+    given_up_leases: sled::Tree,
+    /// Volume name to the consumer account of the lease it was created under.
+    volume_consumers: sled::Tree,
+    /// Lease id to the consumer account a verification read from the chain.
+    lease_consumers: sled::Tree,
     payouts: sled::Tree,
     adopted: sled::Tree,
     kept: sled::Tree,
@@ -768,6 +836,8 @@ pub struct LocalState {
     chain: RwLock<ChainScope>,
     retention: sled::Tree,
     created: sled::Tree,
+    mesh_roles: sled::Tree,
+    database_started: sled::Tree,
     unowned: sled::Tree,
     gate_stops: sled::Tree,
     group_claims: sled::Tree,
@@ -805,6 +875,9 @@ impl LocalState {
         let retired = database.open_tree(RETIRED_TREE)?;
         let running_since = database.open_tree(RUNNING_SINCE_TREE)?;
         let given_up = database.open_tree(GIVEN_UP_TREE)?;
+        let given_up_leases = database.open_tree(GIVEN_UP_LEASE_TREE)?;
+        let volume_consumers = database.open_tree(VOLUME_CONSUMER_TREE)?;
+        let lease_consumers = database.open_tree(LEASE_CONSUMER_TREE)?;
         let payouts = database.open_tree(PAYOUT_TREE)?;
         let adopted = database.open_tree(ADOPTED_TREE)?;
         let kept = database.open_tree(KEPT_TREE)?;
@@ -813,6 +886,8 @@ impl LocalState {
         let lease_missing = database.open_tree(LEASE_MISSING_TREE)?;
         let retention = database.open_tree(RETENTION_TREE)?;
         let created = database.open_tree(CREATED_TREE)?;
+        let mesh_roles = database.open_tree(MESH_ROLE_TREE)?;
+        let database_started = database.open_tree(DATABASE_STARTED_TREE)?;
         let unowned = database.open_tree(UNOWNED_TREE)?;
         let gate_stops = database.open_tree(GATE_STOP_TREE)?;
         let group_claims = database.open_tree(GROUP_CLAIM_TREE)?;
@@ -835,6 +910,9 @@ impl LocalState {
             retired,
             running_since,
             given_up,
+            given_up_leases,
+            volume_consumers,
+            lease_consumers,
             payouts,
             adopted,
             kept,
@@ -844,6 +922,8 @@ impl LocalState {
             chain: RwLock::new(ChainScope::Off),
             retention,
             created,
+            mesh_roles,
+            database_started,
             unowned,
             gate_stops,
             group_claims,
@@ -1689,7 +1769,7 @@ impl LocalState {
         Ok(true)
     }
 
-    /// VH37: the VM settings the VMs were started under (the uid range, the subnet and the sockets
+    /// the VM settings the VMs were started under (the uid range, the subnet and the sockets
     /// folder). A VM's uid, address and folder come from them, so a change while a VM is not
     /// stopped is refused at start.
     pub fn vm_settings(&self) -> Result<Option<VmSettingsRecord>, LocalStateError> {
@@ -1699,7 +1779,7 @@ impl LocalState {
         }
     }
 
-    /// VH37: records the VM settings this Agent starts its VMs under.
+    /// records the VM settings this Agent starts its VMs under.
     pub fn store_vm_settings(&self, record: &VmSettingsRecord) -> Result<(), LocalStateError> {
         self.database
             .insert(VM_SETTINGS_KEY, serde_json::to_vec(record)?)?;
@@ -1734,8 +1814,134 @@ impl LocalState {
         Ok(())
     }
 
+    /// As [`Self::give_up_workload`], for this lease only: the same workload id
+    /// under another lease is not refused (ADR-064 Amendment 2).
+    pub fn give_up_lease_workload(
+        &self,
+        lease_id: &str,
+        workload_id: &str,
+    ) -> Result<(), LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let key = self.lease_key(format!("{lease_id}/{workload_id}").as_bytes())?;
+        self.given_up_leases.insert(key, &[1u8])?;
+        self.given_up_leases.flush()?;
+        Ok(())
+    }
+
+    fn is_given_up_for_lease(
+        &self,
+        lease_id: &str,
+        workload_id: &str,
+    ) -> Result<bool, LocalStateError> {
+        if self.given_up_leases.is_empty() {
+            return Ok(false);
+        }
+        let key = self.lease_key(format!("{lease_id}/{workload_id}").as_bytes())?;
+        Ok(self.given_up_leases.contains_key(key)?)
+    }
+
     pub fn is_given_up(&self, workload_id: &str) -> Result<bool, LocalStateError> {
         Ok(self.given_up.contains_key(workload_id.as_bytes())?)
+    }
+
+    /// The consumer account a volume was created for.
+    pub fn volume_consumer(&self, volume_name: &str) -> Result<Option<[u8; 32]>, LocalStateError> {
+        account(self.volume_consumers.get(volume_name.as_bytes())?)
+    }
+
+    /// Records `consumer` as the volume's account, unless it has one. Returns
+    /// whether the volume is now `consumer`'s.
+    pub fn claim_volume(
+        &self,
+        volume_name: &str,
+        consumer: [u8; 32],
+    ) -> Result<bool, LocalStateError> {
+        let claimed = self.volume_consumers.compare_and_swap(
+            volume_name.as_bytes(),
+            None::<&[u8]>,
+            Some(&consumer[..]),
+        )?;
+        self.volume_consumers.flush()?;
+        Ok(match claimed {
+            Ok(()) => true,
+            Err(held) => held.current.as_deref() == Some(&consumer[..]),
+        })
+    }
+
+    /// The volumes recorded as `consumer`'s.
+    pub fn volumes_of(&self, consumer: [u8; 32]) -> Result<Vec<String>, LocalStateError> {
+        let mut names = Vec::new();
+        for entry in self.volume_consumers.iter() {
+            let (name, account) = entry?;
+            if account.as_ref() == consumer {
+                names.push(String::from_utf8_lossy(&name).into_owned());
+            }
+        }
+        Ok(names)
+    }
+
+    /// For a deleted volume.
+    pub fn forget_volume(&self, volume_name: &str) -> Result<(), LocalStateError> {
+        self.volume_consumers.remove(volume_name.as_bytes())?;
+        self.volume_consumers.flush()?;
+        Ok(())
+    }
+
+    /// The consumer account of a lease, as a verification read it from the chain.
+    pub fn note_lease_consumer(
+        &self,
+        lease_id: &str,
+        consumer: [u8; 32],
+    ) -> Result<(), LocalStateError> {
+        self.lease_consumers
+            .insert(self.lease_key(lease_id.as_bytes())?, &consumer[..])?;
+        self.lease_consumers.flush()?;
+        Ok(())
+    }
+
+    /// The consumer account of a record of this chain, when it is known.
+    fn record_account(&self, record: &WorkloadRecord) -> Result<Option<[u8; 32]>, LocalStateError> {
+        if !self.is_named(record) {
+            return Ok(None);
+        }
+        match record.tenant {
+            Some(consumer) => Ok(Some(consumer)),
+            None => self.lease_consumer(&record.lease_id),
+        }
+    }
+
+    /// The account a workload is held for, when it is known.
+    pub fn workload_account(&self, workload_id: &str) -> Result<Option<[u8; 32]>, LocalStateError> {
+        match self.workload(workload_id) {
+            Ok(record) => self.record_account(&record),
+            Err(LocalStateError::WorkloadNotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The workloads of this chain held under leases of `account`. A record
+    /// with no known consumer belongs to no account.
+    pub fn workload_ids_of(
+        &self,
+        account: [u8; 32],
+    ) -> Result<std::collections::HashSet<String>, LocalStateError> {
+        let mut ids = std::collections::HashSet::new();
+        for record in self.workloads()? {
+            if self.record_account(&record)? == Some(account) {
+                ids.insert(record.workload_id);
+            }
+        }
+        Ok(ids)
+    }
+
+    pub fn lease_consumer(&self, lease_id: &str) -> Result<Option<[u8; 32]>, LocalStateError> {
+        account(
+            self.lease_consumers
+                .get(self.lease_key(lease_id.as_bytes())?)?,
+        )
     }
 
     /// Forgets a wait that has not sent anything yet: the workload runs again.
@@ -2007,7 +2213,9 @@ impl LocalState {
                 candidate.workload_id.clone(),
             ));
         }
-        if self.is_given_up(&candidate.workload_id)? {
+        if self.is_given_up(&candidate.workload_id)?
+            || self.is_given_up_for_lease(&candidate.lease_id, &candidate.workload_id)?
+        {
             return Err(LocalStateError::WorkloadGivenUp(
                 candidate.workload_id.clone(),
             ));
@@ -2086,6 +2294,46 @@ impl LocalState {
         self.created.insert(workload_id.as_bytes(), &[1u8][..])?;
         self.created.flush()?;
         Ok(())
+    }
+
+    /// Records the mesh role of a workload's container. Written at the deploy, from the signed spec.
+    pub fn set_mesh_role(
+        &self,
+        workload_id: &str,
+        role: MeshRoleRecord,
+    ) -> Result<(), LocalStateError> {
+        self.mesh_roles
+            .insert(workload_id.as_bytes(), &[role.byte()][..])?;
+        self.mesh_roles.flush()?;
+        Ok(())
+    }
+
+    /// Records that a managed database's first start completed.
+    pub fn note_database_started(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        self.database_started
+            .insert(workload_id.as_bytes(), &[1u8][..])?;
+        self.database_started.flush()?;
+        Ok(())
+    }
+
+    /// Whether a managed database's first start completed on this Agent, as the disk holds it now.
+    pub fn database_started(&self, workload_id: &str) -> Result<bool, LocalStateError> {
+        match self.database_started.get(workload_id.as_bytes())? {
+            None => Ok(false),
+            Some(bytes) if bytes.as_ref() == [1u8] => Ok(true),
+            Some(_) => Err(LocalStateError::CorruptMeshRole(workload_id.to_string())),
+        }
+    }
+
+    /// The stored mesh role. `Ok(None)` for a record written before roles existed; `Err` when the stored
+    /// value cannot be read, which the mesh must treat as unknown (never attached).
+    pub fn mesh_role(&self, workload_id: &str) -> Result<Option<MeshRoleRecord>, LocalStateError> {
+        match self.mesh_roles.get(workload_id.as_bytes())? {
+            None => Ok(None),
+            Some(bytes) => MeshRoleRecord::from_byte(&bytes)
+                .map(Some)
+                .ok_or_else(|| LocalStateError::CorruptMeshRole(workload_id.to_string())),
+        }
     }
 
     /// DP76: whether a container was ever created for this database on this Agent.
@@ -3313,7 +3561,7 @@ mod tests {
 
     #[test]
     fn a_lost_vm_with_a_handle_keeps_its_capacity_slot() {
-        // VH34: a Lost VM whose handle is still recorded may still run, so it holds the VM
+        // a Lost VM whose handle is still recorded may still run, so it holds the VM
         // ceiling. A Lost VM with no handle holds nothing.
         let directory = tempfile::tempdir().expect("temporary directory");
         let state = LocalState::open(directory.path()).expect("open state");
@@ -4519,5 +4767,46 @@ mod end_retention_tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         )
+    }
+}
+
+#[cfg(test)]
+mod mesh_role_store_tests {
+    use super::*;
+
+    #[test]
+    fn a_stored_role_and_the_first_start_survive_a_reopen() {
+        let directory = tempfile::tempdir().expect("directory");
+        let id = "0b5e3f2a-0000-4000-8000-000000000042";
+        {
+            let state = LocalState::open(directory.path()).expect("open state");
+            assert_eq!(state.mesh_role(id).expect("read"), None);
+            assert!(!state.database_started(id).expect("read"));
+            state
+                .set_mesh_role(id, MeshRoleRecord::DatabaseServer)
+                .expect("write role");
+            state.note_database_started(id).expect("note start");
+        }
+        let state = LocalState::open(directory.path()).expect("reopen state");
+        assert_eq!(
+            state.mesh_role(id).expect("read"),
+            Some(MeshRoleRecord::DatabaseServer)
+        );
+        assert!(state.database_started(id).expect("read"));
+    }
+
+    #[test]
+    fn an_unreadable_stored_role_is_an_error_not_a_role() {
+        let directory = tempfile::tempdir().expect("directory");
+        let id = "0b5e3f2a-0000-4000-8000-000000000043";
+        let state = LocalState::open(directory.path()).expect("open state");
+        state
+            .mesh_roles
+            .insert(id.as_bytes(), &[9u8][..])
+            .expect("insert");
+        assert!(matches!(
+            state.mesh_role(id),
+            Err(LocalStateError::CorruptMeshRole(_))
+        ));
     }
 }

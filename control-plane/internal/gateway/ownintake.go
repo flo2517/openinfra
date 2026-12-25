@@ -33,6 +33,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -133,6 +134,13 @@ type OwnIntake struct {
 	// decideMu serializes the decision: the count of pairs, the open or replace of the name,
 	// and the record of the floor happen as one step (DN35). Network lookups run outside it.
 	decideMu sync.Mutex
+
+	// headCache is the finalized head read last, reused for a short time by the pair route, so a
+	// flood of signed pairs does not make one chain read each.
+	headCache     pairHead
+	pairLogSeen   map[uint64]time.Time // one refusal line per lease a minute, bounded
+	pairLogWindow time.Time            // start of the current minute of refusal lines
+	pairLogLines  int                  // refusal lines written in that minute
 	// saveOff is set when the state file could not be read: a later save would overwrite the
 	// good file, so saves stop until the next start (DN34).
 	saveOff   bool
@@ -334,6 +342,32 @@ func (in *OwnIntake) takeLookup(account string) int {
 func (in *OwnIntake) releaseLookup() { <-in.inflight }
 
 // Handler returns the HTTP handler. A disabled intake answers 404 for every request.
+// Serve answers the own-domain intake on a loopback listener, with the same timeouts as the
+// intake and a stop when ctx ends . A listener that is not loopback is refused.
+func (in *OwnIntake) Serve(ctx context.Context, ln net.Listener) error {
+	tcp, ok := ln.Addr().(*net.TCPAddr)
+	if !ok || !tcp.IP.IsLoopback() {
+		_ = ln.Close()
+		return ErrIntakeNotLoopback
+	}
+	srv := &http.Server{
+		Handler:           in.Handler(),
+		ReadHeaderTimeout: intakeReadTimeout,
+		ReadTimeout:       intakeReadTimeout,
+		WriteTimeout:      intakeReqTimeout,
+		IdleTimeout:       intakeIdleTimeout,
+	}
+	go func() {
+		<-ctx.Done()
+		_ = srv.Close()
+	}()
+	err := srv.Serve(ln)
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
 func (in *OwnIntake) Handler() http.Handler {
 	if !in.cfg.Enabled {
 		return http.NotFoundHandler()
@@ -503,11 +537,29 @@ func (in *OwnIntake) serveBody(w http.ResponseWriter, r *http.Request, body []by
 		w.WriteHeader(code)
 		return
 	}
+	// The checks under the decision lock use the highest head known, not the head this request
+	// read: a head that moved during the lookups must not let a name run past its end.
+	in.mu.Lock()
+	head := in.highest
+	in.mu.Unlock()
+	if head < number {
+		head = number
+	}
+	if d.Expiry <= head {
+		w.WriteHeader(http.StatusAccepted) // the name's end has passed the head: not served
+		return
+	}
+	if in.cfg.PairEnabled && pair == nil && !in.holdsV1InForce(d.Lease, head, d.Port) {
+		// A version 2 alone is checked again under the decision lock: a version 1 withdrawal that
+		// arrived since the check above must not leave a name open.
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
 	if pair != nil {
 		// The version 1 floor is checked again here, under the decision lock, so a pair that
 		// started earlier cannot overtake a newer one.
 		if code, reason := in.v1Fits(pair.d, pair.digest); code != 0 {
-			log.Printf("gateway: own-domain pair refused for lease %d: %s", d.Lease, reason)
+			in.logPairRefusal(d.Lease, reason)
 			w.WriteHeader(code)
 			return
 		}
@@ -1101,4 +1153,25 @@ func (in *OwnIntake) OwnDeclaration(name string, lease uint64) (digest [32]byte,
 		return digest, r.Port, expiry, true
 	}
 	return digest, r.Port, dc.Expiry, true
+}
+
+// PreviousDigest returns the digest a renewal replaced on a lease, with its expiry block, while
+// that declaration is still valid. It exists only in pair mode, where version 1 records are kept.
+// The listener dials once more with it when the Agent refuses the present digest.
+func (in *OwnIntake) PreviousDigest(name string, lease uint64) (digest [32]byte, expiry uint64, ok bool) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if !in.cfg.PairEnabled || !in.verified[dkey(name, lease)] {
+		return [32]byte{}, 0, false
+	}
+	v1, held := in.v1[lease]
+	if !held || v1.Prev == "" {
+		return [32]byte{}, 0, false
+	}
+	raw, err := hex.DecodeString(v1.Prev)
+	if err != nil || len(raw) != 32 {
+		return [32]byte{}, 0, false
+	}
+	copy(digest[:], raw)
+	return digest, v1.PrevExpiry, true
 }

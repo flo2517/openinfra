@@ -158,6 +158,8 @@ async function fill(api) {
     await rotate(api, K.t2, K.t2b);
   });
   await step('availability proofs', async () => {
+    // Gone since version 42.
+    if (!api.tx.availability.submitProof) return;
     const at = await height(api);
     for (const p of [K.p1, K.p2])
       await send(

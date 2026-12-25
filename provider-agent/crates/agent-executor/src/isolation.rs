@@ -128,7 +128,7 @@ pub fn ruleset(allow: &[Cidr], dns: &[IpAddr]) -> String {
     ruleset_for_vms(allow, dns, None)
 }
 
-/// VH16: `vm_uids` is the id range the VMs' VMMs run as. A VMM runs on the host, so the workload
+/// `vm_uids` is the id range the VMs' VMMs run as. A VMM runs on the host, so the workload
 /// rules for containers do not cover it: its own traffic is refused by uid. A guest reaches the host
 /// only through its tap, which the forward and input rules already refuse.
 pub fn ruleset_for_vms(allow: &[Cidr], dns: &[IpAddr], vm_uids: Option<(u32, u32)>) -> String {
@@ -288,7 +288,7 @@ mod tests {
 mod vm_uid_tests {
     use super::*;
 
-    // VH16: the VMMs' uid range is refused on the output chain; without the range there is no such chain.
+    // the VMMs' uid range is refused on the output chain; without the range there is no such chain.
     #[test]
     fn the_vm_uid_range_is_refused_on_output_and_absent_without_it() {
         let with = ruleset_for_vms(&[], &[], Some((1_500_000_000, 1_500_000_063)));
