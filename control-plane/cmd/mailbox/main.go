@@ -223,20 +223,23 @@ func run(args []string) error {
 		records.SetWarmup(*endpointWarmup)
 		// The live provider list (Verified or Active) is read at a fixed interval;
 		// a read that fails keeps the last list (see RefreshProviders).
-		source := func() (map[[32]byte]uint8, error) {
+		source := func() (mailbox.ProviderList, error) {
 			readCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			live, skipped, err := rpc.FinalizedLiveProviders(readCtx)
-			if skipped > 0 {
-				logger.Warn("mailbox: skipped provider keys that do not decode in the live list", "skipped", skipped)
+			list, err := rpc.FinalizedLiveList(readCtx)
+			if list.Skipped > 0 {
+				logger.Warn("mailbox: skipped provider keys that do not decode in the live list", "skipped", list.Skipped)
 			}
-			// A record is signed with, and filed under, the key the provider
-			// signs with now (ADR-049 Amendment 6).
-			keys := make(map[[32]byte]uint8, len(live))
-			for _, provider := range live {
-				keys[provider.Key] = provider.Status
+			if err != nil {
+				return mailbox.ProviderList{}, err
 			}
-			return keys, err
+			// A record is signed with the key the account has in force now, and is filed under the account, with
+			// the counter of that key (ADR-049 Amendment 6). The list carries the head it was read at.
+			entries := make(map[[32]byte]mailbox.ProviderEntry, len(list.Live))
+			for account, provider := range list.Live {
+				entries[account] = mailbox.ProviderEntry{Present: provider.Key, Rotations: provider.Rotations, Status: provider.Status}
+			}
+			return mailbox.ProviderList{Head: list.Head, Entries: entries}, nil
 		}
 		recordsStop = make(chan struct{})
 		go records.RunProviderRefresh(recordsStop, source)

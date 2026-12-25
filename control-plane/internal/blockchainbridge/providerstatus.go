@@ -3,11 +3,14 @@ package blockchainbridge
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -65,6 +68,9 @@ type LiveProvider struct {
 	Status uint8
 	// Key is the key the provider signs with: its account until it rotates.
 	Key [32]byte
+	// Rotations is the counter of Key: how many times the account has changed its key. It is read at the same
+	// finalized head as Key and Status. Zero before the first change.
+	Rotations uint64
 }
 
 // currentKeyStorageKey is Keys::CurrentKey[account].
@@ -102,22 +108,67 @@ func liveProvidersFromValues(accounts [][32]byte, currents, values [][]byte) (ma
 	return live, skipped
 }
 
+// decodeRotations reads Keys::Rotations: a u32 little-endian, and no value is 0. Any other length is an error.
+func decodeRotations(value []byte) (uint64, error) {
+	if value == nil {
+		return 0, nil
+	}
+	if len(value) != 4 {
+		return 0, fmt.Errorf("Keys.Rotations is %d bytes, want 4", len(value))
+	}
+	return uint64(binary.LittleEndian.Uint32(value)), nil
+}
+
 // FinalizedLiveProviders returns the Verified and Active providers at the
 // finalized head, keyed by account, and how many records it skipped. A key
 // that does not decode is skipped and counted inside FinalizedProviderAccountsCounted (#718). It reads
 // the Providers values in JSON-RPC batches of providerListBatch, so one read
 // costs a few round trips, not one per registered provider (KS6). The whole
 // read is bounded by providerListTimeout.
+// LiveList is the live provider list read at one finalized head, with that head's number: a reader keeps
+// the list only while its head does not go back.
+type LiveList struct {
+	Head    uint64
+	Live    map[[32]byte]LiveProvider
+	Skipped int
+}
+
+// FinalizedLiveProviders returns the live list of FinalizedLiveList without its head number.
 func (c *RPCClient) FinalizedLiveProviders(ctx context.Context) (map[[32]byte]LiveProvider, int, error) {
+	list, err := c.FinalizedLiveList(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	return list.Live, list.Skipped, nil
+}
+
+// headNumber is the block number of the finalized head hash.
+func (c *RPCClient) headNumber(ctx context.Context, hash string) (uint64, error) {
+	header, err := c.HeaderAt(ctx, hash)
+	if err != nil {
+		return 0, err
+	}
+	n, err := strconv.ParseUint(strings.TrimPrefix(header.Number, "0x"), 16, 64)
+	if err != nil {
+		return 0, fmt.Errorf("header number %q: %w", header.Number, err)
+	}
+	return n, nil
+}
+
+func (c *RPCClient) FinalizedLiveList(ctx context.Context) (LiveList, error) {
 	ctx, cancel := context.WithTimeout(ctx, providerListTimeout)
 	defer cancel()
 	accounts, skippedKeys, err := c.FinalizedProviderAccountsCounted(ctx)
 	if err != nil {
-		return nil, 0, err
+		return LiveList{}, err
 	}
 	head, err := c.FinalizedHead(ctx)
 	if err != nil {
-		return nil, 0, err
+		return LiveList{}, err
+	}
+	number, err := c.headNumber(ctx, head)
+	if err != nil {
+		return LiveList{}, err
 	}
 	live := map[[32]byte]LiveProvider{}
 	skipped := skippedKeys
@@ -135,19 +186,43 @@ func (c *RPCClient) FinalizedLiveProviders(ctx context.Context) (map[[32]byte]Li
 		}
 		values, err := c.batchStorage(ctx, keys, head)
 		if err != nil {
-			return nil, 0, err
+			return LiveList{}, err
 		}
 		currents, err := c.batchStorage(ctx, currentKeys, head)
 		if err != nil {
-			return nil, 0, err
+			return LiveList{}, err
 		}
 		batchLive, batchSkipped := liveProvidersFromValues(chunk, currents, values)
+		// The counters of the live accounts, from the same head, in one batch.
+		liveAccounts := make([][32]byte, 0, len(batchLive))
+		rotationKeys := make([]string, 0, len(batchLive))
+		for _, account := range chunk {
+			if _, ok := batchLive[account]; ok {
+				liveAccounts = append(liveAccounts, account)
+				rotationKeys = append(rotationKeys, mapStorageKey("Keys", "Rotations", account))
+			}
+		}
+		if len(rotationKeys) > 0 {
+			counters, err := c.batchStorage(ctx, rotationKeys, head)
+			if err != nil {
+				return LiveList{}, err
+			}
+			for i, account := range liveAccounts {
+				n, err := decodeRotations(counters[i])
+				if err != nil {
+					return LiveList{}, fmt.Errorf("provider %x: %w", account[:4], err)
+				}
+				provider := batchLive[account]
+				provider.Rotations = n
+				batchLive[account] = provider
+			}
+		}
 		for account, provider := range batchLive {
 			live[account] = provider
 		}
 		skipped += batchSkipped
 	}
-	return live, skipped, nil
+	return LiveList{Head: number, Live: live, Skipped: skipped}, nil
 }
 
 // batchStorage reads keys at blockHash in one JSON-RPC batch of state_getStorage
