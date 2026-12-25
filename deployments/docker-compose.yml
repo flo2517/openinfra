@@ -237,6 +237,8 @@ services:
       # ADR-078: usage collection, off by default, and the event log keys used before the present one.
       OPENINFRA_METERING_COLLECTOR_ENABLED: "${OPENINFRA_METERING_COLLECTOR_ENABLED:-false}"
       OPENINFRA_EVENT_LOG_EARLIER_SIGNERS: "${OPENINFRA_EVENT_LOG_EARLIER_SIGNERS:-}"
+      # ADR-078: empty bills nothing. A date set here is stored and cannot be changed.
+      OPENINFRA_METERING_EPOCH: "${OPENINFRA_METERING_EPOCH:-}"
       CONTROL_PLANE_GRPC_ADDR: 0.0.0.0:50051
       CONTROL_PLANE_HTTP_ADDR: 0.0.0.0:8080
       # ADR-037 §2/§5: the release-signing trust anchor for GET
