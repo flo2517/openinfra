@@ -616,6 +616,11 @@ var ErrVerificationGoverned = errors.New("provider verification requires a valid
 // errors.Is; the wrapped message names the lease and the state.
 var ErrLeaseTerminalState = errors.New("lease reached a terminal or disputed state")
 
+// ErrLeaseNumberTaken reports that the finalized lease under an id names
+// another account as its consumer. The chain refuses a second lease under that
+// id, so the caller needs another one.
+var ErrLeaseNumberTaken = errors.New("the lease id is held by another account")
+
 type Registrar struct {
 	rpc        *RPCClient
 	privateKey ed25519.PrivateKey
@@ -866,7 +871,12 @@ func (r *Registrar) WaitLeaseActive(ctx context.Context, leaseID uint64, provide
 }
 
 func (r *Registrar) validateLease(lease FinalizedLease, provider, resourceHash [32]byte, duration uint32) error {
-	if lease.Provider != provider || lease.Consumer != r.Account() || lease.ResourceHash != resourceHash || lease.End < lease.Start || lease.End-lease.Start != duration {
+	// Only this account can create a lease that names it as the consumer, so
+	// another consumer means the lease is not this Control Plane's.
+	if lease.Consumer != r.Account() {
+		return fmt.Errorf("lease %d: %w", lease.LeaseID, ErrLeaseNumberTaken)
+	}
+	if lease.Provider != provider || lease.ResourceHash != resourceHash || lease.End < lease.Start || lease.End-lease.Start != duration {
 		return fmt.Errorf("lease %d finalized data does not match request", lease.LeaseID)
 	}
 	return nil

@@ -56,6 +56,9 @@ type PersistentStore interface {
 	// does not move it.
 	MarkLeased(ctx context.Context, item workloadapi.Workload, leaseID uint64, blockHash [32]byte) error
 	RetryLater(context.Context, workloadapi.Workload, string, string, time.Duration) error
+	// ReplaceLeaseNumber gives a workload in LEASE_PENDING another lease id,
+	// for one the chain holds for another account.
+	ReplaceLeaseNumber(context.Context, workloadapi.Workload) error
 	// RetryBusy reschedules a workload whose provider account's submission line was
 	// full. It does not count an attempt (see waitBusy).
 	RetryBusy(context.Context, workloadapi.Workload, string, string, time.Duration) error
@@ -394,6 +397,15 @@ func (w *Worker) processItem(ctx context.Context, item workloadapi.Workload) err
 		// provider's own activate_lease makes it Active, and the DEPLOYING
 		// step below waits for that before reporting RUNNING.
 		finalized, err := w.leases.EnsureLeaseCreated(leaseCtx, leaseID, providerKey, item.ResourceHash, duration)
+		if errors.Is(err, blockchainbridge.ErrLeaseNumberTaken) {
+			// The next pass creates the lease under the new id. A crash here
+			// leaves either id stored, and the chain is read before anything is
+			// sent under it.
+			if replaceErr := w.store.ReplaceLeaseNumber(ctx, item); replaceErr != nil {
+				err = errors.Join(err, replaceErr)
+			}
+			return w.retry(ctx, item, "LEASE_NUMBER_TAKEN", err)
+		}
 		if err != nil {
 			return w.retry(ctx, item, "LEASE_NOT_FINALIZED", err)
 		}
