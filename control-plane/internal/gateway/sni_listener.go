@@ -511,7 +511,8 @@ func (l *SNIListener) handle(client net.Conn) {
 		if err == nil {
 			break
 		}
-		if !errors.Is(err, errOpeningRefused) {
+		// A plain route has one target: a refused opening ends the connection, not a new dial.
+		if !sc.rt.own || !errors.Is(err, errOpeningRefused) {
 			return
 		}
 		cands = withoutLease(cands, lease)
