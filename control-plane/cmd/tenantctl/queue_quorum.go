@@ -60,7 +60,8 @@ func (src *quorumSource) useReplicasFile(f *queueFlags) error {
 }
 
 // replicasFor binds the replicas of the confirmed policy: from --replica addresses, or from --replicas-file.
-func (src quorumSource) replicasFor(policy [][32]byte) ([]replicaRef, error) {
+// tls is true where the call dials every replica over TLS (receive and ack); the other calls stay on loopback.
+func (src quorumSource) replicasFor(policy [][32]byte, tls bool) ([]replicaRef, error) {
 	if src.replicasPath == "" {
 		return bindReplicas(policy, src.addresses)
 	}
@@ -68,14 +69,14 @@ func (src quorumSource) replicasFor(policy [][32]byte) ([]replicaRef, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The tenant path has no TLS yet: every replica the read or ack dials is on loopback, as --replica requires.
+	// Without TLS (dead-letter, recover) every replica must be on loopback, as --replica requires.
 	seenAddr := map[string]bool{}
 	for _, r := range routes {
 		host, _, err := net.SplitHostPort(r.url)
 		if err != nil {
 			return nil, fmt.Errorf("--replicas-file: %w", err)
 		}
-		if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+		if ip := net.ParseIP(host); !tls && (ip == nil || !ip.IsLoopback()) {
 			return nil, fmt.Errorf("--replicas-file: replica %x address %s must be a loopback address: the tenant path has no TLS yet", r.entry.Provider[:4], r.url)
 		}
 		if seenAddr[r.url] {
@@ -349,7 +350,7 @@ func receiveQuorum(out io.Writer, f *queueFlags, queueBytes []byte, req *queuev1
 	if err := setReplicaDial(f, src, pol.replicas); err != nil {
 		return fmt.Errorf("refusing: %w", err)
 	}
-	replicas, err := src.replicasFor(pol.replicas)
+	replicas, err := src.replicasFor(pol.replicas, f.dial != nil)
 	if err != nil {
 		return fmt.Errorf("refusing: %w", err)
 	}
@@ -454,7 +455,7 @@ func ackQuorum(out io.Writer, f *queueFlags, queueBytes []byte, producer [32]byt
 	if err := setReplicaDial(f, src, pol.replicas); err != nil {
 		return fmt.Errorf("refusing: %w", err)
 	}
-	replicas, err := src.replicasFor(pol.replicas)
+	replicas, err := src.replicasFor(pol.replicas, f.dial != nil)
 	if err != nil {
 		return fmt.Errorf("refusing: %w", err)
 	}
@@ -528,7 +529,12 @@ func newReplicaDial(chainURL string, genesis [32]byte, replicaSet [][32]byte) (r
 }
 
 // setReplicaDial makes the quorum's calls TLS to every replica off loopback, checked as send checks them.
+// Without a chain endpoint there is nothing to check a certificate against, so no dialer is set: the replicas
+// must then all be on loopback, which the replicas-file guard enforces.
 func setReplicaDial(f *queueFlags, src quorumSource, replicaSet [][32]byte) error {
+	if src.chainURL == "" {
+		return nil
+	}
 	genesis, err := queueHex32("--genesis-hex", f.genesisHex)
 	if err != nil {
 		return err
