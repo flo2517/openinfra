@@ -103,11 +103,17 @@ func openLeaseSignatures(ctx context.Context, in leaseKeyInputs, rec tenantlogs.
 // whose name is the one the Agent gives that header, and whose signature verifies under a key in force
 // or an older one. Anything else is refused, and the copy does not count (SG91, SG92).
 func (sig leaseSignatures) accept(c leaseCopy, data []byte) error {
+	if strings.HasSuffix(c.Name, observationbatch.HeadSuffix) {
+		return sig.acceptHead(c, data)
+	}
 	sealed, err := observationbatch.UnmarshalSealed(data)
 	if err != nil {
 		return fmt.Errorf("not a sealed batch: %w", err)
 	}
 	if err := batchNameMatches(c.Name, sig.leaseID, sealed.Header); err != nil {
+		return err
+	}
+	if err := observationbatch.CheckDigest(sealed); err != nil {
 		return err
 	}
 	for i := range sig.signers {
@@ -116,6 +122,36 @@ func (sig leaseSignatures) accept(c leaseCopy, data []byte) error {
 		}
 	}
 	return errors.New("the batch is not signed under a key of the provider")
+}
+
+// acceptHead is the check of one signed head copy: it must be a head of this lease and chain, under the
+// name the Agent gives it, and signed under a key of the provider (SG96).
+func (sig leaseSignatures) acceptHead(c leaseCopy, data []byte) error {
+	h, err := observationbatch.DecodeHead(data)
+	if err != nil {
+		return fmt.Errorf("not a signed head: %w", err)
+	}
+	if h.LeaseID != sig.leaseID || h.Genesis != sig.genesis {
+		return errors.New("the head is not of this lease and chain")
+	}
+	label, err := streamLabel(h.Stream)
+	if err != nil {
+		return err
+	}
+	cover := "none"
+	if h.Covered != nil {
+		cover = fmt.Sprintf("%020d", h.Covered.LastSequence)
+	}
+	want := fmt.Sprintf("observation/%d/%s/%s/head-%020d-%s%s", sig.leaseID, label, hex.EncodeToString(h.Segment[:]), h.Height, cover, observationbatch.HeadSuffix)
+	if strings.Contains(c.Name, "_") || c.Name != want {
+		return fmt.Errorf("the head's contents do not match its name %q", c.Name)
+	}
+	for i := range sig.signers {
+		if observationbatch.VerifyHead(sig.signers[i].composite, h) == nil {
+			return nil
+		}
+	}
+	return errors.New("the head is not signed under a key of the provider")
 }
 
 // batchNameMatches checks that a name is observation/<lease>/<stream>/<segment>/<first>.sealed for the
@@ -135,11 +171,12 @@ func batchNameMatches(name string, leaseID uint64, h observationbatch.Header) er
 	return nil
 }
 
-// batchCopies keeps the copies that are batches: heads and other names are listed, not read here.
+// batchCopies keeps the copies the signature step reads: sealed batches and signed heads. Other names are
+// listed, not read here.
 func batchCopies(copies []leaseCopy) []leaseCopy {
 	var out []leaseCopy
 	for _, c := range copies {
-		if strings.HasSuffix(c.Name, ".sealed") {
+		if strings.HasSuffix(c.Name, ".sealed") || strings.HasSuffix(c.Name, observationbatch.HeadSuffix) {
 			out = append(out, c)
 		}
 	}
@@ -168,9 +205,11 @@ func writeSealedFolder(contents leaseContents) (string, error) {
 	return dir, nil
 }
 
-// checkStreams runs the batch checks on the accepted contents, stream by stream. Both streams are
-// read before the result is decided, and it returns the reasons the read is not complete (SG94). A
-// fork or an unreadable batch is a hard error.
+// checkStreams runs the batch checks on the accepted contents, stream by stream. Both streams are read
+// before the result is decided, and it returns the reasons the read is not complete (SG94). A fork or an
+// unreadable batch is a hard error. The newest signed head of each stream is compared with the last batch
+// read: a head that covers more is a cut at the end (SG96), and the newest head is kept in the progress
+// file, so a head that goes back between runs is a hard error.
 func (sig leaseSignatures) checkStreams(contents leaseContents) ([]string, error) {
 	if err := refuseForks(os.Stdout, contents); err != nil {
 		return nil, err
@@ -180,6 +219,13 @@ func (sig leaseSignatures) checkStreams(contents leaseContents) ([]string, error
 		return nil, err
 	}
 	defer os.RemoveAll(dir)
+	// The progress file is the batch reader's, beside the pin: its HeadHeight is the newest head seen.
+	path := progressPath(sig.in.pinPath)
+	progress, err := readProgress(path)
+	if err != nil {
+		return nil, err
+	}
+	genesisHex := hex.EncodeToString(sig.genesis[:])
 	var incomplete []string
 	var hard error
 	for _, stream := range []observationbatch.Stream{observationbatch.StreamStdout, observationbatch.StreamStderr} {
@@ -200,19 +246,74 @@ func (sig leaseSignatures) checkStreams(contents leaseContents) ([]string, error
 			continue
 		}
 		incomplete = append(incomplete, streamIncomplete(report)...)
+		lastBatch, hasBatch := uint64(0), false
+		for _, b := range batches {
+			if !hasBatch || b.sealed.Header.LastSequence > lastBatch {
+				lastBatch, hasBatch = b.sealed.Header.LastSequence, true
+			}
+		}
+		top, topHeight, headed := newestHead(contents, stream)
+		label, _ := streamLabel(stream)
+		point := findPoint(progress, genesisHex, sig.leaseID, label)
+		if headed {
+			fmt.Fprintf(os.Stdout, "%s: the newest signed head (height %d) covers sequence %d\n", label, topHeight, top)
+		}
+		if headed && (!hasBatch || top > lastBatch) {
+			incomplete = append(incomplete, fmt.Sprintf("%s: a signed head covers sequence %d, past the last batch read (%d): the end is cut", label, top, lastBatch))
+		}
+		if !headed && hasBatch {
+			incomplete = append(incomplete, fmt.Sprintf("%s: no signed head was read", label))
+		}
+		if point != nil && point.HeadHeight > 0 && (!headed || topHeight < point.HeadHeight) {
+			hard = keepFirst(hard, fmt.Errorf("%s: the newest signed head is behind the one kept from an earlier run: a node or the provider rolled back", label))
+		}
+		if headed && (point == nil || topHeight > point.HeadHeight) {
+			next := verifiedPoint{GenesisHex: genesisHex, LeaseID: sig.leaseID, Stream: label}
+			if point != nil {
+				next = *point
+			}
+			next.HeadHeight = topHeight
+			setPoint(&progress, next)
+		}
+	}
+	if hard == nil {
+		if err := writeProgress(path, progress); err != nil {
+			return incomplete, err
+		}
 	}
 	return incomplete, hard
 }
 
-// headsLimitation says what this reader does not check yet: the signed heads (SG96). A stream whose end
-// was deleted, or cut by the nodes or the provider, can look like one still running. The reader says so
-// on every run until the heads are read.
+// newestHead is the highest covered sequence and the highest height among the verified heads of one stream.
+func newestHead(contents leaseContents, stream observationbatch.Stream) (cover, height uint64, found bool) {
+	for _, named := range contents.Names {
+		if !strings.HasSuffix(named.Name, observationbatch.HeadSuffix) || len(named.Versions) != 1 {
+			continue
+		}
+		h, err := observationbatch.DecodeHead(named.Versions[0].Data)
+		if err != nil || h.Stream != stream {
+			continue
+		}
+		if !found || h.Height > height {
+			height = h.Height
+		}
+		if h.Covered != nil && (!found || h.Covered.LastSequence > cover) {
+			cover = h.Covered.LastSequence
+		}
+		found = true
+	}
+	return cover, height, found
+}
+
+// headsLimitation says what this step does with the heads: it compares the newest head with the last batch
+// read and keeps the newest head beside the pin. A stream cut at its end is shown only when a head covers
+// more than the batches read (SG96).
 func headsLimitation(stream observationbatch.Stream) string {
 	label, err := streamLabel(stream)
 	if err != nil {
 		label = "a stream"
 	}
-	return fmt.Sprintf("the end of %s is not checked against its signed heads: a stream cut at its end can look like one still running", label)
+	return fmt.Sprintf("the end of %s is checked against its newest signed head only where one is read", label)
 }
 
 // streamIncomplete names what keeps one stream from being complete: a declared gap, no closing record,

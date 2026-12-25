@@ -184,7 +184,7 @@ func TestAStreamWithoutAClosingRecordIsIncomplete(t *testing.T) {
 func TestTheReaderSaysItDoesNotCheckTheEndsOfStreams(t *testing.T) {
 	for _, stream := range []observationbatch.Stream{observationbatch.StreamStdout, observationbatch.StreamStderr} {
 		line := headsLimitation(stream)
-		if !strings.Contains(line, "signed heads") || !strings.Contains(line, "cut at its end") {
+		if !strings.Contains(line, "signed head") || !strings.Contains(line, "checked") {
 			t.Fatalf("the limitation is printed for %v: %q", stream, line)
 		}
 	}
@@ -211,4 +211,106 @@ type nopWriter struct{}
 
 func (nopWriter) Write(p []byte) (int, error) { return len(p), nil }
 
-var _ = time.Second
+// sleepReader takes d to answer each call, and stops when its context does.
+type sleepReader struct {
+	d     time.Duration
+	calls map[string]int
+}
+
+func (r *sleepReader) ReadNamedBlob(ctx context.Context, address tenantobjects.NodeAddress, _ []byte, _, _ uint64, sink io.Writer) error {
+	r.calls[address.HostPort]++
+	if address.HostPort != "a:1" {
+		_, err := sink.Write([]byte("x"))
+		return err
+	}
+	select {
+	case <-time.After(r.d):
+		_, err := sink.Write([]byte("x"))
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestANodeCannotUseMoreThanItsTimeBudget(t *testing.T) {
+	oldCall, oldBudget := nodeCallTimeout, nodeBudget
+	nodeCallTimeout, nodeBudget = time.Second, 30*time.Millisecond
+	defer func() { nodeCallTimeout, nodeBudget = oldCall, oldBudget }()
+	reader := &sleepReader{d: 20 * time.Millisecond, calls: map[string]int{}}
+	var copies []leaseCopy
+	for i := 0; i < 4; i++ {
+		name := fmt.Sprintf("observation/7/stdout/aa/%020d.sealed", i)
+		copies = append(copies, leaseCopy{Node: "a:1", Address: addr("a:1"), Name: name, Size: 1})
+		copies = append(copies, leaseCopy{Node: "b:1", Address: addr("b:1"), Name: name, Size: 1})
+	}
+	ctx := withNodeClock(context.Background())
+	got, err := fetchCheckedContents(ctx, reader, copies, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reader.calls["a:1"] > 2 {
+		t.Fatalf("a node that uses up its budget is not asked again: %d calls", reader.calls["a:1"])
+	}
+	for _, named := range got.Names {
+		if len(named.Versions) != 1 || !containsNode(named.Versions[0].Nodes, "b:1") {
+			t.Fatalf("the other node still gives %s: %+v", named.Name, named.Versions)
+		}
+	}
+}
+
+func containsNode(nodes []string, want string) bool {
+	for _, n := range nodes {
+		if n == want {
+			return true
+		}
+	}
+	return false
+}
+
+// A Rust-built signed batch with one envelope byte changed, under its own digest and header, is refused
+// by the copy check before any signature is looked at (SG91).
+func TestAChangedEnvelopeIsRefusedOnArrival(t *testing.T) {
+	raw, err := os.ReadFile("../../internal/observationbatch/testdata/sealed_rust_v2.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := observationbatch.UnmarshalSealed(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed.Envelope = append([]byte(nil), sealed.Envelope...)
+	sealed.Envelope[len(sealed.Envelope)-1] ^= 0x01
+	name := nameFor(sealed.Header.LeaseID, "stdout", sealed.Header.Segment.ID, sealed.Header.FirstSequence)
+	blob, err := observationbatch.MarshalSealed(sealed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig := leaseSignatures{leaseID: sealed.Header.LeaseID}
+	err = sig.accept(leaseCopy{Name: name}, blob)
+	if !errors.Is(err, observationbatch.ErrDigestMismatch) {
+		t.Fatalf("a changed envelope is refused as a digest mismatch: %v", err)
+	}
+}
+
+// The newest head of a stream is read from a Rust-built head (SG96).
+func TestTheNewestHeadIsReadFromTheStream(t *testing.T) {
+	raw, err := os.ReadFile("../../internal/observationbatch/testdata/head_rust_v2.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := observationbatch.DecodeHead(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	contents := leaseContents{Names: []namedContents{{Name: "observation/x/head.head", Versions: []version{{Data: raw}}}}}
+	cover, height, found := newestHead(contents, h.Stream)
+	if !found || height != h.Height {
+		t.Fatalf("the head's height is read: found=%v height=%d want %d", found, height, h.Height)
+	}
+	if h.Covered != nil && cover != h.Covered.LastSequence {
+		t.Fatalf("the head's cover is read: %d", cover)
+	}
+	if _, _, found := newestHead(contents, h.Stream+1); found {
+		t.Fatal("a head of another stream is not the stream's newest")
+	}
+}

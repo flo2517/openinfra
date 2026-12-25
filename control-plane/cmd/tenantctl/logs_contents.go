@@ -33,6 +33,49 @@ const (
 // so a test can shorten it.
 var nodeCallTimeout = 30 * time.Second
 
+// nodeBudget is the time one node may take over the whole read, its listing and its reads together (SG93).
+// A node that uses it up is not asked again; the others are still read. A node answering just in time cannot
+// use more than this.
+var nodeBudget = 2 * time.Minute
+
+// nodeClock is the time spent on each node in one read. It travels in the context, so the listing and the
+// reads of one run share it.
+type nodeClock struct{ spent map[string]time.Duration }
+
+type nodeClockKey struct{}
+
+// withNodeClock returns a context that carries one budget for every node of a run.
+func withNodeClock(ctx context.Context) context.Context {
+	return context.WithValue(ctx, nodeClockKey{}, &nodeClock{spent: map[string]time.Duration{}})
+}
+
+func clockFrom(ctx context.Context) *nodeClock {
+	if c, ok := ctx.Value(nodeClockKey{}).(*nodeClock); ok {
+		return c
+	}
+	return &nodeClock{spent: map[string]time.Duration{}}
+}
+
+// nodeCall starts one call to a node under its limits: the per-call limit, and what is left of the node's
+// budget. It reports false when the budget is used up. The returned func ends the call and charges its time.
+func nodeCall(ctx context.Context, node string) (context.Context, func(), bool) {
+	clock := clockFrom(ctx)
+	left := nodeBudget - clock.spent[node]
+	if left <= 0 {
+		return nil, nil, false
+	}
+	d := nodeCallTimeout
+	if left < d {
+		d = left
+	}
+	cctx, cancel := context.WithTimeout(ctx, d)
+	start := time.Now()
+	return cctx, func() {
+		cancel()
+		clock.spent[node] += time.Since(start)
+	}, true
+}
+
 // copyAccept decides whether one node's copy of a name is what its name says (SG91). A copy it refuses
 // is not a content: its node is named as rejected, and the other nodes' copies are still read.
 type copyAccept func(c leaseCopy, data []byte) error
@@ -130,9 +173,12 @@ func listOneNode(ctx context.Context, lister nodeLister, node tenantobjects.Node
 	var mine []leaseCopy
 	var after string
 	for page := 0; page < maxListPages; page++ {
-		lctx, cancel := context.WithTimeout(ctx, nodeCallTimeout)
+		lctx, done, ok := nodeCall(ctx, node.HostPort)
+		if !ok {
+			return nil, false
+		}
 		p, err := lister.ListNamed(lctx, node, prefix, after)
-		cancel()
+		done()
 		if err != nil {
 			return nil, false
 		}
@@ -197,12 +243,16 @@ func fetchCheckedContents(ctx context.Context, reader rawReader, copies []leaseC
 				continue
 			}
 			var buf bytes.Buffer
-			rctx, cancel := context.WithTimeout(ctx, nodeCallTimeout)
+			rctx, done, ok := nodeCall(ctx, c.Node)
+			if !ok {
+				named.Unserved = append(named.Unserved, c.Node)
+				continue
+			}
 			err := reader.ReadNamedBlob(rctx, c.Address, c.BlobID, c.Size, maxObjectBytes, &buf)
 			if err != nil && rctx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
 				timedOut[c.Node] = true
 			}
-			cancel()
+			done()
 			if err != nil {
 				named.Unserved = append(named.Unserved, c.Node)
 				continue
