@@ -71,7 +71,7 @@ func TestAnEnforcingStatementPassesTheCheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = CheckSignerPolicy(context.Background(), srv.Client(), policy, f.tenant, f.key, f.account, f.genesis, []string{srv.URL}, 1500)
+	_, err = CheckSignerPolicy(context.Background(), srv.Client(), policy, f.tenant, f.key, f.account, f.genesis, []string{srv.URL}, 1500)
 	if err != nil {
 		t.Fatalf("an enforcing, valid statement must pass: %v", err)
 	}
@@ -92,7 +92,7 @@ func TestEveryFailureRefusesAsNotEnforcing(t *testing.T) {
 	}
 	for name, c := range cases {
 		srv := serve(t, c.body, c.status)
-		err := CheckSignerPolicy(context.Background(), srv.Client(), policy, f.tenant, f.key, f.account, f.genesis, []string{srv.URL}, c.now)
+		_, err := CheckSignerPolicy(context.Background(), srv.Client(), policy, f.tenant, f.key, f.account, f.genesis, []string{srv.URL}, c.now)
 		srv.Close()
 		if !errors.Is(err, ErrNotEnforcing) {
 			t.Fatalf("%s: want ErrNotEnforcing, got %v", name, err)
@@ -103,12 +103,12 @@ func TestEveryFailureRefusesAsNotEnforcing(t *testing.T) {
 func TestNoMailboxOrAnUnnamedTenantKeyRefuse(t *testing.T) {
 	f := newFixture(t)
 	policy, _ := BuildSignerPolicy("any", [][32]byte{f.tenant})
-	if err := CheckSignerPolicy(context.Background(), nil, policy, f.tenant, f.key, f.account, f.genesis, nil, 1500); !errors.Is(err, ErrNotEnforcing) {
+	if _, err := CheckSignerPolicy(context.Background(), nil, policy, f.tenant, f.key, f.account, f.genesis, nil, 1500); !errors.Is(err, ErrNotEnforcing) {
 		t.Fatalf("no mailbox: %v", err)
 	}
 	var other [32]byte
 	other[0] = 1
-	if err := CheckSignerPolicy(context.Background(), nil, policy, other, f.key, f.account, f.genesis, []string{"http://x"}, 1500); err == nil {
+	if _, err := CheckSignerPolicy(context.Background(), nil, policy, other, f.key, f.account, f.genesis, []string{"http://x"}, 1500); err == nil {
 		t.Fatal("a tenant key the policy does not name must be refused")
 	}
 }
@@ -123,5 +123,46 @@ func TestBuildSignerPolicyRefusesBadShapes(t *testing.T) {
 	}
 	if _, err := BuildSignerPolicy("any", [][32]byte{a, a}); err == nil {
 		t.Fatal("a repeated signer is refused")
+	}
+}
+
+func TestAMajorityAcceptsWithOneMailboxDown(t *testing.T) {
+	f := newFixture(t)
+	policy, err := BuildSignerPolicy("any", [][32]byte{f.tenant})
+	if err != nil {
+		t.Fatal(err)
+	}
+	good := f.statement(t, true, 1000, 2000)
+	up1, up2 := serve(t, good, http.StatusOK), serve(t, good, http.StatusOK)
+	down := serve(t, nil, http.StatusServiceUnavailable)
+	defer up1.Close()
+	defer up2.Close()
+	defer down.Close()
+	unanswered, err := CheckSignerPolicy(context.Background(), up1.Client(), policy, f.tenant, f.key, f.account, f.genesis,
+		[]string{up1.URL, up2.URL, down.URL}, 1500)
+	if err != nil {
+		t.Fatalf("two of three enforcing must pass: %v", err)
+	}
+	if len(unanswered) != 1 || unanswered[0] != down.URL {
+		t.Fatalf("the mailbox that did not answer must be named: %v", unanswered)
+	}
+}
+
+func TestAValidContradictionRefusesEvenWithAMajority(t *testing.T) {
+	f := newFixture(t)
+	policy, err := BuildSignerPolicy("any", [][32]byte{f.tenant})
+	if err != nil {
+		t.Fatal(err)
+	}
+	good := f.statement(t, true, 1000, 2000)
+	liar := f.statement(t, false, 1000, 2000)
+	up1, up2, contra := serve(t, good, http.StatusOK), serve(t, good, http.StatusOK), serve(t, liar, http.StatusOK)
+	defer up1.Close()
+	defer up2.Close()
+	defer contra.Close()
+	_, err = CheckSignerPolicy(context.Background(), up1.Client(), policy, f.tenant, f.key, f.account, f.genesis,
+		[]string{up1.URL, up2.URL, contra.URL}, 1500)
+	if !errors.Is(err, ErrNotEnforcing) {
+		t.Fatalf("a valid contradicting statement must refuse: %v", err)
 	}
 }

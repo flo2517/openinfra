@@ -53,10 +53,15 @@ func BuildSignerPolicy(mode string, ids [][32]byte) (*agentv1.ImageSignerPolicy,
 // signer statement is served by every mailbox listed, verifies under the provider's registered Ed25519
 // key, binds to this chain and account, is valid now, and says it enforces. Missing, expired, invalid or
 // contradictory answers refuse with ErrNotEnforcing.
+// CheckSignerPolicy asks every mailbox for the provider's signer statement. The statement is signed by the
+// provider, so a mailbox can only withhold it or serve an older one: the check accepts as soon as a majority
+// of the mailboxes asked return a valid, unexpired, enforcing statement. A valid statement that says the
+// provider does not enforce refuses, whatever the others say. The mailboxes that did not answer with a valid
+// statement are returned, so the caller can name them.
 func CheckSignerPolicy(ctx context.Context, httpc *http.Client, policy *agentv1.ImageSignerPolicy,
-	tenantKeyID [32]byte, providerKey, account, genesis [32]byte, mailboxes []string, now uint64) error {
+	tenantKeyID [32]byte, providerKey, account, genesis [32]byte, mailboxes []string, now uint64) (unanswered []string, err error) {
 	if policy == nil {
-		return nil
+		return nil, nil
 	}
 	named := false
 	for _, id := range policy.SignerKeyIds {
@@ -65,31 +70,38 @@ func CheckSignerPolicy(ctx context.Context, httpc *http.Client, policy *agentv1.
 		}
 	}
 	if !named {
-		return errors.New("the tenant's image key is not one of the signers the policy names: the spec would be refused for lack of a valid signature")
+		return nil, errors.New("the tenant's image key is not one of the signers the policy names: the spec would be refused for lack of a valid signature")
 	}
 	if policy.Mode == agentv1.ImageSignerPolicy_MODE_ALL && len(policy.SignerKeyIds) != 1 {
-		return errors.New("an all policy names several signers, and tenantctl signs with one image key: name only that signer, or use any")
+		return nil, errors.New("an all policy names several signers, and tenantctl signs with one image key: name only that signer, or use any")
 	}
 	if len(mailboxes) == 0 {
-		return fmt.Errorf("%w: pass --signer-statement-mailboxes so the provider's statement can be read", ErrNotEnforcing)
+		return nil, fmt.Errorf("%w: pass --signer-statement-mailboxes so the provider's statement can be read", ErrNotEnforcing)
 	}
 	if httpc == nil {
 		httpc = &http.Client{}
 	}
+	enforcing := 0
 	for _, mailbox := range mailboxes {
 		statement, err := fetchSignerStatement(ctx, httpc, mailbox, providerKey)
 		if err != nil {
-			return fmt.Errorf("%w: %v", ErrNotEnforcing, err)
+			unanswered = append(unanswered, mailbox)
+			continue
 		}
 		parsed, err := signerstatement.Verify(providerKey[:], genesis, account, now, statement)
 		if err != nil {
-			return fmt.Errorf("%w: the statement from %s: %v", ErrNotEnforcing, mailbox, err)
+			unanswered = append(unanswered, mailbox)
+			continue
 		}
 		if !parsed.Enforces {
-			return fmt.Errorf("%w: the statement from %s says it does not enforce", ErrNotEnforcing, mailbox)
+			return unanswered, fmt.Errorf("%w: the statement from %s says it does not enforce, and a valid statement that contradicts the others refuses", ErrNotEnforcing, mailbox)
 		}
+		enforcing++
 	}
-	return nil
+	if enforcing*2 <= len(mailboxes) {
+		return unanswered, fmt.Errorf("%w: only %d of %d mailboxes returned a valid enforcing statement; a majority is needed", ErrNotEnforcing, enforcing, len(mailboxes))
+	}
+	return unanswered, nil
 }
 
 // TenantSignerKeyID is the signer key id of a tenant's image key: the BLAKE2b-256 of its composite public key.

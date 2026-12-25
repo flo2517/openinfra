@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -63,8 +64,12 @@ func signerPolicyFromFlags(ctx context.Context, client *tenantclient.Client, mod
 	httpc := &http.Client{Timeout: 10 * time.Second}
 	tenantKey := tenantclient.TenantSignerKeyID(signatures[0].PublisherPublicKey)
 	now := uint64(time.Now().Unix())
-	if err := tenantclient.CheckSignerPolicy(ctx, httpc, policy, tenantKey, providerKey, account, genesis, names, now); err != nil {
+	unanswered, err := tenantclient.CheckSignerPolicy(ctx, httpc, policy, tenantKey, providerKey, account, genesis, names, now)
+	if err != nil {
 		return nil, err
+	}
+	if len(unanswered) > 0 {
+		fmt.Fprintf(os.Stderr, "signer statement: a majority of the mailboxes enforce; these did not answer with a valid statement: %s\n", strings.Join(unanswered, ", "))
 	}
 	return policy, nil
 }
