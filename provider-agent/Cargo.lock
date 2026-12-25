@@ -175,6 +175,7 @@ dependencies = [
  "agent-chain",
  "agent-core",
  "agent-inventory",
+ "agent-tls",
  "anyhow",
  "async-trait",
  "bollard",
@@ -187,6 +188,7 @@ dependencies = [
  "libc",
  "prost-types",
  "reqwest",
+ "rustls",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
@@ -195,6 +197,7 @@ dependencies = [
  "tonic",
  "tracing",
  "uuid",
+ "webpki-roots",
  "zeroize",
 ]
 

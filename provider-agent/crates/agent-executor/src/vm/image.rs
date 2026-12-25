@@ -41,7 +41,7 @@ pub struct HttpsImageFetcher {
     /// production; only the loopback tests turn it on.
     allow_internal: bool,
     /// Extra trust roots the operator named (`vm_image_trust_root`); empty by default.
-    extra_roots: Vec<reqwest::Certificate>,
+    extra_roots: Vec<rustls::pki_types::CertificateDer<'static>>,
 }
 
 impl HttpsImageFetcher {
@@ -139,16 +139,15 @@ impl HttpsImageFetcher {
         host: &str,
         addresses: &[std::net::SocketAddr],
     ) -> Result<reqwest::Client, ExecutorError> {
-        let mut builder = reqwest::Client::builder()
+        let config = image_tls_config(&self.extra_roots)?;
+        let builder = reqwest::Client::builder()
+            .use_preconfigured_tls(config)
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(std::time::Duration::from_secs(30))
             .timeout(IMAGE_FETCH_TIMEOUT)
             // A proxy from the environment would resolve the name again, outside this check.
             .no_proxy()
             .resolve_to_addrs(host, addresses);
-        for root in &self.extra_roots {
-            builder = builder.add_root_certificate(root.clone());
-        }
         builder
             .build()
             .map_err(|error| ExecutorError::Engine(format!("building the image client: {error}")))
@@ -318,6 +317,29 @@ fn error_chain(error: &dyn std::error::Error) -> String {
     text
 }
 
+/// The TLS configuration of the image client: TLS 1.3 only, the ADR-048 groups and cipher suites, the
+/// Amendment 1 signatures (see `agent_tls::image_client_crypto_provider`), the built-in public roots
+/// and the operator's own roots. No client certificate. It is built here and given to this client
+/// alone; the process default provider is not touched.
+fn image_tls_config(
+    extra_roots: &[rustls::pki_types::CertificateDer<'static>],
+) -> Result<rustls::ClientConfig, ExecutorError> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for root in extra_roots {
+        roots
+            .add(root.clone())
+            .map_err(|error| ExecutorError::Engine(format!("the image trust root: {error}")))?;
+    }
+    let provider = std::sync::Arc::new(agent_tls::image_client_crypto_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|error| ExecutorError::Engine(format!("the image TLS versions: {error}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(config)
+}
+
 /// The largest trust root file the Agent reads: a bundle of a few certificates is far below it.
 const MAX_TRUST_ROOT_BYTES: u64 = 1024 * 1024;
 
@@ -328,7 +350,7 @@ fn load_trust_root_below(
     path: &Path,
     from: &Path,
     folder_owner: u32,
-) -> Result<Vec<reqwest::Certificate>, ExecutorError> {
+) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, ExecutorError> {
     use std::os::unix::fs::MetadataExt;
     let refused = |reason: String| {
         ExecutorError::InvalidRequest(format!("the VM image trust root is refused: {reason}"))
@@ -367,22 +389,20 @@ fn load_trust_root_below(
     {
         return Err(refused("the file holds a private key".to_string()));
     }
-    let roots = reqwest::Certificate::from_pem_bundle(&bytes).map_err(|error| {
-        refused(format!(
-            "{} is not PEM certificates: {error}",
-            path.display()
-        ))
-    })?;
+    use rustls::pki_types::pem::PemObject;
+    let roots = rustls::pki_types::CertificateDer::pem_slice_iter(&bytes)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| {
+            refused(format!(
+                "{} is not PEM certificates: {error}",
+                path.display()
+            ))
+        })?;
     if roots.is_empty() {
         return Err(refused(format!("{} holds no certificate", path.display())));
     }
-    // The PEM reader does not look inside a block: only building a client does. A bad file is refused at the
-    // start, not at every customer's download.
-    let mut builder = reqwest::Client::builder().no_proxy();
-    for root in &roots {
-        builder = builder.add_root_certificate(root.clone());
-    }
-    builder.build().map_err(|_| {
+    // A bad root is refused at the start, not at every customer's download.
+    image_tls_config(&roots).map_err(|_| {
         refused(format!(
             "{} holds something that is not a certificate",
             path.display()
@@ -687,7 +707,7 @@ mod tests {
     fn trust_root_in(
         directory: &Path,
         path: &Path,
-    ) -> Result<Vec<reqwest::Certificate>, ExecutorError> {
+    ) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, ExecutorError> {
         load_trust_root_below(path, directory, crate::vm::unsafe_effective_uid())
     }
 
