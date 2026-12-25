@@ -2,15 +2,16 @@ package tenantclient
 
 import "testing"
 
-// A queue must state at least three of the largest entries. A smaller queue could fill, be acked and still never
-// free a whole segment.
-func TestAQueueSmallerThanThreeLargestEntriesIsRefused(t *testing.T) {
+// A queue must state at least two entries more than its producers, each of the largest size as stored. A smaller
+// queue could fill, be acked and still have no segment that is freed.
+func TestAQueueSmallerThanTheMinimumIsRefused(t *testing.T) {
 	p := validPolicy(t)
-	p.MaxBytes = QueueMinMaxBytes - 1
+	min := p.MinMaxBytes()
+	p.MaxBytes = min - 1
 	if err := p.Validate(); err == nil {
-		t.Fatal("a queue below three largest entries must be refused")
+		t.Fatal("a queue below the minimum must be refused")
 	}
-	p.MaxBytes = QueueMinMaxBytes
+	p.MaxBytes = min
 	if err := p.Validate(); err != nil {
 		t.Fatalf("a queue of exactly the minimum must be accepted: %v", err)
 	}

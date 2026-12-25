@@ -35,7 +35,7 @@ func newSetupFixture(t *testing.T, version uint32) *setupFixture {
 	f := &setupFixture{owner: owner, nonce: [32]byte{7}, version: version}
 	id := tenantclient.QueueIDFromNonce(acct, f.nonce)
 	f.queueID = id[:]
-	f.policy = tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 14, MaxReceives: 3, MaxBytes: 1 << 20,
+	f.policy = tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 14, MaxReceives: 3, MaxBytes: 2 << 20,
 		Owner: acct, Producers: [][]byte{producer.PublicKey()}, Consumers: [][32]byte{{2}}}
 	f.replicas, err = tenantclient.ReplicaSetCommitment([][32]byte{{9}, {8}})
 	if err != nil {

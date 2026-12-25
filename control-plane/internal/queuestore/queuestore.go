@@ -119,17 +119,18 @@ type chain struct {
 
 // Store is a single-node queue store.
 type Store struct {
-	cfg    Config
-	mu     sync.Mutex
-	chains map[string]*chain // key: queueHex/producerHex
-	tips   map[string]tipRec // QG31: the durable tip per chain, from the state directory
-	lost   bool              // QG31: the tips show entries this directory does not hold
-	queues map[string]int64  // queueHex -> bytes
-	limits map[string]int64  // queueHex -> most bytes this replica holds for the queue (the owner's policy)
-	leases map[leaseKey]*leaseState
-	lfiles map[string]fsFile // queueHex -> leases.log
-	trunc  []TruncationReport
-	closed bool
+	cfg       Config
+	mu        sync.Mutex
+	chains    map[string]*chain // key: queueHex/producerHex
+	tips      map[string]tipRec // QG31: the durable tip per chain, from the state directory
+	lost      bool              // QG31: the tips show entries this directory does not hold
+	queues    map[string]int64  // queueHex -> bytes
+	limits    map[string]int64  // queueHex -> most bytes this replica holds for the queue (the owner's policy)
+	producers map[string]int    // queueHex -> the producers the policy lists, for the segment size
+	leases    map[leaseKey]*leaseState
+	lfiles    map[string]fsFile // queueHex -> leases.log
+	trunc     []TruncationReport
+	closed    bool
 	// freedSegments counts segments Sweep has freed since the store opened.
 	freedSegments int64
 	// forkSuppressed counts conflicts refused without a rejection record (fork_record.go).
@@ -166,7 +167,7 @@ func Open(cfg Config) (*Store, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	s := &Store{cfg: cfg, chains: map[string]*chain{}, queues: map[string]int64{}, limits: map[string]int64{},
+	s := &Store{cfg: cfg, chains: map[string]*chain{}, queues: map[string]int64{}, limits: map[string]int64{}, producers: map[string]int{},
 		leases: map[leaseKey]*leaseState{}, lfiles: map[string]fsFile{}, tips: map[string]tipRec{}}
 	// QG121: the binding is checked before anything is read or cut. A store opened beside another state
 	// folder must not repair its own files on the way to the refusal.
@@ -467,7 +468,13 @@ func (s *Store) activeSegment(c *chain, qh string, producer [32]byte, n int64) (
 func (s *Store) segmentLimit(qh string) int64 {
 	max := s.cfg.MaxSegmentBytes
 	if lim := s.limits[qh]; lim > 0 {
-		sized := lim / 16
+		p := int64(s.producers[qh])
+		if p < 1 {
+			p = 1
+		}
+		// A quarter of the size per producer: with P producers at most P newest segments stay, and
+		// there is always room for two entries.
+		sized := lim / (4 * p)
 		if sized < minSegmentBytes {
 			sized = minSegmentBytes
 		}
@@ -847,6 +854,16 @@ func readWhole(f fsFile) ([]byte, error) {
 		return nil, err
 	}
 	return buf[:n], nil
+}
+
+// SetQueueProducers records how many producers the queue's policy lists, which sets its segment size.
+func (s *Store) SetQueueProducers(queueID []byte, n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.producers == nil {
+		s.producers = map[string]int{}
+	}
+	s.producers[hex.EncodeToString(queueID)] = n
 }
 
 // SetQueueLimit sets the most bytes this replica holds for a queue: the owner's size from the signed policy.
