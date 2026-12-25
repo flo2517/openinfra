@@ -855,6 +855,7 @@ pub mod backup;
 pub mod caller;
 pub mod epoch_source;
 pub mod first_start;
+pub mod marker;
 pub mod rotate;
 pub mod rules;
 mod start_gate;
