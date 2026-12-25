@@ -167,15 +167,16 @@ func Open(cfg Config) (*Store, error) {
 	}
 	s := &Store{cfg: cfg, chains: map[string]*chain{}, queues: map[string]int64{},
 		leases: map[leaseKey]*leaseState{}, lfiles: map[string]fsFile{}, tips: map[string]tipRec{}}
+	// QG121: the binding is checked before anything is read or cut. A store opened beside another state
+	// folder must not repair its own files on the way to the refusal.
+	if err := s.checkBinding(); err != nil {
+		return nil, err
+	}
 	if err := s.load(); err != nil {
 		s.Close()
 		return nil, err
 	}
 	if err := s.loadLeases(); err != nil {
-		s.Close()
-		return nil, err
-	}
-	if err := s.checkBinding(); err != nil {
 		s.Close()
 		return nil, err
 	}

@@ -16,6 +16,9 @@ import (
 // read (ADR-084 Amendment 2). It is a named constant so a change is one line and a review point.
 const RepairWindowBlocks = 64
 
+// RepairAheadBlocks is how far above its own finalized head a peer's answer may be (QG86).
+const RepairAheadBlocks = 2
+
 // ErrRepairWindow is returned for an answer read outside the window around the checking replica's
 // finalized head (stale, or from the future).
 var ErrRepairWindow = errors.New("repair answer height is outside the window")
@@ -151,7 +154,9 @@ func checkAnswer(c RepairCheck, members map[[32]byte]map[[32]byte]bool, a Repair
 	if !members[a.Key][a.Provider] {
 		return errors.New("answer key is not in the replica set for its provider")
 	}
-	if a.Height > c.Head || c.Head-a.Height > RepairWindowBlocks {
+	// QG86: an answer may name a block up to RepairAheadBlocks above this replica's head, since two nodes are
+	// often a block or two apart. The answer is signed over a fresh challenge; the height only bounds its age.
+	if a.Height > c.Head+RepairAheadBlocks || (a.Height <= c.Head && c.Head-a.Height > RepairWindowBlocks) {
 		return ErrRepairWindow
 	}
 	if !ed25519.Verify(ed25519.PublicKey(a.Key[:]),

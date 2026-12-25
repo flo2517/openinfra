@@ -92,19 +92,24 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	// QG102: a node holds the state directory's lock while it runs, so a repair cannot open the same store.
+	// QG102, QG121: a node holds the store folder's lock while it runs, whether or not it signs, so a repair
+	// cannot open the same store. A signing node also holds its state folder's lock.
+	if *storeDir != "" {
+		if err := os.MkdirAll(*storeDir, 0o700); err != nil {
+			return err
+		}
+		storeLock, err := lockStateDir(*storeDir)
+		if err != nil {
+			return err
+		}
+		defer storeLock.Close()
+	}
 	if *stateDir != "" {
 		lock, err := lockStateDir(*stateDir)
 		if err != nil {
 			return err
 		}
 		defer lock.Close()
-		// QG102: the store folder is locked too, so a repair with a wrong state folder cannot open this store.
-		storeLock, err := lockStateDir(*storeDir)
-		if err != nil {
-			return err
-		}
-		defer storeLock.Close()
 	}
 	if !*enable {
 		return errors.New("the queue node is disabled; pass --enable to start it")
