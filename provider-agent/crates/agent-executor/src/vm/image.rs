@@ -154,11 +154,15 @@ impl ImageFetcher for HttpsImageFetcher {
         let client = self.pinned_client(url).await?;
         // The customer gets a short message; the full chain of the cause stays in the provider's log.
         let mut response = client.get(url).send().await.map_err(|error| {
-            tracing::warn!(%url, cause = %error_chain(&error), "fetching a VM image failed");
+            tracing::warn!(
+                url = %log_text(url),
+                cause = %log_text(&error_chain(&error)),
+                "fetching a VM image failed"
+            );
             ExecutorError::Engine("the VM image could not be fetched".to_string())
         })?;
         if !response.status().is_success() {
-            tracing::warn!(%url, status = %response.status(), "fetching a VM image failed");
+            tracing::warn!(url = %log_text(url), status = %response.status(), "fetching a VM image failed");
             return Err(ExecutorError::Engine(
                 "the VM image could not be fetched".to_string(),
             ));
@@ -271,6 +275,15 @@ fn error_chain(error: &dyn std::error::Error) -> String {
         source = cause.source();
     }
     text
+}
+
+/// Text from the customer (the URL) or from the server it names (the names in its certificate) as it goes in the
+/// provider's log: at most 512 characters, with line breaks and other control characters escaped.
+fn log_text(text: &str) -> String {
+    text.chars()
+        .take(512)
+        .flat_map(char::escape_debug)
+        .collect()
 }
 
 /// `vm_image_sha256` must be exactly 64 lowercase hex characters --
@@ -549,6 +562,15 @@ mod tests {
             .expect("the second address serves the fetch");
         assert!(response.status().is_success(), "{}", response.status());
         assert_eq!(response.bytes().await.unwrap().as_ref(), b"image");
+    }
+
+    #[test]
+    fn a_url_cannot_write_lines_of_its_own_in_the_log() {
+        // The URL parser drops line breaks, so this one is fetched like any other.
+        let url = "https://images.test/a\nWARN forged\u{1b}[31m";
+        assert!(reqwest::Url::parse(url).is_ok());
+        assert!(!log_text(url).chars().any(char::is_control));
+        assert_eq!(log_text(&"a".repeat(9_000)).len(), 512);
     }
 
     #[tokio::test]
