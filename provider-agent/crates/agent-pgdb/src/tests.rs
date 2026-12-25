@@ -426,6 +426,7 @@ fn spec() -> PgSpec {
         },
         username: "tenant".into(),
         database: "app".into(),
+        name_id: Some(Uuid::new_v4()),
     }
 }
 
@@ -456,6 +457,28 @@ fn identifiers_are_plain_sql_names() {
     assert!(validate_ident("username", "1tenant").is_err());
     assert!(validate_ident("username", "ten\"ant").is_err());
     assert!(validate_ident("username", "").is_err());
+}
+
+/// DP16: the serving container is named on its tenant network, from its own workload label; the
+/// setup run has no network and so no name.
+#[test]
+fn dp16_the_serving_container_is_named_by_its_label_and_the_setup_run_is_not() {
+    let s = spec();
+    let serving = container_spec(&s, "/tmp/x".into(), &granted_network(), "999:999");
+    // DP119: the alias is the certificate's name, `<customer's workload uuid>.pgdb.openinfra.internal`.
+    assert_eq!(
+        serving.network_alias.as_deref(),
+        Some(format!("{}.pgdb.openinfra.internal", s.name_id.unwrap()).as_str())
+    );
+    let setup = setup_container_spec(
+        &s,
+        "/tmp/x".into(),
+        std::path::PathBuf::from("/tmp/init"),
+        &granted_network(),
+        "999:999",
+    );
+    assert!(setup.network.is_none());
+    assert!(setup.network_alias.is_none());
 }
 
 #[test]
@@ -1342,6 +1365,69 @@ mod caller_tests {
         );
     }
 
+    /// DP119: from the customer's workload id to Docker. The shared vectors give the name `tenantctl` writes in the
+    /// certificate; the placement must give the container that name and refuse a certificate for another one.
+    #[tokio::test]
+    async fn dp119_the_placement_gives_the_container_the_name_in_the_customers_certificate() {
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../agent-executor/testdata/database-name-vectors.json"
+        ))
+        .unwrap();
+        for (n, case) in doc["cases"].as_array().unwrap().iter().enumerate() {
+            let id = case["workload_id"].as_str().unwrap();
+            for certified in [
+                case["dns_name"].as_str(),
+                Some("other.pgdb.openinfra.internal"),
+            ] {
+                let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("key");
+                let cert =
+                    rcgen::CertificateParams::new(vec![certified.unwrap_or("x").to_string()])
+                        .expect("params")
+                        .self_signed(&key)
+                        .expect("cert");
+                let mut files = tenant_files();
+                files
+                    .iter_mut()
+                    .find(|f| f.name == crate::SERVER_CERT_NAME)
+                    .unwrap()
+                    .value = cert.pem().into_bytes();
+                let engine = FakeEngine::default();
+                let state = agent_core::local_state::LocalState::open(
+                    std::env::temp_dir().join(format!("pgdb-name-{}", Uuid::new_v4())),
+                )
+                .unwrap();
+                let (epochs, policy) = (live_epoch(), policy_on());
+                let placed = crate::caller::place_with_material(
+                    &engine,
+                    &store("name"),
+                    &path_on(&state, &epochs, &policy),
+                    Some(&block()),
+                    "lease-name",
+                    Some(id),
+                    LEASE_END,
+                    true,
+                    [n as u8; 32],
+                    TenantAccount::from_committed_lease([61u8; 32]),
+                    1,
+                    &files,
+                )
+                .await;
+                let made = engine.created.lock().unwrap();
+                if case["valid"] == true && certified == case["dns_name"].as_str() {
+                    placed.expect("placed");
+                    let serving = made.last().expect("a serving container");
+                    assert_eq!(serving.network_alias.as_deref(), certified);
+                } else {
+                    assert!(
+                        matches!(placed, Err(PgError::Refused(_))),
+                        "{id}: {placed:?}"
+                    );
+                    assert!(made.is_empty(), "{id}: nothing is created");
+                }
+            }
+        }
+    }
+
     /// Restart on the daemon: the server comes back as the image's postgres user, with no capability.
     /// Ignored by default; run with `--ignored real_path`.
     #[tokio::test]
@@ -1921,6 +2007,43 @@ mod caller_tests {
             .unwrap()
             .iter()
             .all(|(key, _)| key != &id));
+    }
+
+    /// DP130: a database that failed its last start while its lease still runs keeps its data until seven days
+    /// after the lease's end. Its stopped container no longer keeps the volume, so the deadline must.
+    #[tokio::test]
+    async fn dp130_a_failed_database_keeps_its_volume_while_its_lease_runs() {
+        const DAY: i64 = 24 * 3_600;
+        let state = real_state();
+        let engine = Arc::new(FakeEngine::default());
+        let st = store("dp130");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([13u8; 32]);
+        let p = path_on(&state, &e, &a);
+        let (_, id) = placed_and_running(&engine, &st, &p, tenant, "lease-1", 7).await;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let mut record = state.workload(&id).expect("record");
+        record.lease_end = Some(now + 90 * DAY);
+        state.store_workload(&record).expect("store");
+        crate::epoch_source::fail_after_last_attempt(&state, &id).expect("failed");
+        assert_eq!(
+            state.workload(&id).expect("record").phase,
+            agent_core::local_state::WorkloadPhase::Failed
+        );
+
+        let clock = Arc::new(Clock(std::sync::Mutex::new(Some(now))));
+        let executor = executor_on(&engine, &state).with_chain_clock(clock.clone());
+        for (day, erased) in [(0, false), (8, false), (91, false), (98, true)] {
+            *clock.0.lock().unwrap() = Some(now + day * DAY);
+            let swept = executor
+                .sweep_expired_database_volumes_at(now + day * DAY)
+                .await
+                .expect("sweep");
+            assert_eq!(!swept.is_empty(), erased, "day {day}");
+        }
     }
 
     /// on the real path: a volume that cannot be wiped does not stop the next one from going.
@@ -4190,6 +4313,101 @@ mod caller_tests {
         assert!(crashed_runs > 0, "the loop stopped at least one run");
     }
 
+    /// DP20: a database withdrawn before it ran had its volume removed, so a redelivery of the same spec
+    /// places it again. Nothing is answered as placed when nothing exists.
+    #[tokio::test]
+    async fn dp20_a_withdrawn_database_that_never_ran_is_placed_again() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let st = store("dp20-a");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([38u8; 32]);
+        let first = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-dp20a",
+            LEASE_END,
+            [0x38u8; 32],
+            tenant,
+            1,
+        )
+        .await;
+        assert!(first.is_ok(), "{:?}", first.err());
+        withdraw(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            &tenant,
+            "lease-dp20a",
+        )
+        .await
+        .expect("the withdraw");
+        let again = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-dp20a",
+            LEASE_END,
+            [0x38u8; 32],
+            tenant,
+            2,
+        )
+        .await;
+        assert!(
+            again.is_ok(),
+            "a withdrawn database with nothing behind it is placed again: {:?}",
+            again.err()
+        );
+    }
+
+    /// DP20: a database withdrawn after it ran keeps its volume, so a redelivery is refused, not served again.
+    #[tokio::test]
+    async fn dp20_a_withdrawn_database_that_ran_is_not_served_again() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let st = store("dp20-b");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([39u8; 32]);
+        let _ = placed_and_running(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            tenant,
+            "lease-dp20b",
+            7,
+        )
+        .await;
+        withdraw(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            &tenant,
+            "lease-dp20b",
+        )
+        .await
+        .expect("the withdraw");
+        let again = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-dp20b",
+            LEASE_END,
+            [0x39u8; 32],
+            tenant,
+            2,
+        )
+        .await;
+        assert!(
+            again.is_err(),
+            "a database that ran and was withdrawn is not served again: {:?}",
+            again.ok().map(|o| o.is_some())
+        );
+    }
+
     fn wipes(engine: &FakeEngine) -> usize {
         engine
             .calls
@@ -4248,6 +4466,400 @@ mod caller_tests {
 
     /// FS18/FS23: the marker helpers and the diagnostic listing a stopped Agent left are cleared at its start,
     /// like the setup container, and a helper's labels tie it to its database.
+    /// The narrow DP20 rule runs when the admission reads the lease as active: this places with that flag.
+    async fn place_flagged(
+        engine: &FakeEngine,
+        st: &SecretStore,
+        path: &DatabasePath<'_>,
+        lease: &str,
+        tenant: TenantAccount,
+        now: u64,
+        active: bool,
+    ) -> Result<Option<(PgInstance, EpochFence<String>)>, PgError> {
+        crate::caller::place_with_material(
+            engine,
+            st,
+            path,
+            Some(&block()),
+            lease,
+            None,
+            LEASE_END,
+            active,
+            [0x39u8; 32],
+            tenant,
+            now,
+            &tenant_files(),
+        )
+        .await
+    }
+
+    /// DP20 (narrow): a withdrawn database with nothing of it left is placed again under an active lease.
+    #[tokio::test]
+    async fn dp39_a_withdrawn_database_is_placed_again_when_nothing_is_left_and_the_lease_is_active(
+    ) {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let st = store("dp39-a");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([39u8; 32]);
+        let lease = "lease-dp39a";
+        place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            lease,
+            LEASE_END,
+            [0x39u8; 32],
+            tenant,
+            1,
+        )
+        .await
+        .expect("first placement");
+        withdraw(&engine, &st, &path_on(&state, &e, &a), &tenant, lease)
+            .await
+            .expect("the withdraw");
+        // The first placement left a volume, so remove it as a never-ran withdraw would have.
+        engine.volumes.lock().unwrap().clear();
+        let again = place_flagged(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            lease,
+            tenant,
+            2,
+            true,
+        )
+        .await;
+        assert!(again.is_ok(), "placed again: {:?}", again.err());
+    }
+
+    /// DP20 (narrow): a withdrawn database gave its slot back, so placing it again needs a free one.
+    #[tokio::test]
+    async fn dp39_g_a_withdrawn_database_is_not_placed_again_beyond_max_workloads() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let st = store("dp39-g");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([46u8; 32]);
+        let other = TenantAccount::from_committed_lease([47u8; 32]);
+        let mut path = path_on(&state, &e, &a);
+        path.max_workloads = 1;
+        place_flagged(&engine, &st, &path, "lease-dp39g", tenant, 1, true)
+            .await
+            .expect("first placement");
+        withdraw(&engine, &st, &path, &tenant, "lease-dp39g")
+            .await
+            .expect("the withdraw");
+        engine.volumes.lock().unwrap().clear();
+        // Another customer takes the only slot meanwhile.
+        place_flagged(&engine, &st, &path, "lease-other", other, 2, true)
+            .await
+            .expect("the slot is free");
+        let again = place_flagged(&engine, &st, &path, "lease-dp39g", tenant, 3, true).await;
+        assert!(again.is_err(), "no slot is free: not placed again");
+        withdraw(&engine, &st, &path, &other, "lease-other")
+            .await
+            .expect("the other one goes");
+        engine.volumes.lock().unwrap().clear();
+        let again = place_flagged(&engine, &st, &path, "lease-dp39g", tenant, 4, true).await;
+        assert!(again.is_ok(), "a slot is free again: {:?}", again.err());
+    }
+
+    /// DP20 (narrow): the same withdrawn database is not placed again when the lease is not active.
+    #[tokio::test]
+    async fn dp39_b_a_withdrawn_database_is_not_placed_again_when_the_lease_is_not_active() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let st = store("dp39-b");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([40u8; 32]);
+        let lease = "lease-dp39b";
+        place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            lease,
+            LEASE_END,
+            [0x39u8; 32],
+            tenant,
+            1,
+        )
+        .await
+        .expect("first placement");
+        withdraw(&engine, &st, &path_on(&state, &e, &a), &tenant, lease)
+            .await
+            .expect("the withdraw");
+        engine.volumes.lock().unwrap().clear();
+        let again = place_flagged(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            lease,
+            tenant,
+            2,
+            false,
+        )
+        .await;
+        assert!(again.is_err(), "not placed again without an active lease");
+    }
+
+    /// DP20 and FS26: a withdrawn database whose secret material is still on disk is already placed, not placed
+    /// again, even under an active lease.
+    #[tokio::test]
+    async fn dp39_c_a_withdrawn_database_with_secret_material_left_is_not_placed_again() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let st = store("dp39-c");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([41u8; 32]);
+        let lease = "lease-dp39c";
+        place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            lease,
+            LEASE_END,
+            [0x39u8; 32],
+            tenant,
+            1,
+        )
+        .await
+        .expect("first placement");
+        withdraw(&engine, &st, &path_on(&state, &e, &a), &tenant, lease)
+            .await
+            .expect("the withdraw");
+        engine.volumes.lock().unwrap().clear();
+        let id = database_key(&tenant, lease);
+        st.materialize_with(
+            &crate::database_secret_key(id),
+            &[SecretFile {
+                name: "left".to_string(),
+                value: b"left-over".to_vec(),
+            }],
+            &[],
+        )
+        .expect("secret material left behind");
+        let again = place_flagged(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            lease,
+            tenant,
+            2,
+            true,
+        )
+        .await;
+        assert!(again.is_err(), "secret material left: already placed");
+    }
+
+    /// DP20 (narrow): a withdrawn database whose record still names a serving container is not placed again.
+    #[tokio::test]
+    async fn dp39_d_a_withdrawn_database_with_a_stored_container_id_is_not_placed_again() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let st = store("dp39-d");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([42u8; 32]);
+        let lease = "lease-dp39d";
+        place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            lease,
+            LEASE_END,
+            [0x39u8; 32],
+            tenant,
+            1,
+        )
+        .await
+        .expect("first placement");
+        withdraw(&engine, &st, &path_on(&state, &e, &a), &tenant, lease)
+            .await
+            .expect("the withdraw");
+        engine.volumes.lock().unwrap().clear();
+        let id = crate::database_secret_key(database_key(&tenant, lease));
+        let mut rec = state.workload(&id).unwrap();
+        rec.container_id = Some("still-named".to_string());
+        state.store_workload(&rec).unwrap();
+        let again = place_flagged(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            lease,
+            tenant,
+            2,
+            true,
+        )
+        .await;
+        assert!(again.is_err(), "a stored container id: already placed");
+    }
+
+    /// DP20 (narrow): a withdrawn database whose volume still holds data is not placed again.
+    #[tokio::test]
+    async fn dp39_e_a_withdrawn_database_with_its_volume_left_is_not_placed_again() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let st = store("dp39-e");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([43u8; 32]);
+        let lease = "lease-dp39e";
+        // The database ran, so its withdraw keeps the volume: the volume may hold data.
+        let _ = placed_and_running(&engine, &st, &path_on(&state, &e, &a), tenant, lease, 7).await;
+        withdraw(&engine, &st, &path_on(&state, &e, &a), &tenant, lease)
+            .await
+            .expect("the withdraw");
+        // The volume is left in place: it may hold data.
+        let again = place_flagged(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            lease,
+            tenant,
+            2,
+            true,
+        )
+        .await;
+        assert!(
+            again.is_err(),
+            "a volume with data is kept: not placed again"
+        );
+    }
+
+    /// DP20 (narrow), stop test: a stop at each engine step of the placement after a never-ran withdraw, then a
+    /// fresh start. The fresh start ends in a placed database or a clean refusal, never a panic or a second copy.
+    #[test]
+    fn dp39_f_a_stop_in_the_placement_after_a_withdraw_ends_in_one_database_or_a_clean_refusal() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let tenant = TenantAccount::from_committed_lease([45u8; 32]);
+        let lease = "lease-dp39f";
+        let mut crashed_runs = 0usize;
+        let mut n = 1usize;
+        loop {
+            let dir = std::env::temp_dir().join(format!("pgdb-dp39f-{}", Uuid::new_v4()));
+            let engine = FakeEngine::default();
+            let st = store(&format!("dp39f-{n}"));
+            let (e, a) = (live_epoch(), policy_on());
+            let state = Arc::new(LocalState::open(&dir).expect("state"));
+            rt.block_on(place(
+                &engine,
+                &st,
+                &path_on(&state, &e, &a),
+                Some(&block()),
+                lease,
+                LEASE_END,
+                [0x39u8; 32],
+                tenant,
+                1,
+            ))
+            .expect("first placement");
+            rt.block_on(withdraw(
+                &engine,
+                &st,
+                &path_on(&state, &e, &a),
+                &tenant,
+                lease,
+            ))
+            .expect("the withdraw");
+            engine.volumes.lock().unwrap().clear();
+            engine.steps.store(0, std::sync::atomic::Ordering::SeqCst);
+            engine
+                .crash_at
+                .store(n, std::sync::atomic::Ordering::SeqCst);
+            let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                rt.block_on(place_flagged(
+                    &engine,
+                    &st,
+                    &path_on(&state, &e, &a),
+                    lease,
+                    tenant,
+                    2,
+                    true,
+                ))
+            }));
+            drop(state);
+            if second.is_ok() {
+                assert!(
+                    engine.steps.load(std::sync::atomic::Ordering::SeqCst) < n,
+                    "a run that is not stopped ends before the stop point"
+                );
+                break;
+            }
+            crashed_runs += 1;
+            // A fresh start with no stop: one placed database, or a clean refusal. Never a panic.
+            engine
+                .crash_at
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            let state = Arc::new(LocalState::open(&dir).expect("state"));
+            let _ = rt.block_on(place_flagged(
+                &engine,
+                &st,
+                &path_on(&state, &e, &a),
+                lease,
+                tenant,
+                3,
+                true,
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            n += 1;
+            assert!(n < 200, "the stop test ends");
+        }
+        assert!(crashed_runs > 0, "the loop stopped at least one run");
+    }
+
+    /// FS25: a database served again from its kept volume is not counted as created by this delivery, so a
+    /// failed attach does not run a withdraw that would wipe its data.
+    #[tokio::test]
+    async fn fs25_a_database_served_again_from_its_kept_volume_is_not_created_here() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let st = store("fs25-a");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([44u8; 32]);
+        let lease = "lease-fs25a";
+        place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            lease,
+            LEASE_END,
+            [0x25u8; 32],
+            tenant,
+            1,
+        )
+        .await
+        .expect("first placement");
+        let id = crate::database_secret_key(database_key(&tenant, lease));
+        let mut rec = state.workload(&id).unwrap();
+        rec.container_id = None;
+        state.store_workload(&rec).unwrap();
+        let (instance, _) = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            lease,
+            LEASE_END,
+            [0x25u8; 32],
+            tenant,
+            2,
+        )
+        .await
+        .expect("served again")
+        .expect("an instance");
+        assert!(
+            instance.recovered,
+            "a database served from its kept volume is recovered, not created here"
+        );
+    }
+
     #[tokio::test]
     async fn fs18_leftover_marker_and_diagnostic_containers_are_cleared_at_the_start() {
         let state = real_state();
@@ -5080,7 +5692,9 @@ async fn place(
         path,
         block,
         lease_id,
+        None,
         lease_end,
+        true,
         resource_hash,
         tenant,
         now_ms,
@@ -5108,7 +5722,9 @@ async fn place_real(
         path,
         block,
         lease_id,
+        None,
         lease_end,
+        true,
         resource_hash,
         tenant,
         now_ms,
@@ -6245,6 +6861,7 @@ async fn run_setup_on_a_real_daemon_keeps_the_status_and_the_time_limit() {
     let volume = format!("oi-run-setup-{tag}");
     engine.ensure_volume(&volume, None).await.expect("volume");
     let run = |name: &str, cmd: &[&str]| ContainerSpec {
+        network_alias: None,
         network: None,
         isolated: true,
         user: None,

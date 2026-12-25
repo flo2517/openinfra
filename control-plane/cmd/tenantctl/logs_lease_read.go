@@ -8,8 +8,11 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -72,6 +75,7 @@ type leaseSignatures struct {
 	signers        []keyedSigner
 	counter        uint64
 	observationKey *hybridkem.PrivateKey
+	statement      verifiedStatement
 	in             leaseKeyInputs
 }
 
@@ -94,7 +98,14 @@ func openLeaseSignatures(ctx context.Context, in leaseKeyInputs, rec tenantlogs.
 	if err != nil {
 		return leaseSignatures{}, fmt.Errorf("read the chain's genesis: %w", err)
 	}
-	signers, counter, err := readBatchSigners(ctx, client, provider, genesis, in.statementPath, in.pinPath, in.oldStatements, in.acceptChangedKey)
+	absent, err := checkRecordAgainstChain(ctx, client.Lease, genesis, rec, leaseID)
+	if err != nil {
+		return leaseSignatures{}, err
+	}
+	if absent {
+		fmt.Fprintf(os.Stderr, "the chain has no lease %d: the record is read alone, and the chain's view was not checked\n", leaseID)
+	}
+	signers, counter, statement, err := readVerifiedStatement(ctx, client, provider, genesis, in.statementPath, in.pinPath, in.oldStatements, in.acceptChangedKey)
 	if err != nil {
 		return leaseSignatures{}, err
 	}
@@ -102,7 +113,7 @@ func openLeaseSignatures(ctx context.Context, in leaseKeyInputs, rec tenantlogs.
 	if err != nil {
 		return leaseSignatures{}, err
 	}
-	return leaseSignatures{leaseID: leaseID, genesis: genesis, signers: signers, counter: counter, observationKey: observationKey, in: in}, nil
+	return leaseSignatures{leaseID: leaseID, genesis: genesis, signers: signers, counter: counter, observationKey: observationKey, statement: statement, in: in}, nil
 }
 
 // accept is the check of one copy: it must be a sealed batch whose header names this lease and stream,
@@ -226,9 +237,10 @@ func writeSealedFolder(contents leaseContents) (string, error) {
 const headReadLimit = 12
 
 // selectHeadCopies keeps, for each node, the newest head names of each stream and segment, and drops the
-// older ones before any download. The limit is per node: one node that lists junk names
-// cannot push the other nodes' heads out. Batches are not touched.
-func selectHeadCopies(copies []leaseCopy, limit int) []leaseCopy {
+// older ones before any download. The limit is per node: one node that lists junk names cannot push the other
+// nodes' heads out. The name at the saved height is always kept too, beside the newest, so a saved head that is
+// older than the newest names is still downloaded and can be found. Batches are not touched.
+func selectHeadCopies(copies []leaseCopy, limit int, saved map[string]uint64) []leaseCopy {
 	names := map[string][]string{} // group + node -> head names
 	for _, c := range copies {
 		if !strings.HasSuffix(c.Name, observationbatch.HeadSuffix) {
@@ -242,14 +254,20 @@ func selectHeadCopies(copies []leaseCopy, limit int) []leaseCopy {
 	for key, list := range names {
 		sort.Sort(sort.Reverse(sort.StringSlice(list)))
 		seen := map[string]bool{}
+		newest, atSaved := 0, 0
 		for _, n := range list {
 			if seen[n] {
 				continue
 			}
-			if len(seen) == limit {
-				break
-			}
 			seen[n] = true
+			switch {
+			case newest < limit:
+				newest++
+			case saved[labelOfName(n)] != 0 && headNameHeight(n) == saved[labelOfName(n)] && atSaved < limit:
+				atSaved++
+			default:
+				continue
+			}
 			keep[key+"\x00"+n] = true
 		}
 	}
@@ -267,13 +285,80 @@ func selectHeadCopies(copies []leaseCopy, limit int) []leaseCopy {
 	return out
 }
 
+// labelOfName is the stream label of a name: observation/<lease>/<label>/<segment>/<file>.
+func labelOfName(name string) string {
+	parts := strings.Split(name, "/")
+	if len(parts) < 3 {
+		return ""
+	}
+	return parts[2]
+}
+
+// headNameRe is the grammar of a head's file name: head-<height>-<cover>.head, where the cover is the covered
+// sequence or none for a start head. A start head has no covered sequence but its height is still in the name.
+var headNameRe = regexp.MustCompile(`^head-([0-9]{20})-([0-9]{20}|none)\.head$`)
+
+// headNameHeight is the height in a head's name, or 0 when the name does not parse.
+func headNameHeight(name string) uint64 {
+	m := headNameRe.FindStringSubmatch(path.Base(name))
+	if m == nil {
+		return 0
+	}
+	height, err := strconv.ParseUint(m[1], 10, 64)
+	if err != nil {
+		return 0
+	}
+	return height
+}
+
+// savedHeadHeights is the saved head height of each stream of one lease, from the progress file.
+func savedHeadHeights(pinPath string, genesis [32]byte, lease uint64) (map[string]uint64, error) {
+	file, err := readProgress(progressPath(pinPath))
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]uint64{}
+	for _, p := range file.Points {
+		if p.GenesisHex == hex.EncodeToString(genesis[:]) && p.LeaseID == lease {
+			out[p.Stream] = p.HeadHeight
+		}
+	}
+	return out, nil
+}
+
+// savedSilentNodes names the nodes silent for one stream's saved head: the nodes that did not answer the listing,
+// and the nodes that list the saved head's own name and do not give it. A name that is not the saved head, a
+// rejected copy or a too-large copy is an answer, not silence.
+func savedSilentNodes(contents leaseContents, unanswered []string, label string, savedHeight uint64) []string {
+	set := map[string]bool{}
+	for _, n := range unanswered {
+		set[n] = true
+	}
+	if savedHeight != 0 {
+		for _, named := range contents.Names {
+			if !strings.HasSuffix(named.Name, observationbatch.HeadSuffix) || labelOfName(named.Name) != label || headNameHeight(named.Name) != savedHeight {
+				continue
+			}
+			for _, n := range named.Unserved {
+				set[n] = true
+			}
+		}
+	}
+	var out []string
+	for n := range set {
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // headView is what the nodes served for one stream, checked against the chain.
 type headView struct {
 	// Heights is the highest head each node served under the key in force, confirmed by the chain.
 	Heights map[string]uint64
-	// Retired is the highest head each node served under a retired key, confirmed by the chain: it can
-	// show a saved head is still there after a rotation, and never sets a new height.
-	Retired map[string]retiredHead
+	// Retired is every head each node served under a retired key, confirmed by the chain: it can show a saved
+	// head is still there after a rotation, and never sets a new height.
+	Retired map[string][]retiredHead
 	// OffChain are the heads under the key in force that the chain does not confirm: signed evidence.
 	OffChain []offChainHead
 	// Conflicts are heights where two different heads under the key in force are chain-confirmed.
@@ -292,11 +377,14 @@ type offChainHead struct {
 // retired keys, checked against the chain. Heads above the finalized height cannot be checked yet and are
 // not counted.
 func serverHeights(contents leaseContents, label string, signers []keyedSigner, genesis [32]byte, leaseID uint64, stream observationbatch.Stream, finalized uint64, rpc queueregistry.RPC) (headView, error) {
-	view := headView{Heights: map[string]uint64{}, Retired: map[string]retiredHead{}}
+	view := headView{Heights: map[string]uint64{}, Retired: map[string][]retiredHead{}}
 	if len(signers) == 0 {
 		return view, nil
 	}
-	byHeight := map[uint64]map[string]bool{}
+	// byCover collects, per segment and covered sequence, the links that chain-confirmed heads under the key in
+	// force name. Two links for one covered sequence of one segment are a contradiction; the same head served
+	// twice, a head signed again at the same height, or heads that cover different sequences are not.
+	byCover := map[string]map[string]bool{}
 	for _, named := range contents.Names {
 		if !strings.HasSuffix(named.Name, observationbatch.HeadSuffix) || strings.Split(named.Name, "/")[2] != label {
 			continue
@@ -328,19 +416,22 @@ func serverHeights(contents leaseContents, label string, signers []keyedSigner, 
 					if h.Height > view.Heights[node] {
 						view.Heights[node] = h.Height
 					}
-					if byHeight[h.Height] == nil {
-						byHeight[h.Height] = map[string]bool{}
+					if h.Covered != nil {
+						key := fmt.Sprintf("%x/%d", h.Segment, h.Covered.LastSequence)
+						if byCover[key] == nil {
+							byCover[key] = map[string]bool{}
+						}
+						byCover[key][hex.EncodeToString(h.Covered.Link[:])] = true
 					}
-					byHeight[h.Height][string(v.Data)] = true
-				} else if h.Height > view.Retired[node].Height {
-					view.Retired[node] = retiredHead{Height: h.Height, Hash: h.BlockHash}
+				} else {
+					view.Retired[node] = append(view.Retired[node], retiredHead{Height: h.Height, Hash: h.BlockHash})
 				}
 			}
 		}
 	}
-	for height, set := range byHeight {
-		if len(set) > 1 {
-			view.Conflicts = append(view.Conflicts, fmt.Sprintf("the provider signed two different heads at height %d under the key in force, and the chain confirms both: its record was changed", height))
+	for cover, links := range byCover {
+		if len(links) > 1 {
+			view.Conflicts = append(view.Conflicts, fmt.Sprintf("the provider signed two different links for one covered sequence (%s) under the key in force, and the chain confirms both: its record was changed", cover))
 		}
 	}
 	return view, nil
@@ -393,11 +484,10 @@ func headGapNodes(contents leaseContents, unanswered []string) []string {
 		if !strings.HasSuffix(named.Name, observationbatch.HeadSuffix) {
 			continue
 		}
-		// A copy that was too large, or failed its check, is not a head the node gave.
-		for _, list := range [][]string{named.Unserved, named.TooLarge, named.Rejected} {
-			for _, n := range list {
-				set[n] = true
-			}
+		// A node that lists a head and does not give it is a gap. A copy that was too large, or failed its
+		// check, is an answer, not a gap.
+		for _, n := range named.Unserved {
+			set[n] = true
 		}
 	}
 	var out []string
@@ -413,7 +503,8 @@ func headGapNodes(contents leaseContents, unanswered []string) []string {
 // headsOnChain, reportHeads, applyProgress). Both streams are read before the result is decided. It
 // returns the reasons the read is not complete. headGaps are the nodes that did not serve a head:
 // while any is down, nothing is saved and no rollback is said.
-func (sig leaseSignatures) checkStreams(contents leaseContents, headGaps []string) ([]string, error) {
+func (sig leaseSignatures) checkStreams(contents leaseContents, unanswered []string) ([]string, error) {
+	headGaps := headGapNodes(contents, unanswered)
 	if err := refuseForks(os.Stdout, contents); err != nil {
 		return nil, err
 	}
@@ -426,6 +517,10 @@ func (sig leaseSignatures) checkStreams(contents leaseContents, headGaps []strin
 	finalized, err := queueregistry.NewChainReader(rpc, "").FinalizedHeight()
 	if err != nil {
 		return nil, fmt.Errorf("read the finalized height: %w", err)
+	}
+	saved, err := savedHeadHeights(sig.in.pinPath, sig.genesis, sig.leaseID)
+	if err != nil {
+		return nil, err
 	}
 	var incomplete []string
 	var hard error
@@ -495,7 +590,8 @@ func (sig leaseSignatures) checkStreams(contents leaseContents, headGaps []strin
 		if len(headGaps) > 0 {
 			incomplete = append(incomplete, fmt.Sprintf("%s: the nodes did not serve their heads: %s; progress is saved with the others' heads and the nodes are named", label, strings.Join(headGaps, ", ")))
 		}
-		report.SilentNodes = headGaps
+		savedHeight := saved[label]
+		report.SilentNodes = savedSilentNodes(contents, unanswered, label, savedHeight)
 		notes, err := applyProgressNotes(progressPath(sig.in.pinPath), sig.genesis, sig.leaseID, label, report, false, os.Stderr)
 		for _, note := range notes {
 			incomplete = append(incomplete, label+": "+note)
@@ -551,4 +647,49 @@ func mustLeaseProvider(rec tenantlogs.Record) string {
 // flatName is the name a node's copy has in the reader's folder: the same name with "/" as "_" (writeSealedFolder).
 func flatName(name string) string {
 	return strings.ReplaceAll(name, "/", "_")
+}
+
+// leaseLookup reads a lease from the chain at any state: found or not found, and the error when the read fails.
+// The reader passes the client's lookup; a test passes a fake.
+type leaseLookup func(ctx context.Context, id uint64) (tenantclient.FinalizedLease, bool, error)
+
+// checkRecordAgainstChain compares the record with the chain while the lease is there, in any state: the provider,
+// the consumer and the genesis must match, or the record is refused. A lease the chain does not hold is not a
+// refusal: absent is true and the caller says so. A failed read is an error, never an absence.
+func checkRecordAgainstChain(ctx context.Context, lookup leaseLookup, genesis [32]byte, rec tenantlogs.Record, leaseID uint64) (absent bool, err error) {
+	lease, err := rec.Lease()
+	if err != nil {
+		return false, err
+	}
+	if !strings.EqualFold(lease.Genesis, hex.EncodeToString(genesis[:])) {
+		return false, fmt.Errorf("the lease record was made under genesis %s, the chain's is %x: refused", lease.Genesis, genesis)
+	}
+	chainLease, found, err := lookup(ctx, leaseID)
+	if err != nil {
+		return false, fmt.Errorf("read lease %d on the chain: %w", leaseID, err)
+	}
+	if !found {
+		return true, nil
+	}
+	if !strings.EqualFold(lease.Provider, hex.EncodeToString(chainLease.Provider[:])) {
+		return false, fmt.Errorf("the lease record names provider %s, the chain says %x: refused", lease.Provider, chainLease.Provider)
+	}
+	if !strings.EqualFold(lease.Consumer, hex.EncodeToString(chainLease.Consumer[:])) {
+		return false, fmt.Errorf("the lease record names consumer %s, the chain says %x: refused", lease.Consumer, chainLease.Consumer)
+	}
+	return false, nil
+}
+
+// leaveSavedHeads sets a report's head fields to the saved head of the progress file, so that a read which does not
+// see every node's head (the batch reader) keeps the saved head and its holders as they are.
+func leaveSavedHeads(r *logReport, path string, genesis [32]byte, lease uint64, stream string) error {
+	file, err := readProgress(path)
+	if err != nil {
+		return err
+	}
+	if point := findPoint(file, hex.EncodeToString(genesis[:]), lease, stream); point != nil {
+		r.HeadHeight = point.HeadHeight
+		r.HeadBlockHex = point.HeadBlockHex
+	}
+	return nil
 }

@@ -158,6 +158,10 @@ pub struct ContainerSpec {
     pub network: Option<TenantNetwork>,
     /// No network at all (`network_mode none`): a one-shot setup run of a managed database (ADR-058 first start).
     pub isolated: bool,
+    /// ADR-058 (DP16): the name the container answers to on its tenant network, set only by the
+    /// Agent's managed database path, for a serving container on a tenant network. `None` for
+    /// every other container, so a tenant's workload never gets a name here.
+    pub network_alias: Option<String>,
     pub name: String,
     pub image: String,
     pub labels: HashMap<String, String>,
@@ -292,6 +296,12 @@ pub trait ContainerEngine: Send + Sync {
     /// whether any container, running or stopped, names this volume. Unsure is kept, so the default says yes.
     async fn volume_in_use(&self, _name: &str) -> Result<bool, ExecutorError> {
         Ok(true)
+    }
+    /// DP124: whether anything other than a stopped managed-database container of this Agent holds the
+    /// volume. Only that stopped holder is removed by the erase, so it does not keep the volume. The default
+    /// is the plain in-use answer.
+    async fn volume_blocked_for_erase(&self, name: &str) -> Result<bool, ExecutorError> {
+        self.volume_in_use(name).await
     }
     ///: whether the volume carries this Agent's managed label. The default says no, so nothing is deleted.
     async fn volume_is_managed(&self, _name: &str) -> Result<bool, ExecutorError> {
@@ -1307,9 +1317,16 @@ impl BollardEngine {
                 Err(error) => return Ok(Err(error)),
             }
         }
+        // ADR-058 (DP16): the only endpoint this check lets through is the database's own alias on
+        // its tenant network. Any other endpoint setting is still refused by check_new_container.
+        let networking = if database_alias_matches(&config) {
+            None
+        } else {
+            config.networking_config.as_ref()
+        };
         check_new_container(
             config.host_config.as_ref(),
-            config.networking_config.as_ref(),
+            networking,
             writes,
             &image_volumes,
         )?;
@@ -2185,14 +2202,78 @@ fn disk_probe_script() -> String {
         .to_string()
 }
 
+/// The suffix of a managed database's name on its tenant network (ADR-058 §7).
+///
+/// No request may let a customer choose a container's hostname: Docker registers the hostname
+/// on the network too, so the name is set only from the Agent's own database path (the alias
+/// field is not a tenant input), and only the expected value passes the create check.
+pub const DATABASE_ALIAS_SUFFIX: &str = "pgdb.openinfra.internal";
+
+/// The label with the customer's workload id, which the database's name is made from. `openinfra.workload` on the
+/// same container is the Agent's own key, made from the tenant and the lease: it is never the name.
+pub const DATABASE_NAME_LABEL: &str = "openinfra.database-name";
+
+/// True when this create request is a managed database's, on its tenant network, and its only
+/// endpoint setting is the alias of its name label. Exact: one
+/// network, one alias, the expected value, and no other endpoint field.
+fn database_alias_matches(config: &Config<String>) -> bool {
+    let labels = config.labels.as_ref();
+    let is_database = labels
+        .and_then(|labels| labels.get("openinfra.kind"))
+        .is_some_and(|kind| kind == "managed-postgres");
+    let Some(uuid) = labels.and_then(|labels| labels.get(DATABASE_NAME_LABEL)) else {
+        return false;
+    };
+    let Some(network) = config
+        .host_config
+        .as_ref()
+        .and_then(|host| host.network_mode.as_deref())
+    else {
+        return false;
+    };
+    let Some(networking) = config.networking_config.as_ref() else {
+        return false;
+    };
+    // DP119: the name is the customer's workload uuid, in its lower-case hyphenated form, as the
+    // certificate carries it. Anything else has no expected name, and is refused.
+    if uuid::Uuid::parse_str(uuid).map(|id| id.hyphenated().to_string()) != Ok(uuid.clone()) {
+        return false;
+    }
+    let expected = bollard::models::EndpointSettings {
+        aliases: Some(vec![format!("{uuid}.{DATABASE_ALIAS_SUFFIX}")]),
+        ..Default::default()
+    };
+    // DP120: the check itself requires a tenant network. The shared network and the host's own are
+    // never a place for a database's name, whatever the alias says.
+    is_database
+        && tenant_network::account_of(network).is_some()
+        && networking.endpoints_config.len() == 1
+        && networking.endpoints_config.get(network) == Some(&expected)
+}
+
 /// The create request for one workload container.
 fn container_config(spec: &ContainerSpec, mut host_config: HostConfig) -> Config<String> {
     // The device request and the visibility variable are set together so
     // they can never name different GPUs.
     host_config.device_requests = gpu_device_requests(&spec.gpu_device_ids);
+    // ADR-058 (DP16): the alias is set on the tenant's own network only, and only when the Agent
+    // named one. It is the single endpoint setting this path ever builds.
+    let networking_config = match (spec.network.as_ref(), spec.network_alias.as_ref()) {
+        (Some(network), Some(alias)) => Some(bollard::container::NetworkingConfig {
+            endpoints_config: HashMap::from([(
+                network.name().to_string(),
+                bollard::models::EndpointSettings {
+                    aliases: Some(vec![alias.clone()]),
+                    ..Default::default()
+                },
+            )]),
+        }),
+        _ => None,
+    };
     Config {
         image: Some(spec.image.clone()),
         labels: Some(spec.labels.clone()),
+        networking_config,
         env: Some(
             std::iter::once(gpu_visibility_env(&spec.gpu_device_ids))
                 .chain(spec.env.iter().cloned())
@@ -3031,6 +3112,14 @@ impl ContainerEngine for BollardEngine {
         Ok(!containers.is_empty())
     }
 
+    async fn volume_blocked_for_erase(&self, name: &str) -> Result<bool, ExecutorError> {
+        let holders = self.volume_holders(name).await?;
+        if holders.is_empty() {
+            return Ok(false);
+        }
+        Ok(plan_volume_holders(&holders).is_err())
+    }
+
     async fn volume_is_managed(&self, name: &str) -> Result<bool, ExecutorError> {
         match self.docker.inspect_volume(name).await {
             Ok(volume) => {
@@ -3107,6 +3196,39 @@ impl ContainerEngine for BollardEngine {
             }) => return Ok(()),
             Err(error) => return Err(ExecutorError::Engine(error.to_string())),
         };
+        // DP21: a container that still mounts the volume is never left in
+        // place, and never removed with the volume. Only a stopped
+        // managed-database container of this Agent goes, and only without
+        // its volumes (`v: false`). Anything else that mounts it refuses
+        // and keeps the data. The holders are read again after the
+        // removal and again before the overwrite, so a container started
+        // in between is seen before any byte is zeroed.
+        let stopped = self.volume_holders_to_remove(name).await?;
+        for id in &stopped {
+            match self
+                .docker
+                .remove_container(
+                    id,
+                    Some(RemoveContainerOptions {
+                        force: false,
+                        v: false,
+                        ..Default::default()
+                    }),
+                )
+                .await
+            {
+                Ok(())
+                | Err(bollard::errors::Error::DockerResponseServerError {
+                    status_code: 404, ..
+                }) => {}
+                Err(error) => return Err(ExecutorError::Engine(error.to_string())),
+            }
+        }
+        if !self.volume_holders_to_remove(name).await?.is_empty() {
+            return Err(ExecutorError::Engine(
+                "the volume is still in use: its data is kept".to_string(),
+            ));
+        }
         let mountpoint = volume.mountpoint.clone();
         // File IO is blocking; this crate's Docker calls are otherwise
         // all async over bollard's HTTP client, so the overwrite pass
@@ -3120,6 +3242,11 @@ impl ContainerEngine for BollardEngine {
             .map_err(|error| {
                 ExecutorError::Engine(format!("secure delete overwrite failed: {error}"))
             })?;
+        if !self.volume_holders_to_remove(name).await?.is_empty() {
+            return Err(ExecutorError::Engine(
+                "the volume came into use while its data was overwritten: it is not removed yet, and its data is gone".to_string(),
+            ));
+        }
         self.docker
             .remove_volume(
                 name,
@@ -3128,6 +3255,79 @@ impl ContainerEngine for BollardEngine {
             .await
             .map_err(|error| ExecutorError::Engine(error.to_string()))
     }
+}
+
+impl BollardEngine {
+    /// The containers that mount `name`, read now (DP21), with the state and
+    /// labels that decide what may be removed. Fails closed on a read error.
+    async fn volume_holders(&self, name: &str) -> Result<Vec<HolderView>, ExecutorError> {
+        let filters = HashMap::from([("volume".to_string(), vec![name.to_string()])]);
+        let containers = self
+            .docker
+            .list_containers(Some(bollard::container::ListContainersOptions::<String> {
+                all: true,
+                filters,
+                ..Default::default()
+            }))
+            .await
+            .map_err(|error| ExecutorError::Engine(error.to_string()))?;
+        Ok(containers
+            .into_iter()
+            .map(|container| HolderView {
+                id: container.id.unwrap_or_default(),
+                state: container.state.unwrap_or_default(),
+                managed_database: holds_its_own_database_volume(
+                    name,
+                    &container.labels.unwrap_or_default(),
+                ),
+            })
+            .collect())
+    }
+
+    /// Returns the ids to remove before the volume goes (DP21), or refuses
+    /// with the volume kept. Only a stopped managed-database container of
+    /// this Agent may be removed; a running or unknown holder refuses.
+    async fn volume_holders_to_remove(&self, name: &str) -> Result<Vec<String>, ExecutorError> {
+        let holders = self.volume_holders(name).await?;
+        plan_volume_holders(&holders).map_err(ExecutorError::Engine)
+    }
+}
+
+/// DP21: whether these labels name the managed database that `volume` belongs to. The volume's name is made
+/// from the database's record id, so a customer's volume never matches, whatever labels an image brings.
+fn holds_its_own_database_volume(volume: &str, labels: &HashMap<String, String>) -> bool {
+    labels.get("openinfra.kind").map(String::as_str) == Some("managed-postgres")
+        && labels.get("openinfra.workload").is_some_and(|record| {
+            agent_core::local_state::is_database_record_id(record)
+                && agent_core::local_state::database_volume_name(record) == volume
+        })
+}
+
+/// What the volume-removal decision needs to know about one container that mounts a volume.
+#[derive(Debug, Clone, PartialEq)]
+struct HolderView {
+    id: String,
+    state: String,
+    managed_database: bool,
+}
+
+/// DP21: the ids of the stopped managed-database containers among `holders`,
+/// or an error when any holder is not one (a running container, a container
+/// that is not this Agent's database, or an unknown state). An error keeps
+/// the volume and its data.
+fn plan_volume_holders(holders: &[HolderView]) -> Result<Vec<String>, String> {
+    let mut ids = Vec::with_capacity(holders.len());
+    for holder in holders {
+        let stopped = matches!(holder.state.as_str(), "exited" | "created");
+        if !(holder.managed_database && stopped) || holder.id.is_empty() {
+            return Err(
+                "the volume is in use by a container that is not a stopped database container of this Agent: its data is kept"
+                    .to_string(),
+            );
+        }
+        ids.push(holder.id.clone());
+    }
+    Ok(ids)
 }
 
 /// Overwrites every regular file under `root` with zero-bytes, in place --
@@ -4699,7 +4899,7 @@ impl DockerExecutor {
     /// Wipes one retained database volume if it is still unused and carries the managed label. Returns `false`
     /// when it keeps the volume.
     async fn wipe_database_volume(&self, volume: &str) -> Result<bool, ExecutorError> {
-        if self.engine.volume_in_use(volume).await? {
+        if self.engine.volume_blocked_for_erase(volume).await? {
             return Ok(false);
         }
         match self.engine.volume_is_managed(volume).await {
@@ -5775,6 +5975,7 @@ impl DockerExecutor {
                 gpu_devices: Vec::new(),
             },
             ContainerSpec {
+                network_alias: None,
                 name: workload_container_name(&request.workload_id),
                 image: request.image.clone(),
                 labels,
@@ -8907,6 +9108,8 @@ mod tests {
 
     #[derive(Default)]
     struct FakeEngine {
+        // DP124: volumes whose only holder is a stopped database container of this Agent.
+        stopped_database_holders: StdMutex<Vec<String>>,
         // The image pulls in order, and the images whose pull never answers.
         pulls_started: StdMutex<Vec<String>>,
         hanging_pulls: StdMutex<Vec<String>>,
@@ -9479,6 +9682,16 @@ mod tests {
                 .expect("in use lock")
                 .iter()
                 .any(|used| used == name))
+        }
+
+        async fn volume_blocked_for_erase(&self, name: &str) -> Result<bool, ExecutorError> {
+            let stopped_only = self
+                .stopped_database_holders
+                .lock()
+                .expect("stopped holders lock")
+                .iter()
+                .any(|held| held == name);
+            Ok(!stopped_only && self.volume_in_use(name).await?)
         }
 
         async fn volume_is_managed(&self, name: &str) -> Result<bool, ExecutorError> {
@@ -14354,6 +14567,127 @@ mod tests {
         }
     }
 
+    fn holder(id: &str, state: &str, managed_database: bool) -> HolderView {
+        HolderView {
+            id: id.to_string(),
+            state: state.to_string(),
+            managed_database,
+        }
+    }
+
+    #[test]
+    fn dp21_a_stopped_database_container_is_the_only_one_removed() {
+        let holders = [holder("a", "exited", true), holder("b", "created", true)];
+        assert_eq!(
+            plan_volume_holders(&holders).unwrap(),
+            vec!["a".to_string(), "b".to_string()]
+        );
+    }
+
+    #[test]
+    fn dp21_only_the_labels_of_the_volumes_own_database_count() {
+        let record = "pgdb-00000000-0000-0000-0000-000000000001";
+        let volume = agent_core::local_state::database_volume_name(record);
+        let labels = |kind: &str, workload: &str| {
+            HashMap::from([
+                ("openinfra.kind".to_string(), kind.to_string()),
+                ("openinfra.workload".to_string(), workload.to_string()),
+            ])
+        };
+        let own = labels("managed-postgres", record);
+        assert!(holds_its_own_database_volume(&volume, &own));
+        assert!(!holds_its_own_database_volume("a-customers-volume", &own));
+        let other = labels(
+            "managed-postgres",
+            "pgdb-00000000-0000-0000-0000-000000000002",
+        );
+        assert!(!holds_its_own_database_volume(&volume, &other));
+        assert!(!holds_its_own_database_volume(
+            &volume,
+            &labels("anything", record)
+        ));
+        assert!(!holds_its_own_database_volume(&volume, &HashMap::new()));
+    }
+
+    #[test]
+    fn dp21_no_holder_needs_no_removal() {
+        assert!(plan_volume_holders(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn dp21_a_running_database_container_keeps_the_volume() {
+        for state in ["running", "restarting", "paused"] {
+            assert!(plan_volume_holders(&[holder("a", state, true)]).is_err());
+        }
+    }
+
+    #[test]
+    fn dp21_a_container_that_is_not_this_agents_database_keeps_the_volume() {
+        assert!(plan_volume_holders(&[holder("a", "exited", false)]).is_err());
+    }
+
+    #[test]
+    fn dp21_one_refused_holder_keeps_the_volume_even_with_stopped_ones() {
+        let holders = [holder("a", "exited", true), holder("b", "running", true)];
+        assert!(plan_volume_holders(&holders).is_err());
+    }
+
+    #[test]
+    fn dp21_an_unknown_state_or_id_keeps_the_volume() {
+        assert!(plan_volume_holders(&[holder("a", "dead", true)]).is_err());
+        assert!(plan_volume_holders(&[holder("", "exited", true)]).is_err());
+    }
+
+    /// DP124: a stopped database container of this Agent left on the volume does not keep it from the
+    /// erase: the erase removes that container, then the volume. Any other holder still keeps it.
+    #[tokio::test]
+    async fn dp124_a_stopped_database_holder_does_not_keep_the_volume() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let volume = "openinfra-volume-dp124".to_string();
+        engine
+            .volumes
+            .lock()
+            .expect("volumes")
+            .insert(volume.clone());
+        engine
+            .volumes_in_use
+            .lock()
+            .expect("in use")
+            .push(volume.clone());
+        engine
+            .stopped_database_holders
+            .lock()
+            .expect("stopped holders")
+            .push(volume.clone());
+        assert!(executor
+            .wipe_database_volume(&volume)
+            .await
+            .expect("the wipe runs"));
+        assert_eq!(
+            engine.removed_volumes.lock().expect("removed").as_slice(),
+            std::slice::from_ref(&volume)
+        );
+
+        let kept = "openinfra-volume-dp124-running".to_string();
+        engine.volumes.lock().expect("volumes").insert(kept.clone());
+        engine
+            .volumes_in_use
+            .lock()
+            .expect("in use")
+            .push(kept.clone());
+        assert!(!executor
+            .wipe_database_volume(&kept)
+            .await
+            .expect("the check runs"));
+        assert!(!engine
+            .removed_volumes
+            .lock()
+            .expect("removed")
+            .contains(&kept));
+    }
+
     #[tokio::test]
     async fn a_volume_in_use_is_not_deleted() {
         let directory = tempfile::tempdir().expect("directory");
@@ -14908,6 +15242,7 @@ mod tests {
     #[test]
     fn an_assigned_gpu_reaches_the_create_request() {
         let spec = ContainerSpec {
+            network_alias: None,
             name: "w".to_string(),
             image: "busybox:1.36".to_string(),
             labels: HashMap::new(),
@@ -15971,6 +16306,7 @@ mod tests {
             engine = engine.with_probe_image(probe_image);
         }
         let spec = |cmd: Vec<String>| ContainerSpec {
+            network_alias: None,
             gpu_device_ids: Vec::new(),
             network: None,
             name: format!("openinfra-test-{}", Uuid::new_v4()),
@@ -21000,6 +21336,7 @@ mod tests {
         let mut containers = Vec::new();
         for network in [None, Some(own)] {
             let spec = ContainerSpec {
+                network_alias: None,
                 network,
                 gpu_device_ids: Vec::new(),
                 name: format!("openinfra-start-{}", Uuid::new_v4()),
@@ -21085,6 +21422,7 @@ mod tests {
         let _ = docker.remove_image(&image, None, None).await;
         let engine = BollardEngine::connect().expect("connect Docker");
         let spec = ContainerSpec {
+            network_alias: None,
             gpu_device_ids: Vec::new(),
             network: None,
             name: format!("openinfra-test-{}", Uuid::new_v4()),
@@ -21788,6 +22126,7 @@ mod container_config_tests {
     #[test]
     fn every_container_is_created_without_gpu_visibility() {
         let spec = ContainerSpec {
+            network_alias: None,
             gpu_device_ids: Vec::new(),
             network: None,
             name: "w".to_string(),
@@ -21819,6 +22158,7 @@ mod container_config_tests {
     #[test]
     fn a_gpu_environment_and_command_leave_the_host_restrictions_alone() {
         let spec = ContainerSpec {
+            network_alias: None,
             network: None,
             gpu_device_ids: vec!["0".to_string()],
             name: "w".to_string(),
@@ -22896,6 +23236,7 @@ mod run_as_config_tests {
             labels.insert("openinfra.kind".to_string(), kind.to_string());
         }
         ContainerSpec {
+            network_alias: None,
             network: None,
             name: "run-as-test".to_string(),
             image: "example.invalid/image@sha256:0000000000000000000000000000000000000000000000000000000000000000".to_string(),
@@ -22915,6 +23256,198 @@ mod run_as_config_tests {
             user: user.map(String::from),
             disk_quota: None,
         }
+    }
+
+    /// The customer's workload id: a lower-case uuid.
+    const DB: &str = "0a1b2c3d-0000-4000-8000-000000000001";
+
+    /// A tenant network name the policy covers: the prefix and a 32-byte account in hex.
+    const TENANT_NET: &str = concat!(
+        "openinfra-tenant-",
+        "abababababababababababababababababababababababababababababababab"
+    );
+
+    fn on_tenant() -> HostConfig {
+        HostConfig {
+            network_mode: Some(TENANT_NET.to_string()),
+            ..dropped_all()
+        }
+    }
+
+    /// The one endpoint setting a database may carry: the alias the Agent computed, on its tenant
+    /// network. Set only through the managed database's spec.
+    fn database_on_tenant_network(workload: &str) -> ContainerSpec {
+        let mut spec = spec(Some("managed-postgres"), None);
+        spec.labels.insert(
+            "openinfra.workload".to_string(),
+            "pgdb-ffffffff-0000-4000-8000-00000000000f".to_string(),
+        );
+        spec.labels
+            .insert(DATABASE_NAME_LABEL.to_string(), workload.to_string());
+        spec.network = Some(TenantNetwork::named(TENANT_NET));
+        spec.network_alias = Some(format!("{workload}.{DATABASE_ALIAS_SUFFIX}"));
+        spec
+    }
+
+    /// DP16: the alias is set on the tenant's own network, and only when the Agent named one.
+    #[test]
+    fn dp16_the_alias_is_set_on_the_tenant_network_only() {
+        let config = container_config(&database_on_tenant_network(DB), on_tenant());
+        let endpoints = &config.networking_config.as_ref().unwrap().endpoints_config;
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(
+            endpoints.get(TENANT_NET),
+            Some(&bollard::models::EndpointSettings {
+                aliases: Some(vec![
+                    "0a1b2c3d-0000-4000-8000-000000000001.pgdb.openinfra.internal".to_string()
+                ]),
+                ..Default::default()
+            })
+        );
+
+        let mut no_network = database_on_tenant_network(DB);
+        no_network.network = None;
+        assert!(container_config(&no_network, on_tenant())
+            .networking_config
+            .is_none());
+
+        let mut no_alias = database_on_tenant_network(DB);
+        no_alias.network_alias = None;
+        assert!(container_config(&no_alias, on_tenant())
+            .networking_config
+            .is_none());
+    }
+
+    /// DP16: the create check lets through exactly the expected alias on the tenant network, and
+    /// nothing else. Each variant below changes one thing and must be refused.
+    #[test]
+    fn dp16_only_the_expected_database_alias_passes_the_create_check() {
+        let config = container_config(&database_on_tenant_network(DB), on_tenant());
+        assert!(database_alias_matches(&config), "the expected alias passes");
+
+        let with = |change: &dyn Fn(&mut Config<String>)| {
+            let mut config = container_config(&database_on_tenant_network(DB), on_tenant());
+            change(&mut config);
+            database_alias_matches(&config)
+        };
+        // A second endpoint.
+        assert!(!with(&|c| {
+            let nc = c.networking_config.as_mut().unwrap();
+            nc.endpoints_config
+                .insert("bridge".to_string(), Default::default());
+        }));
+        // A different alias value.
+        assert!(!with(&|c| {
+            let nc = c.networking_config.as_mut().unwrap();
+            nc.endpoints_config.get_mut(TENANT_NET).unwrap().aliases = Some(vec![
+                "0a1b2c3d-0000-4000-8000-000000000002.pgdb.openinfra.internal".to_string(),
+            ]);
+        }));
+        // A second alias on the same endpoint.
+        assert!(!with(&|c| {
+            let nc = c.networking_config.as_mut().unwrap();
+            nc.endpoints_config.get_mut(TENANT_NET).unwrap().aliases = Some(vec![
+                "0a1b2c3d-0000-4000-8000-000000000001.pgdb.openinfra.internal".to_string(),
+                "other".to_string(),
+            ]);
+        }));
+        // A fixed address on the endpoint.
+        assert!(!with(&|c| {
+            let nc = c.networking_config.as_mut().unwrap();
+            nc.endpoints_config.get_mut(TENANT_NET).unwrap().ipam_config =
+                Some(bollard::models::EndpointIpamConfig {
+                    ipv4_address: Some("10.0.0.9".to_string()),
+                    ..Default::default()
+                });
+        }));
+        // The network name in the endpoint is not the network the container joins.
+        assert!(!with(&|c| {
+            let nc = c.networking_config.as_mut().unwrap();
+            let settings = nc.endpoints_config.remove(TENANT_NET).unwrap();
+            nc.endpoints_config
+                .insert("openinfra-tenant-y".to_string(), settings);
+        }));
+        // Not a managed database.
+        assert!(!with(&|c| {
+            c.labels
+                .as_mut()
+                .unwrap()
+                .insert("openinfra.kind".to_string(), "workload".to_string());
+        }));
+        // No name label to compute the expected alias from.
+        assert!(!with(&|c| {
+            c.labels.as_mut().unwrap().remove(DATABASE_NAME_LABEL);
+        }));
+    }
+
+    /// DP119: the shared vectors (testdata/database-name-vectors.json), read by Rust and Go alike. A valid
+    /// workload id gives the same name here as the certificate does; an invalid one is refused by the check.
+    #[test]
+    fn dp119_the_shared_name_vectors_match_the_create_check() {
+        let doc: serde_json::Value =
+            serde_json::from_str(include_str!("../testdata/database-name-vectors.json")).unwrap();
+        let suffix = doc["suffix"].as_str().unwrap();
+        assert_eq!(suffix, DATABASE_ALIAS_SUFFIX);
+        for case in doc["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let workload = case["workload_id"].as_str().unwrap();
+            let valid = case["valid"].as_bool().unwrap();
+            let config = container_config(&database_on_tenant_network(workload), on_tenant());
+            assert_eq!(
+                database_alias_matches(&config),
+                valid,
+                "{name}: the create check"
+            );
+            if valid {
+                assert_eq!(
+                    case["dns_name"].as_str().unwrap(),
+                    config.networking_config.as_ref().unwrap().endpoints_config[TENANT_NET]
+                        .aliases
+                        .as_ref()
+                        .unwrap()[0],
+                    "{name}: the alias is the certificate's name"
+                );
+            }
+        }
+    }
+
+    /// DP120: the create check refuses the shared network even when the endpoint key names it.
+    #[test]
+    fn dp120_the_create_check_requires_a_tenant_network() {
+        let mut config = container_config(&database_on_tenant_network(DB), on_tenant());
+        let settings = config
+            .networking_config
+            .take()
+            .unwrap()
+            .endpoints_config
+            .into_values()
+            .next()
+            .unwrap();
+        config.host_config.as_mut().unwrap().network_mode = Some(WORKLOAD_NETWORK_NAME.to_string());
+        config.networking_config = Some(bollard::container::NetworkingConfig {
+            endpoints_config: HashMap::from([(WORKLOAD_NETWORK_NAME.to_string(), settings)]),
+        });
+        assert!(
+            !database_alias_matches(&config),
+            "the shared network is not a tenant network"
+        );
+    }
+
+    /// DP16: any other endpoint setting is still refused by the create check itself.
+    #[test]
+    fn dp16_any_other_endpoint_setting_is_still_refused() {
+        let config = container_config(&database_on_tenant_network(DB), on_tenant());
+        let mut extra = config.networking_config.clone().unwrap();
+        extra
+            .endpoints_config
+            .insert("bridge".to_string(), Default::default());
+        let host = config.host_config.clone();
+        let refused = check_new_container(host.as_ref(), Some(&extra), Writes::Limited, &[])
+            .expect_err("a second network is refused");
+        assert!(
+            format!("{refused}").contains("networks outside its host settings"),
+            "{refused}"
+        );
     }
 
     fn dropped_all() -> HostConfig {
@@ -22995,5 +23528,63 @@ mod tenant_network_conflict_tests {
         assert!(first.is_ok(), "first: {first:?}");
         assert!(second.is_ok(), "second: {second:?}");
         let _ = engine.remove_tenant_network(tenant).await;
+    }
+
+    /// DP21, on a real daemon: a container is removed for a volume only when its labels name the database
+    /// that the volume belongs to. A label that an image brings is not enough, and a refusal keeps every byte.
+    #[tokio::test]
+    #[ignore = "needs a real Docker daemon"]
+    async fn dp21_only_the_volumes_own_stopped_database_container_is_removed() {
+        let engine = BollardEngine::connect().expect("docker");
+        let docker = |args: &[&str]| {
+            let out = std::process::Command::new("docker")
+                .args(args)
+                .output()
+                .expect("docker");
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let record = format!("pgdb-{}", Uuid::new_v4());
+        let own = agent_core::local_state::database_volume_name(&record);
+        let ordinary = format!("dp21-ordinary-{}", Uuid::new_v4());
+        let kind = "openinfra.kind=managed-postgres";
+        let workload = format!("openinfra.workload={record}");
+        let other = format!("openinfra.workload=pgdb-{}", Uuid::new_v4());
+        let run = |volume: &str, labels: &[&str]| {
+            let mount = format!("{volume}:/data");
+            let mut args = vec!["run", "-d", "--network", "none", "-v", &mount];
+            for label in labels {
+                args.extend(["--label", label]);
+            }
+            args.extend(["busybox:1.36", "sh", "-c", "echo customer > /data/file"]);
+            let id = docker(&args);
+            docker(&["wait", &id]);
+            id
+        };
+        let bytes = |volume: &str| {
+            let root = docker(&["volume", "inspect", "-f", "{{.Mountpoint}}", volume]);
+            std::fs::read(Path::new(&root).join("file")).expect("read")
+        };
+
+        // Another volume than a database's: the labels alone do not decide.
+        let forged = run(&ordinary, &[kind, &workload]);
+        assert!(engine.remove_volume_securely(&ordinary).await.is_err());
+        assert_eq!(bytes(&ordinary), b"customer\n");
+        docker(&["inspect", &forged]);
+        // A database's volume held by another database's container.
+        let foreign = run(&own, &[kind, &other]);
+        assert!(engine.remove_volume_securely(&own).await.is_err());
+        assert_eq!(bytes(&own), b"customer\n");
+        docker(&["rm", &foreign]);
+        // Its own stopped container goes, then the volume.
+        let mine = run(&own, &[kind, &workload]);
+        engine.remove_volume_securely(&own).await.expect("removed");
+        assert!(!engine.volume_exists(&own).await.expect("read"));
+        assert!(matches!(
+            engine.inspect(&mine).await,
+            Err(ExecutorError::NotFound(_))
+        ));
+        docker(&["rm", &forged]);
+        docker(&["volume", "rm", &ordinary]);
     }
 }
