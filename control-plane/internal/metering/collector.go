@@ -368,10 +368,10 @@ func (c *Collector) collectOne(ctx, shareCtx context.Context, workload RunningWo
 		slog.Error("metering summary could not be recorded", "workload_id", workload.WorkloadID, "provider_id", workload.ProviderID, "error", err)
 		return readOutcome{done: true}
 	}
-	// A backlog is worked through only while each statement ends later than the
-	// one before it. Otherwise the usual spacing applies again.
+	// A backlog is worked through only while each statement covers a period
+	// after the one before it. Otherwise the usual spacing applies again.
 	periodEnd := response.GetSummary().GetPeriodEnd()
-	stalled := result.Behind && continuing && periodEnd <= previous.periodEnd
+	stalled := result.Behind && continuing && response.GetSummary().GetPeriodStart() < previous.periodEnd
 	behind := result.Behind && !stalled
 	// Only a recorded read starts the spacing clock, so a failed write is
 	// retried on the next sweep rather than an hour later. Neither does a

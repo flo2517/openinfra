@@ -21,10 +21,24 @@ import (
 // PostgresRepository implements Repository against migration 000016's
 // metering_cursors/metering_evidence/invoice_lines/
 // metering_evidence_rejections tables.
-type PostgresRepository struct{ pool *pgxpool.Pool }
+type PostgresRepository struct {
+	pool *pgxpool.Pool
+	// lifecycleSigners are the Control Plane's event log keys.
+	lifecycleSigners [][]byte
+}
 
 func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
 	return &PostgresRepository{pool: pool}
+}
+
+// WithLifecycleSigners names the keys this Control Plane signs its event log
+// with, and returns the repository. Without them no entry says when a workload
+// ran, and it counts from its creation.
+func (r *PostgresRepository) WithLifecycleSigners(keys ...[32]byte) *PostgresRepository {
+	for _, key := range keys {
+		r.lifecycleSigners = append(r.lifecycleSigners, key[:])
+	}
+	return r
 }
 
 func (r *PostgresRepository) ProviderPublicKey(ctx context.Context, providerID string) (ed25519.PublicKey, error) {
@@ -61,29 +75,44 @@ func (r *PostgresRepository) ProviderCompositeKey(ctx context.Context, providerI
 	return compositeKey, nil
 }
 
+// lifecycleEntries reads the workload's event log entries that say when it ran.
+// Only entries signed by this Control Plane count: the log also holds entries
+// that others signed.
+func (r *PostgresRepository) lifecycleEntries(ctx context.Context, workloadID string) ([]lifecycleEntry, error) {
+	rows, err := r.pool.Query(ctx, `SELECT event_type, recorded_at FROM event_log
+		WHERE subject_type = $1 AND subject_id = $2 AND signer_public_key = ANY($3)
+		  AND event_type IN ('DEPLOYING', 'RUNNING', 'STOPPED', 'FAILED')
+		ORDER BY sequence`, string(eventlog.SubjectWorkloadLifecycle), []byte(workloadID), r.lifecycleSigners)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var entries []lifecycleEntry
+	for rows.Next() {
+		var entry lifecycleEntry
+		if err := rows.Scan(&entry.eventType, &entry.at); err != nil {
+			return nil, err
+		}
+		entries = append(entries, entry)
+	}
+	return entries, rows.Err()
+}
+
 func (r *PostgresRepository) Workload(ctx context.Context, workloadID string) (WorkloadRef, error) {
 	var providerID *string
 	var leaseID *int64
 	var consumerID *string
 	var createdAt time.Time
 	var cpuMillicores, ramMB, storageGB, ingressMbps, egressMbps int64
-	var runningSince, leftRunningAt *time.Time
-	// The times come from the workload's event log: its first RUNNING entry,
-	// and the first STOPPED or FAILED one after the last RUNNING. A workload
-	// stopped or failed with no such entry left running when its row last
-	// changed.
-	err := r.pool.QueryRow(ctx, `SELECT w.provider_id, w.lease_id, w.owner_id::text, w.created_at,
-		w.reserved_cpu_millicores, w.reserved_ram_mb, w.reserved_storage_gb, w.reserved_ingress_mbps, w.reserved_egress_mbps,
-		(SELECT MIN(e.recorded_at) FROM event_log e
-		  WHERE e.subject_type = $2 AND e.subject_id = convert_to(w.workload_id::text, 'UTF8') AND e.event_type = 'RUNNING'),
-		CASE WHEN w.state IN ('STOPPED', 'FAILED') THEN COALESCE(
-		  (SELECT MIN(e.recorded_at) FROM event_log e
-		    WHERE e.subject_type = $2 AND e.subject_id = convert_to(w.workload_id::text, 'UTF8') AND e.event_type IN ('STOPPED', 'FAILED')
-		      AND e.sequence > COALESCE((SELECT MAX(r.sequence) FROM event_log r
-		            WHERE r.subject_type = $2 AND r.subject_id = e.subject_id AND r.event_type = 'RUNNING'), 0)),
-		  w.updated_at) END
-		FROM workloads w WHERE w.workload_id = $1`, workloadID, string(eventlog.SubjectWorkloadLifecycle)).
-		Scan(&providerID, &leaseID, &consumerID, &createdAt, &cpuMillicores, &ramMB, &storageGB, &ingressMbps, &egressMbps, &runningSince, &leftRunningAt)
+	var id, state string
+	var updatedAt time.Time
+	var stopRequestedAt *time.Time
+	err := r.pool.QueryRow(ctx, `SELECT workload_id::text, provider_id, lease_id, owner_id::text, created_at,
+		state, updated_at, stop_requested_at,
+		reserved_cpu_millicores, reserved_ram_mb, reserved_storage_gb, reserved_ingress_mbps, reserved_egress_mbps
+		FROM workloads WHERE workload_id = $1`, workloadID).
+		Scan(&id, &providerID, &leaseID, &consumerID, &createdAt, &state, &updatedAt, &stopRequestedAt,
+			&cpuMillicores, &ramMB, &storageGB, &ingressMbps, &egressMbps)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return WorkloadRef{}, ErrWorkloadNotFound
 	}
@@ -95,12 +124,14 @@ func (r *PostgresRepository) Workload(ctx context.Context, workloadID string) (W
 		CPUMillicores: uint64(cpuMillicores), RAMMB: uint64(ramMB), StorageGB: uint64(storageGB),
 		IngressMbps: uint64(ingressMbps), EgressMbps: uint64(egressMbps),
 	}}
-	if runningSince != nil {
-		ref.RunningSince = *runningSince
+	if stopRequestedAt != nil {
+		ref.StopRequestedAt = *stopRequestedAt
 	}
-	if leftRunningAt != nil {
-		ref.LeftRunningAt = *leftRunningAt
+	entries, err := r.lifecycleEntries(ctx, id)
+	if err != nil {
+		return WorkloadRef{}, err
 	}
+	ref.Runs = runsFrom(entries, createdAt, state, updatedAt)
 	if providerID != nil {
 		ref.ProviderID = *providerID
 	}

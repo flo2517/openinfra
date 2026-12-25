@@ -3,6 +3,7 @@ package metering
 import (
 	"context"
 	"crypto/ed25519"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -89,7 +90,7 @@ func TestAStatementAddsAtMostTheTimeSinceTheLastOne(t *testing.T) {
 func TestBillingCountsFromTheStartToTheStop(t *testing.T) {
 	f := newTestFixture(t)
 	f.repository.workloads[f.workloadID] = WorkloadRef{ProviderID: f.providerID, LeaseID: 42, CreatedAt: f.now.Add(-time.Hour),
-		RunningSince: f.now.Add(-600 * time.Second), LeftRunningAt: f.now.Add(-100 * time.Second),
+		Runs:        []Run{{From: f.now.Add(-600 * time.Second), To: f.now.Add(-100 * time.Second)}},
 		Reservation: Reservation{CPUMillicores: 1000}}
 	f.service.WithEpoch(Epoch{Set: true, Start: f.now.Add(-time.Hour)})
 
@@ -117,5 +118,68 @@ func TestUnreservedNetworkIsNotBilled(t *testing.T) {
 	// 10 CPU, 20 RAM and 30 storage units; the 10 MB of network are left out.
 	if result.TotalAmount != 60 {
 		t.Fatalf("amount %d, want 60", result.TotalAmount)
+	}
+}
+
+// A stop the customer asked for ends the billed time shortly after, however
+// late the stop is recorded.
+func TestBillingEndsShortlyAfterTheStopRequest(t *testing.T) {
+	f := newTestFixture(t)
+	f.repository.workloads[f.workloadID] = WorkloadRef{ProviderID: f.providerID, LeaseID: 42, CreatedAt: f.now.Add(-time.Hour),
+		Runs: []Run{{From: f.now.Add(-600 * time.Second)}}, StopRequestedAt: f.now.Add(-400 * time.Second),
+		Reservation: Reservation{CPUMillicores: 1000}}
+	f.service.WithEpoch(Epoch{Set: true, Start: f.now.Add(-time.Hour)})
+
+	if result := f.statement(t, 1, 1<<40, 0); result.TotalAmount != 260 {
+		t.Fatalf("amount %d, want 260: the 200 s before the request and one minute", result.TotalAmount)
+	}
+}
+
+// Time between two runs is not billed, whatever the totals claim.
+func TestTimeBetweenRunsIsNotBilled(t *testing.T) {
+	f := newTestFixture(t)
+	created := f.now.Add(-10 * 24 * time.Hour)
+	f.repository.workloads[f.workloadID] = WorkloadRef{ProviderID: f.providerID, LeaseID: 42, CreatedAt: created,
+		Runs: []Run{
+			{From: created, To: created.Add(100 * time.Second)},
+			{From: f.now.Add(-50 * time.Second)},
+		},
+		Reservation: Reservation{CPUMillicores: 1000}}
+	f.service.WithEpoch(Epoch{Set: true, Start: created})
+
+	if result := f.statement(t, 1, 1<<40, 0); result.TotalAmount != 150 {
+		t.Fatalf("amount %d, want 150, the two runs", result.TotalAmount)
+	}
+}
+
+func TestRunsFollowTheLifecycleEntries(t *testing.T) {
+	created := time.Unix(1_700_000_000, 0).UTC()
+	at := func(seconds int) time.Time { return created.Add(time.Duration(seconds) * time.Second) }
+	entries := func(list ...any) []lifecycleEntry {
+		var out []lifecycleEntry
+		for i := 0; i < len(list); i += 2 {
+			out = append(out, lifecycleEntry{eventType: list[i].(string), at: at(list[i+1].(int))})
+		}
+		return out
+	}
+	for name, test := range map[string]struct {
+		entries []lifecycleEntry
+		state   string
+		want    []Run
+	}{
+		"nothing recorded, running": {nil, "RUNNING", []Run{{From: created}}},
+		"nothing recorded, stopped": {nil, "STOPPED", []Run{{From: created, To: at(900)}}},
+		"failed before it ran":      {entries("DEPLOYING", 10, "FAILED", 20), "FAILED", []Run{{From: created, To: at(20)}}},
+		"opens at the last deploy": {entries("DEPLOYING", 10, "DEPLOYING", 30, "RUNNING", 500), "RUNNING",
+			[]Run{{From: at(30)}}},
+		"two runs": {entries("DEPLOYING", 10, "RUNNING", 20, "FAILED", 30, "RUNNING", 700, "STOPPED", 800), "STOPPED",
+			[]Run{{From: at(10), To: at(30)}, {From: at(700), To: at(800)}}},
+		"stopped with no entry for it": {entries("RUNNING", 20), "STOPPED", []Run{{From: at(20), To: at(900)}}},
+		"running again with no entry for it": {entries("RUNNING", 20, "FAILED", 30), "RUNNING",
+			[]Run{{From: at(20), To: at(30)}, {From: at(30)}}},
+	} {
+		if got := runsFrom(test.entries, created, test.state, at(900)); !reflect.DeepEqual(got, test.want) {
+			t.Errorf("%s: runs = %v, want %v", name, got, test.want)
+		}
 	}
 }

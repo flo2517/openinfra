@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/openinfra/network/internal/compositesig"
+	"github.com/openinfra/network/internal/eventlog"
 	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
 	sharedv1 "github.com/openinfra/network/protocol/generated/go/shared/v1"
 
@@ -743,56 +745,79 @@ func TestPostgresBillsWithinTheReservation(t *testing.T) {
 	}
 }
 
-// The start and the end of a run are read from the workload's event log.
-func TestPostgresReadsTheRunFromTheEventLog(t *testing.T) {
+// eventKey signs event log entries, as the Control Plane or a provider does.
+type eventKey struct{ private ed25519.PrivateKey }
+
+func newEventKey(t *testing.T) eventKey {
+	t.Helper()
+	_, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return eventKey{private}
+}
+
+func (k eventKey) PublicKey() [32]byte { return [32]byte(k.private.Public().(ed25519.PublicKey)) }
+
+func (k eventKey) Sign(payload []byte) [64]byte { return [64]byte(ed25519.Sign(k.private, payload)) }
+
+// A run is read from the entries the Control Plane signed. Entries that others
+// signed, stored in the same chain, move neither its start nor its end.
+func TestPostgresReadsTheRunsFromTheControlPlanesEntries(t *testing.T) {
 	ctx, f := newPostgresFixture(t)
-	repository := NewPostgresRepository(f.pool)
-	sequence := 0
-	record := func(eventType string, at time.Time) {
+	controlPlane, other := newEventKey(t), newEventKey(t)
+	repository := NewPostgresRepository(f.pool).WithLifecycleSigners(controlPlane.PublicKey())
+	events := eventlog.NewPostgresRepository(f.pool)
+	record := func(signer eventKey, eventType string, at time.Time) {
 		t.Helper()
-		sequence++
-		id := bytes.Repeat([]byte{byte(sequence)}, 32)
-		if _, err := f.pool.Exec(ctx, `
-			INSERT INTO event_log (event_id, subject_type, subject_id, sequence, prev_event_hash, event_type,
-			                       payload, payload_hash, signer_public_key, signature, recorded_at)
-			VALUES ($1,'WORKLOAD_LIFECYCLE',$2,$3,$4,$5,''::bytea,$4,$4,$6,$7)`,
-			id, []byte(f.workloadID), sequence, make([]byte, 32), eventType, make([]byte, 64), at); err != nil {
+		tx, err := f.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		entry, err := events.AppendControlPlaneSigned(ctx, tx, signer, eventlog.SubjectWorkloadLifecycle, []byte(f.workloadID), eventType, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE event_log SET recorded_at = $2 WHERE event_id = $1`, entry.EventID[:], at); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(ctx); err != nil {
 			t.Fatal(err)
 		}
 	}
-	read := func() WorkloadRef {
+	read := func() []Run {
 		t.Helper()
 		ref, err := repository.Workload(ctx, f.workloadID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return ref
-	}
-	setState := func(state string) {
-		t.Helper()
-		if _, err := f.pool.Exec(ctx, `UPDATE workloads SET state = $2, updated_at = $3 WHERE workload_id = $1`, f.workloadID, state, f.now.Add(9*time.Minute)); err != nil {
-			t.Fatal(err)
+		for i := range ref.Runs {
+			ref.Runs[i].From = ref.Runs[i].From.UTC()
+			if !ref.Runs[i].To.IsZero() {
+				ref.Runs[i].To = ref.Runs[i].To.UTC()
+			}
 		}
+		return ref.Runs
 	}
 
-	if ref := read(); !ref.RunningSince.IsZero() || !ref.LeftRunningAt.IsZero() {
-		t.Fatalf("running with no event: %v to %v, want neither", ref.RunningSince, ref.LeftRunningAt)
-	}
-	record("RUNNING", f.now)
-	record("FAILED", f.now.Add(time.Minute))
-	record("RUNNING", f.now.Add(2*time.Minute))
-	if ref := read(); !ref.RunningSince.Equal(f.now) || !ref.LeftRunningAt.IsZero() {
-		t.Fatalf("running again: %v to %v, want the first start and no end", ref.RunningSince, ref.LeftRunningAt)
-	}
-	record("STOPPED", f.now.Add(3*time.Minute))
-	setState("STOPPED")
-	if ref := read(); !ref.RunningSince.Equal(f.now) || !ref.LeftRunningAt.Equal(f.now.Add(3*time.Minute)) {
-		t.Fatalf("stopped: %v to %v", ref.RunningSince, ref.LeftRunningAt)
-	}
-	if _, err := f.pool.Exec(ctx, `DELETE FROM event_log`); err != nil {
+	record(controlPlane, "DEPLOYING", f.now)
+	record(controlPlane, "RUNNING", f.now.Add(time.Minute))
+	record(controlPlane, "STOPPED", f.now.Add(2*time.Minute))
+	if _, err := f.pool.Exec(ctx, `UPDATE workloads SET state = 'STOPPED', updated_at = $2, stop_requested_at = $2 WHERE workload_id = $1`, f.workloadID, f.now.Add(9*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if ref := read(); !ref.RunningSince.IsZero() || !ref.LeftRunningAt.Equal(f.now.Add(9*time.Minute)) {
-		t.Fatalf("stopped with no event: %v to %v, want the row's last change as the end", ref.RunningSince, ref.LeftRunningAt)
+	want := []Run{{From: f.now, To: f.now.Add(2 * time.Minute)}}
+	if got := read(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("runs = %v, want %v", got, want)
+	}
+	record(other, "RUNNING", f.now.Add(time.Hour))
+	record(other, "STOPPED", f.now.Add(2*time.Hour))
+	if got := read(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("runs after entries that others signed = %v, want %v", got, want)
+	}
+	ref, err := repository.Workload(ctx, f.workloadID)
+	if err != nil || !ref.StopRequestedAt.Equal(f.now.Add(9*time.Minute)) {
+		t.Fatalf("stop requested at %v (%v), want the row's", ref.StopRequestedAt, err)
 	}
 }

@@ -83,25 +83,39 @@ func (r Reservation) Over(elapsed time.Duration) Limit {
 // the time it ran.
 type BillingBound struct {
 	Reservation Reservation
-	// From is when the workload started running, and Until when the statement
-	// was received, or when the workload left running if that is earlier.
-	From, Until time.Time
+	// Runs are the intervals it ran, each closed, up to when the statement was
+	// received.
+	Runs []Run
+}
+
+// ran returns how long the workload ran after since.
+func (b BillingBound) ran(since time.Time) time.Duration {
+	var total time.Duration
+	for _, run := range b.Runs {
+		from := run.From
+		if since.After(from) {
+			from = since
+		}
+		if run.To.After(from) {
+			total += run.To.Sub(from)
+		}
+	}
+	return total
 }
 
 // InAll is the most the lease can be billed for all its statements together.
 func (b BillingBound) InAll() Limit {
-	return b.Reservation.Over(b.Until.Sub(b.From))
+	return b.Reservation.Over(b.ran(time.Time{}))
 }
 
 // Since is the most one statement can add, when previous is the baseline of the
 // last accepted one, or nil for the first. Time before the baseline, used or
 // not, is never billed by a later statement.
 func (b BillingBound) Since(previous *time.Time) Limit {
-	start := b.From
-	if previous != nil && previous.After(start) {
-		start = *previous
+	if previous == nil {
+		return b.InAll()
 	}
-	return b.Reservation.Over(b.Until.Sub(start))
+	return b.Reservation.Over(b.ran(*previous))
 }
 
 // AtMost returns usage held down to limit, counter by counter.

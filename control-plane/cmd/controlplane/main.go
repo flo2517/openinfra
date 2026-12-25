@@ -437,7 +437,7 @@ func run() error {
 		} else if enabled {
 			collectorInterval := time.Duration(envIntOrDefault("OPENINFRA_METERING_COLLECTOR_INTERVAL_SECONDS", int(metering.DefaultCollectorInterval/time.Second))) * time.Second
 			providerLookup := agentmanager.NewPostgresRegistry(pool)
-			meteringRepository := metering.NewPostgresRepository(pool)
+			meteringRepository := metering.NewPostgresRepository(pool).WithLifecycleSigners(registrar.PublicKey())
 			fetchUsage := func(ctx context.Context, providerID, workloadID string) (*agentv1.GetUsageSummaryResponse, error) {
 				provider, err := providerLookup.GetProvider(ctx, providerID)
 				if err != nil {

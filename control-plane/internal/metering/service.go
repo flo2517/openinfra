@@ -135,20 +135,31 @@ type WorkloadRef struct {
 	// Reservation is what the workload reserved on its provider, which limits
 	// what it can be billed.
 	Reservation Reservation
-	// RunningSince is when the workload was first recorded as running, zero
-	// when nothing records it. LeftRunningAt is when it was recorded as stopped
-	// or failed, zero while it may still run.
-	RunningSince, LeftRunningAt time.Time
+	// Runs is when the workload ran; empty counts it from its creation.
+	Runs []Run
+	// StopRequestedAt is when its customer asked for it to stop, zero when
+	// they have not.
+	StopRequestedAt time.Time
 }
 
 // billingBound limits the billing of a statement received at received.
 func (w WorkloadRef) billingBound(received time.Time) BillingBound {
-	bound := BillingBound{Reservation: w.Reservation, From: w.CreatedAt, Until: received}
-	if !w.RunningSince.IsZero() {
-		bound.From = w.RunningSince
+	until := received
+	if stop := w.StopRequestedAt.Add(stopMargin); !w.StopRequestedAt.IsZero() && stop.Before(until) {
+		until = stop
 	}
-	if !w.LeftRunningAt.IsZero() && w.LeftRunningAt.Before(received) {
-		bound.Until = w.LeftRunningAt
+	runs := w.Runs
+	if len(runs) == 0 {
+		runs = []Run{{From: w.CreatedAt}}
+	}
+	bound := BillingBound{Reservation: w.Reservation}
+	for _, run := range runs {
+		if run.To.IsZero() || run.To.After(until) {
+			run.To = until
+		}
+		if run.To.After(run.From) {
+			bound.Runs = append(bound.Runs, run)
+		}
 	}
 	return bound
 }
