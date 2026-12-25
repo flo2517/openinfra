@@ -131,9 +131,17 @@ provider_id="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_MIN_FUNDED_SECS=1 E2E_AGENT_ZONE="$
 wait_until 120 2 "the pull Agent's encryption key" \
   grep -qE "encryption key published on chain|already carries this Agent's encryption key" "$agent_dir/start.log" \
   || fail "the pull Agent never published its encryption key"
-wait_until 180 5 "the pull Agent's on-chain resource offer" \
-  "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$(cd "$agent_dir" && "$E2E_BIN_DIR/agent-cli" account | tr -d '[:space:]')" \
-  || fail "the pull Agent has no on-chain offer"
+agent_account="$(cd "$agent_dir" && "$E2E_BIN_DIR/agent-cli" account | tr -d '[:space:]')"
+[[ "$agent_account" =~ ^[0-9a-f]{64}$ ]] || fail "no account for the pull Agent"
+log "the pull Agent's account is $agent_account (the one the offer is read for)"
+if ! wait_until 180 5 "the pull Agent's on-chain resource offer" \
+  "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$agent_account"; then
+  log "chainverify offer output for that account:"
+  "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$agent_account" 2>&1 | tail -n 20 || true
+  log "the Agent's own offer lines:"
+  grep -E "offer|no offer|isolation probe" "$agent_dir/start.log" 2>/dev/null | tail -n 20 || true
+  fail "the pull Agent has no on-chain offer for account $agent_account"
+fi
 log "the pull Agent is up as $provider_id with the layers off"
 
 # --- 1. the workload names a layer; the Agent refuses it, so the lease stays pending ------------
