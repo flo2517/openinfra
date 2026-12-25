@@ -680,8 +680,11 @@ pub fn container_spec(
     labels.insert("openinfra.workload".to_string(), workload_label.clone());
     ContainerSpec {
         // ADR-058 (DP16): the database's name on its own tenant network, from its own label.
+        // The certificate's name is `<workload uuid>.pgdb.openinfra.internal` (tenantdbkeys), so the
+        // alias is that same name, from the uuid, not from the label's prefixed form.
         network_alias: Some(format!(
-            "{workload_label}.{}",
+            "{}.{}",
+            spec.workload_id,
             agent_executor::DATABASE_ALIAS_SUFFIX
         )),
         // The tenant's own network, from `ContainerEngine::ensure_tenant_network` (ADR-079 §6).

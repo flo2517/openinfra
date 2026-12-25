@@ -442,10 +442,10 @@ fn identifiers_are_plain_sql_names() {
 fn dp16_the_serving_container_is_named_by_its_label_and_the_setup_run_is_not() {
     let s = spec();
     let serving = container_spec(&s, "/tmp/x".into(), &granted_network(), "999:999");
-    let label = serving.labels.get("openinfra.workload").unwrap().clone();
+    // DP119: the alias is the certificate's name, `<workload uuid>.pgdb.openinfra.internal`.
     assert_eq!(
         serving.network_alias.as_deref(),
-        Some(format!("{label}.pgdb.openinfra.internal").as_str())
+        Some(format!("{}.pgdb.openinfra.internal", s.workload_id).as_str())
     );
     let setup = setup_container_spec(
         &s,

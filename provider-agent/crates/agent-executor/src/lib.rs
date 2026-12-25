@@ -2197,6 +2197,10 @@ fn disk_probe_script() -> String {
 }
 
 /// The suffix of a managed database's name on its tenant network (ADR-058 §7).
+///
+/// No request may let a customer choose a container's hostname: Docker registers the hostname
+/// on the network too, so the name is set only from the Agent's own database path (the alias
+/// field is not a tenant input), and only the expected value passes the create check.
 pub const DATABASE_ALIAS_SUFFIX: &str = "pgdb.openinfra.internal";
 
 /// True when this create request is a managed database's, on its tenant network, and its only
@@ -2220,11 +2224,25 @@ fn database_alias_matches(config: &Config<String>) -> bool {
     let Some(networking) = config.networking_config.as_ref() else {
         return false;
     };
+    // DP119: the name is the workload uuid's, in its lower-case hyphenated form, as the certificate
+    // carries it. Anything else (an upper-case or prefixed id) has no expected name, and is refused.
+    let Some(uuid) = workload.strip_prefix("pgdb-") else {
+        return false;
+    };
+    let Ok(parsed) = uuid::Uuid::parse_str(uuid) else {
+        return false;
+    };
+    if parsed.hyphenated().to_string() != uuid {
+        return false;
+    }
     let expected = bollard::models::EndpointSettings {
-        aliases: Some(vec![format!("{workload}.{DATABASE_ALIAS_SUFFIX}")]),
+        aliases: Some(vec![format!("{uuid}.{DATABASE_ALIAS_SUFFIX}")]),
         ..Default::default()
     };
+    // DP120: the check itself requires a tenant network. The shared network and the host's own are
+    // never a place for a database's name, whatever the alias says.
     is_database
+        && tenant_network::account_of(network).is_some()
         && networking.endpoints_config.len() == 1
         && networking.endpoints_config.get(network) == Some(&expected)
 }
@@ -22984,6 +23002,9 @@ mod run_as_config_tests {
         }
     }
 
+    /// The database's label: the prefix and the workload uuid, lower-case.
+    const DB: &str = "pgdb-0a1b2c3d-0000-4000-8000-000000000001";
+
     /// A tenant network name the policy covers: the prefix and a 32-byte account in hex.
     const TENANT_NET: &str = concat!(
         "openinfra-tenant-",
@@ -23001,34 +23022,37 @@ mod run_as_config_tests {
     /// network. Set only through the managed database's spec.
     fn database_on_tenant_network(workload: &str) -> ContainerSpec {
         let mut spec = spec(Some("managed-postgres"), None);
+        let uuid = workload.strip_prefix("pgdb-").unwrap_or(workload);
         spec.labels
             .insert("openinfra.workload".to_string(), workload.to_string());
         spec.network = Some(TenantNetwork::named(TENANT_NET));
-        spec.network_alias = Some(format!("{workload}.{DATABASE_ALIAS_SUFFIX}"));
+        spec.network_alias = Some(format!("{uuid}.{DATABASE_ALIAS_SUFFIX}"));
         spec
     }
 
     /// DP16: the alias is set on the tenant's own network, and only when the Agent named one.
     #[test]
     fn dp16_the_alias_is_set_on_the_tenant_network_only() {
-        let config = container_config(&database_on_tenant_network("pgdb-1"), on_tenant());
+        let config = container_config(&database_on_tenant_network(DB), on_tenant());
         let endpoints = &config.networking_config.as_ref().unwrap().endpoints_config;
         assert_eq!(endpoints.len(), 1);
         assert_eq!(
             endpoints.get(TENANT_NET),
             Some(&bollard::models::EndpointSettings {
-                aliases: Some(vec!["pgdb-1.pgdb.openinfra.internal".to_string()]),
+                aliases: Some(vec![
+                    "0a1b2c3d-0000-4000-8000-000000000001.pgdb.openinfra.internal".to_string()
+                ]),
                 ..Default::default()
             })
         );
 
-        let mut no_network = database_on_tenant_network("pgdb-1");
+        let mut no_network = database_on_tenant_network(DB);
         no_network.network = None;
         assert!(container_config(&no_network, on_tenant())
             .networking_config
             .is_none());
 
-        let mut no_alias = database_on_tenant_network("pgdb-1");
+        let mut no_alias = database_on_tenant_network(DB);
         no_alias.network_alias = None;
         assert!(container_config(&no_alias, on_tenant())
             .networking_config
@@ -23039,11 +23063,11 @@ mod run_as_config_tests {
     /// nothing else. Each variant below changes one thing and must be refused.
     #[test]
     fn dp16_only_the_expected_database_alias_passes_the_create_check() {
-        let config = container_config(&database_on_tenant_network("pgdb-1"), on_tenant());
+        let config = container_config(&database_on_tenant_network(DB), on_tenant());
         assert!(database_alias_matches(&config), "the expected alias passes");
 
         let with = |change: &dyn Fn(&mut Config<String>)| {
-            let mut config = container_config(&database_on_tenant_network("pgdb-1"), on_tenant());
+            let mut config = container_config(&database_on_tenant_network(DB), on_tenant());
             change(&mut config);
             database_alias_matches(&config)
         };
@@ -23056,14 +23080,15 @@ mod run_as_config_tests {
         // A different alias value.
         assert!(!with(&|c| {
             let nc = c.networking_config.as_mut().unwrap();
-            nc.endpoints_config.get_mut(TENANT_NET).unwrap().aliases =
-                Some(vec!["pgdb-2.pgdb.openinfra.internal".to_string()]);
+            nc.endpoints_config.get_mut(TENANT_NET).unwrap().aliases = Some(vec![
+                "0a1b2c3d-0000-4000-8000-000000000002.pgdb.openinfra.internal".to_string(),
+            ]);
         }));
         // A second alias on the same endpoint.
         assert!(!with(&|c| {
             let nc = c.networking_config.as_mut().unwrap();
             nc.endpoints_config.get_mut(TENANT_NET).unwrap().aliases = Some(vec![
-                "pgdb-1.pgdb.openinfra.internal".to_string(),
+                "0a1b2c3d-0000-4000-8000-000000000001.pgdb.openinfra.internal".to_string(),
                 "other".to_string(),
             ]);
         }));
@@ -23096,10 +23121,64 @@ mod run_as_config_tests {
         }));
     }
 
+    /// DP119: the shared vectors (testdata/database-name-vectors.json), read by Rust and Go alike. A valid
+    /// workload id gives the same name here as the certificate does; an invalid one is refused by the check.
+    #[test]
+    fn dp119_the_shared_name_vectors_match_the_create_check() {
+        let doc: serde_json::Value =
+            serde_json::from_str(include_str!("../testdata/database-name-vectors.json")).unwrap();
+        let suffix = doc["suffix"].as_str().unwrap();
+        assert_eq!(suffix, DATABASE_ALIAS_SUFFIX);
+        for case in doc["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let workload = case["workload_id"].as_str().unwrap();
+            let valid = case["valid"].as_bool().unwrap();
+            let label = format!("pgdb-{workload}");
+            let config = container_config(&database_on_tenant_network(&label), on_tenant());
+            assert_eq!(
+                database_alias_matches(&config),
+                valid,
+                "{name}: the create check"
+            );
+            if valid {
+                assert_eq!(
+                    case["dns_name"].as_str().unwrap(),
+                    config.networking_config.as_ref().unwrap().endpoints_config[TENANT_NET]
+                        .aliases
+                        .as_ref()
+                        .unwrap()[0],
+                    "{name}: the alias is the certificate's name"
+                );
+            }
+        }
+    }
+
+    /// DP120: the create check refuses the shared network even when the endpoint key names it.
+    #[test]
+    fn dp120_the_create_check_requires_a_tenant_network() {
+        let mut config = container_config(&database_on_tenant_network(DB), on_tenant());
+        let settings = config
+            .networking_config
+            .take()
+            .unwrap()
+            .endpoints_config
+            .into_values()
+            .next()
+            .unwrap();
+        config.host_config.as_mut().unwrap().network_mode = Some(WORKLOAD_NETWORK_NAME.to_string());
+        config.networking_config = Some(bollard::container::NetworkingConfig {
+            endpoints_config: HashMap::from([(WORKLOAD_NETWORK_NAME.to_string(), settings)]),
+        });
+        assert!(
+            !database_alias_matches(&config),
+            "the shared network is not a tenant network"
+        );
+    }
+
     /// DP16: any other endpoint setting is still refused by the create check itself.
     #[test]
     fn dp16_any_other_endpoint_setting_is_still_refused() {
-        let config = container_config(&database_on_tenant_network("pgdb-1"), on_tenant());
+        let config = container_config(&database_on_tenant_network(DB), on_tenant());
         let mut extra = config.networking_config.clone().unwrap();
         extra
             .endpoints_config
