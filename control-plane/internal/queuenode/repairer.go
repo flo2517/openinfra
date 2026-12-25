@@ -234,26 +234,9 @@ func (r *Repairer) fetch(ctx context.Context, queueID []byte, producer [32]byte,
 		}
 		return queuestore.AcceptedRepair{}, fmt.Errorf("repair: %d answers for sequence %d, need %d", len(answers), seq, r.W)
 	}
-	// QG86: the head is read now, after the answers, so the checker's height is never behind an answer
-	// that a peer gave at a later block.
-	head, err := r.Head()
+	head, err := r.settledHead(ctx, answers)
 	if err != nil {
-		return queuestore.AcceptedRepair{}, fmt.Errorf("repair: finalized height: %w", err)
-	}
-	// An answer may name a block this replica's own node has not read yet. Wait for the own head to reach the
-	// W-th lowest answer height among the answers for the same entry, for at most RepairHeadWait; the checker
-	// then accepts answers up to two blocks ahead. One replica that signs a height far ahead cannot make every
-	// entry wait, and one that answers another entry or a very old height does not move the wait.
-	target := waitTarget(answers, r.W, head)
-	for deadline := time.Now().Add(RepairHeadWait); head+queuestore.RepairAheadBlocks < target && time.Now().Before(deadline); {
-		select {
-		case <-ctx.Done():
-			return queuestore.AcceptedRepair{}, ctx.Err()
-		case <-time.After(200 * time.Millisecond):
-		}
-		if head, err = r.Head(); err != nil {
-			return queuestore.AcceptedRepair{}, fmt.Errorf("repair: finalized height: %w", err)
-		}
+		return queuestore.AcceptedRepair{}, err
 	}
 	var lastErr error
 	for _, p := range bodyPeers {
@@ -386,9 +369,17 @@ func waitTarget(answers []queuestore.RepairAnswer, w int, head uint64) uint64 {
 // Holders asks every peer whether it holds seq and counts the answers that pass the checks a repair makes.
 // It reads no bodies: the behind check uses it to see whether a quorum is ahead of this replica.
 func (r *Repairer) Holders(ctx context.Context, queueID []byte, producer [32]byte, seq uint64) (int, error) {
+	held, _, _, err := r.HoldersVerdict(ctx, queueID, producer, seq)
+	return held, err
+}
+
+// HoldersVerdict is Holders with the answers that say "not held": how many peers answered not held, and whether
+// one of them said the sequence was removed by retention. The behind check uses the last two to note a chain
+// whose start was removed, so the gap is said.
+func (r *Repairer) HoldersVerdict(ctx context.Context, queueID []byte, producer [32]byte, seq uint64) (held, absent int, gone bool, err error) {
 	challenge, err := r.Book.Issue()
 	if err != nil {
-		return 0, err
+		return 0, 0, false, err
 	}
 	q := RepairQuery{QueueID: queueID, Producer: producer, Sequence: seq, Challenge: challenge, ReplicaSet: r.ReplicaSet, Certificate: r.CallerCert}
 	type reply struct {
@@ -414,6 +405,12 @@ func (r *Repairer) Holders(ctx context.Context, queueID []byte, producer [32]byt
 	votes := map[[32]byte]map[[32]byte]bool{} // entry hash -> provider accounts that answered it
 	for i, p := range r.Peers {
 		rp := replies[i]
+		if rp.err == nil && !rp.found {
+			absent++
+			if rp.a.Expired {
+				gone = true
+			}
+		}
 		if rp.err != nil || !rp.found {
 			continue
 		}
@@ -430,11 +427,10 @@ func (r *Repairer) Holders(ctx context.Context, queueID []byte, producer [32]byt
 		}
 		votes[a.EntryHash][a.Provider] = true
 	}
-	held := 0
 	for _, who := range votes {
 		if len(who) > held {
 			held = len(who)
 		}
 	}
-	return held, nil
+	return held, absent, gone, nil
 }

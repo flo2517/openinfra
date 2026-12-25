@@ -9,13 +9,19 @@
 #   3. A Control Plane restart between readings counts nothing twice and loses nothing.
 #   4. A stopped workload stops counting; one that never ran has nothing counted.
 #   5. Network with no reserved bandwidth is not billed. With no billing date, nothing is invoiced.
+# Then with a billing date, set a little ahead on this stack only, and a second real workload:
+#   6. Nothing that began before the date is billed, even when it is read after it.
+#   7. After the date, each invoice line is its statement's counters at the price (1 for a CPU core-second, a RAM
+#      MB-second and a storage GB-second; nothing for the network here), and never more than the reservation.
+#   8. A late reading, after the Control Plane was down, bills the gap once.
 #
 # A running workload is read once per 50 minutes, so the suite takes each reading by restarting the Control Plane: a
 # Control Plane reads every running workload when it starts. It recreates the Compose Control Plane with collection on,
 # with the settings the running one had, and puts the default back on exit.
 #
-# Not here: amounts and the billing date (they need a date set on the stack), and what runs after the last reading,
-# which is not billed today.
+# The billing date is final for a Control Plane, so the suite refuses a stack that has one, and deletes its own on
+# exit, before the default Control Plane is put back. Not here: what runs after the last reading, which is not billed
+# today, and a statement the Agent cut at its longest period, which takes an hour.
 set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 export E2E_REPO_ROOT="$repo_root"
@@ -30,6 +36,9 @@ eval "$(agent_client_tls_env)"
 
 [[ "$(control_plane_env OPENINFRA_METERING_COLLECTOR_ENABLED)" != "true" ]] \
   || fail "the stack's Control Plane already collects usage: this suite needs the default stack"
+[[ -z "$(control_plane_env OPENINFRA_METERING_EPOCH)" \
+  && "$(psql_exec "SELECT COUNT(*) FROM metering_epoch;" | tr -d '[:space:]')" == 0 ]] \
+  || fail "the stack has a billing date: this suite would delete it"
 
 test_dir="$(mktemp -d)"
 register_cleanup "rm -rf \"$test_dir\""
@@ -65,9 +74,10 @@ for name in OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED OPENINFRA_EVENT_LO
   export "$name=$(control_plane_env "$name")"
 done
 
-# recreate_control_plane <true|false> -- the Control Plane again, with usage collection on or off.
+# recreate_control_plane <true|false> [billing date] -- the Control Plane again, with usage collection on or off.
 recreate_control_plane() {
-  OPENINFRA_METERING_COLLECTOR_ENABLED="$1" "${cp_compose[@]}" up -d --no-deps control-plane >&2 || return 1
+  OPENINFRA_METERING_COLLECTOR_ENABLED="$1" OPENINFRA_METERING_EPOCH="${2:-}" \
+    "${cp_compose[@]}" up -d --no-deps control-plane >&2 || return 1
   wait_service_healthy control-plane 120
 }
 restart_control_plane() {
@@ -81,7 +91,15 @@ collector_announced() {
   [[ "$(docker logs --since "$(docker inspect --format '{{.State.StartedAt}}' "$id")" "$id" 2>&1 \
     | grep -c "metering usage collector enabled")" -ge 1 ]]
 }
-register_cleanup "[[ \"\$(control_plane_env OPENINFRA_METERING_COLLECTOR_ENABLED)\" != true ]] || recreate_control_plane false"
+# A stored date stops a Control Plane that is not given it, so the date goes first.
+date_set=0
+restore_control_plane() {
+  if [[ "$date_set" == 1 ]]; then
+    psql_exec "DELETE FROM metering_epoch;" >/dev/null || log "cleanup: the billing date is still stored: DELETE FROM metering_epoch"
+  fi
+  [[ "$date_set" == 0 && "$(control_plane_env OPENINFRA_METERING_COLLECTOR_ENABLED)" != true ]] || recreate_control_plane false
+}
+register_cleanup restore_control_plane
 
 # --- A disposable pull-mode Agent, in a zone of its own --------------------------------------------------------
 chain="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
@@ -138,13 +156,15 @@ OPENINFRA_API_KEY="$api_key" "$E2E_BIN_DIR/workloadctl" stop "$never" >/dev/null
 register_cleanup "release_workload \"$api_key\" \"$never\""
 
 # --- Steady load, and a meter of our own -----------------------------------------------------------------------
-docker exec "$container" redis-cli config set save "" >/dev/null || fail "cannot configure the load"
-docker exec "$container" redis-cli eval \
-  "for i=1,100 do redis.call('set','k'..i,string.rep('x',1048576)) end return 1" 0 >/dev/null || fail "cannot load memory"
-docker exec -d "$container" sh -c 'while :; do :; done' || fail "cannot start the CPU load"
-# Traffic out of the container, to an address reserved for documentation: it is dropped further on.
-docker exec -d "$container" sh -c 'while :; do dd if=/dev/zero bs=1400 count=800 2>/dev/null | nc -u -w 1 192.0.2.1 9; sleep 5; done' \
-  || fail "cannot start the traffic"
+load() { # <container> -- memory, CPU and traffic that do not stop
+  docker exec "$1" redis-cli config set save "" >/dev/null || return 1
+  docker exec "$1" redis-cli eval \
+    "for i=1,100 do redis.call('set','k'..i,string.rep('x',1048576)) end return 1" 0 >/dev/null || return 1
+  docker exec -d "$1" sh -c 'while :; do :; done' || return 1
+  # Traffic out of the container, to an address reserved for documentation: it is dropped further on.
+  docker exec -d "$1" sh -c 'while :; do dd if=/dev/zero bs=1400 count=800 2>/dev/null | nc -u -w 1 192.0.2.1 9; sleep 5; done'
+}
+load "$container" || fail "cannot start the load"
 
 # One line a second: time, CPU seconds used since the start, working-set bytes (usage without the reclaimable file
 # cache, ADR-078), bytes sent.
@@ -182,9 +202,13 @@ with open(out, "w", buffering=1) as log:
             print(error, file=sys.stderr)
         time.sleep(max(0, 1 - (time.time() - begun)))
 PY
-python3 -I "$test_dir/meter.py" "$container" "$test_dir/samples" 2>"$test_dir/meter.err" &
-meter_pid=$!
-register_cleanup "kill $meter_pid >/dev/null 2>&1 || true; wait $meter_pid 2>/dev/null || true"
+meter() { # <container> <file> -- sets meter_pid
+  python3 -I "$test_dir/meter.py" "$1" "$2" 2>"$test_dir/meter.err" &
+  meter_pid=$!
+  register_cleanup "kill $meter_pid >/dev/null 2>&1 || true; wait $meter_pid 2>/dev/null || true"
+}
+samples="$test_dir/samples"
+meter "$container" "$samples"
 
 # used <from> <to> -- "<cpu core-seconds> <ram MB-seconds>" measured between two times; fails when the samples do not
 # cover them.
@@ -203,7 +227,7 @@ inside = [s for s in samples if start <= s[0] <= end]
 ram = sum((b[0] - a[0]) * a[2] for a, b in zip(inside, inside[1:])) / (1024 * 1024)
 print(round(at(end, 1) - at(start, 1)), round(ram))
 PY
-used() { python3 -I "$test_dir/used.py" "$test_dir/samples" "$1" "$2"; }
+used() { python3 -I "$test_dir/used.py" "$samples" "$1" "$2"; }
 
 # rows <workload> -- one line per statement: period end, CPU and RAM it added, CPU and RAM totals as signed, network
 # billed, network as signed, final.
@@ -321,5 +345,116 @@ lines="$(psql_exec "SELECT COUNT(*) FROM invoice_lines WHERE workload_id='$workl
 rejected="$(psql_exec "SELECT string_agg(reason || ': ' || COALESCE(detail,''), '; ') FROM metering_evidence_rejections WHERE workload_id='$workload';")"
 [[ -z "${rejected//[[:space:]]/}" ]] || fail "statements were refused: $rejected"
 log "With no billing date no invoice line was written, and no statement was refused"
+
+# --- A second workload, and a billing date ---------------------------------------------------------------------
+second="$(submit "$image_ref")" || fail "submit did not return a workload_id"
+metered_workloads+=("$second")
+register_cleanup "release_workload \"$api_key\" \"$second\""
+wait_until 270 3 "workload $second RUNNING" workload_state_is "$second" RUNNING \
+  || fail "workload $second did not reach RUNNING (state $(workload_state "$second"))"
+container="$(psql_exec "SELECT container_id FROM workloads WHERE workload_id='$second';" | tr -d '[:space:]')"
+started="$(date -d "$(docker inspect --format '{{.State.StartedAt}}' "$container")" +%s)"
+load "$container" || fail "cannot start the load"
+samples="$test_dir/samples-second"
+meter "$container" "$samples"
+
+epoch_at=$(( $(date +%s) + 90 ))
+epoch="$(date -u -d "@$epoch_at" +%Y-%m-%dT%H:%M:%SZ)"
+date_set=1
+recreate_control_plane true "$epoch" || fail "the Control Plane did not come back with the billing date"
+[[ "$(psql_exec "SELECT extract(epoch from starts_at)::bigint FROM metering_epoch;" | tr -d '[:space:]')" == "$epoch_at" ]] \
+  || fail "the billing date $epoch was not stored"
+
+# The lines of a workload's statements, in order: period end, CPU, RAM, storage and network added, then the line's
+# CPU, RAM, storage, network and total amounts, and its price version; dashes where a statement has no line.
+lines_of() {
+  psql_exec "SELECT extract(epoch from e.period_end)::bigint, e.cpu_core_seconds, e.ram_mb_seconds,
+    e.storage_gb_seconds, e.network_egress_mb + e.network_ingress_mb,
+    COALESCE(i.cpu_amount::text,'-'), COALESCE(i.ram_amount::text,'-'), COALESCE(i.storage_amount::text,'-'),
+    COALESCE(i.network_amount::text,'-'), COALESCE(i.total_amount::text,'-'), COALESCE(i.price_version::text,'-')
+    FROM metering_evidence e LEFT JOIN invoice_lines i ON i.evidence_id = e.evidence_id
+    WHERE e.workload_id='$1' ORDER BY e.sequence, i.created_at;" | tr -d '\r'
+}
+line_of() { lines_of "$second" | sed -n "${1}p"; }
+unbilled() { # <statement number> <what it is>
+  local line
+  line="$(line_of "$1")"
+  [[ "$(cut -d'|' -f6-11 <<<"$line")" == "-|-|-|-|-|-" ]] || fail "$2 was billed: $line"
+}
+# billed <statement number> -- its line is the statement's counters at the price, and matches the measured use.
+billed() {
+  local line previous end cpu ram storage a_cpu a_ram a_storage a_net total version seconds cpu_used ram_used
+  line="$(line_of "$1")"
+  previous="$(line_of $(($1 - 1)) | cut -d'|' -f1)"
+  IFS='|' read -r end cpu ram storage _ a_cpu a_ram a_storage a_net total version <<<"$line"
+  [[ "$version" == 1 && "$a_cpu" == "$cpu" && "$a_ram" == "$ram" && "$a_storage" == "$storage" && "$a_net" == 0 \
+    && "$total" == $((cpu + ram + storage)) ]] || fail "statement $1: the line is not its counters at price 1: $line"
+  seconds=$((end - previous))
+  (( cpu <= cpu_millicores * seconds / 1000 + 2 && ram <= ram_mb * seconds + 2 * ram_mb && storage == 0 )) \
+    || fail "statement $1: more than the reservation over ${seconds}s: $line"
+  read -r cpu_used ram_used < <(used "$previous" "$end") || fail "no measure of the interval"
+  local cpu_cap=$((cpu_millicores * seconds / 1000))
+  local cpu_want=$(( cpu_used < cpu_cap ? cpu_used : cpu_cap ))
+  local cpu_slack=$(( cpu_want / 10 > 3 ? cpu_want / 10 : 3 ))
+  local ram_slack=$(( ram_used / 10 > 200 ? ram_used / 10 : 200 ))
+  (( cpu >= cpu_want - cpu_slack && cpu <= cpu_want + cpu_slack && ram >= ram_used - ram_slack && ram <= ram_used + ram_slack )) \
+    || fail "statement $1 over ${seconds}s: billed cpu $cpu ram $ram, measured $cpu_used $ram_used"
+  log "statement $1, ${seconds}s: total $total = cpu $cpu + ram $ram at price 1 (measured $cpu_used and $ram_used)"
+}
+
+# --- 6. Nothing that began before the date ---------------------------------------------------------------------
+wait_until 330 3 "the first statement" more_rows_than "$second" 0 || fail "no first statement"
+(( $(date +%s) < epoch_at )) || fail "the first reading came after the date: nothing before it is shown"
+sleep $(( epoch_at + 20 - $(date +%s) ))
+restart_control_plane || fail "the Control Plane did not come back"
+wait_until 330 3 "the second statement" more_rows_than "$second" 1 || fail "no second statement"
+(( $(line_of 2 | cut -d'|' -f1) > epoch_at )) || fail "the second statement does not reach past the date: $(line_of 2)"
+unbilled 1 "a statement read before the date"
+unbilled 2 "a statement that began before the date and was read after it"
+log "Row 6 passed: two statements, one read after the date for use that began before it, and no invoice line"
+
+# --- 7. After the date -----------------------------------------------------------------------------------------
+sleep 90
+restart_control_plane || fail "the Control Plane did not come back"
+wait_until 330 3 "the third statement" more_rows_than "$second" 2 || fail "no third statement"
+billed 3
+log "Row 7 passed: the first statement wholly after the date is billed, at the price, within the reservation"
+
+# --- 8. A late reading -----------------------------------------------------------------------------------------
+# Its id is read first: a stopped service has none to find.
+down="$(cp_container)"
+docker stop "$down" >/dev/null || fail "cannot stop the Control Plane"
+sleep 120
+docker start "$down" >/dev/null || fail "cannot start the Control Plane"
+wait_service_healthy control-plane 120 || fail "the Control Plane did not come back"
+wait_until 330 3 "the fourth statement" more_rows_than "$second" 3 || fail "no statement after the gap"
+[[ "$(row_count "$second")" == 4 ]] || fail "the gap was read as more than one statement: $(lines_of "$second")"
+(( $(line_of 4 | cut -d'|' -f1) - $(line_of 3 | cut -d'|' -f1) >= 120 )) || fail "the gap is not in the fourth statement"
+billed 4
+log "Row 8 passed: the gap with the Control Plane down is billed once"
+
+OPENINFRA_API_KEY="$api_key" "$E2E_BIN_DIR/workloadctl" stop "$second" >/dev/null
+wait_until 90 2 "workload $second STOPPED" workload_state_is "$second" STOPPED || fail "the workload did not stop"
+stopped="$(date +%s)"
+kill "$meter_pid" >/dev/null 2>&1 || true
+restart_control_plane || fail "the Control Plane did not come back"
+final_second() { rows "$second" | grep -q '|1$'; }
+wait_until 330 3 "the final statement" final_second || fail "no final statement: $(rows "$second")"
+# Every line is a statement's own counters, one line a statement, and all of them stay within the reservation over the
+# run since the date. The first workload, stopped before the date, has none.
+[[ "$(psql_exec "SELECT COUNT(*) FROM invoice_lines i JOIN metering_evidence e ON e.evidence_id = i.evidence_id
+    WHERE i.workload_id='$second' AND i.total_amount <> e.cpu_core_seconds + e.ram_mb_seconds + e.storage_gb_seconds;" \
+  | tr -d '[:space:]')" == 0 ]] || fail "a line is not its statement's counters: $(lines_of "$second")"
+[[ "$(psql_exec "SELECT COUNT(*) - COUNT(DISTINCT evidence_id) FROM invoice_lines WHERE workload_id='$second';" \
+  | tr -d '[:space:]')" == 0 ]] || fail "a statement has two lines: $(lines_of "$second")"
+total="$(psql_exec "SELECT COALESCE(SUM(total_amount),0) FROM invoice_lines WHERE workload_id='$second';" | tr -d '[:space:]')"
+after_date=$((stopped - epoch_at))
+(( total > 0 && total <= cpu_millicores * after_date / 1000 + ram_mb * after_date + 2 * ram_mb )) \
+  || fail "the lines add up to $total, over the reservation since the date (${after_date}s)"
+[[ "$(psql_exec "SELECT COUNT(*) FROM invoice_lines WHERE workload_id IN ('$workload','$never');" | tr -d '[:space:]')" == 0 ]] \
+  || fail "a workload that ended before the date was billed"
+rejected="$(psql_exec "SELECT string_agg(reason || ': ' || COALESCE(detail,''), '; ') FROM metering_evidence_rejections WHERE workload_id='$second';")"
+[[ -z "${rejected//[[:space:]]/}" ]] || fail "statements were refused: $rejected"
+log "Rows 6 to 8: $total billed for ${after_date}s after the date; the workloads that ended before it, nothing"
 
 echo "E2E usage-metering suite PASSED"

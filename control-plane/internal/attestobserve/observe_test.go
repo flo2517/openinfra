@@ -74,6 +74,7 @@ func goodExport(provider [32]byte) blockchainbridge.TenantExport {
 		State: "completed", End: "50", TerminalBlock: "50", ScheduledAt: "40",
 		Scope: "consumer-signed", Answer: "holds",
 		HeadNumber: "100", HeadHash: hex0x([32]byte{0xbb}), HeadState: "completed", HeadTerminalBlock: "50",
+		EndReason: "tenant-stopped", EndBlock: "50", HeadEndReason: "tenant-stopped", HeadEndBlock: "50",
 	}
 }
 
@@ -466,11 +467,13 @@ func TestTheExportRefusesUnknownRepeatedAndTrailingData(t *testing.T) {
 		"unknown key":     strings.Replace(string(good), "{", `{"extra":1,`, 1),
 		"repeated key":    strings.Replace(string(good), "{", `{"lease":"7",`, 1),
 		"trailing data":   string(good) + " x",
-		"another format":  strings.Replace(string(good), "openinfra-tenant-export/3", "openinfra-tenant-export/2", 1),
+		"another format":  strings.Replace(string(good), "openinfra-tenant-export/4", "openinfra-tenant-export/3", 1),
 		"capitalised key": strings.Replace(string(good), `"lease"`, `"Lease"`, 1),
 		"missing key":     strings.Replace(string(good), `"host":"node.example",`, "", 1),
 		"null value":      strings.Replace(string(good), `"bridge":"none"`, `"bridge":null`, 1),
 		"unknown state":   strings.Replace(string(good), `"state":"completed"`, `"state":"unknown"`, 1),
+		"unknown end":     strings.Replace(string(good), `"end_reason":"tenant-stopped"`, `"end_reason":"provider-fault"`, 1),
+		"no head end":     strings.Replace(string(good), `"head_end_reason":"tenant-stopped",`, "", 1),
 		"unknown answer":  strings.Replace(string(good), `"answer":"holds"`, `"answer":"yes"`, 1),
 	} {
 		if _, err := ParseExport([]byte(data)); err == nil {

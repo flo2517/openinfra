@@ -71,7 +71,7 @@ func startNode(t *testing.T, consumer, genesis, provider [32]byte, extra ...[]by
 		Genesis: genesis, Provider: provider, ReplayDir: filepath.Join(dir, "replay"),
 		Admissions: testAdmissions{admitted: &queueregistry.Admitted{
 			QueueID: []byte("orders"), AdmittedAt: 100,
-			Policy: tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 14, MaxReceives: 3, MaxBytes: 1 << 20,
+			Policy: tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 14, MaxReceives: 3, MaxBytes: 2 << 20,
 				Owner: [32]byte{1}, Producers: append([][]byte{producer.PublicKey()}, extra...), Consumers: [][32]byte{consumer}},
 		}},
 		Registry: testHead{height: 100},

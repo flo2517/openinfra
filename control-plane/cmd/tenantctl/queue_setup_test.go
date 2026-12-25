@@ -33,7 +33,7 @@ func setupInputs(t *testing.T, ownerHex string, maxReceives string) (wallet, rep
 	os.WriteFile(replicas, []byte(strings.Repeat("09", 32)+"\n"+strings.Repeat("08", 32)+"\n"), 0o600)
 	policy = filepath.Join(dir, "policy.txt")
 	os.WriteFile(policy, []byte("replication_factor=5\nwrite_quorum=3\nretention_days=14\nmax_receives="+maxReceives+
-		"\nmax_bytes=1048576\nowner="+ownerHex+"\nproducer="+hex.EncodeToString(producer.PublicKey())+
+		"\nmax_bytes=2097152\nowner="+ownerHex+"\nproducer="+hex.EncodeToString(producer.PublicKey())+
 		"\nconsumer="+strings.Repeat("02", 32)+"\n"), 0o600)
 	return wallet, replicas, policy
 }

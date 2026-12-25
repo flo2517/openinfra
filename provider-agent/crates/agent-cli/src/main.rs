@@ -2261,6 +2261,9 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                             loop {
                                 let vm = current.lock().expect("current VM lock").clone();
                                 if let Some(vm) = vm {
+                                    if let Err(error) = vm.watch_isolation().await {
+                                        error!(%error, "could not look again at the isolation table");
+                                    }
                                     if let Err(error) = vm.recheck_lost().await {
                                         error!(%error, "could not look again at the lost VMs");
                                     }
