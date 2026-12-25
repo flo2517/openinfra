@@ -69,10 +69,17 @@ const TENANT_LABEL: &str = "openinfra.tenant";
 /// On a workload's containers and on the volumes made to limit their disk.
 const WORKLOAD_ID_LABEL: &str = "openinfra.workload_id";
 
-/// Whether these container labels are those an Agent gives the container of this workload.
-fn labels_of_workload(labels: &HashMap<String, String>, workload_id: &str) -> bool {
-    labels.get("openinfra.managed").map(String::as_str) == Some("true")
-        && labels.get(WORKLOAD_ID_LABEL).map(String::as_str) == Some(workload_id)
+/// The lease in these container labels, when they are those an Agent gives the container of this
+/// workload. A container without a lease label has the empty lease.
+fn lease_of_workload(labels: &HashMap<String, String>, workload_id: &str) -> Option<String> {
+    (labels.get("openinfra.managed").map(String::as_str) == Some("true")
+        && labels.get(WORKLOAD_ID_LABEL).map(String::as_str) == Some(workload_id))
+    .then(|| {
+        labels
+            .get("openinfra.lease_id")
+            .cloned()
+            .unwrap_or_default()
+    })
 }
 
 /// The name of a workload's container, by which one is found when no record names it.
@@ -253,10 +260,14 @@ pub trait ContainerEngine: Send + Sync {
     ) -> Result<(), ExecutorError>;
     async fn stop(&self, container_id: &str) -> Result<(), ExecutorError>;
     async fn inspect(&self, container_id: &str) -> Result<ContainerObservation, ExecutorError>;
-    /// Whether the container's labels say that an Agent made it for this workload. The default says
-    /// no, so that a container of unknown origin is left alone.
-    async fn made_for(&self, _name: &str, _workload_id: &str) -> Result<bool, ExecutorError> {
-        Ok(false)
+    /// The lease on the container's labels, when they say that an Agent made it for this workload.
+    /// The default says none did, so that a container of unknown origin is left alone.
+    async fn made_for(
+        &self,
+        _name: &str,
+        _workload_id: &str,
+    ) -> Result<Option<String>, ExecutorError> {
+        Ok(None)
     }
     /// Whether the container surely never started, so that nothing was written
     /// to it. `false` when in doubt, which keeps its data (ADR-079 §4).
@@ -2537,7 +2548,11 @@ impl ContainerEngine for BollardEngine {
             .map_err(container_error)
     }
 
-    async fn made_for(&self, name: &str, workload_id: &str) -> Result<bool, ExecutorError> {
+    async fn made_for(
+        &self,
+        name: &str,
+        workload_id: &str,
+    ) -> Result<Option<String>, ExecutorError> {
         let labels = self
             .docker
             .inspect_container(name, None)
@@ -2546,7 +2561,7 @@ impl ContainerEngine for BollardEngine {
             .config
             .and_then(|config| config.labels)
             .unwrap_or_default();
-        Ok(labels_of_workload(&labels, workload_id))
+        Ok(lease_of_workload(&labels, workload_id))
     }
 
     async fn remove_image_reference(&self, reference: &str) -> Result<(), ExecutorError> {
@@ -3887,7 +3902,7 @@ impl DockerExecutor {
             Err(error) => return Err(error.into()),
         }
         // Only a container that this kind of Agent made for this workload, by its labels.
-        if !self.engine.made_for(&name, workload_id).await? {
+        if self.engine.made_for(&name, workload_id).await?.is_none() {
             return Ok(());
         }
         warn!(
@@ -7324,6 +7339,19 @@ impl Executor for DockerExecutor {
         self.restart_locked(workload_id, consumer).await
     }
 
+    async fn unrecorded_lease(&self, workload_id: &str) -> Result<Option<String>> {
+        if workload_id.len() != 36 || Uuid::parse_str(workload_id).is_err() {
+            return Ok(None);
+        }
+        let name = workload_container_name(workload_id);
+        match self.engine.inspect(&name).await {
+            Err(ExecutorError::NotFound(_)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+        Ok(self.engine.made_for(&name, workload_id).await?)
+    }
+
     async fn stop(&self, workload_id: &str) -> Result<()> {
         self.stop_and_release(workload_id, false).await
     }
@@ -7900,6 +7928,11 @@ impl Executor for RoutingExecutor {
         self.docker.restart_kept(workload_id, consumer).await
     }
 
+    async fn unrecorded_lease(&self, workload_id: &str) -> Result<Option<String>> {
+        // As `stop` does for a workload with no record: the containers answer.
+        self.docker.unrecorded_lease(workload_id).await
+    }
+
     async fn stop(&self, workload_id: &str) -> Result<()> {
         match self.runtime_of(workload_id) {
             Some(runtime) => self.executor_for(Some(runtime))?.stop(workload_id).await,
@@ -8411,13 +8444,17 @@ mod tests {
             Ok(!started.iter().any(|id| id == container_id))
         }
 
-        async fn made_for(&self, name: &str, workload_id: &str) -> Result<bool, ExecutorError> {
+        async fn made_for(
+            &self,
+            name: &str,
+            workload_id: &str,
+        ) -> Result<Option<String>, ExecutorError> {
             Ok(self
                 .labels
                 .lock()
                 .expect("labels lock")
                 .get(name)
-                .is_some_and(|labels| labels_of_workload(labels, workload_id)))
+                .and_then(|labels| lease_of_workload(labels, workload_id)))
         }
 
         async fn inspect(&self, container_id: &str) -> Result<ContainerObservation, ExecutorError> {
@@ -17054,12 +17091,52 @@ mod tests {
             HashMap::from([
                 ("openinfra.managed".to_string(), managed.to_string()),
                 (WORKLOAD_ID_LABEL.to_string(), id.to_string()),
+                ("openinfra.lease_id".to_string(), "7".to_string()),
             ])
         };
-        assert!(labels_of_workload(&labels("true", "w"), "w"));
-        assert!(!labels_of_workload(&labels("false", "w"), "w"));
-        assert!(!labels_of_workload(&labels("true", "x"), "w"));
-        assert!(!labels_of_workload(&HashMap::new(), "w"));
+        assert_eq!(
+            lease_of_workload(&labels("true", "w"), "w").as_deref(),
+            Some("7")
+        );
+        assert_eq!(lease_of_workload(&labels("false", "w"), "w"), None);
+        assert_eq!(lease_of_workload(&labels("true", "x"), "w"), None);
+        assert_eq!(lease_of_workload(&HashMap::new(), "w"), None);
+    }
+
+    /// The lease of a container that no record names comes from its labels, only for its own
+    /// workload, so that a stop under another lease is refused.
+    #[tokio::test]
+    async fn an_unrecorded_workload_has_the_lease_of_its_container() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let workload_id = Uuid::new_v4().to_string();
+        let name = format!("openinfra-{workload_id}");
+        assert_eq!(
+            executor.unrecorded_lease(&workload_id).await.expect("read"),
+            None
+        );
+        observed(&engine, &name, true);
+        labelled(&engine, &name, &workload_id);
+        engine
+            .labels
+            .lock()
+            .expect("labels")
+            .get_mut(&name)
+            .expect("labelled")
+            .insert("openinfra.lease_id".to_string(), "7".to_string());
+        assert_eq!(
+            executor
+                .unrecorded_lease(&workload_id)
+                .await
+                .expect("read")
+                .as_deref(),
+            Some("7")
+        );
+        assert_eq!(
+            executor.unrecorded_lease("postgres-1").await.expect("read"),
+            None
+        );
     }
 
     /// ADR-028 §4 "duplicate command" acceptance test, unknown-workload
