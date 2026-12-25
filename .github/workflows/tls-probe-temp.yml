@@ -1,0 +1,29 @@
+name: TLS probe (temporary)
+on:
+  workflow_dispatch: {}
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Chains and handshakes with the Agent's offer and a normal offer
+        run: |
+          set +e
+          for H in cloud-images.ubuntu.com cdimage.debian.org download.fedoraproject.org objects.githubusercontent.com; do
+            echo "===== $H"
+            timeout 25 openssl s_client -showcerts -connect "$H:443" -servername "$H" </dev/null > "$H.pem" 2>/dev/null
+            echo "reached: $(grep -c 'BEGIN CERT' "$H.pem") certificates in the reply"
+            awk -v h="$H" 'BEGIN{n=0} /BEGIN CERT/{n++; f=h"-"n".crt"} f{print > f} /END CERT/{f=""}' "$H.pem"
+            for c in $(ls "$H"-*.crt 2>/dev/null | sort -V); do
+              echo "-- $c"
+              openssl x509 -in "$c" -noout -subject -issuer 2>/dev/null | sed 's/^/   /'
+              openssl x509 -in "$c" -noout -text 2>/dev/null | grep -E "Public Key Algorithm|Public-Key:|ASN1 OID|NIST CURVE|Signature Algorithm" | head -4 | sed 's/^ */   /'
+            done
+            for opt in "-tls1_3 -groups X25519 -sigalgs ed25519" "-tls1_3 -groups X25519:X25519MLKEM768 -sigalgs ED25519" "-tls1_3" "-tls1_2"; do
+              out=$(timeout 25 openssl s_client -connect "$H:443" -servername "$H" $opt </dev/null 2>&1)
+              if echo "$out" | grep -q "Cipher is TLS_"; then r="OK $(echo "$out" | grep -o 'Cipher is [A-Z0-9_]*' | head -1)"; else r="FAIL $(echo "$out" | grep -oE 'alert [a-z ]+|Call to.*|error:.*' | head -1)"; fi
+              echo "   offer [$opt]: $r"
+            done
+          done
