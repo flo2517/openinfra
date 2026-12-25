@@ -15,6 +15,7 @@ mod log_grant;
 mod log_observer;
 mod log_sources;
 mod log_starter;
+mod log_wiring;
 mod mesh;
 mod mtls;
 mod network_mailboxes;
@@ -1505,6 +1506,12 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // disconnect gate is dropped in `pull` mode inside agent-api (ADR-044
     // §5 amending ADR-028 §2: the chain is the anchor for new work).
     let chain_verifier = agent_chain::build_verifier(&config.chain).await?;
+    // ADR-053 OW1b: the tenant log switch is off by default. With it on, a missing setting refuses the
+    // start, and the message names each one (log_wiring).
+    let log_switch = log_wiring::enabled_from_env();
+    // The observer the executor is given now; its real sources are installed later in the start, once
+    // the delivery exists. With the switch off it is not given at all.
+    let log_late = Arc::new(log_wiring::LateObserver::default());
     // ADR-057 Amendment 8: the snapshot loop is off unless the owner turns it on. When it is on and a
     // piece it needs is missing, the Agent refuses to start, and the error names each missing piece.
     agent_snapshot::wiring::preflight(
@@ -1567,17 +1574,6 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         refuse_foreign_state_folder(&config.executor.state_path)?;
     }
     let local_state = Arc::new(LocalState::open(&config.executor.state_path)?);
-    // VH38: with the VM option off, nothing would stop a VM that may still run (no VM executor,
-    // no lease pass). The Agent refuses to start until those VMs are stopped under the option on.
-    if !config.executor.vm_enabled {
-        let holding = agent_executor::vm::vms_holding_capacity(&local_state)?;
-        if !holding.is_empty() {
-            anyhow::bail!(
-                "the VM option is off, but these VM workloads may still run: {}; start the Agent with the VM option on and stop them first",
-                holding.join(", ")
-            );
-        }
-    }
     if chain_verifier.is_some() {
         local_state.expect_chain();
     }
@@ -1792,6 +1788,15 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         }
         _ => None,
     };
+    // ADR-053 OW1b: with the tenant log switch on, a missing setting refuses the start, and the
+    // message names each one. Checked once the encryption key is known, before the executor is built.
+    log_wiring::check_for_start(
+        &config,
+        log_switch,
+        chain_verifier.is_some(),
+        encryption_keypair.is_some(),
+    )
+    .map_err(|reason| anyhow::anyhow!(reason))?;
     // ADR-044 Amendment 2: an Agent in verify or pull whose chain stays unreachable says so,
     // with the reason and what to check, instead of sitting idle.
     if let Some(verifier) = chain_verifier.as_ref() {
@@ -1936,6 +1941,8 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     let heartbeat_allowlist = validator_allowlist.clone();
     let heartbeat_disconnect_state = disconnect_state.clone();
     tokio::spawn(async move {
+        // Consecutive joins again that did not end in a stored certificate.
+        let mut rejoin_attempts: u32 = 0;
         loop {
             match report_heartbeat_with_state(
                 &heartbeat_config,
@@ -1945,7 +1952,13 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             )
             .await
             {
-                Ok(()) => heartbeat_disconnect_state.record_success(),
+                Ok(()) => {
+                    // The count restarts only when a heartbeat is accepted: a
+                    // join that stored a certificate the Control Plane then
+                    // refuses again must keep backing off.
+                    rejoin_attempts = 0;
+                    heartbeat_disconnect_state.record_success()
+                }
                 Err(error) => {
                     error!(%error, "background heartbeat failed");
                     // ADR-028 §1: "failed" covers any error from the
@@ -1960,6 +1973,25 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                              from the Control Plane; refusing new Deploy commands until \
                              reconnected"
                         );
+                    }
+                    // The Control Plane refused this Agent's certificate, not
+                    // its own fault. The Agent joins again by itself, on a growing
+                    // jittered wait, and stores the new leaf in the state it holds
+                    // open. Containers that run are not touched by a join.
+                    if asks_to_join_again(&error) {
+                        let delay = rejoin_delay(rejoin_attempts, jitter_fraction());
+                        rejoin_attempts = rejoin_attempts.saturating_add(1);
+                        warn!(
+                            wait_secs = delay.as_secs(),
+                            "the Control Plane refused this Agent's certificate: joining again"
+                        );
+                        tokio::time::sleep(delay).await;
+                        match join_with_state(dev, Some(heartbeat_state.as_ref())).await {
+                            Ok(()) => info!("joined again: the new certificate is stored"),
+                            Err(error) => {
+                                error!(%error, "joining again failed; the next heartbeat asks again");
+                            }
+                        }
                     }
                 }
             }
@@ -2052,6 +2084,13 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             &config.executor,
             &agent_inventory::NvidiaSmiProbe,
         ));
+        // ADR-053 OW1b: with the switch on, the executor tells the log observer about each container.
+        let executor = if log_switch {
+            executor
+                .with_observer(Arc::clone(&log_late) as Arc<dyn agent_executor::WorkloadObserver>)
+        } else {
+            executor
+        };
         // DP77: the sweep reads the finalized chain's clock; with no chain there is none, so it deletes nothing.
         let executor = match chain_verifier.as_ref() {
             Some(verifier) => executor
@@ -2140,40 +2179,86 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // KVM-capable host with vm_enabled=false must still never be offered
     // a VM deploy locally, which RoutingExecutor enforces by simply never
     // holding a VmExecutor to route to (see ExecutorError::VmDisabled).
-    let vm_executor: Option<Arc<agent_executor::vm::VmExecutor>> = if config.executor.vm_enabled {
-        let vm = Arc::new(
+    // VH43: a VM the Agent cannot manage never takes the containers down with it. With the option
+    // on, the VM executor starts; with it off but VMs left, a stop-only executor takes their lease
+    // ends and refuses new VMs. If it cannot start, the containers go on, and each pass logs the
+    // VMs that may still run.
+    let holding = if config.executor.vm_enabled {
+        Vec::new()
+    } else {
+        agent_executor::vm::vms_holding_capacity(&local_state)?
+    };
+    let vm_executor: Option<Arc<agent_executor::vm::VmExecutor>> = if config.executor.vm_enabled
+        || !holding.is_empty()
+    {
+        let connected = if config.executor.vm_enabled {
             agent_executor::vm::VmExecutor::connect(
                 Arc::clone(&local_state),
                 config.executor.clone(),
             )
-            .await?,
-        );
-        let lease_expiry_vm = Arc::clone(&vm);
-        tokio::spawn(async move {
-            loop {
-                // Before the lease pass, which then sees what runs.
-                if let Err(error) = lease_expiry_vm.recheck_lost().await {
-                    error!(%error, "could not look again at the lost VMs");
-                }
-                match lease_expiry_vm
-                    .enforce_lease_expiry(std::time::SystemTime::now())
-                    .await
-                {
-                    Ok(stopped) if !stopped.is_empty() => {
-                        info!(?stopped, "stopped VM workloads past their lease_end");
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        error!(%error, "VM lease-expiry enforcement pass failed");
-                    }
-                }
-                tokio::time::sleep(Duration::from_secs(15)).await;
+            .await
+        } else {
+            agent_executor::vm::VmExecutor::connect_stop_only(
+                Arc::clone(&local_state),
+                config.executor.clone(),
+            )
+            .await
+        };
+        match connected {
+            Ok(vm) => Some(Arc::new(vm)),
+            Err(error) => {
+                error!(
+                    %error,
+                    ?holding,
+                    "the VM executor could not start: these VMs may still run, unmanaged; the containers go on and no VM is taken"
+                );
+                None
             }
-        });
-        Some(vm)
+        }
     } else {
         None
     };
+    match &vm_executor {
+        Some(vm) => {
+            let lease_expiry_vm = Arc::clone(vm);
+            tokio::spawn(async move {
+                loop {
+                    // Before the lease pass, which then sees what runs.
+                    if let Err(error) = lease_expiry_vm.recheck_lost().await {
+                        error!(%error, "could not look again at the lost VMs");
+                    }
+                    match lease_expiry_vm
+                        .enforce_lease_expiry(std::time::SystemTime::now())
+                        .await
+                    {
+                        Ok(stopped) if !stopped.is_empty() => {
+                            info!(?stopped, "stopped VM workloads past their lease_end");
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            error!(%error, "VM lease-expiry enforcement pass failed");
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                }
+            });
+        }
+        None if !holding.is_empty() => {
+            let state = Arc::clone(&local_state);
+            tokio::spawn(async move {
+                loop {
+                    if let Ok(left) = agent_executor::vm::vms_holding_capacity(&state) {
+                        if !left.is_empty() {
+                            error!(?left, "VMs may still run and no VM executor manages them; their leases are not ended by this Agent");
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                }
+            });
+        }
+        None => {}
+    }
+    let vm_executor = vm_executor;
     // ADR-061 Stage 1: one invocation service per process, empty unless functions are enabled.
     // FN7: delivered and restored functions wait here until their image is fetched and pulled.
     let pending_ties = Arc::new(agent_api::functionsweep::PendingTies::default());
@@ -2510,6 +2595,41 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                 }
                 None => None,
             };
+            // ADR-053 OW1b: with the switch on, the log sources read grants and the directory through the
+            // spec's delivery, and the observer goes into the slot the executor was given.
+            if let (true, Some(verifier), Some(account)) =
+                (log_switch, chain_verifier.as_ref(), chain_account)
+            {
+                let Some(delivery) = delivery.clone() else {
+                    anyhow::bail!(
+                        "tenant logs: no delivery to read grants with (the start check should have refused this)"
+                    );
+                };
+                let sources = Arc::new(log_sources::ChainLogSources::new(
+                    Arc::clone(verifier),
+                    delivery,
+                    account,
+                    tokio::runtime::Handle::current(),
+                    config.chain.mailboxes.clone(),
+                    agent_chain::delivery::DeliveryOptions {
+                        allow_non_public_locators_dev: config.chain.allow_non_public_locators_dev,
+                        resolver: None,
+                        operator_ca: config.chain.mailbox_ca_bundles()?,
+                    },
+                ));
+                let observer = log_wiring::build_observer(
+                    sources,
+                    bollard::Docker::connect_with_local_defaults()?,
+                    Arc::new(identity_manager.composite_identity()?),
+                    identity_manager.ed25519_seed(),
+                    account,
+                    config.executor.state_path.with_file_name("tenant-logs"),
+                    tokio::runtime::Handle::current(),
+                );
+                log_late.set(Arc::new(observer));
+            }
+            log_wiring::ensure_observer(log_switch, log_late.is_set())
+                .map_err(|reason| anyhow::anyhow!(reason))?;
             layer_delivery = delivery.clone();
             if let Some(factory) = image_layer_factory(
                 layer_delivery.clone(),
@@ -3337,13 +3457,27 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
 }
 
 async fn handle_join(dev: bool) -> Result<()> {
+    join_with_state(dev, None).await
+}
+
+/// The join. A daemon that already holds the state open passes its handle in
+///: a second open is refused while that lock is held, and the issued
+/// leaf then goes into the daemon's own state, where the heartbeat reads it.
+async fn join_with_state(dev: bool, open_state: Option<&LocalState>) -> Result<()> {
     let config = load_config()?;
     warn_if_unpaid(config.chain.chain_mode, "join");
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     // The bond step records the marker through one handle when it can get one
     // (issue #283 class: never two handles in one process). A running Agent
     // holding the directory does not stop the join from placing the bond.
-    let bond_access = open_bond_state_access(&config.executor.state_path);
+    let bond_access = match open_state {
+        Some(_) => BondStateAccess::HeldByAgent,
+        None => open_bond_state_access(&config.executor.state_path),
+    };
+    // A join the daemon runs gets the certificate and nothing else. It never
+    // registers, bonds or activates the provider, and it leaves the offer to the
+    // daemon's own loop: those are the operator's steps.
+    let certificate_only = open_state.is_some();
     anyhow::ensure!(
         identity.acts_for().await?.is_none(),
         "this Agent's key was rotated: joining a Control Plane with a rotated key is not supported \
@@ -3574,6 +3708,7 @@ async fn handle_join(dev: bool) -> Result<()> {
                 break;
             }
             Err(status) if is_registration_self_service_precondition(&status) => {
+                stop_at_operator_step(certificate_only, "registration", &status)?;
                 // ADR-049 stage D (issue #337): the Control Plane no longer
                 // registers a provider on its behalf. Submit the Agent's own
                 // register_provider, then retry the join (which then verifies,
@@ -3626,6 +3761,7 @@ async fn handle_join(dev: bool) -> Result<()> {
                 tokio::time::sleep(backoff).await;
             }
             Err(status) if is_verification_governed_precondition(&status) => {
+                stop_at_operator_step(certificate_only, "verification", &status)?;
                 // ADR-049 Amendment 3: the validators verify the provider
                 // through a governance proposal; there is nothing for the
                 // Agent to submit. Wait on a bounded backoff and retry.
@@ -3648,6 +3784,7 @@ async fn handle_join(dev: bool) -> Result<()> {
                 tokio::time::sleep(backoff).await;
             }
             Err(status) if is_activation_bond_precondition(&status) => {
+                stop_at_operator_step(certificate_only, "bond", &status)?;
                 warn!(
                     attempt,
                     %status,
@@ -3734,6 +3871,7 @@ async fn handle_join(dev: bool) -> Result<()> {
                 tokio::time::sleep(backoff).await;
             }
             Err(status) if is_activation_self_service_precondition(&status) => {
+                stop_at_operator_step(certificate_only, "activation", &status)?;
                 // ADR-049 stage C (issue #401): the Control Plane registered,
                 // verified and saw the bond, but only the provider's OWN
                 // activate() can make it Active. Submit it with the Agent's
@@ -3839,9 +3977,17 @@ async fn handle_join(dev: bool) -> Result<()> {
         let serial = pki::leaf_certificate_serial(&joined.certificate_pem)?;
         // The leaf certificate is the join's own write: it reuses the bond step's
         // handle when there is one, and otherwise opens the state as before.
-        let state = match bond_access {
-            BondStateAccess::Writer(state) => *state,
-            _ => LocalState::open_bounded(&config.executor.state_path)?,
+        let owned_state;
+        let state: &LocalState = match (open_state, bond_access) {
+            (Some(state), _) => state,
+            (None, BondStateAccess::Writer(state)) => {
+                owned_state = *state;
+                &owned_state
+            }
+            (None, _) => {
+                owned_state = LocalState::open_bounded(&config.executor.state_path)?;
+                &owned_state
+            }
         };
         state.store_leaf_certificate(&LeafCertificate {
             private_key_pem: keypair.private_key_pem.clone(),
@@ -3860,6 +4006,8 @@ async fn handle_join(dev: bool) -> Result<()> {
         info!("chain_mode off: the join publishes no offer (ADR-044 Amendment 8)");
     } else if !agent_core::pause::takes_work(&config.executor.state_path) {
         info!("paused by the operator: the join publishes no offer");
+    } else if certificate_only {
+        info!("the automatic join leaves the offer to the daemon's own loop");
     } else if let Err(error) = probe_image::ensure(&config.executor.isolation_probe_image).await {
         warn!(
             %error,
@@ -3908,7 +4056,62 @@ fn is_passing_join_fault(status: &tonic::Status) -> bool {
             | tonic::Code::ResourceExhausted
             | tonic::Code::DeadlineExceeded
             | tonic::Code::Aborted
+            // tonic reports the Agent's own call timeout as Cancelled, and a
+            // reply it cannot classify as Unknown; both are transport-side
+            // faults, not the Control Plane's answer.
+            | tonic::Code::Cancelled
+            | tonic::Code::Unknown
     )
+}
+
+/// The trailer the Control Plane sends with a refusal the Agent acts on by itself
+///: the certificate is not on record, or was issued before a key rotation.
+const JOIN_AGAIN_TRAILER: &str = "openinfra-refusal";
+const JOIN_AGAIN_VALUE: &str = "join-again";
+
+/// Whether a failed heartbeat asks this Agent to join again by itself.
+fn asks_to_join_again(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<tonic::Status>().is_some_and(|status| {
+        status
+            .metadata()
+            .get(JOIN_AGAIN_TRAILER)
+            .and_then(|value| value.to_str().ok())
+            == Some(JOIN_AGAIN_VALUE)
+    })
+}
+
+/// Stops a join the daemon runs at an operator step: registration, bond,
+/// verification or activation. Only the operator's own join may place those;
+/// the automatic join reports the reason and submits nothing.
+fn stop_at_operator_step(certificate_only: bool, step: &str, status: &tonic::Status) -> Result<()> {
+    if certificate_only {
+        anyhow::bail!(
+            "the automatic join stops at the {step} step, which only the operator's join may run \
+             (run `openinfra-agent join` by hand): {status}"
+        );
+    }
+    Ok(())
+}
+
+const REJOIN_BASE_DELAY: Duration = Duration::from_secs(5);
+const REJOIN_MAX_DELAY: Duration = Duration::from_secs(600);
+
+/// The wait before the Agent's n-th join again (n counts from 0). It doubles
+/// from 5 s up to 10 min; `jitter` in [0, 1] takes between half of that wait and
+/// all of it, so Agents refused together do not all join at the same moment.
+fn rejoin_delay(attempt: u32, jitter: f64) -> Duration {
+    let ceiling = REJOIN_BASE_DELAY
+        .saturating_mul(1u32 << attempt.min(16))
+        .min(REJOIN_MAX_DELAY);
+    ceiling.mul_f64(0.5 + 0.5 * jitter.clamp(0.0, 1.0))
+}
+
+/// A uniform value in [0, 1] from a fresh random UUID.
+fn jitter_fraction() -> f64 {
+    let bytes = *uuid::Uuid::new_v4().as_bytes();
+    let mut head = [0u8; 8];
+    head.copy_from_slice(&bytes[..8]);
+    u64::from_le_bytes(head) as f64 / u64::MAX as f64
 }
 
 fn is_activation_bond_precondition(status: &tonic::Status) -> bool {
@@ -5773,6 +5976,31 @@ mod tests {
         assert!(parse_chain_mode("banana").is_err());
     }
 
+    /// The log switch's start check, on a config read by the real loader (ADR-053 OW1b).
+    #[test]
+    fn the_log_switch_checks_a_config_read_by_the_real_loader() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        persist_config_at(&path, &AgentConfig::default()).unwrap();
+        let read = || parse_config(&fs::read_to_string(&path).unwrap()).unwrap();
+
+        assert!(log_wiring::check_for_start(&read(), false, false, false).is_ok());
+
+        let error = log_wiring::check_for_start(&read(), true, false, false).unwrap_err();
+        assert!(error.contains("OPENINFRA_TENANT_LOGS_ENABLED"));
+        assert!(error.contains("a chain source"));
+        assert!(error.contains("storage mailbox"));
+        assert!(error.contains("encryption key"));
+
+        let mut configured = read();
+        configured.chain.mailboxes = vec!["https://storage.example:8443".to_string()];
+        let error = log_wiring::check_for_start(&configured, true, true, false).unwrap_err();
+        assert!(error.contains("encryption key"));
+        assert!(!error.contains("storage mailbox"));
+
+        assert!(log_wiring::check_for_start(&configured, true, true, true).is_ok());
+    }
+
     /// The operator moves `chain_mode` while a join is still retrying: the id goes
     /// into the file as it is when the join ends, not as it was when it started.
     #[test]
@@ -7210,12 +7438,72 @@ mod join_probe_order {
     }
 
     #[test]
+    fn an_automatic_join_stops_at_every_operator_step_and_submits_nothing() {
+        use super::stop_at_operator_step;
+        let status = tonic::Status::new(tonic::Code::FailedPrecondition, "precondition");
+        // Each operator step, asked of the automatic join, stops it with the step named.
+        for step in ["registration", "verification", "bond", "activation"] {
+            let error = stop_at_operator_step(true, step, &status)
+                .expect_err("an automatic join must not run the step");
+            assert!(error.to_string().contains(step), "{error}");
+        }
+        // The operator's own join is not stopped.
+        for step in ["registration", "verification", "bond", "activation"] {
+            assert!(
+                stop_at_operator_step(false, step, &status).is_ok(),
+                "{step}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_join_again_refusal_is_recognised_only_by_its_trailer() {
+        use super::{asks_to_join_again, JOIN_AGAIN_TRAILER, JOIN_AGAIN_VALUE};
+        let mut refused = tonic::Status::new(tonic::Code::Unauthenticated, "must join again");
+        refused
+            .metadata_mut()
+            .insert(JOIN_AGAIN_TRAILER, JOIN_AGAIN_VALUE.parse().unwrap());
+        assert!(asks_to_join_again(&anyhow::Error::new(refused)));
+
+        // The same code without the trailer is a refusal the Agent does not act on.
+        let plain = tonic::Status::new(tonic::Code::Unauthenticated, "must join again");
+        assert!(!asks_to_join_again(&anyhow::Error::new(plain)));
+
+        // Another trailer value, and a non-gRPC error, are not a join-again request.
+        let mut other = tonic::Status::new(tonic::Code::Unauthenticated, "x");
+        other
+            .metadata_mut()
+            .insert(JOIN_AGAIN_TRAILER, "try-later".parse().unwrap());
+        assert!(!asks_to_join_again(&anyhow::Error::new(other)));
+        assert!(!asks_to_join_again(&anyhow::anyhow!("connection reset")));
+    }
+
+    #[test]
+    fn the_rejoin_wait_doubles_with_jitter_and_stops_at_ten_minutes() {
+        use super::rejoin_delay;
+        use std::time::Duration;
+        // The whole wait is at the ceiling; jitter 0 takes half of it.
+        assert_eq!(rejoin_delay(0, 1.0), Duration::from_secs(5));
+        assert_eq!(rejoin_delay(0, 0.0), Duration::from_millis(2_500));
+        assert_eq!(rejoin_delay(1, 1.0), Duration::from_secs(10));
+        assert_eq!(rejoin_delay(3, 1.0), Duration::from_secs(40));
+        // The ceiling never exceeds ten minutes, however many joins failed.
+        assert_eq!(rejoin_delay(7, 1.0), Duration::from_secs(600));
+        assert_eq!(rejoin_delay(u32::MAX, 1.0), Duration::from_secs(600));
+        // Out-of-range jitter is clamped, so the wait stays in its band.
+        assert_eq!(rejoin_delay(2, 5.0), Duration::from_secs(20));
+        assert_eq!(rejoin_delay(2, -1.0), Duration::from_secs(10));
+    }
+
+    #[test]
     fn only_the_control_planes_try_again_answers_are_retried() {
         for code in [
             tonic::Code::Unavailable,
             tonic::Code::ResourceExhausted,
             tonic::Code::DeadlineExceeded,
             tonic::Code::Aborted,
+            tonic::Code::Cancelled,
+            tonic::Code::Unknown,
         ] {
             assert!(
                 is_passing_join_fault(&tonic::Status::new(code, "try again")),

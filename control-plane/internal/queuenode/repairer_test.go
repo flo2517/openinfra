@@ -12,6 +12,7 @@ import (
 
 	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/queueentry"
+	"github.com/openinfra/network/internal/queuereplica"
 	"github.com/openinfra/network/internal/queuestore"
 )
 
@@ -24,12 +25,15 @@ type testPeer struct {
 	prov    [32]byte
 	signKey ed25519.PrivateKey // the key it signs with
 	nodeKey [32]byte           // the key it claims
+	cert    []byte             // its replica certificate, signed by the provider's present key (QG99)
 	down    bool
 	lieBody bool
 	replay  *queuestore.RepairAnswer // when set, answers with this earlier answer instead
 }
 
 func (p *testPeer) Name() string { return p.name }
+
+func (p *testPeer) Provider() [32]byte { return p.prov }
 
 func (p *testPeer) Answer(_ context.Context, q RepairQuery) (queuestore.RepairAnswer, bool, error) {
 	if p.down {
@@ -48,7 +52,7 @@ func (p *testPeer) Answer(_ context.Context, q RepairQuery) (queuestore.RepairAn
 	h, _ := queueentry.EntryHash(st.Entry)
 	const height = 1000
 	sig := ed25519.Sign(p.signKey, queuestore.RepairAnswerMessage(repairGenesis, p.prov, q.QueueID, q.Challenge, h, q.Sequence, height))
-	return queuestore.RepairAnswer{Key: p.nodeKey, Provider: p.prov, EntryHash: h, Height: height, Signature: sig}, true, nil
+	return queuestore.RepairAnswer{Key: p.nodeKey, Provider: p.prov, EntryHash: h, Height: height, Signature: sig, Certificate: p.cert}, true, nil
 }
 
 func (p *testPeer) Read(_ context.Context, q RepairQuery) ([]RepairBody, error) {
@@ -107,14 +111,26 @@ func newRepairWorld(t *testing.T, n int) *repairWorld {
 		w.chain = append(w.chain, RepairBody{Entry: e, Signature: sig, Ciphertext: ct})
 		prev, _ = queueentry.EntryHash(e)
 	}
-	// Five providers, each with one node key that is also its present key.
+	// Five providers. Each has an account key, which is its present key and the provider id, and a
+	// node key that signs repair answers. The account key certifies the node key (QG99): an answer
+	// counts only with that certificate, as in production.
+	now := time.Now()
 	for i := 0; i < 5; i++ {
+		acct, acctPriv, _ := ed25519.GenerateKey(rand.Reader)
 		var prov [32]byte
-		rand.Read(prov[:])
-		pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+		copy(prov[:], acct)
+		npub, npriv, _ := ed25519.GenerateKey(rand.Reader)
 		var nk [32]byte
-		copy(nk[:], pub)
-		w.present[prov] = nk
+		copy(nk[:], npub)
+		w.present[prov] = prov
+		c := queuereplica.Certificate{Genesis: repairGenesis, Provider: prov, NodeKey: nk, Purpose: queuereplica.Purpose,
+			IssuedAt: uint64(now.Add(-time.Minute).Unix()), NotAfter: uint64(now.Add(time.Hour).Unix())}
+		copy(c.Signature[:], ed25519.Sign(acctPriv, queuereplica.Message(c)))
+		raw, err := queuereplica.MarshalCertificate(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		priv := npriv
 		w.set = append(w.set, prov[:])
 		if i == 0 {
 			continue // the behind replica
@@ -130,7 +146,7 @@ func newRepairWorld(t *testing.T, n int) *repairWorld {
 				t.Fatal(err)
 			}
 		}
-		w.peers = append(w.peers, &testPeer{name: "peer", store: st, prov: prov, signKey: priv, nodeKey: nk})
+		w.peers = append(w.peers, &testPeer{name: "peer", store: st, prov: prov, signKey: priv, nodeKey: nk, cert: raw})
 	}
 	return w
 }
@@ -349,5 +365,39 @@ func TestRepairAndASendOfTheSameEntryRunTogether(t *testing.T) {
 	}
 	if store.Tip(w.queueID, w.producerKey()) != 3 {
 		t.Fatalf("tip %d, want 3", store.Tip(w.queueID, w.producerKey()))
+	}
+}
+
+// QG99: an answer counts only with a replica certificate that the provider's present key signed, for
+// its provider, group and node key. Two peers without a certificate, or with one signed by another
+// key, leave the repair two answers short of its quorum of three, and nothing is stored.
+func TestRepairCountsOnlyCertifiedAnswers(t *testing.T) {
+	for name, damage := range map[string]func(p *testPeer){
+		"no certificate": func(p *testPeer) { p.cert = nil },
+		"forged certificate": func(p *testPeer) {
+			_, forger, _ := ed25519.GenerateKey(rand.Reader)
+			c := queuereplica.Certificate{Genesis: repairGenesis, Provider: p.prov, NodeKey: p.nodeKey,
+				Purpose: queuereplica.Purpose, IssuedAt: uint64(time.Now().Add(-time.Minute).Unix()),
+				NotAfter: uint64(time.Now().Add(time.Hour).Unix())}
+			copy(c.Signature[:], ed25519.Sign(forger, queuereplica.Message(c)))
+			raw, err := queuereplica.MarshalCertificate(c)
+			if err != nil {
+				panic(err)
+			}
+			p.cert = raw
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newRepairWorld(t, 3)
+			store := newBehindStore(t)
+			damage(w.peers[0])
+			damage(w.peers[1])
+			if _, err := w.behind(t, store).Repair(context.Background(), w.queueID, w.producerKey(), 1, 3); err == nil {
+				t.Fatal("repaired from two uncertified answers")
+			}
+			if store.Tip(w.queueID, w.producerKey()) != 0 {
+				t.Fatal("entries stored from uncertified answers")
+			}
+		})
 	}
 }

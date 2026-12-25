@@ -38,6 +38,8 @@ type nodeSetup struct {
 	Leases     queuenode.LeaseChecker
 	Admissions queuenode.AdmissionStore
 	Out        io.Writer
+	// Repair is the self-started repair, when the program sets one up (QG56).
+	Repair *queuenode.AutoRepair
 }
 
 // openNode loads the node key and certificate (both or neither), opens the store, and builds
@@ -122,6 +124,7 @@ func openNode(s nodeSetup) (*queuenode.Node, *queuestore.Store, error) {
 		Genesis: s.Genesis, Provider: s.Provider, ReplayDir: filepath.Clean(s.ReplayDir),
 		Admissions: s.Admissions, Registry: s.Registry, Signer: signer, Certificate: cert,
 		PresentKey: s.PresentKey,
+		Repair:     s.Repair,
 	})
 	if err != nil {
 		store.Close()

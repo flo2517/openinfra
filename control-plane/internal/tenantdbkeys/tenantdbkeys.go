@@ -177,6 +177,37 @@ func ConnectionString(role, name, address, database, rootCertPath string) string
 	return u.String()
 }
 
+// CheckConnectionString reads the settings out of the string that leaves for the customer and checks them with
+// CheckClientSettings. It refuses a root of "system": the database's own root is the only one trusted.
+func CheckConnectionString(connString string) error {
+	u, err := url.Parse(connString)
+	if err != nil {
+		return fmt.Errorf("tenantdbkeys: connection string: %w", err)
+	}
+	q := u.Query()
+	root := q.Get("sslrootcert")
+	if root == "system" {
+		return errors.New("tenantdbkeys: sslrootcert=system is refused: the database's own root is the only one trusted")
+	}
+	return CheckClientSettings(q.Get("sslmode"), q.Get("channel_binding"), root)
+}
+
+// CheckClientSettings refuses the channel-binding setting unless the client verifies the server against the
+// database's own root with the full check. Channel binding is turned off only because the server certificate is
+// Ed25519, which libpq cannot bind to; with it off, nothing but that check and the password protects the connection.
+func CheckClientSettings(sslMode, channelBinding, rootCertPath string) error {
+	if channelBinding != "disable" {
+		return nil
+	}
+	if sslMode != "verify-full" {
+		return errors.New("tenantdbkeys: channel_binding=disable needs sslmode=verify-full")
+	}
+	if rootCertPath == "" {
+		return errors.New("tenantdbkeys: channel_binding=disable needs the database's own root certificate")
+	}
+	return nil
+}
+
 // CertificateName returns the first DNS name of a PEM server certificate: the name a client checks.
 func CertificateName(certPEM []byte) (string, error) {
 	block, _ := pem.Decode(certPEM)

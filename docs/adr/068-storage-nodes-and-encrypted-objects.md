@@ -319,6 +319,9 @@ logs matter most when the provider is gone.
    genesis [32], lease u64, agent [32] (the provider account key the writes come from), streams u8
    (stdout 1, stderr 2, metrics 4), maximum bytes per day u64 and in total u64, expiry as a finalized
    height u64, node count u8 (at most 3), node accounts [32] each. No trailing bytes.
+   The tenant's tool chooses the nodes. It names at least two, and at most one of them is the lease's own
+   provider; the Agent opens no session with fewer than two. An account is not an operator: the tenant picks
+   nodes it knows to be run by different people.
 2. **Scope.** A node takes a grant only from a tenant it lists with the matching `grant_key_id`, only when
    the grant names that node's account and no account twice, and only over a connection authenticated with
    the agent key it names. That key is the account's present key on the finalized chain. It covers `observation/<lease>/<stream>/<segment>/<leaf>` of an allowed stream,

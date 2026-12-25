@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::observation_positions::{
-    advance, load as load_positions_file, save_before_seal, Positions,
+    advance, has_unstamped, load as load_positions_file, save_before_seal, Positions,
 };
 use agent_core::composite::CompositeKeyPair;
 use agent_core::observation::{GapRecord, LineStamp, Record, Stream};
@@ -707,6 +707,7 @@ impl<S: BatchStore> BatchWriter<S> {
             &self.positions,
             header.last_sequence,
             &after,
+            has_unstamped(records, stamps),
         )?;
         write_atomic(&self.pending_path(), &encode_sealed(&sealed))?;
         // The predecessor is in the pending bytes now; later batches of the segment carry none.
