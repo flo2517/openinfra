@@ -34,6 +34,7 @@ log "building tenantctl and the mailbox"
 go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/tenantctl" ./cmd/tenantctl
 go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/mailbox" ./cmd/mailbox
 tenantctl="$E2E_BIN_DIR/tenantctl"
+ensure_chainverify_tool
 
 test_dir="$(mktemp -d)"
 register_cleanup "rm -rf \"$test_dir\""
