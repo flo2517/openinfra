@@ -380,19 +380,20 @@ restart_node() { # index bundle
   "$queuenode" "${a[@]}" >>"$d/node.log" 2>&1 &
   node_pids[$j]=$!
 }
-probe_send() { # bundle payload-file: a message to a key no reader holds, so the rolling restart has a send to confirm
+probe_send() { # bundle payload-file [--first-send]: a message to a key no reader holds, so the rolling restart has a send to confirm
   "$tenantctl" queue send --wallet "$tenant_seed" --genesis-hex "$genesis_hex" --queue-id-hex "$queue_id" \
     --consumer-key-file "$probe_pub" --deadline-block 5000 --replicas-file "$work/replicas.json" \
-    --bundle-file "$1" --chain "$chain" --payload-file "$2" 2>&1
+    --bundle-file "$1" --chain "$chain" --payload-file "$2" ${3:+"$3"} 2>&1
 }
 roll_nodes() { # bundle: restart each node in turn; the queue must confirm a send at 3 of 5 or more during each restart
-  local b="$1" j n out ok
+  local b="$1" j n out ok firstflag="--first-send"
+  # The first send at a new version takes its pins only with the explicit --first-send (QG58); later sends need none.
   for j in $(seq 1 "$replicas"); do
     restart_node "$j" "$b"
     ok=""
     for n in $(seq 1 30); do
-      out="$(probe_send "$b" "$work/probe.txt" || true)"
-      if grep -Eq "confirmed by [3-5] of 5" <<<"$out"; then ok=yes; break; fi
+      out="$(probe_send "$b" "$work/probe.txt" "$firstflag" || true)"
+      if grep -Eq "confirmed by [3-5] of 5" <<<"$out"; then ok=yes; firstflag=""; break; fi
       sleep 2
     done
     [[ -n "$ok" ]] || fail "during the restart of node $j no send was confirmed at 3 of 5: $out"
