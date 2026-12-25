@@ -39,7 +39,34 @@ const rotationDeadlineSeconds = 15 * 60
 // rotationMarker records a submitted rotation next to the new keystore, so a rerun waits for it instead of paying twice.
 type rotationMarker struct {
 	NewAccount  string `json:"new_account"`
+	Identity    string `json:"identity,omitempty"` // the account the new key acts for, written by the rotation that made it
 	SubmittedAt int64  `json:"submitted_at"`
+}
+
+// accountOf is the account a wallet key acts for. A key made by an earlier rotation carries its account in its record,
+// which stays right after the key is retired; otherwise the chain says it, and a key that was never rotated in is its own.
+func accountOf(walletKey [32]byte, record *rotationMarker, chainIdentity [32]byte, chainFound bool) ([32]byte, error) {
+	if record != nil && record.Identity != "" {
+		raw, err := hex.DecodeString(record.Identity)
+		if err != nil || len(raw) != 32 {
+			return [32]byte{}, errors.New("the record of this key names no valid account; not rotating")
+		}
+		var account [32]byte
+		copy(account[:], raw)
+		return account, nil
+	}
+	if chainFound {
+		return chainIdentity, nil
+	}
+	return walletKey, nil
+}
+
+// refuseSameKey stops a rotation to the key it is made from: the chain would refuse it, and the fee would be lost.
+func refuseSameKey(current, next [32]byte) error {
+	if current == next {
+		return errors.New("the new key is the same as the current one; nothing was sent")
+	}
+	return nil
 }
 
 // rotationAction is what a run does, decided from the finalized chain and the marker.
@@ -139,14 +166,18 @@ func runKeysRotate(args []string, in *bufio.Reader, out io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("read the finalized head: %w", err)
 	}
-	// The account is the identity this key acts for; the key in force is what the chain accepts for it now.
-	account := walletKey
-	identity, found, err := reg.IdentityOfKeyAt(ctx, head, walletKey)
+	// The account is the one this key acts for; the key in force is what the chain accepts for it now.
+	walletRecord, err := readRotationMarker(*walletPath)
+	if err != nil {
+		return err
+	}
+	chainIdentity, found, err := reg.IdentityOfKeyAt(ctx, head, walletKey)
 	if err != nil {
 		return fmt.Errorf("the chain cannot say which account this key signs for; not rotating: %w", err)
 	}
-	if found {
-		account = identity
+	account, err := accountOf(walletKey, walletRecord, chainIdentity, found)
+	if err != nil {
+		return err
 	}
 	inForce, err := reg.PresentKeyAt(ctx, head, account)
 	if err != nil {
@@ -158,7 +189,7 @@ func runKeysRotate(args []string, in *bufio.Reader, out io.Writer) error {
 	}
 	switch decideRotation(walletKey, inForce, marker, time.Now()) {
 	case actionDone:
-		fmt.Fprintf(out, "done: this key is not the one in force. The account %x now acts with %x. Use the keystore that holds that key.\n",
+		fmt.Fprintf(out, "already replaced: this key no longer acts for account %x. The key in force is %x; use the keystore that holds it. Nothing was sent.\n",
 			account, inForce)
 		return nil
 	case actionWait:
@@ -188,15 +219,23 @@ func runKeysRotate(args []string, in *bufio.Reader, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if err := refuseSameKey(walletKey, newAccount); err != nil {
+		return err
+	}
 	signer, err := blockchainbridge.NewRegistrarFromSeed(rpc, oldSeed)
 	if err != nil {
 		return err
+	}
+	// A key made by an earlier rotation acts for its account through act_as; without this the call is signed for the key.
+	if err := signer.ResolveIdentity(ctx); err != nil {
+		return fmt.Errorf("read which account this key acts for; not rotating: %w", err)
 	}
 	next, err := blockchainbridge.NewRegistrarFromSeed(rpc, newSeed)
 	if err != nil {
 		return err
 	}
-	if err := writeRotationMarker(*newPath, rotationMarker{NewAccount: hex.EncodeToString(newAccount[:]), SubmittedAt: time.Now().Unix()}); err != nil {
+	record := rotationMarker{NewAccount: hex.EncodeToString(newAccount[:]), Identity: hex.EncodeToString(account[:]), SubmittedAt: time.Now().Unix()}
+	if err := writeRotationMarker(*newPath, record); err != nil {
 		return err
 	}
 	if err := signer.RotateKey(ctx, next); err != nil {
@@ -206,6 +245,7 @@ func runKeysRotate(args []string, in *bufio.Reader, out io.Writer) error {
 	fmt.Fprintln(out, "the old key stops working for good: a call signed with it is refused from now on, including calls from scripts.")
 	fmt.Fprintf(out, "places that may still hold the old key: the Agent's key file and its settings, scripts and CI secrets, the Terraform provider's wallet setting, and any plain copy of the old keystore. Point them at %s.\n", *newPath)
 	fmt.Fprintln(out, "the old keystore is kept, not deleted.")
+	fmt.Fprintln(out, "if you hold own domain names, sign them again with the new key: tenantctl own-domain resign. Without it they close after 24 hours (ADR-082).")
 	return nil
 }
 

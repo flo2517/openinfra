@@ -99,3 +99,38 @@ func TestKeysRotateRefusesMissingFlags(t *testing.T) {
 		t.Fatal("an unknown keys command must refuse")
 	}
 }
+
+// The account of a key made by an earlier rotation is the one its record names, even after the chain has retired the
+// key; a key with no record takes the chain's answer, and a key never rotated in is its own account.
+func TestAccountOfAKeyComesFromItsRecordThenTheChain(t *testing.T) {
+	walletKey := [32]byte{2}
+	identity := [32]byte{1}
+	record := &rotationMarker{NewAccount: "02", Identity: "01" + strings.Repeat("00", 31)}
+	got, err := accountOf(walletKey, record, [32]byte{}, false)
+	if err != nil || got != identity {
+		t.Fatalf("a rotated key with a record acts for %x, want %x (err %v)", got, identity, err)
+	}
+	got, err = accountOf(walletKey, nil, identity, true)
+	if err != nil || got != identity {
+		t.Fatalf("with no record the chain's identity is used: got %x, err %v", got, err)
+	}
+	got, err = accountOf(walletKey, nil, [32]byte{}, false)
+	if err != nil || got != walletKey {
+		t.Fatalf("a key never rotated in is its own account: got %x, err %v", got, err)
+	}
+	bad := &rotationMarker{Identity: "zz"}
+	if _, err := accountOf(walletKey, bad, [32]byte{}, false); err == nil {
+		t.Fatal("a record that names no valid account must refuse")
+	}
+}
+
+// A rotation to the key it is made from is refused before anything is sent.
+func TestNewKeyMustNotBeTheCurrentKey(t *testing.T) {
+	a, b := [32]byte{1}, [32]byte{2}
+	if err := refuseSameKey(a, a); err == nil {
+		t.Fatal("the same key must be refused")
+	}
+	if err := refuseSameKey(a, b); err != nil {
+		t.Fatalf("a different key must pass: %v", err)
+	}
+}
