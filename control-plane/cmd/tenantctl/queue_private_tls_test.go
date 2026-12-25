@@ -166,33 +166,38 @@ func TestQueueOverTLSOnAPrivateAddress(t *testing.T) {
 		copy(key[:], k)
 		return key
 	}
-	// certFor writes the certificate of provider by the key signer signs, for nodeKey, and returns its JSON form.
-	certFor := func(path string, provider [32]byte, signer ed25519.PrivateKey, nodeKey [32]byte, notAfter uint64) map[string]any {
+	// certMap returns the JSON form of a certificate of provider, signed by signer, for nodeKey.
+	certMap := func(provider [32]byte, signer ed25519.PrivateKey, nodeKey [32]byte, notAfter uint64) map[string]any {
 		c := queuereplica.Certificate{Genesis: genesis, Provider: provider, NodeKey: nodeKey, Purpose: queuereplica.Purpose,
 			IssuedAt: uint64(time.Now().Unix()) - 10, NotAfter: notAfter}
 		copy(c.Signature[:], ed25519.Sign(signer, queuereplica.Message(c)))
-		m := map[string]any{"genesis": h(c.Genesis[:]), "provider": h(c.Provider[:]), "node_key": h(c.NodeKey[:]),
+		return map[string]any{"genesis": h(c.Genesis[:]), "provider": h(c.Provider[:]), "node_key": h(c.NodeKey[:]),
 			"purpose": c.Purpose, "issued_at": c.IssuedAt, "not_after": c.NotAfter, "signature": h(c.Signature[:])}
-		j, _ := json.Marshal(m)
+	}
+	// certFor writes the certificate a node reads at its start, to path.
+	certFor := func(path string, provider [32]byte, signer ed25519.PrivateKey, nodeKey [32]byte, notAfter uint64) {
+		j, _ := json.Marshal(certMap(provider, signer, nodeKey, notAfter))
 		if err := os.WriteFile(path, j, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		return m
 	}
 	nodeDirs := make([]string, 5)
 	nodeKeys := make([][32]byte, 5)
+	// certs are the replicas file's certificates, valid for six days. The node's own certificate is the one a
+	// client checks in the TLS handshake; replica 3's expires soon after the node starts.
 	certs := make([]map[string]any, 5)
 	var replica3Expiry time.Time
 	for i := range nodeDirs {
 		nodeDirs[i] = filepath.Join(dir, fmt.Sprintf("n%d", i))
 		nodeKeys[i] = initKey(nodeDirs[i])
-		notAfter := uint64(time.Now().Unix()) + 6*86400
+		fileNotAfter := uint64(time.Now().Unix()) + 6*86400
+		certs[i] = certMap(accounts[i], accountKeys[i], nodeKeys[i], fileNotAfter)
+		nodeNotAfter := fileNotAfter
 		if i == 3 {
-			// Replica 3's certificate is valid when the node starts; every client refuses it once it has expired.
-			notAfter = uint64(time.Now().Unix()) + 90
-			replica3Expiry = time.Unix(int64(notAfter), 0)
+			nodeNotAfter = uint64(time.Now().Unix()) + 90
+			replica3Expiry = time.Unix(int64(nodeNotAfter), 0)
 		}
-		certs[i] = certFor(nodeDirs[i]+"/c.json", accounts[i], accountKeys[i], nodeKeys[i], notAfter)
+		certFor(nodeDirs[i]+"/c.json", accounts[i], accountKeys[i], nodeKeys[i], nodeNotAfter)
 	}
 	// The process at replica 4's address: its own node key, and a valid certificate for provider 0.
 	impDir := filepath.Join(dir, "imposter")
@@ -240,7 +245,8 @@ func TestQueueOverTLSOnAPrivateAddress(t *testing.T) {
 	for attempt := 1; ; attempt++ {
 		addrs = freeOnPrivate(t, host)
 		bound := true
-		for i := range nodes {
+		// Replicas 0 to 3 run here. Replica 4's address is the imposter's, so no node 4 is started.
+		for i := range nodes[:4] {
 			nodes[i].args = argsFor(i)
 			if err := nodes[i].tryStart(bin); err != nil {
 				if err != errAddrInUse {
@@ -329,7 +335,7 @@ func TestQueueOverTLSOnAPrivateAddress(t *testing.T) {
 		t.Fatalf("with replica 3 expired the send must be confirmed by 3 of 5: %q", after.String())
 	}
 	if !strings.Contains(after.String(), "outside its validity window") {
-		t.Fatalf("replica 3 must be refused for its expired certificate: %q", after.String())
+		t.Fatalf("replica 3 must be refused for its expired certificate:\n%s", after.String())
 	}
 
 	// Receive and ack through the quorum over TLS, with the same replicas file.
