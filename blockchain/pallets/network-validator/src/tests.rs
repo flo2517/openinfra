@@ -1597,18 +1597,29 @@ fn disputing_an_unknown_round_fails() {
     });
 }
 
+/// Lower or higher than the score the provider had before the round, 6_000.
 #[test]
 fn upholding_a_dispute_records_the_corrected_score() {
-    new_test_ext().execute_with(|| {
-        clear_recorded();
-        disputed_round(&[9_000, 9_000, 9_000, 9_000, 9_000]);
-        assert_ok!(rule(true, Some(2_000)));
-        let result =
-            crate::Rounds::<Test>::get((PROVIDER, ROUND, ScoreDimension::Compute)).expect("round");
-        assert_eq!(result.status, crate::RoundStatus::DisputeUpheld);
-        assert_eq!(result.score_bps, 9_000, "what the committee said stays");
-        assert_eq!(current_score(PROVIDER, ScoreDimension::Compute), 2_000);
-    });
+    for corrected in [2_000, 8_000] {
+        new_test_ext().execute_with(|| {
+            clear_recorded();
+            assert_ok!(
+                <RecordingUpdater as crate::ReputationUpdater<u64>>::record_dimension_score(
+                    &PROVIDER,
+                    ScoreDimension::Compute,
+                    6_000,
+                )
+            );
+            disputed_round(&[9_000, 9_000, 9_000, 9_000, 9_000]);
+            assert_eq!(current_score(PROVIDER, ScoreDimension::Compute), 6_000);
+            assert_ok!(rule(true, Some(corrected)));
+            let result = crate::Rounds::<Test>::get((PROVIDER, ROUND, ScoreDimension::Compute))
+                .expect("round");
+            assert_eq!(result.status, crate::RoundStatus::DisputeUpheld);
+            assert_eq!(result.score_bps, 9_000, "what the committee said stays");
+            assert_eq!(current_score(PROVIDER, ScoreDimension::Compute), corrected);
+        });
+    }
 }
 
 /// A penalty from outside the rounds stays through a dispute and its end.

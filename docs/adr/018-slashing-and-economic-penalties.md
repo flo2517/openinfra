@@ -181,12 +181,12 @@ Refs #29. Related: #52 (out of scope here, see §5), ADR-011, ADR-012 §6.
 
 ## Amendment 3: a ruling sets the provider's score
 
-Status: Accepted 2026-12-25 by the repository owner for a ruling that raises the
-provider's score. Not decided for a ruling that lowers it: runtime version 46
-waits for that answer.
+Status: Accepted 2026-12-25 by the repository owner, for a ruling that raises the
+provider's score and for one that lowers it. In force from runtime version 46.
 
 - Upholding a dispute records `corrected_score_bps` as the provider's score in
-  that dimension, if no newer round has closed for it.
+  that dimension, if no newer round has closed for it. It may be higher or lower
+  than the score the provider had before the round.
 - If a newer round has closed, its score stays. On a real network that is the
   usual case: a ruling waits one day after its vote, and a provider can be
   rated in a new round every five minutes. The ruled score then takes effect
