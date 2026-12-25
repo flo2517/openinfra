@@ -2,8 +2,8 @@
 
 ## Status
 
-Proposed (Refs #343, #58). The text describes the code in the tenant log wiring change, which
-the security read covers before this amendment is accepted.
+Accepted on 2026-12-25 by the owner, who answered yes to the question put to him in the project chat
+(Refs #343, #58). The text describes the code in the tenant log wiring change.
 
 ## Decision
 

@@ -353,6 +353,8 @@ fn run_pump(
         Ok(runtime) => runtime,
         Err(error) => {
             tracing::warn!(container_id = container.as_str(), %error, "tenant logs: no runtime for the pump");
+            // The pump never ran: the container's logs are not read, so its lease's heads are held (SG88).
+            session.note_unreadable();
             return;
         }
     };
@@ -450,6 +452,9 @@ async fn pump_container<F, S, R, Fut>(
     let mut unknown = [false; 2];
     let mut wait = waits.first;
     let mut first_attempt = true;
+    let mut failing_in_a_row: u32 = 0;
+    let mark = UnreadableMark::new(session);
+    let mut warned_at: Option<std::time::Instant> = None;
     loop {
         // A reopen after a line without its Docker time starts from the clock now, not from the
         // session's start: lines already passed on are never offered again.
@@ -481,6 +486,8 @@ async fn pump_container<F, S, R, Fut>(
         for (stream, restart) in SLOTS.iter().zip(restarts.iter()) {
             if *restart == Restart::Gap && !session.declare_gap(*stream) {
                 tracing::warn!(container_id = container, "tenant logs: the restart gap was not queued; this container's logs do not resume");
+                // Gave up while the container runs: the heads stay held (SG88).
+                mark.hold();
                 return;
             }
         }
@@ -518,6 +525,7 @@ async fn pump_container<F, S, R, Fut>(
                         .ok_or(agent_core::observation::ObservationError::Terminated)?;
                     last[index].insert(container.to_string(), position);
                     delivered = true;
+                    mark.release();
                     return Ok(number);
                 }
                 // A line without its Docker time has no position. The last known position is kept;
@@ -529,10 +537,48 @@ async fn pump_container<F, S, R, Fut>(
                     .offer_line(stream, received_at, None, payload)
                     .ok_or(agent_core::observation::ObservationError::Terminated)
             };
-        let result = pump_lines(frames, push, &mut stop).await;
+        // An attempt that stays open UNREADABLE_RELEASE_AFTER without error releases the mark (SG87).
+        let (result, attempt_elapsed) = {
+            let started = std::time::Instant::now();
+            let attempt = pump_lines(frames, push, &mut stop);
+            tokio::pin!(attempt);
+            let mut timer_armed = true;
+            let result = loop {
+                tokio::select! {
+                    done = &mut attempt => break done,
+                    _ = tokio::time::sleep(UNREADABLE_RELEASE_AFTER), if timer_armed => {
+                        timer_armed = false;
+                        mark.release();
+                    }
+                }
+            };
+            (result, started.elapsed())
+        };
         // The session ended the pump (the lease went terminal): nothing more is offered (SG59).
         if matches!(result, Ok(PumpEnd::Terminated)) {
+            // The session refused a line while the container runs: the logs are not kept, so the heads
+            // stay held (SG88). A stopped session changes nothing.
+            mark.hold();
             return;
+        }
+        // Attempts that fail in a row hold the mark and warn (SG80). An attempt that ends with no line in
+        // under UNREADABLE_RELEASE_AFTER counts as a failure too: a stream that answers empty proves
+        // nothing (SG89). Failures declare no gap (SG66).
+        if delivered {
+            failing_in_a_row = 0;
+        } else if result.is_err() || attempt_elapsed < UNREADABLE_RELEASE_AFTER {
+            failing_in_a_row += 1;
+        }
+        if failing_in_a_row >= UNREADABLE_AFTER {
+            mark.hold();
+            if warned_at.is_none_or(|at| at.elapsed() >= UNREADABLE_WARN_EVERY) {
+                tracing::warn!(
+                    container_id = container,
+                    failing_in_a_row,
+                    "tenant logs: the container's logs cannot be read; no signed head is issued for this lease until they are read again"
+                );
+                warned_at = Some(std::time::Instant::now());
+            }
         }
         // A position never reached at a clean end of the logs is declared as a gap (SG52). After a
         // failed attempt nothing is declared: the next attempt goes on from the same position (SG66).
@@ -551,12 +597,14 @@ async fn pump_container<F, S, R, Fut>(
                     session.declare_gap(stream);
                 }
             }
+            mark.release();
             return;
         }
         match result.map(|_| ()) {
             Ok(()) => {
                 // The stream ended. It is reopened unless the container has stopped (SG59).
                 if running().await == Liveness::Stopped {
+                    mark.release();
                     return;
                 }
                 tracing::warn!(
@@ -583,9 +631,52 @@ async fn pump_container<F, S, R, Fut>(
             for stream in SLOTS {
                 session.declare_gap(stream);
             }
+            mark.release();
             return;
         }
         wait = (wait * 2).min(waits.max);
+    }
+}
+
+/// Attempts in a row that read no line, after which a container's logs count as unreadable: the
+/// lease's heads are held and the warning starts (SG80). No gap is declared for a failure (SG66).
+const UNREADABLE_AFTER: u32 = 3;
+
+/// An attempt open this long without an error shows the container's logs can be read (SG87).
+const UNREADABLE_RELEASE_AFTER: Duration = Duration::from_secs(5);
+
+/// How often the warning repeats while the logs stay unreadable (SG80).
+const UNREADABLE_WARN_EVERY: Duration = Duration::from_secs(600);
+
+/// The session's unreadable mark for one pump. It is released only by a line read, by an attempt
+/// open for `UNREADABLE_RELEASE_AFTER` without error, or by a stop or a stopped container (SG87, SG88).
+/// Every other way out of the pump keeps it held until the session ends: a pump that gives up while
+/// the container runs must not leave its lease looking alive.
+struct UnreadableMark<'a> {
+    session: &'a LeaseLogSession,
+    held: std::cell::Cell<bool>,
+}
+
+impl<'a> UnreadableMark<'a> {
+    fn new(session: &'a LeaseLogSession) -> Self {
+        Self {
+            session,
+            held: std::cell::Cell::new(false),
+        }
+    }
+
+    fn hold(&self) {
+        if !self.held.get() {
+            self.session.note_unreadable();
+            self.held.set(true);
+        }
+    }
+
+    fn release(&self) {
+        if self.held.get() {
+            self.session.note_readable();
+            self.held.set(false);
+        }
     }
 }
 
@@ -1215,6 +1306,235 @@ mod tests {
                 "it fails under another key"
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn three_failures_hold_the_heads_until_a_line_is_read() {
+        // SG80: the third failure in a row holds the lease's heads; the next line read releases them.
+        // The failures declare no gap (SG66).
+        let dir = tempfile::tempdir().unwrap();
+        let session = pump_session(dir.path());
+        let lines: Vec<i64> = (1..=2).collect();
+        let mut attempts = 0;
+        let held_before_the_line = std::cell::Cell::new(false);
+        let open = |since: i64| {
+            attempts += 1;
+            if attempts <= 3 {
+                return tokio_stream::iter(vec![Err(LogCaptureError::Source(
+                    "docker down".into(),
+                ))]);
+            }
+            // The fourth attempt is opened after three failures: the heads are held now.
+            held_before_the_line.set(session.heads_held());
+            tokio_stream::iter(docker_lines(&lines, since))
+        };
+        let (_stop_tx, stop) = oneshot::channel();
+        pump_container(
+            open,
+            "c1",
+            &session,
+            || async { Liveness::Stopped },
+            TINY,
+            stop,
+        )
+        .await;
+        assert!(held_before_the_line.get(), "three failures hold the heads");
+        assert!(!session.heads_held(), "a line read releases them");
+        assert_eq!(
+            session.issued(Stream::Stdout),
+            2,
+            "the two lines and no gap for the failures"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_line_from_a_stream_that_stays_open_releases_the_heads() {
+        // SG87: the streams are followed, so an attempt lasts as long as the container. The first line
+        // read releases the heads while the stream is still open.
+        let dir = tempfile::tempdir().unwrap();
+        let session = pump_session(dir.path());
+        let mut attempts = 0;
+        let open = |since: i64| -> std::pin::Pin<
+            Box<dyn tokio_stream::Stream<Item = Result<LogFrame, LogCaptureError>> + Send>,
+        > {
+            attempts += 1;
+            if attempts <= 3 {
+                Box::pin(tokio_stream::iter(vec![Err::<LogFrame, LogCaptureError>(
+                    LogCaptureError::Source("docker down".into()),
+                )]))
+            } else {
+                use tokio_stream::StreamExt;
+                Box::pin(
+                    tokio_stream::iter(docker_lines(&[1], since)).chain(tokio_stream::pending()),
+                )
+            }
+        };
+        let (stop_tx, stop) = oneshot::channel();
+        let pump = pump_container(
+            open,
+            "c1",
+            &session,
+            || async { Liveness::Running },
+            TINY,
+            stop,
+        );
+        tokio::pin!(pump);
+        tokio::select! {
+            _ = &mut pump => panic!("the pump must not end while the stream stays open"),
+            _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+        }
+        assert_eq!(session.issued(Stream::Stdout), 1, "the line was read");
+        assert!(
+            !session.heads_held(),
+            "a line read releases the heads while the stream is open"
+        );
+        let _ = stop_tx.send(());
+        pump.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_silent_stream_open_for_the_release_time_releases_the_heads() {
+        // SG87: an open stream with no line and no error shows the container's logs can be read.
+        let dir = tempfile::tempdir().unwrap();
+        let session = pump_session(dir.path());
+        let mut attempts = 0;
+        let open = |_since: i64| -> std::pin::Pin<
+            Box<dyn tokio_stream::Stream<Item = Result<LogFrame, LogCaptureError>> + Send>,
+        > {
+            attempts += 1;
+            if attempts <= 3 {
+                Box::pin(tokio_stream::iter(vec![Err::<LogFrame, LogCaptureError>(
+                    LogCaptureError::Source("docker down".into()),
+                )]))
+            } else {
+                use tokio_stream::StreamExt;
+                Box::pin(
+                    tokio_stream::pending::<Result<LogFrame, LogCaptureError>>()
+                        .chain(tokio_stream::pending()),
+                )
+            }
+        };
+        let (stop_tx, stop) = oneshot::channel();
+        let pump = pump_container(
+            open,
+            "c1",
+            &session,
+            || async { Liveness::Running },
+            TINY,
+            stop,
+        );
+        tokio::pin!(pump);
+        tokio::select! {
+            _ = &mut pump => panic!("the pump must not end while the stream stays open"),
+            _ = tokio::time::sleep(UNREADABLE_RELEASE_AFTER + Duration::from_millis(500)) => {}
+        }
+        assert!(
+            !session.heads_held(),
+            "an open stream with no error releases the heads"
+        );
+        let _ = stop_tx.send(());
+        pump.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn empty_attempts_count_as_failures_and_hold_the_heads() {
+        // SG89: a stream that answers empty proves nothing. Three such attempts hold the heads.
+        let dir = tempfile::tempdir().unwrap();
+        let session = pump_session(dir.path());
+        let attempts = std::cell::Cell::new(0u32);
+        let held_at_fourth = std::cell::Cell::new(false);
+        let open = |_since: i64| {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 4 {
+                held_at_fourth.set(session.heads_held());
+            }
+            tokio_stream::iter(Vec::<Result<LogFrame, LogCaptureError>>::new())
+        };
+        let runs = std::cell::Cell::new(0u32);
+        let running = || {
+            runs.set(runs.get() + 1);
+            let liveness = if runs.get() < 4 {
+                Liveness::Running
+            } else {
+                Liveness::Stopped
+            };
+            async move { liveness }
+        };
+        let (_stop_tx, stop) = oneshot::channel();
+        pump_container(open, "c1", &session, running, TINY, stop).await;
+        assert!(held_at_fourth.get(), "three empty attempts hold the heads");
+        assert!(
+            !session.heads_held(),
+            "the stopped container releases them once its log is read"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pump_that_gives_up_while_the_container_runs_holds_the_heads() {
+        // SG88: the marker's folder is gone, so the session refuses every line. The pump ends while the
+        // container runs, and the lease's heads must stay held, with no line kept.
+        let dir = tempfile::tempdir().unwrap();
+        let marker_dir = dir.path().join("gone");
+        std::fs::create_dir(&marker_dir).unwrap();
+        let session = pump_session(&marker_dir);
+        std::fs::remove_dir_all(&marker_dir).unwrap();
+        let lines: Vec<i64> = (1..=2).collect();
+        let open = |since: i64| tokio_stream::iter(docker_lines(&lines, since));
+        let (_stop_tx, stop) = oneshot::channel();
+        pump_container(
+            open,
+            "c1",
+            &session,
+            || async { Liveness::Running },
+            TINY,
+            stop,
+        )
+        .await;
+        assert_eq!(session.issued(Stream::Stdout), 0, "no line is kept");
+        assert!(
+            session.heads_held(),
+            "a pump that gives up while the container runs holds the heads"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_pump_keeps_the_heads_held() {
+        // SG88: a pump that gives up while the container runs does not release the mark on the way out.
+        let dir = tempfile::tempdir().unwrap();
+        let session = pump_session(dir.path());
+        {
+            let mark = UnreadableMark::new(&session);
+            mark.hold();
+        }
+        assert!(session.heads_held(), "a drop must not release the mark");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_container_releases_the_heads_once_its_log_is_read_to_the_end() {
+        // The mark is released on every way out of the pump, not only when a line is read.
+        let dir = tempfile::tempdir().unwrap();
+        let session = pump_session(dir.path());
+        let mut attempts = 0;
+        let open = |_since: i64| {
+            attempts += 1;
+            let frames: Vec<Result<LogFrame, LogCaptureError>> = if attempts <= 3 {
+                vec![Err(LogCaptureError::Source("docker down".into()))]
+            } else {
+                Vec::new()
+            };
+            tokio_stream::iter(frames)
+        };
+        let (_stop_tx, stop) = oneshot::channel();
+        pump_container(
+            open,
+            "c1",
+            &session,
+            || async { Liveness::Stopped },
+            TINY,
+            stop,
+        )
+        .await;
+        assert!(!session.heads_held(), "a pump that is gone holds nothing");
     }
 
     /// Failed reopens declare no loss (SG66): ten refused attempts, then the rest of the log, give

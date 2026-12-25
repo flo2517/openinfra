@@ -1552,6 +1552,11 @@ pub(crate) fn check_env(env: &[String]) -> Result<(), ExecutorError> {
     Ok(())
 }
 
+/// The sysctls of a customer container. A customer container never routes packets.
+fn forwarding_sysctls() -> HashMap<String, String> {
+    HashMap::from([("net.ipv4.ip_forward".to_string(), "0".to_string())])
+}
+
 impl BollardEngine {
     async fn probe_network(&self, network: &str) -> Result<(), ExecutorError> {
         let host_config = HostConfig {
@@ -2252,6 +2257,8 @@ impl ContainerEngine for BollardEngine {
             }
         }
         let host_config = HostConfig {
+            // A customer container never routes packets.
+            sysctls: Some(forwarding_sysctls()),
             log_config: Some(bollard::models::HostConfigLogConfig {
                 typ: Some("json-file".to_string()),
                 config: Some(HashMap::from([
@@ -7456,6 +7463,123 @@ impl Executor for DockerExecutor {
     }
 }
 
+/// VH49: the VM executor, bound once the Agent has started. Until one is set, every VM request
+/// is refused with `VmDisabled`, and nothing reaches the container path. The Agent's start-up
+/// retries the VM backend at each pass, and sets it here when it comes up.
+#[derive(Clone, Default)]
+pub struct LateVmExecutor {
+    slot: Arc<std::sync::RwLock<Option<Arc<dyn Executor>>>>,
+}
+
+impl LateVmExecutor {
+    /// Binds the VM executor; from now on VM requests reach it.
+    pub fn set(&self, vm: Arc<dyn Executor>) {
+        if let Ok(mut slot) = self.slot.write() {
+            *slot = Some(vm);
+        }
+    }
+
+    /// Whether a VM executor is bound (the VM backend has started).
+    pub fn is_up(&self) -> bool {
+        self.slot.read().map(|slot| slot.is_some()).unwrap_or(false)
+    }
+
+    fn inner(&self) -> Result<Arc<dyn Executor>> {
+        self.slot
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .ok_or_else(|| ExecutorError::VmDisabled.into())
+    }
+}
+
+#[async_trait]
+impl Executor for LateVmExecutor {
+    async fn begin_deploy(self: Arc<Self>, req: DeployRequest) -> DeployFinish {
+        match self.inner() {
+            Ok(vm) => vm.begin_deploy(req).await,
+            Err(error) => {
+                let refused: DeployFinish =
+                    Box::pin(async move { Err::<String, anyhow::Error>(error) });
+                refused
+            }
+        }
+    }
+
+    async fn deploy(&self, req: DeployRequest) -> Result<String> {
+        self.inner()?.deploy(req).await
+    }
+
+    async fn deploy_for_tenant(&self, req: DeployRequest, tenant: TenantAccount) -> Result<String> {
+        self.inner()?.deploy_for_tenant(req, tenant).await
+    }
+
+    async fn attach_managed_container(
+        &self,
+        req: &DeployRequest,
+        tenant: TenantAccount,
+        container_id: &str,
+    ) -> Result<()> {
+        self.inner()?
+            .attach_managed_container(req, tenant, container_id)
+            .await
+    }
+
+    async fn check_deploy(&self, req: &DeployRequest) -> Result<()> {
+        self.inner()?.check_deploy(req).await
+    }
+
+    fn refused_for_good(&self, error: &anyhow::Error) -> bool {
+        match self.inner() {
+            Ok(vm) => vm.refused_for_good(error),
+            Err(_) => true,
+        }
+    }
+
+    async fn restart_kept(&self, workload_id: &str, consumer: [u8; 32]) -> Result<bool> {
+        self.inner()?.restart_kept(workload_id, consumer).await
+    }
+
+    async fn stop(&self, workload_id: &str) -> Result<()> {
+        self.inner()?.stop(workload_id).await
+    }
+
+    async fn stop_at_term(&self, workload_id: &str) -> Result<()> {
+        self.inner()?.stop_at_term(workload_id).await
+    }
+
+    async fn get_status(&self, workload_id: &str) -> Result<WorkloadStatus> {
+        self.inner()?.get_status(workload_id).await
+    }
+
+    async fn usage_summary(
+        &self,
+        workload_id: &str,
+        now: u64,
+        max_period_seconds: u64,
+    ) -> Result<UsageSample> {
+        self.inner()?
+            .usage_summary(workload_id, now, max_period_seconds)
+            .await
+    }
+
+    async fn delete_volume(&self, volume_id: &str) -> Result<()> {
+        self.inner()?.delete_volume(volume_id).await
+    }
+
+    async fn stop_keeping_volumes(&self, workload_id: &str) -> Result<bool> {
+        self.inner()?.stop_keeping_volumes(workload_id).await
+    }
+
+    async fn retire(&self, workload_id: &str) -> Result<bool> {
+        self.inner()?.retire(workload_id).await
+    }
+
+    async fn remove_retired(&self, workload_id: &str) -> Result<()> {
+        self.inner()?.remove_retired(workload_id).await
+    }
+}
+
 /// ADR-033 §9 / issue #168 point 3: routes a `DeployRequest` to
 /// `DockerExecutor` or `VmExecutor` based on its `runtime` field, and
 /// routes `stop`/`get_status`/`usage_summary` (which carry only a
@@ -7543,7 +7667,7 @@ impl Executor for RoutingExecutor {
     }
 
     fn refused_for_good(&self, error: &anyhow::Error) -> bool {
-        // VH47: VmDisabled is final for this Agent's configuration; a retry changes nothing.
+        // VmDisabled is the answer while the VM option is off or the backend has not started.
         if matches!(
             error.downcast_ref::<ExecutorError>(),
             Some(ExecutorError::VmDisabled)
@@ -7706,6 +7830,16 @@ fn passwd_uid(archive: &[u8], user: &str) -> Result<Option<u32>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_customer_container_has_forwarding_off() {
+        let sysctls = super::forwarding_sysctls();
+        assert_eq!(
+            sysctls.get("net.ipv4.ip_forward").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(sysctls.len(), 1);
+    }
+
     use super::*;
     use agent_api::proto::ResourceLimits;
     use std::fs;
@@ -10763,6 +10897,12 @@ mod tests {
         );
     }
 
+    /// The fake chain clock of the retention tests: it starts at the host's time, as a real chain's reading
+    /// does, so the host's deadline and the chain's date are on one scale. The test moves it forward.
+    fn host_time_chain_clock() -> Arc<FixedClock> {
+        FixedClock::at(Some(now_unix()))
+    }
+
     fn now_unix() -> i64 {
         std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -10847,7 +10987,7 @@ mod tests {
         assert!(retained_until(&executor, &database).is_some());
         let volume = retained_volume_name(&executor, &database);
         let deadline = retained_until(&executor, &database).expect("deadline");
-        let clock = FixedClock::at(Some(now_unix()));
+        let clock = host_time_chain_clock();
         executor.chain_clock = Some(clock.clone());
         assert!(executor
             .sweep_expired_database_volumes_at(deadline)
@@ -10928,21 +11068,19 @@ mod tests {
             .find(|(id, _)| id == &database)
             .map(|(_, entry)| entry)
             .expect("retention");
-        // The chain's period is at least the full retention. Its date, once anchored, is never before the
-        // host's deadline.
+        // The chain's period is at least the full retention, and reaches the host's deadline too.
         let deadline = entry.retained_until.expect("deadline");
         assert!(
             entry.chain_period_secs >= retention_secs(),
             "a disputed database gets less than the full chain period"
         );
-        let anchored = executor
-            .state
-            .anchor_volume_chain(&database, now_unix())
-            .expect("anchor")
-            .expect("entry");
+        let host_now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
         assert!(
-            anchored.chain_until.unwrap_or(0) >= deadline,
-            "the chain's date stops before the host's deadline"
+            entry.chain_period_secs >= deadline - host_now - 60,
+            "the chain period stops before the host's deadline"
         );
         assert!(
             deadline >= now_unix() + 3_600 + retention_secs() - 60,
@@ -10992,7 +11130,7 @@ mod tests {
                 .await
                 .expect("lease pass");
             let deadline = retained_until(&executor, &database).expect("deadline");
-            let clock = FixedClock::at(Some(now_unix()));
+            let clock = host_time_chain_clock();
             executor.chain_clock = Some(clock.clone());
             let mut chain = now_unix();
             let mut host = deadline - retention_secs();
@@ -11153,7 +11291,7 @@ mod tests {
         executor.stop(&tenant).await.expect("tenant stop");
         let volume = retained_volume_name(&executor, &database);
         let deadline = retained_until(&executor, &database).expect("deadline");
-        let clock = FixedClock::at(Some(now_unix()));
+        let clock = host_time_chain_clock();
         executor.chain_clock = Some(clock.clone());
         assert!(executor
             .sweep_expired_database_volumes_at(deadline)

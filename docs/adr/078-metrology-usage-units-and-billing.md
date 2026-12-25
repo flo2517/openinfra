@@ -70,3 +70,14 @@ These answers were settled after acceptance. Each one is recorded with its sourc
 3. A signed stub-era period is not changed when the wiring lands.
 4. The epoch marker is present on every period before it.
 5. Overflow: the accumulator saturates, and billing refuses a period rather than wrapping.
+
+## Amendment 1: how the metering epoch is set (Proposed, 2026-12-25)
+
+Item 2 of the settled decisions says the owner sets the epoch. This says how.
+
+- The Control Plane reads `OPENINFRA_METERING_EPOCH`, an RFC 3339 date in whole seconds. Empty, the default, leaves the epoch unset.
+- The first date is accepted only if it is not in the past. It is then stored in PostgreSQL, so that a restart after the date works.
+- A stored date is final. A Control Plane given another date, or none, refuses to start.
+- Replicas share the stored date: of two that start with different dates, one is refused.
+
+Changing an accepted date changes what is billed. It needs a decision of the owner and a change of the stored row by hand.

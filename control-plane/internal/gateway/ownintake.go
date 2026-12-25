@@ -52,9 +52,11 @@ const MaxOwnDeclarationLifetime = 28800
 // Bounds on what the intake holds (DN31). A new entry past a bound is refused with 503;
 // entries already held are never dropped.
 const (
-	maxOwnRevisions       = 4096
-	maxOwnDecls           = 4096
-	maxOwnDeclsPerAccount = 64
+	maxOwnRevisions = 4096
+	// maxOwnDecls and maxOwnDeclsPerAccount bound the leases the own-domain gateway serves:
+	// one refresh serves at most maxOwnDecls leases, so the gateway never accepts more than it can read.
+	maxOwnDecls           = 256
+	maxOwnDeclsPerAccount = 16
 	// maxOwnDeclsPerName bounds the leases that may declare one name at once (DN31: bounds of
 	// the declarations kept per name and per lease, which the status read shows).
 	maxOwnDeclsPerName = 4
@@ -81,12 +83,17 @@ type OwnPresentKey func(ctx context.Context, account [32]byte) ([32]byte, error)
 // OwnIntakeConfig is everything the own-domain intake needs. Enabled is the switch;
 // it is off by default, so a zero config serves nothing.
 type OwnIntakeConfig struct {
-	Enabled    bool
-	Gateway    [32]byte // this gateway's account (field 8)
-	OwnGenesis [32]byte // this chain's genesis hash (field 6)
-	Leases     LeaseReader
-	Head       HeadReader
-	PresentKey OwnPresentKey // nil: nothing is accepted (fail closed)
+	Enabled bool
+	// PairEnabled turns on the pair request (POST /v2/pair). Off: the route answers 404 and a name
+	// opens by its version 2 declaration alone, as before.
+	PairEnabled bool
+	// GroupConsumer is the account of the group this gateway serves; a pair for its lease is refused.
+	GroupConsumer [32]byte
+	Gateway       [32]byte // this gateway's account (field 8)
+	OwnGenesis    [32]byte // this chain's genesis hash (field 6)
+	Leases        LeaseReader
+	Head          HeadReader
+	PresentKey    OwnPresentKey // nil: nothing is accepted (fail closed)
 	// Served says whether the gateway routes a lease now (the own-domain gateway's live set).
 	// Nil means the status does not know, and an open name is reported as open.
 	Served      func(lease uint64) bool
@@ -129,9 +136,10 @@ type OwnIntake struct {
 	// saveOff is set when the state file could not be read: a later save would overwrite the
 	// good file, so saves stop until the next start (DN34).
 	saveOff   bool
-	revisions map[string]ownRev  // highest revision applied per (lease, full name)
-	decls     map[string]ownDecl // the recorded declaration per full name
-	highest   uint64             // highest finalized block number decided at
+	revisions map[string]ownRev   // highest revision applied per (lease, full name)
+	decls     map[string]ownDecl  // the recorded declaration per full name
+	v1        map[uint64]ownV1Rec // the version 1 declaration per lease (pair mode)
+	highest   uint64              // highest finalized block number decided at
 }
 
 // ownRev is the revision floor of one (lease, name): the revision, and the digest of the
@@ -197,8 +205,9 @@ const lookupTimeout = 10 * time.Second
 
 // ownStateFile is what is kept on disk: the floor and the declarations, together.
 type ownStateFile struct {
-	Revisions map[string]ownRev  `json:"revisions"`
-	Decls     map[string]ownDecl `json:"decls"`
+	Revisions map[string]ownRev   `json:"revisions"`
+	Decls     map[string]ownDecl  `json:"decls"`
+	V1        map[uint64]ownV1Rec `json:"v1,omitempty"`
 }
 
 // ErrOwnIntakeConfig is returned for a config missing a dependency the intake needs.
@@ -211,8 +220,13 @@ func NewOwnIntake(cfg OwnIntakeConfig) (*OwnIntake, error) {
 	if cfg.Leases == nil || cfg.Head == nil || cfg.Table == nil {
 		return nil, ErrOwnIntakeConfig
 	}
+	// The pair needs the group's account: without it a lease of the group could carry an own name.
+	if cfg.PairEnabled && cfg.GroupConsumer == ([32]byte{}) {
+		return nil, ErrOwnIntakeConfig
+	}
 	in := &OwnIntake{cfg: cfg, revisions: map[string]ownRev{}, decls: map[string]ownDecl{},
 		lookups: map[string][]time.Time{}, inflight: make(chan struct{}, maxLookupsInFlight)}
+	in.v1 = map[uint64]ownV1Rec{}
 	if cfg.StatePath != "" {
 		in.load()
 	}
@@ -220,6 +234,9 @@ func NewOwnIntake(cfg OwnIntakeConfig) (*OwnIntake, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v2/ingress", in.serve)
 	mux.HandleFunc("POST /v2/status", in.status)
+	if cfg.PairEnabled {
+		mux.HandleFunc("POST /v2/pair", in.servePair)
+	}
 	in.handler = mux
 	return in, nil
 }
@@ -243,6 +260,7 @@ func (in *OwnIntake) LeaseEnded(lease uint64) int {
 			delete(in.revisions, k) // DN32: an ended lease keeps no pairs
 		}
 	}
+	delete(in.v1, lease) // an ended lease keeps no version 1 record either
 	in.saveLocked()
 	in.mu.Unlock()
 	// DN36: the other leases of a name keep it. A name with no entry left is closed here, so it is
@@ -336,6 +354,12 @@ func (in *OwnIntake) serve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusRequestEntityTooLarge)
 		return
 	}
+	in.serveBody(w, r, body, nil)
+}
+
+// serveBody decides one version 2 declaration that is already read. v1Ok says that the same
+// request carried a version 1 declaration for the lease, checked by the pair handler.
+func (in *OwnIntake) serveBody(w http.ResponseWriter, r *http.Request, body []byte, pair *pairV1) {
 	d, err := ownname.Decode(body)
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
@@ -355,6 +379,12 @@ func (in *OwnIntake) serve(w http.ResponseWriter, r *http.Request) {
 	hash, number, err := in.cfg.Head(ctx)
 	if err != nil || !in.advance(number) {
 		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if in.cfg.PairEnabled && pair == nil && d.Expiry > number && !in.holdsV1InForce(d.Lease, number, d.Port) {
+		// Pair mode: a name opens only while a version 1 declaration in force, on this port, is held
+		// for its lease. A withdrawal (an expiry at or below the head) needs none.
+		w.WriteHeader(http.StatusAccepted)
 		return
 	}
 	ctx = WithFinalizedHead(ctx, hash)
@@ -473,6 +503,15 @@ func (in *OwnIntake) serve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(code)
 		return
 	}
+	if pair != nil {
+		// The version 1 floor is checked again here, under the decision lock, so a pair that
+		// started earlier cannot overtake a newer one.
+		if code, reason := in.v1Fits(pair.d, pair.digest); code != 0 {
+			log.Printf("gateway: own-domain pair refused for lease %d: %s", d.Lease, reason)
+			w.WriteHeader(code)
+			return
+		}
+	}
 	entry := ownname.Entry{Tenant: accountHex, Lease: d.Lease, Declaration: hex.EncodeToString(h[:])}
 	switch {
 	case state.Held && !otherHolder:
@@ -486,6 +525,9 @@ func (in *OwnIntake) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if err == nil {
 		in.markVerified(d.FullName, d.Lease)
+		if pair != nil {
+			in.putV1(pair.d, pair.digest)
+		}
 	}
 	if err == nil && otherHolder {
 		// DN44, DN45: a move drops every entry of the old account for this name, so none of its
@@ -602,6 +644,12 @@ func (in *OwnIntake) revisionCheck(d ownname.Declaration, digest, account string
 		return http.StatusConflict
 	}
 	return 0
+}
+
+// sameOwnDecl says whether two recorded declarations of one lease are the same one: the record
+// hash and the expiry (a renewal keeps the hash of its record, so the hash alone is not enough).
+func sameOwnDecl(a, b ownDecl) bool {
+	return a.H == b.H && a.Expiry == b.Expiry
 }
 
 // markVerified records that a check in this run agreed on the name on a lease.
@@ -739,6 +787,10 @@ func (in *OwnIntake) Sweep(ctx context.Context) {
 		keys = append(keys, k)
 		leases[d.Lease] = true
 	}
+	// A version 1 record with no name left is checked too, so its lease's end frees it.
+	for l := range in.v1 {
+		leases[l] = true
+	}
 	in.mu.Unlock()
 	sort.Strings(keys)
 	// A lease the finalized chain clearly says is over ends its names and its route. An
@@ -790,7 +842,7 @@ func (in *OwnIntake) sweepOne(ctx context.Context, key string, number uint64) {
 		defer in.decideMu.Unlock()
 		in.mu.Lock()
 		cur, ok := in.decls[key]
-		if !ok || cur.H != d.H {
+		if !ok || !sameOwnDecl(cur, d) {
 			in.mu.Unlock()
 			return
 		}
@@ -872,7 +924,7 @@ func (in *OwnIntake) sweepOne(ctx context.Context, key string, number uint64) {
 	if !still {
 		return // the lease ended while the lookup ran: nothing is opened (DN29)
 	}
-	if cur.H != d.H {
+	if !sameOwnDecl(cur, d) {
 		return // DN37: a newer declaration of this lease replaced the one looked up; its own sweep decides
 	}
 	next := ownname.DecideName(cur.State, in.now(), []ownname.Decl{{ID: d.H, Outcome: outs[0]}})
@@ -881,7 +933,11 @@ func (in *OwnIntake) sweepOne(ctx context.Context, key string, number uint64) {
 		in.cfg.Table.RemoveEntry(name, d.H, d.Lease) // this record alone (DN41)
 	case d.H:
 		_ = in.cfg.Table.Open(name, ownname.Entry{Tenant: d.Account, Lease: d.Lease, Declaration: d.H})
-		in.markVerified(name, d.Lease)
+		// Only an agreed record verifies the name; an unknown or absent check keeps it
+		// routed through the grace alone, and it is not verified by this run.
+		if outs[0] == ownname.AgreedPresent {
+			in.markVerified(name, d.Lease)
+		}
 	}
 	in.mu.Lock()
 	if cur, ok := in.decls[key]; ok && cur.H == d.H {
@@ -924,7 +980,7 @@ func (in *OwnIntake) saveLocked() {
 	if in.cfg.StatePath == "" || in.saveOff {
 		return
 	}
-	b, err := json.Marshal(ownStateFile{Revisions: in.revisions, Decls: in.decls})
+	b, err := json.Marshal(ownStateFile{Revisions: in.revisions, Decls: in.decls, V1: in.v1})
 	if err != nil {
 		log.Printf("gateway: own-domain state not saved: %v", err)
 		return
@@ -985,6 +1041,9 @@ func (in *OwnIntake) load() {
 	if st.Revisions != nil {
 		in.revisions = st.Revisions
 	}
+	if st.V1 != nil {
+		in.v1 = st.V1
+	}
 	if st.Decls != nil {
 		// A state saved before one entry per lease is keyed by name: each entry is re-keyed (DN36).
 		in.decls = make(map[string]ownDecl, len(st.Decls))
@@ -1023,5 +1082,23 @@ func (in *OwnIntake) OwnDeclaration(name string, lease uint64) (digest [32]byte,
 		return [32]byte{}, 0, 0, false
 	}
 	copy(digest[:], raw)
+	if in.cfg.PairEnabled {
+		// Pair mode: the opening names the version 1 digest held for the lease, and the name ends
+		// with the earlier of its two declarations.
+		v1, held := in.v1[lease]
+		if !held {
+			return [32]byte{}, 0, 0, false
+		}
+		vr, err := hex.DecodeString(v1.Digest)
+		if err != nil || len(vr) != 32 {
+			return [32]byte{}, 0, 0, false
+		}
+		copy(digest[:], vr)
+		expiry := dc.Expiry
+		if v1.Expiry < expiry {
+			expiry = v1.Expiry
+		}
+		return digest, r.Port, expiry, true
+	}
 	return digest, r.Port, dc.Expiry, true
 }
