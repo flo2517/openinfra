@@ -3155,7 +3155,7 @@ impl ContainerEngine for BollardEngine {
             })?;
         if !self.volume_holders_to_remove(name).await?.is_empty() {
             return Err(ExecutorError::Engine(
-                "the volume came into use during the delete: its data is kept".to_string(),
+                "the volume came into use while its data was overwritten: it is not removed yet, and its data is gone".to_string(),
             ));
         }
         self.docker
@@ -3187,12 +3187,10 @@ impl BollardEngine {
             .map(|container| HolderView {
                 id: container.id.unwrap_or_default(),
                 state: container.state.unwrap_or_default(),
-                managed_database: container
-                    .labels
-                    .unwrap_or_default()
-                    .get("openinfra.kind")
-                    .map(String::as_str)
-                    == Some("managed-postgres"),
+                managed_database: holds_its_own_database_volume(
+                    name,
+                    &container.labels.unwrap_or_default(),
+                ),
             })
             .collect())
     }
@@ -3204,6 +3202,16 @@ impl BollardEngine {
         let holders = self.volume_holders(name).await?;
         plan_volume_holders(&holders).map_err(ExecutorError::Engine)
     }
+}
+
+/// DP21: whether these labels name the managed database that `volume` belongs to. The volume's name is made
+/// from the database's record id, so a customer's volume never matches, whatever labels an image brings.
+fn holds_its_own_database_volume(volume: &str, labels: &HashMap<String, String>) -> bool {
+    labels.get("openinfra.kind").map(String::as_str) == Some("managed-postgres")
+        && labels.get("openinfra.workload").is_some_and(|record| {
+            agent_core::local_state::is_database_record_id(record)
+                && agent_core::local_state::database_volume_name(record) == volume
+        })
 }
 
 /// What the volume-removal decision needs to know about one container that mounts a volume.
@@ -14475,6 +14483,31 @@ mod tests {
     }
 
     #[test]
+    fn dp21_only_the_labels_of_the_volumes_own_database_count() {
+        let record = "pgdb-00000000-0000-0000-0000-000000000001";
+        let volume = agent_core::local_state::database_volume_name(record);
+        let labels = |kind: &str, workload: &str| {
+            HashMap::from([
+                ("openinfra.kind".to_string(), kind.to_string()),
+                ("openinfra.workload".to_string(), workload.to_string()),
+            ])
+        };
+        let own = labels("managed-postgres", record);
+        assert!(holds_its_own_database_volume(&volume, &own));
+        assert!(!holds_its_own_database_volume("a-customers-volume", &own));
+        let other = labels(
+            "managed-postgres",
+            "pgdb-00000000-0000-0000-0000-000000000002",
+        );
+        assert!(!holds_its_own_database_volume(&volume, &other));
+        assert!(!holds_its_own_database_volume(
+            &volume,
+            &labels("anything", record)
+        ));
+        assert!(!holds_its_own_database_volume(&volume, &HashMap::new()));
+    }
+
+    #[test]
     fn dp21_no_holder_needs_no_removal() {
         assert!(plan_volume_holders(&[]).unwrap().is_empty());
     }
@@ -23144,5 +23177,63 @@ mod tenant_network_conflict_tests {
         assert!(first.is_ok(), "first: {first:?}");
         assert!(second.is_ok(), "second: {second:?}");
         let _ = engine.remove_tenant_network(tenant).await;
+    }
+
+    /// DP21, on a real daemon: a container is removed for a volume only when its labels name the database
+    /// that the volume belongs to. A label that an image brings is not enough, and a refusal keeps every byte.
+    #[tokio::test]
+    #[ignore = "needs a real Docker daemon"]
+    async fn dp21_only_the_volumes_own_stopped_database_container_is_removed() {
+        let engine = BollardEngine::connect().expect("docker");
+        let docker = |args: &[&str]| {
+            let out = std::process::Command::new("docker")
+                .args(args)
+                .output()
+                .expect("docker");
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let record = format!("pgdb-{}", Uuid::new_v4());
+        let own = agent_core::local_state::database_volume_name(&record);
+        let ordinary = format!("dp21-ordinary-{}", Uuid::new_v4());
+        let kind = "openinfra.kind=managed-postgres";
+        let workload = format!("openinfra.workload={record}");
+        let other = format!("openinfra.workload=pgdb-{}", Uuid::new_v4());
+        let run = |volume: &str, labels: &[&str]| {
+            let mount = format!("{volume}:/data");
+            let mut args = vec!["run", "-d", "--network", "none", "-v", &mount];
+            for label in labels {
+                args.extend(["--label", label]);
+            }
+            args.extend(["busybox:1.36", "sh", "-c", "echo customer > /data/file"]);
+            let id = docker(&args);
+            docker(&["wait", &id]);
+            id
+        };
+        let bytes = |volume: &str| {
+            let root = docker(&["volume", "inspect", "-f", "{{.Mountpoint}}", volume]);
+            std::fs::read(Path::new(&root).join("file")).expect("read")
+        };
+
+        // Another volume than a database's: the labels alone do not decide.
+        let forged = run(&ordinary, &[kind, &workload]);
+        assert!(engine.remove_volume_securely(&ordinary).await.is_err());
+        assert_eq!(bytes(&ordinary), b"customer\n");
+        docker(&["inspect", &forged]);
+        // A database's volume held by another database's container.
+        let foreign = run(&own, &[kind, &other]);
+        assert!(engine.remove_volume_securely(&own).await.is_err());
+        assert_eq!(bytes(&own), b"customer\n");
+        docker(&["rm", &foreign]);
+        // Its own stopped container goes, then the volume.
+        let mine = run(&own, &[kind, &workload]);
+        engine.remove_volume_securely(&own).await.expect("removed");
+        assert!(!engine.volume_exists(&own).await.expect("read"));
+        assert!(matches!(
+            engine.inspect(&mine).await,
+            Err(ExecutorError::NotFound(_))
+        ));
+        docker(&["rm", &forged]);
+        docker(&["volume", "rm", &ordinary]);
     }
 }
