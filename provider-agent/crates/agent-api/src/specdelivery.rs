@@ -116,6 +116,12 @@ pub trait DatabaseAdmission: Send + Sync {
     /// Undoes an admission whose workload deploy failed (DP14): the database placed for this lease
     /// is stopped and its volume is removed, or it is refused if it cannot be undone.
     async fn withdraw(&self, lease: &VerifiedDatabaseLease) -> Result<(), String>;
+
+    /// Whether new databases are accepted now (ADR-058: a missing prerequisite closes it). Only new
+    /// placements look at this; databases already held keep their admit, withdraw and erase paths.
+    fn accepting_new(&self) -> bool {
+        true
+    }
 }
 
 /// The decision for a spec's database block. `None` in the spec means nothing to decide. A block
@@ -138,6 +144,11 @@ pub async fn decide_database_block(
         (None, Some(_)) => Err(
             "this spec carries a managed database block (ADR-058): the database path is not \
              enabled on this Agent, so nothing was created"
+                .into(),
+        ),
+        (Some(admission), Some(_)) if !admission.accepting_new() => Err(
+            "new managed databases are refused while a prerequisite is missing (ADR-058): nothing \
+             was created"
                 .into(),
         ),
         (Some(admission), Some(block)) => admission.admit(block, lease, secrets).await.map(Some),
@@ -1768,6 +1779,58 @@ mod tests {
         assert_eq!(
             *executor.0.lock().unwrap(),
             vec![agent_core::TenantAccount::from_committed_lease([0x22; 32])]
+        );
+    }
+
+    /// ADR-058: an admission that is closed to new databases (a prerequisite is missing).
+    struct ClosedAdmission {
+        admitted: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl DatabaseAdmission for ClosedAdmission {
+        async fn admit(
+            &self,
+            _block: &DatabaseBlock,
+            _lease: &VerifiedDatabaseLease,
+            _secrets: &[crate::proto::SecretFile],
+        ) -> Result<AdmittedDatabase, String> {
+            self.admitted
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(AdmittedDatabase {
+                created_here: true,
+                container_id: "managed-closed".to_string(),
+            })
+        }
+        async fn withdraw(&self, _lease: &VerifiedDatabaseLease) -> Result<(), String> {
+            Ok(())
+        }
+        fn accepting_new(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn dp_gate_a_closed_gate_refuses_a_new_database_before_anything_is_admitted() {
+        let admission = ClosedAdmission {
+            admitted: std::sync::atomic::AtomicBool::new(false),
+        };
+        let lease = VerifiedDatabaseLease {
+            lease_id: "lease-closed".to_string(),
+            workload_id: "closed-workload".to_string(),
+            tenant: agent_core::TenantAccount::from_committed_lease([0x33; 32]),
+            lease_end_unix: i64::MAX,
+            lease_active: true,
+            resource_hash: [0x44; 32],
+        };
+        let block = DatabaseBlock::default();
+        let refused = decide_database_block(Some(&admission), Some(&block), &lease, &[])
+            .await
+            .expect_err("a closed gate must refuse");
+        assert!(refused.contains("prerequisite is missing"), "{refused}");
+        assert!(
+            !admission.admitted.load(std::sync::atomic::Ordering::SeqCst),
+            "nothing is admitted while the gate is closed"
         );
     }
 

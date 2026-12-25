@@ -832,6 +832,200 @@ pub fn managed_databases_switch(value: Option<&str>) -> bool {
     matches!(value.map(str::trim), Some("1") | Some("true"))
 }
 
+/// The things the managed database path relies on (ADR-058). With the switch on, the Agent refuses
+/// to start unless every one is there, and names what is missing. Returns the missing names, empty when
+/// all are present.
+pub fn missing_database_prerequisites(
+    chain_reader: bool,
+    secret_folder: bool,
+    disk_quota: bool,
+    isolation_watcher: bool,
+) -> Vec<&'static str> {
+    [
+        (chain_reader, "the chain reader"),
+        (secret_folder, "the secret folder"),
+        (disk_quota, "the disk quota"),
+        (isolation_watcher, "the isolation watcher"),
+    ]
+    .into_iter()
+    .filter(|(present, _)| !present)
+    .map(|(_, name)| name)
+    .collect()
+}
+
+/// ADR-058: the open or closed state of new managed databases, from the prerequisites checked at
+/// start and again at each pass. Closed while anything is missing; it opens by itself once all are back.
+pub struct PrerequisiteGate {
+    missing: std::sync::Mutex<Vec<&'static str>>,
+}
+
+/// A change of the gate's state at one check.
+#[derive(Debug, PartialEq, Eq)]
+pub enum GateChange {
+    /// Closed, with what is missing now.
+    Closed(Vec<&'static str>),
+    /// Open again: nothing is missing.
+    Opened,
+}
+
+impl PrerequisiteGate {
+    pub fn new(missing: Vec<&'static str>) -> Self {
+        Self {
+            missing: std::sync::Mutex::new(missing),
+        }
+    }
+
+    /// Whether new databases are accepted now.
+    pub fn open(&self) -> bool {
+        self.missing().is_empty()
+    }
+
+    /// What is missing as of the last check.
+    pub fn missing(&self) -> Vec<&'static str> {
+        self.missing.lock().map(|m| m.clone()).unwrap_or_default()
+    }
+
+    /// Records a new check and reports a change of state, if there was one.
+    pub fn update(&self, missing: Vec<&'static str>) -> Option<GateChange> {
+        let mut current = self.missing.lock().ok()?;
+        let was_open = current.is_empty();
+        let change = match (was_open, missing.is_empty()) {
+            (true, false) => Some(GateChange::Closed(missing.clone())),
+            (false, true) => Some(GateChange::Opened),
+            _ => None,
+        };
+        *current = missing;
+        change
+    }
+}
+
+/// Wraps the admission of new databases so that the gate decides whether any new one is accepted.
+/// Everything else (admit of a held database, withdraw, erase) is the inner admission's own.
+pub struct GatedAdmission {
+    pub inner: std::sync::Arc<dyn agent_api::specdelivery::DatabaseAdmission>,
+    pub gate: std::sync::Arc<PrerequisiteGate>,
+}
+
+#[async_trait::async_trait]
+impl agent_api::specdelivery::DatabaseAdmission for GatedAdmission {
+    async fn admit(
+        &self,
+        block: &agent_api::proto::DatabaseBlock,
+        lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+        secrets: &[agent_api::proto::SecretFile],
+    ) -> Result<agent_api::specdelivery::AdmittedDatabase, String> {
+        self.inner.admit(block, lease, secrets).await
+    }
+
+    async fn withdraw(
+        &self,
+        lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+    ) -> Result<(), String> {
+        self.inner.withdraw(lease).await
+    }
+
+    fn accepting_new(&self) -> bool {
+        self.gate.open()
+    }
+}
+
+/// ADR-058: whether the database maintenance runs (the epoch timer, the start loop, the fence and
+/// the erase of databases already held). It runs with the switch on, and also with it off while a
+/// database is still held: off means no new ones, never abandoned data.
+pub fn database_maintenance_runs(switch: bool, held_databases: bool) -> bool {
+    switch || held_databases
+}
+
+#[cfg(test)]
+mod prerequisite_tests {
+    use super::missing_database_prerequisites;
+
+    use super::{database_maintenance_runs, GateChange, GatedAdmission, PrerequisiteGate};
+    use agent_api::specdelivery::DatabaseAdmission;
+
+    #[test]
+    fn dp_switch_closed_at_start_when_a_prerequisite_is_missing() {
+        let gate = std::sync::Arc::new(PrerequisiteGate::new(vec!["the secret folder"]));
+        assert!(!gate.open());
+        assert_eq!(gate.missing(), vec!["the secret folder"]);
+    }
+
+    #[test]
+    fn dp_switch_opens_by_itself_when_the_prerequisite_is_back() {
+        let gate = PrerequisiteGate::new(vec!["the disk quota"]);
+        assert_eq!(
+            gate.update(Vec::new()),
+            Some(GateChange::Opened),
+            "the gate opens at the next check"
+        );
+        assert!(gate.open());
+        assert_eq!(
+            gate.update(Vec::new()),
+            None,
+            "no change while it stays open"
+        );
+        assert_eq!(
+            gate.update(vec!["the chain reader"]),
+            Some(GateChange::Closed(vec!["the chain reader"]))
+        );
+    }
+
+    #[test]
+    fn dp_switch_off_keeps_maintaining_a_held_database() {
+        assert!(!database_maintenance_runs(false, false));
+        assert!(
+            database_maintenance_runs(false, true),
+            "a held database keeps its maintenance"
+        );
+        assert!(database_maintenance_runs(true, false));
+    }
+
+    struct Accepts;
+
+    #[async_trait::async_trait]
+    impl DatabaseAdmission for Accepts {
+        async fn admit(
+            &self,
+            _block: &agent_api::proto::DatabaseBlock,
+            _lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+            _secrets: &[agent_api::proto::SecretFile],
+        ) -> Result<agent_api::specdelivery::AdmittedDatabase, String> {
+            Err("not used by this test".into())
+        }
+        async fn withdraw(
+            &self,
+            _lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn dp_switch_gate_refuses_new_databases_only_while_closed() {
+        let gate = std::sync::Arc::new(PrerequisiteGate::new(vec!["the isolation watcher"]));
+        let wrapped = GatedAdmission {
+            inner: std::sync::Arc::new(Accepts),
+            gate: std::sync::Arc::clone(&gate),
+        };
+        assert!(!wrapped.accepting_new());
+        gate.update(Vec::new());
+        assert!(wrapped.accepting_new());
+    }
+
+    #[test]
+    fn dp_switch_names_every_missing_prerequisite() {
+        assert!(missing_database_prerequisites(true, true, true, true).is_empty());
+        assert_eq!(
+            missing_database_prerequisites(true, false, true, false),
+            vec!["the secret folder", "the isolation watcher"]
+        );
+        assert_eq!(
+            missing_database_prerequisites(false, true, false, true),
+            vec!["the chain reader", "the disk quota"]
+        );
+    }
+}
+
 /// The epoch timer (ADR-075 Amendment 2). Behind the switch: with the switch off it is never
 /// started, and the function returns `None` without reading anything. With it on, it reads every held
 /// database's epoch once per `period`; a failed pass is logged and the next pass retries.
