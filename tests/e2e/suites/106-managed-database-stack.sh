@@ -37,7 +37,10 @@ log() { echo "[106] $*"; }
 fail() { echo "[106] FAIL: $*" >&2; exit 1; }
 
 require_stack_up
-mdb_require_digest "${MDB_PG18_IMAGE:?set MDB_PG18_IMAGE to the pinned PostgreSQL 18 digest}"
+# The pinned PostgreSQL 18 digest, the same one suite 93 uses; MDB_PG18_IMAGE may override it.
+MDB_PG18_IMAGE="${MDB_PG18_IMAGE:-postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579}"
+export MDB_PG18_IMAGE
+mdb_require_digest "$MDB_PG18_IMAGE"
 chain="${E2E_CHAIN:-ws://127.0.0.1:9944}"
 
 log "building tenantctl"
