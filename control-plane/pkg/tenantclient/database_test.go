@@ -70,7 +70,7 @@ func TestDatabaseSpecCarriesTheBlockUnderV3WithItsThreeSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 	block := request.GetDatabase()
-	if block == nil || block.GetEngine() != "postgres" || block.GetVersion() != 18 ||
+	if block == nil || block.GetEngine() != "postgresql" || block.GetVersion() != 18 ||
 		block.GetUsername() != "tenant" || block.GetDatabase() != "app" ||
 		!bytes.Equal(block.GetServerKey(), d.ServerKey) || !bytes.Equal(block.GetGroupId(), d.GroupID) {
 		t.Fatalf("the database block did not round-trip: %v", block)

@@ -455,17 +455,26 @@ func run(args []string) error {
 	// With a database block the managed container is the lease's only container, so the lease's limits
 	// are the database's own limits.
 	specCPU := float32(*cpuMillicores) / 1000.0
+	var dbFiles *tenantdbkeys.Files
 	if *databaseDir != "" {
 		// The keys are read from the directory they were written to, before anything is sent.
 		if function != nil || len(secrets) > 0 {
 			return errors.New("--database-dir takes no --function-* and no --secret: the database's three secrets come from its directory")
 		}
+		if err := refuseRemovedDirectory(*databaseDir); err != nil {
+			return err
+		}
+		if *noDeliver {
+			return errors.New("--no-deliver takes no --database-dir: a database's record is made before its spec is delivered")
+		}
 		files, err := tenantdbkeys.ReadFiles(*databaseDir)
 		if err != nil {
 			return err
 		}
+		dbFiles = &files
 		// DP127: a provider may refuse a database, so the customer reads the notice before anything is paid.
 		fmt.Println(databaseProviderNotice())
+		fmt.Println(databaseRecordNotice())
 		if *storageGB > 1<<20 || *ramMB > 1<<40>>20 {
 			return errors.New("--storage-gb or --ram-mb is out of range for a database")
 		}
@@ -681,6 +690,7 @@ func run(args []string) error {
 		ImageSignatures:   imageSignatures,
 	}
 	// Every submit records its spec before it pays so a rerun with a changed option is refused.
+	var orderHash [32]byte
 	{
 		specBytes, err := tenantclient.BuildSpecBytes(spec, salt)
 		if err != nil {
@@ -690,6 +700,7 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
+		orderHash = specHash
 		if storedFound {
 			if err := checkSubmitRecord(stored, specHash); err != nil {
 				return err
@@ -719,9 +730,20 @@ func run(args []string) error {
 			return err
 		}
 	}
+	var beforeDelivery func(context.Context, uint64, tenantclient.FinalizedLease) error
+	if dbFiles != nil {
+		if err := databaseBalanceCheck(ctx, client, orderHash, len(locators), os.Stdout); err != nil {
+			return err
+		}
+		if err := claimDatabaseDirectory(*databaseDir, orderHash); err != nil {
+			return err
+		}
+		beforeDelivery = databaseEpochStep(client, *databaseDir, dbFiles.GroupID, [32]byte(dbFiles.Pin), os.Stdout)
+	}
 	result, err := tenantclient.Submit(ctx, client, tenantclient.SubmitOptions{
-		Spec: spec,
-		Salt: salt,
+		BeforeDelivery: beforeDelivery,
+		Spec:           spec,
+		Salt:           salt,
 		Params: tenantclient.ScheduleParams{
 			Profile:          uint8(profileV),
 			CPUMillicores:    declaredCPU,
@@ -740,6 +762,12 @@ func run(args []string) error {
 		LocatorClients: locatorClients,
 		CheckProvider:  checkProvider,
 	})
+
+	if *databaseDir != "" && result.LeaseID != 0 {
+		if werr := writeDatabaseLease(*databaseDir, result.LeaseID, result.SpecHash); werr != nil {
+			return fmt.Errorf("the order is placed (lease %d) but its lease file is not written: %w", result.LeaseID, werr)
+		}
+	}
 
 	// Report what landed, whatever the outcome (a scheduling decision that
 	// exists but a delivery that failed is reported as such -- never a

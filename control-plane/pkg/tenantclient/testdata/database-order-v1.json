@@ -1,0 +1,17 @@
+{
+  "note": "The database block that tenantctl sends for these fixed inputs. The Go test builds it and compares; the Agent's Rust test reads this same file and must accept it. Change both together.",
+  "workload_id": "1f0c2a7e-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+  "engine": "postgresql",
+  "version": 18,
+  "image": "postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579",
+  "members": 1,
+  "storage_bytes": 1073741824,
+  "memory_bytes": 134217728,
+  "nano_cpus": 500000000,
+  "pids_limit": 256,
+  "username": "tenant",
+  "database": "app",
+  "server_key_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+  "group_id_hex": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+  "reuse_lease_id": ""
+}
