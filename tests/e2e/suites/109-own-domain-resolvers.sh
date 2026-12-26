@@ -103,11 +103,12 @@ docker run -d --rm --name "$registry_name" -p 127.0.0.1:5000:5000 \
 register_cleanup "docker rm -f $registry_name >/dev/null 2>&1 || true"
 wait_until 30 1 "the test registry to answer" curl -s -o /dev/null --fail http://127.0.0.1:5000/v2/ \
   || fail "the test registry does not answer on 127.0.0.1:5000"
-tls_ref="127.0.0.1:5000/e2e109-shop:$$"
+tls_name="127.0.0.1:5000/e2e109-shop"
+tls_ref="${tls_name}:$$"
 docker build -q -t "$tls_ref" "$tls_build_dir" >/dev/null || fail "could not build the customer's image"
 docker push -q "$tls_ref" >/dev/null || fail "could not push the customer's image"
 tls_image="$(docker inspect --format='{{index .RepoDigests 0}}' "$tls_ref" 2>/dev/null)"
-[[ "$tls_image" == 127.0.0.1:5000/e2e109-shop@sha256:* ]] || fail "the customer's image has no digest: $tls_image"
+[[ "$tls_image" == "${tls_name}@sha256:"* ]] || fail "the customer's image has no digest: $tls_image"
 export E2E_WORKLOAD_IMAGE="$tls_image"
 log "the customer's image is $tls_image (certificate for $own_tls_name, made for this run)"
 
