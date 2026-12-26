@@ -12,9 +12,8 @@ Nothing in this directory carries secrets. Keys and the raw chain spec go under
 
 0. Create the faucet's own Ed25519 account, which holds the reserve:
    ```bash
-   mkdir -p material/faucet
-   openssl genpkey -algorithm ed25519 -out material/faucet/signer.pem
-   openssl pkey -in material/faucet/signer.pem -pubout -outform DER | tail -c 32 | xxd -p -c 64
+   scripts/make-material.sh   # first: it refuses a material/ that is not empty
+   cat material/faucet/signer-public.hex
    ```
    Put the printed hex in `material/allocation.txt` as `<hex> 1000000`, and set
    `OPENINFRA_PUBLIC_TESTNET_ALLOCATION_FILE` and `OPENINFRA_PUBLIC_TESTNET_ALLOCATION_CAP=1000000`
@@ -51,8 +50,8 @@ Nothing in this directory carries secrets. Keys and the raw chain spec go under
    is scored zero.
    Publish the spec's hash and the list's hash so operators can check them before
    they join.
-3. Create the boot node key and each authority's node key and keystore under
-   `material/`. The keystore needs the authority's aura and grandpa keys, inserted
+3. The node keys are already there. Create each authority's keystore under
+   `material/authority-N/keystore`. It needs the authority's aura and grandpa keys, inserted
    with `openinfra-node key insert` (`--key-type aura` and `--key-type gran`).
 4. Start the boot node first, then read its peer id from its log. On a single
    VM the authorities reach the boot node by its service name, so set:
@@ -97,12 +96,12 @@ docker compose -f docker-compose.yml -f control-plane.yml up -d --build --wait
 - Published on loopback only: the Control Plane's gRPC (50051) and the faucet and RPC as above.
   The dashboard (HTTP) stays on loopback inside its container, without a published port,
   so a plain SSH tunnel does not reach it. To read it from your own browser, on the VM
-  (install `socat` first; `busybox` is pulled by Docker):
+  (install `socat` first; `nc` comes from the Redis image that already runs there):
 
   ```bash
   # on the VM, in a terminal of its own (or with nohup), the forwarder:
   socat TCP-LISTEN:18080,bind=127.0.0.1,fork,reuseaddr \
-    "EXEC:'docker run --rm -i --network container:openinfra-public-testnet-control-plane-1 busybox nc 127.0.0.1 8080'"
+    "EXEC:'docker run --rm -i --pull never --user 65534 --cap-drop ALL --read-only --security-opt no-new-privileges --network container:openinfra-public-testnet-control-plane-1 --entrypoint nc redis:8.2.1-alpine3.22@sha256:987c376c727652f99625c7d205a1cba3cb2c53b92b0b62aade2bd48ee1593232 127.0.0.1 8080'"
   # on your laptop, the tunnel:
   ssh -L 8080:127.0.0.1:18080 <operator>@<vm>
   # then open http://127.0.0.1:8080/dashboard/ on the laptop

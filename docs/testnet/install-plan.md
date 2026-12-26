@@ -42,8 +42,7 @@ Redis, IPFS), `deployments/testnet/.env.example`, `deployments/testnet/README.md
   The risk is the builds, not the running stack: the chain's Rust build and the Control
   Plane's Go build need several GB of RAM and tens of minutes on 2 CPU. Build the images on
   another machine and load them on the VM, or `docker compose up --build` may run out of
-  memory on it. Do not stop an authority to save memory: finality needs more than two
-  thirds of them, so with three, all three must run.
+  memory on it.
 
 ## 1. VM setup
 
@@ -65,15 +64,16 @@ Redis, IPFS), `deployments/testnet/.env.example`, `deployments/testnet/README.md
    `docker ps --format '{{.Names}} {{.Ports}}'`: every listener must be on a loopback address,
    except SSH (and the VM's own DHCP client), and every published port must start with `127.0.0.1:`.
 5. Access: the operator reaches the chain RPC, the faucet and the Control Plane's gRPC
-   through an SSH tunnel (`ssh -L 8090:127.0.0.1:8090 ...`), and the dashboard through the forwarder on the VM described in the README ("Control plane
-   and data tier"). Nothing is opened to the Internet at this level.
+   through an SSH tunnel (`ssh -L 8090:127.0.0.1:8090 ...`), and the dashboard through the
+   forwarder on the VM described in the README ("Control plane and data tier"), stopped after
+   use. Nothing is opened to the Internet at this level.
 
 ## 2. Keys and secrets
 
 Create the material of this network with `deployments/testnet/scripts/make-material.sh`
 (it refuses a non-empty directory and never reads `deployments/local/`). It makes the
 network's CA, the Control Plane and Agent certificates, the bridge and faucet signing
-keys, and the node keys. The authorities' session keys (aura, grandpa) and the
+keys, and the node keys, then prints the commands that give each file its owner. The authorities' session keys (aura, grandpa) and the
 governance and treasury keys are made as the rows below say.
 
 `material/` itself is 0700 and owned by the operator's account. Each row: who creates it,
@@ -83,13 +83,13 @@ Plane and the faucet, the chain nodes' UID from the base file: 10001).
 
 | Secret | Created by | Path on the VM | Owner / mode | Notes |
 |---|---|---|---|---|
-| Boot node key | `openssl` on the VM | `deployments/testnet/material/bootnode.key` | 10001 / 0400 | Fixes the boot node's peer id. |
+| Boot node key | `make-material.sh` | `deployments/testnet/material/bootnode.key` | 10001 / 0400 | Fixes the boot node's peer id. |
 | Authority node keys (3) | same | `material/authority-N/node.key` | 10001 / 0400 | One per authority. |
 | Authority session keys (aura, grandpa) | `openinfra-node key insert` | `material/authority-N/keystore/` | 10001 / 0400 | Inserted from the authority's own seed. Give `--suri` the path of a file or leave it out to be asked, never the seed itself: it would stay in the shell's history. Remove the seed from the VM afterwards. |
 | Governance members (6 accounts) | operator, off the VM | public keys only, in `material/governance-members.txt` | public | The private keys can change the chain's rules: they never reach the VM, and each has a backup. On one VM all six are the same operator: state that in the release notes of this network. |
-| Faucet signer | `openssl genpkey` (step 0 of the README) | `material/faucet/signer.pem` | 65532 / 0400 | Holds the faucet reserve. |
+| Faucet signer | `make-material.sh` | `material/faucet/signer.pem` | 65532 / 0400 | Holds the faucet reserve. |
 | Treasury account | operator, off the VM | public key only, in `material/allocation.txt` | public | Receives protocol fees. |
-| Control Plane bridge signer | `openssl genpkey` | `material/control-plane/bridge-key.pem` | 65532 / 0400 | Funded in the allocation file. |
+| Control Plane bridge signer | `make-material.sh` | `material/control-plane/bridge-key.pem` and `.pem.mldsa` | 65532 / 0400 | Funded in the allocation file. The second file is the ML-DSA half of the event log's key. |
 | Control Plane CA key | a CA of this network only | `material/control-plane/tls/ca.key` | 65532 / 0400 | Signs the Agents' certificates. Made by `deployments/testnet/scripts/make-material.sh`, never by the dev script `deployments/scripts/generate-dev-certs.sh`, which makes dev keys. |
 | Control Plane server, client certificates | the same CA | `material/control-plane/tls/` | 65532 / 0400 | |
 | PostgreSQL and Redis passwords | `openssl rand -hex 32` | `deployments/testnet/.env` | operator / 0600 | Never in the compose file, never in a log. |
