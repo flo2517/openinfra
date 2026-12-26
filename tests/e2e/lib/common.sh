@@ -768,8 +768,8 @@ start_provider_agent() {
     local funded_secs="${E2E_AGENT_MIN_FUNDED_SECS:-60}"
     # The serde defaults are not written by `agent-cli init`, so the keys may be absent: remove any
     # copy, then add the settings under the chain section, after chain_mode.
-    sed -i -e '/^  partial_statement_secs:/d' -e '/^  partial_statement_min_charge:/d' "$work_dir/config.yaml"
-    sed -i "s/^  chain_mode: ${E2E_AGENT_CHAIN_MODE:-off}\$/&\n  partial_statement_secs: 20\n  partial_statement_min_charge: 1\n  payment:\n    min_price_cpu_core_second: 1\n    min_funded_secs: ${funded_secs}/" "$work_dir/config.yaml"
+    sed -i -e '/^  partial_statement_secs:/d' -e '/^  partial_statement_min_charge:/d' -e '/^  close_escrow_wait_secs:/d' "$work_dir/config.yaml"
+    sed -i "s/^  chain_mode: ${E2E_AGENT_CHAIN_MODE:-off}\$/&\n  partial_statement_secs: 20\n  partial_statement_min_charge: 1\n  close_escrow_wait_secs: 30\n  payment:\n    min_price_cpu_core_second: 1\n    min_funded_secs: ${funded_secs}/" "$work_dir/config.yaml"
     grep -q "^  partial_statement_secs: 20\$" "$work_dir/config.yaml" \
       && grep -q "^    min_funded_secs: ${funded_secs}\$" "$work_dir/config.yaml" \
       || { log "config.yaml: the payment settings were not added"; return 1; }

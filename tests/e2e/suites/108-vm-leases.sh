@@ -357,6 +357,13 @@ escrow_charged_above_zero() {
   read -r state charged < <("$E2E_BIN_DIR/killchain" escrow-charged -rpc "$chain_rpc" -lease "$lease" 2>/dev/null) || return 1
   [[ "$state" == "Funded" && "$charged" -gt 0 ]]
 }
+# escrow_closed <lease>: the escrow reads Completed, Refunded or Degraded on the finalized head. A
+# read that fails or finds no escrow is not a closed escrow.
+escrow_closed() {
+  local state charged
+  read -r state charged < <("$E2E_BIN_DIR/killchain" escrow-charged -rpc "$chain_rpc" -lease "$1" 2>/dev/null) || return 1
+  [[ "$state" == "Completed" || "$state" == "Refunded" || "$state" == "Degraded" ]]
+}
 # On failure, the state and charge as read, and the host Agent's settler and escrow lines.
 host_settler_lines() {
   grep -E "partial statement|no partial statement|NOT PAID|cannot pay|escrow|payout|chain.payment" "$agent_dir/start.log" | tail -80 >&2 || true
@@ -394,11 +401,12 @@ cpu_at_check="$(vmm_cpu_seconds)" || fail "row 2c: the VMM process of lease $lea
 age_at_check="$(vmm_age_seconds)" || fail "row 2c: the VMM's age cannot be read"
 charged_now="$("$E2E_BIN_DIR/killchain" escrow-charged -rpc "$chain_rpc" -lease "$lease" 2>/dev/null | awk '{print $2}')"
 # Expected: one CPU unit a core-second plus one RAM unit a MB-second for 512 MB over the VMM's age.
-# The charge trails the host by up to one minute (statement period and finality), so the low bound
-# allows that lag; the high bound allows 10% and 10 units of slack. Too much is a fault too.
+# The charge trails the host by up to two statement periods (20 s each, set by start_provider_agent)
+# plus 30 s for finality, so the low bound allows that lag; the high bound allows 10% and 10 units of
+# slack. Too much is a fault too.
 expected="$(awk -v cpu="$cpu_at_check" -v age="$age_at_check" 'BEGIN { printf "%.0f", cpu + 512 * age }')"
 log "row 2c plausibility: charged=$charged_now expected=$expected host_cpu_s=$cpu_at_check age_s=$age_at_check memory_mb=512"
-awk -v c="$charged_now" -v e="$expected" -v lag="$((512 * 60))" \
+awk -v c="$charged_now" -v e="$expected" -v lag="$((512 * (2 * 20 + 30)))" \
   'BEGIN { lo = e - lag - 0; hi = e * 1.1 + 10; exit !(c >= lo && c <= hi) }' \
   || { host_settler_lines; fail "row 2c: the charge $charged_now is not within the expected $expected for 512 MB and one core over $age_at_check s"; }
 
@@ -413,7 +421,12 @@ start_watcher() {
 shared_loaded() { sudo -n nft list table inet openinfra_isolation >/dev/null 2>&1; }
 own_loaded() { sudo -n nft list table inet "$vm_table" >/dev/null 2>&1; }
 vmm_gone() { ! sudo pgrep -f 'cloud-h[y]pervisor' >/dev/null 2>&1; }
-refused_since() { [[ "$(grep -c "not loaded" "$agent_dir/start.log" || true)" -gt "$1" ]]; }
+# refused_for_missing_table <lease>: the Agent's refusal line for this lease names a table that is not loaded.
+refused_for_missing_table() {
+  awk -v id="lease_id=$1" '
+    /deploy hook refused/ && /not loaded/ { for (i = 1; i <= NF; i++) if ($i == id) found = 1 }
+    END { exit !found }' "$agent_dir/start.log"
+}
 disk_files() { sudo -n find "$agent_dir" -type f -size +100M 2>/dev/null | wc -l; }
 
 log "row 2d: the watcher is stopped with the VM running: the rules stay and the VM goes on"
@@ -462,37 +475,6 @@ UBUNTU_IMAGE_SHA256="da21d7d27c242f79102e2943cde0cc8bbd900690297814b03b8559f3022
 ) || fail "row 2d: the Ubuntu image did not download and verify through the Agent's image client"
 log "row 2d: the Ubuntu image downloaded through the image client and its digest matched"
 
-# --- row 2f (ADR-048 Amendment 1): one whole Debian cloud image through the Agent's own client ---
-# The newest dated release directory of the Debian 12 cloud images is listed; its generic amd64 image is
-# the smallest one (genericcloud). The image's SHA-512 is checked against that directory's SHA512SUMS,
-# its SHA-256 is computed, and the Agent's image client downloads the same URL against that SHA-256.
-# Redirects are printed: the client follows none, so a redirecting address fails here, as the amendment says.
-# Print the URL and both checksums so they can be pinned after the first pass.
-debian_base="https://cloud.debian.org/images/cloud/bookworm/"
-debian_dir="$(curl -fsSL --max-time 120 "$debian_base" | grep -o 'href="[0-9]\{8\}-[0-9]\{4\}/"' | sed 's/href="//; s/"$//' | sort | tail -1)"
-[[ -n "$debian_dir" ]] || fail "row 2f: no dated release directory under $debian_base"
-debian_dir_url="${debian_base}${debian_dir}"
-debian_image="$(curl -fsSL --max-time 120 "$debian_dir_url" | grep -o 'debian-12-genericcloud-amd64-[0-9-]*\.qcow2' | sort -u | head -1)"
-[[ -n "$debian_image" ]] || fail "row 2f: no generic amd64 image in $debian_dir_url"
-debian_url="${debian_dir_url}${debian_image}"
-debian_redirect="$(curl -sIo /dev/null -w '%{redirect_url}' --max-time 120 "$debian_url" || true)"
-log "row 2f: image url=$debian_url redirect=${debian_redirect:-none}"
-curl -fsSL --max-time 1800 -o "$test_dir/debian.qcow2" "$debian_url" || fail "row 2f: the Debian image could not be fetched from the host"
-curl -fsSL --max-time 120 -o "$test_dir/debian-SHA512SUMS" "${debian_dir_url}SHA512SUMS" || fail "row 2f: no SHA512SUMS"
-debian_sha512_want="$(grep -E "[ *]${debian_image}\$" "$test_dir/debian-SHA512SUMS" | awk '{print $1}' | head -1)"
-debian_sha512_got="$(sha512sum "$test_dir/debian.qcow2" | awk '{print $1}')"
-[[ -n "$debian_sha512_want" && "$debian_sha512_got" == "$debian_sha512_want" ]] \
-  || fail "row 2f: the Debian image's SHA-512 does not match its SHA512SUMS"
-debian_sha256="$(sha256sum "$test_dir/debian.qcow2" | awk '{print $1}')"
-log "row 2f: sha512=$debian_sha512_got sha256=$debian_sha256 (both printed to pin)"
-rm -f "$test_dir/debian.qcow2"
-(
-  cd "$repo_root/provider-agent" && \
-  OPENINFRA_LIVE_IMAGE_URL="$debian_url" OPENINFRA_LIVE_IMAGE_SHA256="$debian_sha256" \
-    cargo test -p agent-executor a_public_image_host_downloads_and_verifies_through_the_image_client -- --ignored --nocapture
-) || fail "row 2f: the Debian image did not download and verify through the Agent's image client"
-log "row 2f: the Debian image downloaded through the image client and its digest matched"
-
 # --- row 3: the tenant's signed stop; no VMM is left --------------------------------------------
 stop_out="$test_dir/tenant-stop.out"
 set +e
@@ -507,7 +489,9 @@ set -e
 no_vmm() { ! sudo pgrep -f 'cloud-h[y]pervisor' >/dev/null 2>&1; }
 wait_until 300 10 "no VMM is left after lease $lease" no_vmm \
   || { tail -80 "$agent_dir/start.log" >&2 || true; fail "row 3: a VMM is still running after the stop"; }
-log "row 3: the stop completed and no VMM is left"
+wait_until 300 10 "the escrow of lease $lease is closed after the stop" escrow_closed "$lease" \
+  || { echo "row 3: escrow as read: $("$E2E_BIN_DIR/killchain" escrow-charged -rpc "$chain_rpc" -lease "$lease" 2>&1)" >&2; host_settler_lines; fail "row 3: the escrow of lease $lease is not closed after the stop"; }
+log "row 3: the stop completed, no VMM is left and the escrow of lease $lease is closed"
 log "suite 108 first run: rows 0 to 3 passed"
 
 # --- row 3b (VH84 case A): the watcher is late at startup; a VM is refused, then started by the retry --
@@ -519,7 +503,6 @@ log "row 3b: the watcher is late: a VM is submitted with no rules, refused, then
   || { cat "$test_dir/watcher-stop3.out" >&2; fail "row 3b: could not stop the watcher"; }
 sudo -n nft list ruleset >"$test_dir/ruleset-before-3b.nft" || fail "row 3b: could not save the ruleset"
 sudo -n nft flush ruleset || fail "row 3b: nft flush ruleset failed"
-refusals_before="$(grep -c "not loaded" "$agent_dir/start.log" || true)"
 workload2="$(uuidgen)"
 set +e
 "$tenantctl" submit \
@@ -541,10 +524,10 @@ lease2="$(sed -n 's/^lease: *//p' "$test_dir/tenant-submit-3b.out" | head -1)"
   --cpu-millicores 1000 --ram-mb 512 --storage-gb 1 --network-mb-per-second 0 --yes >"$test_dir/escrow-3b.out" 2>&1 \
   || { cat "$test_dir/escrow-3b.out" >&2; fail "row 3b: the escrow of lease $lease2 could not be funded"; }
 wait_until 120 5 "the Agent refuses the VM of lease $lease2 and names the missing table" \
-  refused_since "$refusals_before" \
-  || { tail -60 "$agent_dir/start.log" >&2 || true; fail "row 3b: the Agent did not refuse the VM with the missing table named"; }
+  refused_for_missing_table "$lease2" \
+  || { tail -60 "$agent_dir/start.log" >&2 || true; fail "row 3b: the Agent did not refuse lease $lease2 with the missing table named"; }
 vmm_gone || fail "row 3b: a VMM runs while the rules are missing"
-log "row 3b: the VM is refused and the log names the missing table"
+log "row 3b: lease $lease2 is refused and its log line names the missing table"
 sudo -n nft flush ruleset || fail "row 3b: could not clear the rules before the restore"
 sudo -n nft -f "$test_dir/ruleset-before-3b.nft" || fail "row 3b: could not restore the ruleset"
 start_watcher
@@ -597,8 +580,10 @@ disk_lease="$(sed -n 's/^lease: *//p' "$disk_out" | head -1)"
 [[ "$disk_lease" =~ ^[0-9]+$ ]] || fail "row 2e: tenantctl did not report a lease id (see $disk_out)"
 "$repo_root/deployments/scripts/fund-dev-providers.sh" "$tenant_account:suite108-tenant-disk-escrow" >"$test_dir/fund-disk.out" 2>&1 \
   || { cat "$test_dir/fund-disk.out" >&2; fail "row 2e: could not fund the tenant for the escrow"; }
+# The disk row prices one core at the Agent's minimum (its payment terms refuse a lower price). One core for
+# 240 s is about 240 units, well inside the disk band of about 90 s of GiB.
 "$tenantctl" escrow fund --wallet "$tenant_seed" --chain "$chain_rpc" --lease "$disk_lease" --provider "$agent_account" \
-  --max-charge 10000 --price-cpu 0 --price-ram 0 --price-storage 1 --price-network 0 --schema 1 \
+  --max-charge 10000 --price-cpu 1 --price-ram 0 --price-storage 1 --price-network 0 --schema 1 \
   --cpu-millicores 1000 --ram-mb 512 --storage-gb "$order_gb" --network-mb-per-second 0 --yes >"$test_dir/escrow-disk.out" 2>&1 \
   || { cat "$test_dir/escrow-disk.out" >&2; fail "row 2e: the escrow of lease $disk_lease could not be funded"; }
 wait_until 240 10 "the VM of lease $disk_lease runs" vm_running \
@@ -612,6 +597,9 @@ set -e
 [[ "$stop2e_rc" == "0" ]] || { cat "$test_dir/tenant-stop-2e.out" >&2; fail "row 2e: the stop of lease $disk_lease did not complete"; }
 disk_t1="$(date +%s)"
 disk_window=$(( disk_t1 - disk_t0 ))
+# Closed first, so the charge read below is the final one and no lease is left open.
+wait_until 300 10 "the escrow of lease $disk_lease is closed after the stop" escrow_closed "$disk_lease" \
+  || { echo "row 2e: escrow as read: $("$E2E_BIN_DIR/killchain" escrow-charged -rpc "$chain_rpc" -lease "$disk_lease" 2>&1)" >&2; host_settler_lines; fail "row 2e: the escrow of lease $disk_lease is not closed after the stop"; }
 disk_charged=0
 disk_charge_known() {
   local st ch
@@ -632,3 +620,39 @@ awk -v c="$disk_charged" -v v="$vsize_bytes" -v g="$GIB_BYTES" -v w="$disk_windo
 log "row 2e: the disk is billed at the virtual size, not at the order"
 
 row4_vms_off
+
+# --- row 2f (ADR-048 Amendment 1): one whole Debian cloud image through the Agent's own client ---
+# The newest dated release directory of the Debian 12 cloud images is listed; its generic amd64 image is
+# the smallest one (genericcloud). The image's SHA-512 is checked against that directory's SHA512SUMS,
+# its SHA-256 is computed, and the Agent's image client downloads the same URL against that SHA-256.
+# Redirects are printed: the client follows none, so a redirecting address fails here, as the amendment says.
+# Runs last, so a failure of the Debian host cannot hide another row.
+# Print the URL and both checksums so they can be pinned after the first pass.
+debian_base="https://cloud.debian.org/images/cloud/bookworm/"
+debian_listing="$(curl -fsSL --max-time 120 "$debian_base")" \
+  || fail "row 2f: could not list the Debian releases at $debian_base"
+debian_dir="$(grep -o 'href="[0-9]\{8\}-[0-9]\{4\}/"' <<<"$debian_listing" | sed 's/href="//; s/"$//' | sort | tail -1)" || true
+[[ -n "$debian_dir" ]] || fail "row 2f: no dated release directory under $debian_base"
+debian_dir_url="${debian_base}${debian_dir}"
+debian_dir_listing="$(curl -fsSL --max-time 120 "$debian_dir_url")" \
+  || fail "row 2f: could not list the Debian images at $debian_dir_url"
+debian_image="$(grep -o 'debian-12-genericcloud-amd64-[0-9-]*\.qcow2' <<<"$debian_dir_listing" | sort -u | head -1)" || true
+[[ -n "$debian_image" ]] || fail "row 2f: no generic amd64 image in $debian_dir_url"
+debian_url="${debian_dir_url}${debian_image}"
+debian_redirect="$(curl -sIo /dev/null -w '%{redirect_url}' --max-time 120 "$debian_url" || true)"
+log "row 2f: image url=$debian_url redirect=${debian_redirect:-none}"
+curl -fsSL --max-time 1800 -o "$test_dir/debian.qcow2" "$debian_url" || fail "row 2f: could not download the Debian image $debian_url"
+curl -fsSL --max-time 120 -o "$test_dir/debian-SHA512SUMS" "${debian_dir_url}SHA512SUMS" || fail "row 2f: could not download ${debian_dir_url}SHA512SUMS"
+debian_sha512_want="$(grep -E "[ *]${debian_image}\$" "$test_dir/debian-SHA512SUMS" | awk '{print $1}' | head -1)" || true
+debian_sha512_got="$(sha512sum "$test_dir/debian.qcow2" | awk '{print $1}')"
+[[ -n "$debian_sha512_want" && "$debian_sha512_got" == "$debian_sha512_want" ]] \
+  || fail "row 2f: the Debian image's SHA-512 does not match ${debian_dir_url}SHA512SUMS"
+debian_sha256="$(sha256sum "$test_dir/debian.qcow2" | awk '{print $1}')"
+log "row 2f: sha512=$debian_sha512_got sha256=$debian_sha256 (both printed to pin)"
+rm -f "$test_dir/debian.qcow2"
+(
+  cd "$repo_root/provider-agent" && \
+  OPENINFRA_LIVE_IMAGE_URL="$debian_url" OPENINFRA_LIVE_IMAGE_SHA256="$debian_sha256" \
+    cargo test -p agent-executor a_public_image_host_downloads_and_verifies_through_the_image_client -- --ignored --nocapture
+) || fail "row 2f: the Debian image did not download and verify through the Agent's image client"
+log "row 2f: the Debian image downloaded through the image client and its digest matched"
