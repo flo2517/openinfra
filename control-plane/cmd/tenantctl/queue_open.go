@@ -32,14 +32,25 @@ import (
 // never acknowledges on an error.
 func openReceived(resp *queuev1.ReceiveResponse, queueID []byte, producer [32]byte,
 	pinnedPub []byte, sk *hybridkem.PrivateKey) ([]byte, error) {
+	if err := verifyReceived(resp, queueID, producer, pinnedPub); err != nil {
+		return nil, err
+	}
+	return queuepayload.Open(sk, queueID, producer, resp.Sequence, [32]byte(resp.PayloadHash), resp.Ciphertext)
+}
+
+// verifyReceived checks everything about an answer except that it opens: the
+// body is the one the entry names, and the pinned producer signed the entry.
+// An answer that fails here says nothing about the message, only about the
+// replica that returned it (or about a wrong pinned key).
+func verifyReceived(resp *queuev1.ReceiveResponse, queueID []byte, producer [32]byte, pinnedPub []byte) error {
 	if compositesig.ShortID(pinnedPub) != producer {
-		return nil, errors.New("the pinned producer key is not the producer asked for")
+		return errors.New("the pinned producer key is not the producer asked for")
 	}
 	if len(resp.PayloadHash) != 32 || len(resp.PrevEntryHash) != 32 || len(resp.CiphertextHash) != 32 {
-		return nil, errors.New("the answer lacks a 32-byte entry field")
+		return errors.New("the answer lacks a 32-byte entry field")
 	}
 	if sha256.Sum256(resp.Ciphertext) != [32]byte(resp.CiphertextHash) {
-		return nil, errors.New("the body does not match the entry's ciphertext_hash")
+		return errors.New("the body does not match the entry's ciphertext_hash")
 	}
 	e := queueentry.Entry{
 		QueueID: queueID, ProducerKey: producer, Sequence: resp.Sequence,
@@ -49,16 +60,12 @@ func openReceived(resp *queuev1.ReceiveResponse, queueID []byte, producer [32]by
 	}
 	core, err := queueentry.CoreBytes(e)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if err := compositesig.Verify(pinnedPub, queueProducerContext, core, resp.Signature); err != nil {
-		return nil, fmt.Errorf("the producer's signature does not verify: %w", err)
+		return fmt.Errorf("the producer's signature does not verify: %w", err)
 	}
-	plaintext, err := queuepayload.Open(sk, queueID, producer, resp.Sequence, e.PayloadHash, resp.Ciphertext)
-	if err != nil {
-		return nil, err
-	}
-	return plaintext, nil
+	return nil
 }
 
 // readPinnedProducerKey reads the producer's composite public key, pinned by

@@ -20,9 +20,9 @@ type Answerer interface {
 // answerChallenge runs a connection whose first byte is the challenge kind. The relay checks the
 // frame and the gateway's signature itself, before it bothers the Agent: the frame must name a
 // lease this relay runs now, with the gateway that owns the line, the line's genesis and provider,
-// and the host:port the line publishes. Answers are limited per source, per gateway and in total.
+// and the host:port the line publishes, on the port of that address. Answers are limited per source, per gateway and in total.
 // The container never sees any byte of a challenge, and the connection closes after the answer.
-func (r *Relay) answerChallenge(c net.Conn, prefix string) {
+func (r *Relay) answerChallenge(c net.Conn, prefix string, localPort int) {
 	_ = c.SetDeadline(time.Now().Add(r.lim.ChallengeTimeout))
 	f, err := challengeframe.ReadAfterKind(c)
 	if err != nil {
@@ -49,7 +49,7 @@ func (r *Relay) answerChallenge(c net.Conn, prefix string) {
 	lost := r.lost
 	r.mu.Unlock()
 	if !ok || lost || (line.Expires != 0 && now.Unix() >= line.Expires) ||
-		line.HostPort != fields.Address || line.Genesis != fields.Genesis ||
+		line.HostPort != fields.Address || hostPortNumber(line.HostPort) != localPort || line.Genesis != fields.Genesis ||
 		line.Provider != fields.Account || line.Lease != fields.Lease {
 		c.Close()
 		return

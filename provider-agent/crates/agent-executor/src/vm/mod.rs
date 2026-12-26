@@ -312,9 +312,156 @@ pub struct VmExecutor {
     /// The VMM start time last read for each workload: a different start time is a new process,
     /// so its CPU counter starts again and its meter starts a new baseline.
     vmm_starts: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    /// The memory and disk integrals per VM (ADR-078 Amendment 3). Not in `usage_meters`: a missed
+    /// reading ends their span, while the CPU counter still catches up.
+    vm_sizes: std::sync::Mutex<std::collections::HashMap<String, VmSizeMeter>>,
+    /// Maps the caller's time to the clock the meters use. Production reads the monotonic clock,
+    /// so a wall-clock change bills nothing; tests map the time they pass in.
+    usage_clock: Arc<dyn Fn(u64) -> u64 + Send + Sync>,
+    /// The lease's ordered storage, read finalized from the chain (ADR-078 Amendment 3). None
+    /// when this Agent has no chain reader: then no disk is billed and no size is refused.
+    ordered: Option<Arc<dyn OrderedStorage>>,
     /// One sample at a time per workload, as the container path: two readings applied out of order
     /// would count the same time twice.
     sampling: std::sync::Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>,
+}
+
+/// Running memory and disk integrals of one VM, from one running reading to the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VmSizeMeter {
+    /// The VMM both ends of a span must share.
+    start_ticks: u64,
+    sampled_at: u64,
+    memory_byte_seconds: u128,
+    billed_mb_seconds: u128,
+    disk_byte_seconds: u128,
+    billed_gb_seconds: u128,
+}
+
+/// Records one running reading and returns the whole MB-seconds and GB-seconds its span adds.
+/// Without a previous running reading of the same VMM, it only sets the baseline.
+fn observe_sizes(
+    previous: Option<VmSizeMeter>,
+    start_ticks: u64,
+    at: u64,
+    memory_bytes: u64,
+    disk_bytes: u64,
+) -> (VmSizeMeter, u64, u64) {
+    let Some(prev) = previous.filter(|prev| prev.start_ticks == start_ticks) else {
+        let baseline = VmSizeMeter {
+            start_ticks,
+            sampled_at: at,
+            memory_byte_seconds: 0,
+            billed_mb_seconds: 0,
+            disk_byte_seconds: 0,
+            billed_gb_seconds: 0,
+        };
+        return (baseline, 0, 0);
+    };
+    let span = u128::from(at.saturating_sub(prev.sampled_at));
+    let add =
+        |total: u128, bytes: u64| total.saturating_add(u128::from(bytes).saturating_mul(span));
+    let memory_byte_seconds = add(prev.memory_byte_seconds, memory_bytes);
+    let disk_byte_seconds = add(prev.disk_byte_seconds, disk_bytes);
+    let billed_mb_seconds = memory_byte_seconds / u128::from(MIB);
+    let billed_gb_seconds = disk_byte_seconds / u128::from(GIB);
+    // Growth that does not fit bills nothing: never upward.
+    let units = |now: u128, before: u128| u64::try_from(now - before).unwrap_or(0);
+    (
+        VmSizeMeter {
+            start_ticks,
+            sampled_at: at.max(prev.sampled_at),
+            memory_byte_seconds,
+            billed_mb_seconds,
+            disk_byte_seconds,
+            billed_gb_seconds,
+        },
+        units(billed_mb_seconds, prev.billed_mb_seconds),
+        units(billed_gb_seconds, prev.billed_gb_seconds),
+    )
+}
+
+/// The configured memory, the real disk and the ordered storage (GB, `-` when not yet read) of a
+/// VM, written beside it when it is created. A missing or unreadable file bills neither: the loss
+/// is bounded and never billed upward.
+fn read_vm_resources(root: &std::path::Path, handle: &str) -> Option<(u64, u64, Option<u64>)> {
+    let text = std::fs::read_to_string(cloud_hypervisor::resources_file(root, handle)).ok()?;
+    let mut fields = text.split_whitespace();
+    let memory_mb: u64 = fields.next()?.parse().ok()?;
+    let disk_bytes: u64 = fields.next()?.parse().ok()?;
+    let ordered = match fields.next()? {
+        "-" => None,
+        gb => Some(gb.parse().ok()?),
+    };
+    Some((memory_mb, disk_bytes, ordered))
+}
+
+fn write_vm_resources(
+    root: &std::path::Path,
+    handle: &str,
+    memory_mb: u64,
+    disk_bytes: u64,
+    ordered_gb: Option<u64>,
+) {
+    let ordered = ordered_gb.map_or_else(|| "-".to_string(), |gb| gb.to_string());
+    let path = cloud_hypervisor::resources_file(root, handle);
+    if let Err(error) = std::fs::write(&path, format!("{memory_mb} {disk_bytes} {ordered}\n")) {
+        warn!(%handle, %error, "could not record the VM's configured memory and disk; they are not billed");
+    }
+}
+
+const MIB: u64 = 1 << 20;
+const GIB: u64 = 1 << 30;
+
+/// The ordered storage of a lease, in GB, read finalized. `Ok(None)` when the chain has no
+/// terms for the lease yet.
+#[async_trait]
+pub trait OrderedStorage: Send + Sync {
+    async fn ordered_storage_gb(&self, lease_id: u64) -> Result<Option<u64>, String>;
+}
+
+/// The chain's own record of the ordered limits: the same key and decoder the escrow check uses.
+pub struct ChainOrderedStorage(pub Arc<dyn agent_chain::ChainVerifier>);
+
+#[async_trait]
+impl OrderedStorage for ChainOrderedStorage {
+    async fn ordered_storage_gb(&self, lease_id: u64) -> Result<Option<u64>, String> {
+        let key = agent_chain::payout::billing_limits_storage_key(lease_id);
+        let raw = self
+            .0
+            .read_storage_finalized(&key)
+            .await
+            .map_err(|error| error.to_string())?;
+        match raw {
+            None => Ok(None),
+            Some(bytes) => agent_chain::payout::decode_billing_limits(&bytes)
+                .map(|limits| Some(limits.storage_gb))
+                .map_err(|error| error.to_string()),
+        }
+    }
+}
+
+/// MU44: an image above a known ordered size is refused. An unknown or zero order never refuses.
+pub fn image_exceeds_order(image_bytes: u64, ordered_gb: Option<u64>) -> bool {
+    matches!(ordered_gb, Some(gb) if gb > 0 && image_bytes > gb.saturating_mul(GIB))
+}
+
+/// The disk a span bills: the real disk, never above the ordered size. An unknown or zero
+/// ordered size bills no disk, so a size that is not yet read never bills upward.
+pub fn billed_disk_bytes(real_bytes: u64, ordered_gb: Option<u64>) -> u64 {
+    match ordered_gb {
+        Some(gb) if gb > 0 => real_bytes.min(gb.saturating_mul(GIB)),
+        _ => 0,
+    }
+}
+
+/// Whole seconds since this process first asked, from the monotonic clock.
+fn monotonic_seconds() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs()
 }
 
 /// What a lease pass needs to look at the isolation table again, and how many passes in a row it has
@@ -550,11 +697,55 @@ impl VmExecutor {
         Ok(executor)
     }
 
+    /// `chain` is the Agent's chain reader, or None when this Agent has none. It is required, so a
+    /// start path cannot leave the ordered storage unset by accident (ADR-078 Amendment 3).
     pub async fn connect(
         state: Arc<LocalState>,
         settings: ExecutorSettings,
+        chain: Option<Arc<dyn agent_chain::ChainVerifier>>,
     ) -> Result<Self, ExecutorError> {
-        Self::connect_with(state, settings, false).await
+        let mut executor = Self::connect_with(state, settings, false).await?;
+        executor.ordered =
+            chain.map(|chain| Arc::new(ChainOrderedStorage(chain)) as Arc<dyn OrderedStorage>);
+        Ok(executor)
+    }
+
+    /// The ordered storage of a lease, when this Agent can read it now. None is "not known".
+    async fn read_ordered_gb(&self, lease_id: &str) -> Option<u64> {
+        let source = self.ordered.as_ref()?;
+        match source.ordered_storage_gb(lease_id.parse().ok()?).await {
+            Ok(ordered) => ordered,
+            Err(error) => {
+                warn!(lease_id, %error, "the ordered storage of a VM's lease was not read; its disk is not billed until it is");
+                None
+            }
+        }
+    }
+
+    /// The memory and disk bytes a span of this VM bills, from the record written at its deploy.
+    /// An order that was not known then is read again, and kept. No record, nothing billed.
+    async fn billed_sizes(&self, handle: &str, lease_id: &str) -> (u64, u64) {
+        let root = &self.settings.vm_sockets_dir;
+        let Some((memory_mb, real_disk, mut ordered)) = read_vm_resources(root, handle) else {
+            return (0, 0);
+        };
+        if ordered.is_none() {
+            ordered = self.read_ordered_gb(lease_id).await;
+            if ordered.is_some() {
+                write_vm_resources(root, handle, memory_mb, real_disk, ordered);
+            }
+        }
+        (
+            memory_mb.saturating_mul(MIB),
+            billed_disk_bytes(real_disk, ordered),
+        )
+    }
+
+    /// Whether the VM itself runs, not only its VMM, which stays after its VM was shut down.
+    async fn vm_runs(&self, workload_id: &str, handle: &str) -> bool {
+        // Unlike `handle_is_ours`, a key that holds no name is not enough here.
+        let named = matches!(self.name_held_by(handle), Ok(Some(name)) if name == format!("openinfra-{workload_id}"));
+        named && matches!(self.engine.inspect(handle).await, Ok(observation) if observation.running)
     }
 
     async fn connect_with(
@@ -730,6 +921,9 @@ impl VmExecutor {
             usage_meters: Default::default(),
             network_meters: Default::default(),
             vmm_starts: Default::default(),
+            vm_sizes: Default::default(),
+            usage_clock: Arc::new(|_| monotonic_seconds()),
+            ordered: None,
             sampling: Default::default(),
         })
     }
@@ -1055,13 +1249,26 @@ impl VmExecutor {
 
         // the image's declared virtual size must fit the operator's limit, and
         // that limit is what was reserved above.
+        // The real disk is the image's virtual size: the disk the VM has today.
+        let mut real_disk = 0;
+        let mut ordered_gb = None;
         if record.vm_handle.is_none() {
             let limit = self.settings.vm_disk_limit_bytes;
             let refusal = match disk::qcow2_virtual_size(&image_path) {
-                Ok(size) if size <= limit => None,
-                Ok(size) => Some(format!(
+                Ok(size) if size > limit => Some(format!(
                     "VM image virtual size is {size} bytes, above the disk limit of {limit} bytes"
                 )),
+                Ok(size) => {
+                    real_disk = size;
+                    ordered_gb = self.read_ordered_gb(&request.lease_id).await;
+                    // ADR-078 Amendment 3 (MU44): refused only when the ordered size is known.
+                    image_exceeds_order(size, ordered_gb).then(|| {
+                        format!(
+                            "VM image virtual size is {size} bytes, above the ordered storage of {} GB",
+                            ordered_gb.unwrap_or(0)
+                        )
+                    })
+                }
                 Err(error) => Some(error.to_string()),
             };
             if let Some(message) = refusal {
@@ -1090,6 +1297,13 @@ impl VmExecutor {
                     }
                 };
                 record.vm_handle = Some(handle.clone());
+                write_vm_resources(
+                    &self.settings.vm_sockets_dir,
+                    &handle,
+                    u64::try_from(request.memory_mb).unwrap_or(0),
+                    real_disk,
+                    ordered_gb,
+                );
                 // a new VM has no limit yet, whatever the dropped one had.
                 record.rate_limited = false;
                 record.phase = WorkloadPhase::Starting;
@@ -1991,7 +2205,8 @@ impl Executor for VmExecutor {
 
     /// The VM form of `DockerExecutor::usage_summary`, with the same rules: one sample at a time per
     /// workload, nothing counted for a failed or lost workload, and a new baseline when it comes
-    /// back. CPU and egress are measured from the host. Memory and storage are still zero.
+    /// back. CPU and egress are measured from the host; memory and disk are the VM's sizes over the
+    /// time it runs (ADR-078 Amendment 3).
     async fn usage_summary(
         &self,
         workload_id: &str,
@@ -2068,6 +2283,26 @@ impl Executor for VmExecutor {
             }
             None => (None, None),
         };
+        // Memory and disk count from one running reading to the next: the workload is Running, the
+        // key is its own, and the VM itself says it runs (ADR-078 Amendment 3).
+        let running = match (handle, reading) {
+            (Some(handle), Some(reading))
+                if record.phase == WorkloadPhase::Running
+                    && self.vm_runs(workload_id, handle).await =>
+            {
+                Some((handle, reading))
+            }
+            _ => None,
+        };
+        // The span between readings comes from the host's monotonic clock, never the wall clock.
+        let mono = (self.usage_clock)(now);
+        let sizes = match running {
+            Some((handle, reading)) => {
+                let (memory, disk) = self.billed_sizes(handle, &record.lease_id).await;
+                Some((reading.start_ticks, memory, disk))
+            }
+            None => None,
+        };
         let hz = usage::clock_ticks_per_second();
         let totals = {
             let mut meters = self
@@ -2080,6 +2315,10 @@ impl Executor for VmExecutor {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut starts = self
                 .vmm_starts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut size_meters = self
+                .vm_sizes
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             // A different start time is a new VMM process after a restart: its counter starts
@@ -2096,16 +2335,29 @@ impl Executor for VmExecutor {
                 (Some(reading), Some(hz)) => {
                     let cpu_ns = u64::try_from(usage::ticks_to_nanos(reading.cpu_ticks, hz))
                         .unwrap_or(u64::MAX);
-                    // Memory is not billed for a VM yet: the owner's answer on RAM is pending.
+                    // The CPU counter only: a VM's memory is in `size_meters`.
                     Some(usage_meter::observe(
                         meters.get(workload_id).copied(),
-                        now,
+                        mono,
                         cpu_ns,
                         None,
                     ))
                 }
                 _ => None,
             };
+            let sized = sizes.map(|(start_ticks, memory, disk)| {
+                observe_sizes(
+                    size_meters.get(workload_id).copied(),
+                    start_ticks,
+                    mono,
+                    memory,
+                    disk,
+                )
+            });
+            // Any other reading ends the span, also when the totals below cannot be stored.
+            if sized.is_none() {
+                size_meters.remove(workload_id);
+            }
             let egress = egress_bytes.map(|bytes| {
                 usage_meter::observe_egress(network_meters.get(workload_id).copied(), bytes)
             });
@@ -2116,12 +2368,17 @@ impl Executor for VmExecutor {
                 &record.lease_id,
                 agent_core::local_state::UsageTotals {
                     cpu_core_seconds: usage.cpu_core_seconds,
+                    ram_mb_seconds: sized.map_or(0, |(_, mb_seconds, _)| mb_seconds),
+                    storage_gb_seconds: sized.map_or(0, |(_, _, gb_seconds)| gb_seconds),
                     network_egress_mb: egress.map_or(0, |(_, mb)| mb),
                     ..Default::default()
                 },
             )?;
             if let Some((meter, _)) = observed {
                 meters.insert(workload_id.to_string(), meter);
+            }
+            if let Some((meter, _, _)) = sized {
+                size_meters.insert(workload_id.to_string(), meter);
             }
             if let Some((meter, _)) = egress {
                 network_meters.insert(workload_id.to_string(), meter);
@@ -2158,10 +2415,49 @@ mod tests {
 
         const MB: u64 = 1024 * 1024;
 
+        /// The test VM says it runs and its workload is Running: the state a live VM is read in.
+        fn mark_running(engine: &FakeVmEngine, vm_executor: &VmExecutor, workload_id: &str) {
+            let mut record = vm_executor.state.workload(workload_id).expect("record");
+            let handle = record.vm_handle.clone().expect("handle");
+            engine.observations.lock().unwrap().insert(
+                handle.clone(),
+                VmObservation {
+                    running: true,
+                    status: "running".to_string(),
+                },
+            );
+            // The key the real engine writes beside the VM when it is created.
+            std::fs::write(
+                cloud_hypervisor::name_file(&vm_executor.settings.vm_sockets_dir, &handle),
+                format!("openinfra-{workload_id}"),
+            )
+            .expect("name file");
+            record.phase = WorkloadPhase::Running;
+            vm_executor.state.store_workload(&record).expect("store");
+        }
+
+        /// A fixed answer from the chain for the ordered storage, in GB.
+        struct FixedOrdered(Option<u64>);
+
+        #[async_trait]
+        impl OrderedStorage for FixedOrdered {
+            async fn ordered_storage_gb(&self, _lease_id: u64) -> Result<Option<u64>, String> {
+                Ok(self.0)
+            }
+        }
+
         /// Deploys one VM, then asks for a usage statement once per step, with each step's readings.
         async fn usage_samples(
             readings: Vec<Option<usage::VmmReading>>,
             egress: Vec<u64>,
+        ) -> Vec<UsageSample> {
+            usage_samples_ordered(readings, egress, Some(1)).await
+        }
+
+        async fn usage_samples_ordered(
+            readings: Vec<Option<usage::VmmReading>>,
+            egress: Vec<u64>,
+            ordered: Option<u64>,
         ) -> Vec<UsageSample> {
             let directory = tempfile::tempdir().expect("directory");
             let cache = tempfile::tempdir().expect("cache");
@@ -2181,6 +2477,9 @@ mod tests {
                 .expect("deploy");
             let steps = readings.len();
             assert_eq!(egress.len(), steps);
+            mark_running(&engine, &vm_executor, &workload.to_string());
+            let mut vm_executor = vm_executor;
+            vm_executor.ordered = Some(Arc::new(FixedOrdered(ordered)));
             engine.vmm_readings.lock().unwrap().extend(readings);
             engine.egress_totals.lock().unwrap().extend(egress);
             let mut samples = Vec::new();
@@ -2216,8 +2515,8 @@ mod tests {
             assert_eq!(samples[0].cpu_core_seconds, 0);
             assert_eq!(samples[1].cpu_core_seconds, 3);
             assert_eq!(samples[1].network_egress_mb, 5);
-            // Memory and storage are not billed for a VM yet, and nothing else is claimed.
-            assert_eq!(samples[1].ram_mb_seconds, 0);
+            // The configured memory is billed for the 60 s span: 1024 MB * 60 s (ADR-078 Amendment 3).
+            assert_eq!(samples[1].ram_mb_seconds, 1024 * 60);
         }
 
         #[tokio::test]
@@ -2231,6 +2530,134 @@ mod tests {
             assert_eq!(samples[1].cpu_core_seconds, 0, "no reading, nothing billed");
             // Seconds 2 to 4 are billed once when the VM is seen again; the gap is not counted twice.
             assert_eq!(samples[2].cpu_core_seconds, 2);
+        }
+
+        #[tokio::test]
+        async fn a_running_vm_bills_its_configured_memory_and_disk_per_span() {
+            let hz = usage::clock_ticks_per_second().expect("clock ticks");
+            // The test VM is deployed with 1024 MB of memory and a 1 MiB disk; samples are 60 s apart.
+            let samples =
+                usage_samples(vec![reading(hz, 10, 2), reading(hz, 10, 2)], vec![0, 0]).await;
+            assert_eq!(
+                samples[0].ram_mb_seconds, 0,
+                "the first sample only sets the baseline"
+            );
+            assert_eq!(samples[0].storage_gb_seconds, 0);
+            assert_eq!(samples[1].ram_mb_seconds, 1024 * 60);
+            // The fixture image is 1 MiB, so its disk is 1 MiB * 60 s: under one whole GB-second.
+            assert_eq!(samples[1].storage_gb_seconds, 0);
+            // An idle VM still bills its memory: its CPU did not move, but its VMM was there.
+            assert_eq!(samples[1].cpu_core_seconds, 0);
+        }
+
+        #[tokio::test]
+        async fn a_vm_not_running_bills_no_memory_or_disk() {
+            let hz = usage::clock_ticks_per_second().expect("clock ticks");
+            let samples = usage_samples(
+                vec![reading(hz, 10, 2), None, reading(hz, 10, 2)],
+                vec![0, 0, 0],
+            )
+            .await;
+            assert_eq!(samples[1].ram_mb_seconds, 0);
+            assert_eq!(samples[1].storage_gb_seconds, 0);
+            // The span from the missing reading to the next one is not billed at all.
+            assert_eq!(samples[2].ram_mb_seconds, 0);
+            assert_eq!(samples[2].storage_gb_seconds, 0);
+        }
+
+        #[test]
+        fn an_image_above_a_known_order_is_refused_and_an_unknown_one_never_is() {
+            let gib = 1u64 << 30;
+            // MU44: above the known order, by one byte.
+            assert!(image_exceeds_order(gib + 1, Some(1)));
+            // Exactly the order is not above it.
+            assert!(!image_exceeds_order(gib, Some(1)));
+            // An unknown or zero order never refuses.
+            assert!(!image_exceeds_order(10 * gib, None));
+            assert!(!image_exceeds_order(10 * gib, Some(0)));
+        }
+
+        #[test]
+        fn billed_disk_is_the_smaller_of_the_real_and_the_ordered_size() {
+            // Real 1 MiB, ordered 2 GB: the real disk.
+            assert_eq!(billed_disk_bytes(1 << 20, Some(2)), 1 << 20);
+            // Real 3 GiB, ordered 2 GB: the ordered size.
+            assert_eq!(billed_disk_bytes(3 << 30, Some(2)), 2 << 30);
+            // Unknown or zero order: no disk, never a guess.
+            assert_eq!(billed_disk_bytes(3 << 30, None), 0);
+            assert_eq!(billed_disk_bytes(3 << 30, Some(0)), 0);
+        }
+
+        #[tokio::test]
+        async fn an_unknown_order_bills_memory_but_no_disk() {
+            let hz = usage::clock_ticks_per_second().expect("clock ticks");
+            let samples = usage_samples_ordered(
+                vec![reading(hz, 10, 2), reading(hz, 10, 2)],
+                vec![0, 0],
+                None,
+            )
+            .await;
+            assert_eq!(samples[1].ram_mb_seconds, 1024 * 60, "memory is billed");
+            assert_eq!(samples[1].storage_gb_seconds, 0, "no order, no disk");
+        }
+
+        #[tokio::test]
+        async fn a_read_order_is_kept_with_the_vm_for_a_restart() {
+            let directory = tempfile::tempdir().expect("directory");
+            let cache = tempfile::tempdir().expect("cache");
+            let engine = Arc::new(FakeVmEngine::default());
+            let (bytes, digest) = image_fixture();
+            let mut vm_executor = executor(
+                engine.clone(),
+                directory.path(),
+                bytes,
+                4,
+                cache.path().to_path_buf(),
+            );
+            let workload = Uuid::new_v4();
+            vm_executor
+                .deploy(request(workload, Uuid::new_v4(), &digest))
+                .await
+                .expect("deploy");
+            // Leases are numeric on chain: the order is read for lease 7.
+            let mut record = vm_executor
+                .state
+                .workload(&workload.to_string())
+                .expect("record");
+            record.lease_id = "7".to_string();
+            vm_executor.state.store_workload(&record).expect("store");
+            mark_running(&engine, &vm_executor, &workload.to_string());
+            vm_executor.ordered = Some(Arc::new(FixedOrdered(Some(2))));
+            let handle = vm_executor
+                .state
+                .workload(&workload.to_string())
+                .expect("record")
+                .vm_handle
+                .expect("handle");
+            let hz = usage::clock_ticks_per_second().expect("clock ticks");
+            engine
+                .vmm_readings
+                .lock()
+                .unwrap()
+                .extend([reading(hz, 10, 2), reading(hz, 10, 2)]);
+            engine.egress_totals.lock().unwrap().extend([0, 0]);
+            for step in 0..2u64 {
+                vm_executor
+                    .usage_summary(&workload.to_string(), 1_000 + 60 * step, 3600)
+                    .await
+                    .expect("usage");
+            }
+            let record = std::fs::read_to_string(
+                vm_executor
+                    .settings
+                    .vm_sockets_dir
+                    .join(format!("{handle}.resources")),
+            )
+            .expect("resources");
+            assert!(
+                record.trim_end().ends_with(" 2"),
+                "the read order is kept: {record}"
+            );
         }
 
         #[tokio::test]
@@ -2260,6 +2687,7 @@ mod tests {
             let (_directory, _cache, engine, vm_executor, _key, request) =
                 stale_key_record(WorkloadPhase::Running, true).await;
             own_handle(&vm_executor, &request.workload_id);
+            mark_running(&engine, &vm_executor, request.workload_id.as_str());
             let id = request.workload_id.as_str();
             engine.vmm_readings.lock().unwrap().extend([
                 reading(hz, 10, 2),
@@ -2296,6 +2724,7 @@ mod tests {
             let (_directory, _cache, engine, vm_executor, _key, request) =
                 stale_key_record(WorkloadPhase::Running, true).await;
             own_handle(&vm_executor, &request.workload_id);
+            mark_running(&engine, &vm_executor, request.workload_id.as_str());
             let id = request.workload_id.as_str();
             engine.vmm_readings.lock().unwrap().extend([
                 reading(hz, 10, 2),
@@ -2350,6 +2779,180 @@ mod tests {
                 assert_eq!((sample.cpu_core_seconds, sample.network_egress_mb), (0, 0));
             }
             assert_eq!(engine.vmm_readings.lock().unwrap().len(), 2, "never asked");
+        }
+
+        /// One running VM with 1024 MB of memory, a real disk of 3 GiB and 2 GB ordered.
+        async fn sized_vm() -> (
+            (tempfile::TempDir, tempfile::TempDir),
+            Arc<FakeVmEngine>,
+            VmExecutor,
+            String,
+            String,
+        ) {
+            let (directory, cache, engine, vm_executor, _key, request) =
+                stale_key_record(WorkloadPhase::Running, true).await;
+            let id = request.workload_id;
+            own_handle(&vm_executor, &id);
+            mark_running(&engine, &vm_executor, &id);
+            let handle = handle_for_workload(&id);
+            let root = &vm_executor.settings.vm_sockets_dir;
+            write_vm_resources(root, &handle, 1024, 3 << 30, Some(2));
+            ((directory, cache), engine, vm_executor, id, handle)
+        }
+
+        /// The memory and disk totals after one more statement.
+        async fn sizes(
+            engine: &FakeVmEngine,
+            vm_executor: &VmExecutor,
+            id: &str,
+            now: u64,
+            start_ticks: u64,
+        ) -> (u64, u64) {
+            let hz = usage::clock_ticks_per_second().expect("clock ticks");
+            {
+                let mut readings = engine.vmm_readings.lock().unwrap();
+                readings.clear();
+                readings.push_back(reading(hz, start_ticks, 2));
+            }
+            engine.egress_totals.lock().unwrap().push_back(0);
+            let sample = vm_executor
+                .usage_summary(id, now, 3600)
+                .await
+                .expect("statement");
+            (sample.ram_mb_seconds, sample.storage_gb_seconds)
+        }
+
+        const MINUTE: (u64, u64) = (1024 * 60, 2 * 60);
+
+        #[tokio::test]
+        async fn a_shut_down_vm_whose_vmm_is_alive_bills_no_memory_and_no_disk() {
+            let (_dirs, engine, vm_executor, id, handle) = sized_vm().await;
+            assert_eq!(sizes(&engine, &vm_executor, &id, 1_000, 10).await, (0, 0));
+            assert_eq!(sizes(&engine, &vm_executor, &id, 1_060, 10).await, MINUTE);
+            let shown = |running: bool| {
+                engine
+                    .observations
+                    .lock()
+                    .unwrap()
+                    .get_mut(&handle)
+                    .expect("the VM")
+                    .running = running;
+            };
+            shown(false);
+            assert_eq!(sizes(&engine, &vm_executor, &id, 1_120, 10).await, MINUTE);
+            shown(true);
+            assert_eq!(sizes(&engine, &vm_executor, &id, 1_180, 10).await, MINUTE);
+            let after = sizes(&engine, &vm_executor, &id, 1_240, 10).await;
+            assert_eq!(after, (2 * MINUTE.0, 2 * MINUTE.1));
+        }
+
+        #[tokio::test]
+        async fn a_failed_or_lost_vm_and_a_new_vmm_start_a_new_span() {
+            let (_dirs, engine, vm_executor, id, _handle) = sized_vm().await;
+            sizes(&engine, &vm_executor, &id, 1_000, 10).await;
+            for (at, phase) in [(1_060, WorkloadPhase::Lost), (1_180, WorkloadPhase::Failed)] {
+                set_phase(&vm_executor, &id, phase);
+                assert_eq!(sizes(&engine, &vm_executor, &id, at, 10).await, (0, 0));
+                set_phase(&vm_executor, &id, WorkloadPhase::Running);
+                let back = sizes(&engine, &vm_executor, &id, at + 60, 10).await;
+                assert_eq!(back, (0, 0), "the gap is not billed");
+            }
+            // A new start time is a new run.
+            assert_eq!(sizes(&engine, &vm_executor, &id, 1_300, 11).await, (0, 0));
+            assert_eq!(sizes(&engine, &vm_executor, &id, 1_360, 11).await, MINUTE);
+            // The Agent restarts: its meters are gone, its totals and the VM's record stay.
+            vm_executor.vm_sizes.lock().unwrap().clear();
+            assert_eq!(sizes(&engine, &vm_executor, &id, 9_000, 11).await, MINUTE);
+            let after = sizes(&engine, &vm_executor, &id, 9_060, 11).await;
+            assert_eq!(after, (2 * MINUTE.0, 2 * MINUTE.1));
+        }
+
+        #[tokio::test]
+        async fn a_wall_clock_moved_by_a_day_bills_only_the_time_that_passed() {
+            let (_dirs, engine, mut vm_executor, id, _handle) = sized_vm().await;
+            let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let host = Arc::clone(&clock);
+            vm_executor.usage_clock =
+                Arc::new(move |_| host.load(std::sync::atomic::Ordering::SeqCst));
+            sizes(&engine, &vm_executor, &id, 1_000, 10).await;
+            clock.store(60, std::sync::atomic::Ordering::SeqCst);
+            let after = sizes(&engine, &vm_executor, &id, 1_060 + 86_400, 10).await;
+            assert_eq!(after, MINUTE);
+        }
+
+        #[tokio::test]
+        async fn two_statements_at_once_bill_the_memory_and_disk_of_a_span_once() {
+            let (_dirs, engine, vm_executor, id, _handle) = sized_vm().await;
+            sizes(&engine, &vm_executor, &id, 1_000, 10).await;
+            let hz = usage::clock_ticks_per_second().expect("clock ticks");
+            engine
+                .vmm_readings
+                .lock()
+                .unwrap()
+                .extend([reading(hz, 10, 2), reading(hz, 10, 2)]);
+            engine.egress_totals.lock().unwrap().extend([0, 0]);
+            // The older reading of the two answers last.
+            engine
+                .vmm_reading_delays
+                .lock()
+                .unwrap()
+                .push_back(std::time::Duration::from_millis(100));
+            let (first, second) = tokio::join!(
+                vm_executor.usage_summary(&id, 1_060, 3600),
+                vm_executor.usage_summary(&id, 1_060, 3600)
+            );
+            first.expect("first");
+            let second = second.expect("second");
+            assert_eq!((second.ram_mb_seconds, second.storage_gb_seconds), MINUTE);
+        }
+
+        #[tokio::test]
+        async fn a_vm_without_its_size_record_bills_neither() {
+            let (_dirs, engine, vm_executor, id, handle) = sized_vm().await;
+            let root = &vm_executor.settings.vm_sockets_dir;
+            std::fs::remove_file(cloud_hypervisor::resources_file(root, &handle)).expect("removed");
+            sizes(&engine, &vm_executor, &id, 1_000, 10).await;
+            assert_eq!(sizes(&engine, &vm_executor, &id, 1_060, 10).await, (0, 0));
+        }
+
+        #[tokio::test]
+        async fn a_deploy_refuses_an_image_above_the_known_order_and_keeps_a_known_order() {
+            for (image_gib, accepted) in [(3u64, false), (2, true)] {
+                let directory = tempfile::tempdir().expect("directory");
+                let cache = tempfile::tempdir().expect("cache");
+                let engine = Arc::new(FakeVmEngine::default());
+                let (mut bytes, _) = image_fixture();
+                bytes[24..32].copy_from_slice(&(image_gib << 30).to_be_bytes());
+                let digest = sha256_hex(&bytes);
+                let mut vm_executor = executor(
+                    engine.clone(),
+                    directory.path(),
+                    bytes,
+                    4,
+                    cache.path().to_path_buf(),
+                );
+                vm_executor.settings.vm_disk_limit_bytes = 3 << 30;
+                std::fs::create_dir_all(&vm_executor.settings.vm_sockets_dir).expect("root");
+                vm_executor.ordered = Some(Arc::new(FixedOrdered(Some(2))));
+                let mut request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+                request.lease_id = "7".to_string();
+                match vm_executor.deploy(request).await {
+                    Ok(handle) => {
+                        assert!(accepted, "{image_gib} GiB for 2 GB ordered");
+                        let root = &vm_executor.settings.vm_sockets_dir;
+                        assert_eq!(
+                            read_vm_resources(root, &handle),
+                            Some((1024, image_gib << 30, Some(2)))
+                        );
+                    }
+                    Err(error) => {
+                        assert!(!accepted, "{image_gib} GiB for 2 GB ordered: {error}");
+                        let text = error.to_string();
+                        assert!(text.contains("above the ordered storage of 2 GB"), "{text}");
+                        assert!(engine.created.lock().unwrap().is_empty());
+                    }
+                }
+            }
         }
 
         /// Gives the record a key that no other workload's name holds.
@@ -2627,6 +3230,8 @@ mod tests {
         )
         .expect("executor");
         vm_executor.test_reservation = Some(0);
+        // The tests pass their own sample times, so the meters read those times as the clock.
+        vm_executor.usage_clock = Arc::new(|now| now);
         vm_executor
     }
 
@@ -5212,6 +5817,7 @@ mod tests {
 
     fn proto_vm_deploy_request(workload_id: &str, digest: &str) -> agent_api::proto::DeployRequest {
         agent_api::proto::DeployRequest {
+            image_signer_policy: None,
             tenant_public_key: Vec::new(),
             workload_id: workload_id.to_string(),
             lease_id: Uuid::new_v4().to_string(),
@@ -5695,5 +6301,104 @@ mod privilege_tests {
         assert!(message.contains("needs root"), "{message}");
         assert!(message.contains("uid 1001"), "{message}");
         assert!(check_agent_privilege(0).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod chain_read_tests {
+    use super::*;
+    use agent_chain::payout::{billing_limits_storage_key, decode_billing_limits};
+
+    /// A chain that answers only the storage key it is given; every other method is unused here.
+    struct StorageOnlyChain {
+        key: Vec<u8>,
+        value: Option<Vec<u8>>,
+    }
+
+    /// The encoding `decode_billing_limits` reads: cpu (u32), ram (u64), storage (u64),
+    /// network (u64), funded_at (u64), all little-endian.
+    fn limits_bytes(cpu: u32, ram: u64, storage_gb: u64, network: u64) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&cpu.to_le_bytes());
+        bytes.extend_from_slice(&ram.to_le_bytes());
+        bytes.extend_from_slice(&storage_gb.to_le_bytes());
+        bytes.extend_from_slice(&network.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes
+    }
+
+    #[async_trait]
+    impl agent_chain::ChainVerifier for StorageOnlyChain {
+        fn source_name(&self) -> &'static str {
+            "storage-only test chain"
+        }
+        async fn finalized_head(
+            &self,
+        ) -> Result<agent_chain::FinalizedHead, agent_chain::ChainError> {
+            unimplemented!("not used by the ordered-storage read")
+        }
+        async fn runtime_version(
+            &self,
+        ) -> Result<agent_chain::RuntimeVersionInfo, agent_chain::ChainError> {
+            unimplemented!("not used by the ordered-storage read")
+        }
+        async fn lag_status(&self) -> Result<agent_chain::LagStatus, agent_chain::ChainError> {
+            unimplemented!("not used by the ordered-storage read")
+        }
+        async fn read_storage_finalized(
+            &self,
+            key: &[u8],
+        ) -> Result<Option<Vec<u8>>, agent_chain::ChainError> {
+            Ok(if key == self.key.as_slice() {
+                self.value.clone()
+            } else {
+                None
+            })
+        }
+        async fn read_storage_keys_paged(
+            &self,
+            _prefix: &[u8],
+            _count: u32,
+            _start_key: Option<&[u8]>,
+        ) -> Result<Vec<Vec<u8>>, agent_chain::ChainError> {
+            unimplemented!("not used by the ordered-storage read")
+        }
+        async fn signing_genesis_hash(&self) -> Result<[u8; 32], agent_chain::ChainError> {
+            unimplemented!("not used by the ordered-storage read")
+        }
+        async fn account_nonce(&self, _account: &[u8; 32]) -> Result<u64, agent_chain::ChainError> {
+            unimplemented!("not used by the ordered-storage read")
+        }
+        async fn submit_extrinsic(&self, _extrinsic: &[u8]) -> Result<(), agent_chain::ChainError> {
+            unimplemented!("not used by the ordered-storage read")
+        }
+        fn expected_runtime_version(&self) -> agent_chain::verifier::ExpectedRuntimeVersion {
+            unimplemented!("not used by the ordered-storage read")
+        }
+        fn max_finality_lag(&self) -> u64 {
+            unimplemented!("not used by the ordered-storage read")
+        }
+        fn max_finality_stale(&self) -> std::time::Duration {
+            unimplemented!("not used by the ordered-storage read")
+        }
+    }
+
+    #[tokio::test]
+    async fn the_order_is_read_from_the_billing_limits_of_the_lease() {
+        let chain = Arc::new(StorageOnlyChain {
+            key: billing_limits_storage_key(7),
+            value: Some(limits_bytes(1000, 512, 3, 0)),
+        });
+        let reader = ChainOrderedStorage(chain);
+        assert_eq!(reader.ordered_storage_gb(7).await, Ok(Some(3)));
+        // Another lease has no terms on this chain yet: no order, no disk, no refusal.
+        assert_eq!(reader.ordered_storage_gb(8).await, Ok(None));
+    }
+
+    #[test]
+    fn the_encoding_in_the_test_is_the_one_the_chain_decoder_reads() {
+        let decoded = decode_billing_limits(&limits_bytes(1000, 512, 3, 0)).expect("decode");
+        assert_eq!(decoded.storage_gb, 3);
+        assert_eq!(decoded.ram_mb, 512);
     }
 }

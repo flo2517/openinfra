@@ -42,11 +42,12 @@ type qosPolicyEnvelopeBody struct {
 // resource shape. XOpeninfraEnforced is a clearly-namespaced, additive
 // extension field (real OpenStack clients ignore unrecognized JSON
 // fields, per ADR-031 §1) stating plainly whether tc actually programs a
-// kernel-enforced ceiling for this direction today: true only for
-// egress (agent-executor's rate_limit.rs, ADR-025 §3 -- "targets egress
-// only by default... noted as a known asymmetry, not solved here"),
-// false for ingress, which is a real, committed reservation in the
-// capacity ledger but not yet kernel-enforced on the host side. Stating
+// kernel-enforced ceiling for this direction today: false for both
+// directions. The egress rule in agent-executor's rate_limit.rs (ADR-025
+// §3) shapes what the host transmits, which is what the container
+// receives, so what the container sends is not limited. Ingress is a
+// real, committed reservation in the capacity ledger but not kernel-
+// enforced on the host side either. Stating
 // this directly in the response, rather than only in a code comment, is
 // the same "never silently claim more than is true" discipline ADR-031
 // §4 applies to Nova's approximated container "reboot."
@@ -89,7 +90,7 @@ func bandwidthLimitRuleBodiesFrom(reservation BandwidthReservation) []bandwidthL
 			MaxKbps:            reservation.ReservedEgressMbps * 1000,
 			MaxBurstKbps:       tcBurstKbps,
 			Direction:          "egress",
-			XOpeninfraEnforced: true,
+			XOpeninfraEnforced: false,
 		})
 	}
 	if reservation.ReservedIngressMbps > 0 {

@@ -47,7 +47,7 @@ func signedEntry(t *testing.T, producer *compositesig.PrivateKey, seq uint64, pa
 
 // startEntryNode starts a loopback node that admits the producer and the
 // consumer and holds exactly the given entries. An empty list holds nothing.
-func startEntryNode(t *testing.T, consumer, genesis, provider [32]byte, producer *compositesig.PrivateKey, held []storedEntry) string {
+func startEntryNode(t *testing.T, consumer, genesis, provider [32]byte, producer *compositesig.PrivateKey, held []storedEntry, freed ...uint64) string {
 	t.Helper()
 	dir := t.TempDir()
 	store, err := queuestore.Open(queuestore.Config{
@@ -63,13 +63,29 @@ func startEntryNode(t *testing.T, consumer, genesis, provider [32]byte, producer
 			t.Fatal(err)
 		}
 	}
+	// A freed sequence is settled for the consumer here: this replica no longer
+	// answers it, as a replica that freed the entry does not.
+	for _, seq := range freed {
+		for _, h := range held {
+			if h.e.Sequence != seq {
+				continue
+			}
+			eh, err := queueentry.EntryHash(h.e)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.ApplySettled([]byte("orders"), producer.ShortID(), consumer, seq, eh, false); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	node, err := queuenode.New(queuenode.Config{MaxQueueBytes: 1 << 30, MaxTotalBytes: 8 << 30,
 		Enabled: true, ListenAddr: "127.0.0.1:0", Store: store, Leases: queueLeases{consumer: consumer},
 		Genesis: genesis, Provider: provider, ReplayDir: filepath.Join(dir, "replay"),
 		Admissions: testAdmissions{admitted: &queueregistry.Admitted{
 			QueueID: []byte("orders"), AdmittedAt: 100,
 			Policy: tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 2, RetentionDays: 14, MaxReceives: 3, MaxBytes: 2 << 20,
-				Owner: [32]byte{1}, Producers: [][]byte{producer.PublicKey()}, Consumers: [][32]byte{consumer}},
+				Owner: consumer, Producers: [][]byte{producer.PublicKey()}, Consumers: [][32]byte{consumer}},
 		}},
 		Registry: testHead{height: 100},
 	})

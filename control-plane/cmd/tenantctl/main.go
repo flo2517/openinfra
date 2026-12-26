@@ -190,6 +190,10 @@ func run(args []string) error {
 	flags := flag.NewFlagSet("tenantctl submit", flag.ExitOnError)
 	genesisOpts := genesisFlags(flags)
 	walletPath := flags.String("wallet", "", "the tenant's 32-byte Ed25519 seed file (the wallet that signs the request and becomes the lease's consumer)")
+	signerMode := flags.String("signer-mode", "", "optional signer policy (ADR-052 amendment 2): any or all; needs --signer-key-ids, --image-key, --provider-account and --signer-statement-mailboxes")
+	signerKeyIDs := flags.String("signer-key-ids", "", "comma-separated 32-byte hex signer key ids, one to four: the BLAKE2b-256 of each signer's composite public key")
+	signerProvider := flags.String("provider-account", "", "the provider's account (hex) the spec is for: its signer statement is read and checked before payment, and the provider the chain chooses is checked again before the spec is delivered")
+	signerMailboxes := flags.String("signer-statement-mailboxes", "", "comma-separated mailbox URLs that serve the provider's signer statement, each named once: the newest valid statement must say it enforces, and a majority must answer yes")
 	imageKeyPath := flags.String("image-key", "", "optional: the composite image signing key (tenantctl image-key new); signs the image digest into the spec (ADR-052 §4)")
 	chainRPC := flags.String("chain", "", "the chain's JSON-RPC endpoint; a comma-separated list is tried in order with bounded failover (ADR-064 §4)")
 	mailboxesRaw := flags.String("mailboxes", "", "comma-separated mailbox locators (at most two, ADR-045 §4): the delivery argument AND the PUT targets")
@@ -217,8 +221,10 @@ func run(args []string) error {
 	logsFlag := flags.Bool("logs", false, "give the workload's log objects a write grant at submit (refused until the log reader's checks are merged)")
 	logDayBytes := flags.Uint64("log-day-bytes", 0, "with --logs: the most bytes the logs may write per day (required, above zero; writing stops at the limit, the workload goes on)")
 	logTotalBytes := flags.Uint64("log-total-bytes", 0, "with --logs: the most bytes the logs may write in total (required, above zero)")
-	logKey := flags.String("log-key", "", "with --logs: the storage client key seed file (its grant key comes from `tenantctl object grant-key`)")
+	logKey := flags.String("log-key", "", "with --logs: the wallet's own seed file, which signs the log grant (its grant key comes from `tenantctl object grant-key`)")
+	logObservationKey := flags.String("log-observation-key", "", "with --logs: your observation public key file, which the logs are sealed to; "+observationKeyHelp)
 	logCopy := flags.String("log-copy", "", "with --logs: where the grant copy is saved (default logs-grant-<lease>.json)")
+	logStreams := flags.String("log-streams", "stdout,stderr", "with --logs: the streams the grant covers, stdout, stderr and/or metrics (metrics only when you want the Agent's samples read)")
 	tsiSeedPath := flags.String("tsi-seed", "", "the tenant's 64-byte composite TSI seed file (ADR-050 §1); its public key is sealed into the spec so the Agent can verify SecretUpdates for this workload")
 	functionImage := flags.String("function-image", "", "a serverless function (ADR-061 Stage 1): the image as name@sha256:<64 hex>; replaces --image")
 	functionMemoryMB := flags.Uint("function-memory-mb", 0, "the function's memory, 1..=512 MiB (ADR-061 Q3)")
@@ -253,12 +259,29 @@ func run(args []string) error {
 		return err
 	}
 	var heldRerun *heldLeaseError
+	var logStreamsMask uint8
+	var logPublicKey ed25519.PublicKey
 	if *logsFlag {
+		// Before anything is paid: a wrong name or limits without room must not leave a paid lease without its grant.
+		mask, err := parseStreams(*logStreams)
+		if err != nil {
+			return fmt.Errorf("--log-streams: %w", err)
+		}
+		logStreamsMask = mask
+		if err := checkMetricsRoom(mask, *logDayBytes, *logTotalBytes, uint64(*durationBlocks), io.Discard); err != nil {
+			return err
+		}
 		if err := logsGrantLimits(*logDayBytes, *logTotalBytes); err != nil {
 			return err
 		}
 		if *logKey == "" {
-			return errors.New("--logs needs --log-key (the storage client key seed file)")
+			return errors.New("--logs needs --log-key (the wallet's own seed file)")
+		}
+		if *logObservationKey == "" {
+			return errors.New("--logs needs --log-observation-key (your observation public key file); " + observationKeyHelp)
+		}
+		if _, err := loadObservationPublicKey(*logObservationKey); err != nil {
+			return fmt.Errorf("--log-observation-key: %w (refused before paying)", err)
 		}
 		if *noDeliver {
 			return errors.New("--logs cannot be combined with --no-deliver: the grant goes to the mailboxes after placement")
@@ -269,7 +292,7 @@ func run(args []string) error {
 		if err := logsMailboxCheck(*mailboxesRaw, *allowHTTPMailboxes); err != nil {
 			return err
 		}
-		if err := logsGrantPreflight(*chainRPC, *trustRPC, *mailboxesRaw, *mailboxCA, *allowHTTPMailboxes,
+		if logPublicKey, err = logsGrantPreflight(*chainRPC, *trustRPC, *mailboxesRaw, *mailboxCA, *allowHTTPMailboxes,
 			*logKey, preflightCopyPath(*logCopy), os.Stderr); err != nil {
 			return err
 		}
@@ -396,6 +419,11 @@ func run(args []string) error {
 		return err
 	}
 	defer zeroBytes(seed)
+	if *logsFlag {
+		if err := checkLogKeyIsTheWallet(logPublicKey, ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)); err != nil {
+			return fmt.Errorf("--log-key: %w (refused before paying)", err)
+		}
+	}
 
 	locators := splitLocators(*mailboxesRaw)
 	if len(locators) == 0 || len(locators) > tenantclient.MaxDeliveryLocators {
@@ -440,17 +468,26 @@ func run(args []string) error {
 	// With a database block the managed container is the lease's only container, so the lease's limits
 	// are the database's own limits.
 	specCPU := float32(*cpuMillicores) / 1000.0
+	var dbFiles *tenantdbkeys.Files
 	if *databaseDir != "" {
 		// The keys are read from the directory they were written to, before anything is sent.
 		if function != nil || len(secrets) > 0 {
 			return errors.New("--database-dir takes no --function-* and no --secret: the database's three secrets come from its directory")
 		}
+		if err := refuseRemovedDirectory(*databaseDir); err != nil {
+			return err
+		}
+		if *noDeliver {
+			return errors.New("--no-deliver takes no --database-dir: a database's record is made before its spec is delivered")
+		}
 		files, err := tenantdbkeys.ReadFiles(*databaseDir)
 		if err != nil {
 			return err
 		}
+		dbFiles = &files
 		// DP127: a provider may refuse a database, so the customer reads the notice before anything is paid.
 		fmt.Println(databaseProviderNotice())
+		fmt.Println(databaseRecordNotice())
 		if *storageGB > 1<<20 || *ramMB > 1<<40>>20 {
 			return errors.New("--storage-gb or --ram-mb is out of range for a database")
 		}
@@ -519,14 +556,15 @@ func run(args []string) error {
 		grant := logsGrantOptions{
 			wallet: *walletPath, key: *logKey, chain: *chainRPC, mailboxes: *mailboxesRaw, copyPath: copyPath,
 			lease: leaseID, dayBytes: *logDayBytes, totalBytes: *logTotalBytes,
-			allowHTTP: *allowHTTPMailboxes, mailboxCA: *mailboxCA, trustRPC: *trustRPC,
+			allowHTTP: *allowHTTPMailboxes, mailboxCA: *mailboxCA, trustRPC: *trustRPC, streams: logStreamsMask, observationKey: *logObservationKey,
 		}
 		if err := issueLeaseLogGrant(ctx, grant, *genesisOpts, os.Stdout, os.Stderr); err != nil {
 			fmt.Fprintf(os.Stderr, "the lease %d is placed and its workload runs, but its log grant was not issued: %v\n", leaseID, err)
 			fmt.Fprintf(os.Stderr, "issue it again with: %s\n", logsGrantRetryCommand(leaseID, logsGrantRetry{
 				logKey: *logKey, chain: *chainRPC, mailboxes: *mailboxesRaw, dayBytes: *logDayBytes, totalBytes: *logTotalBytes,
+				streams:   retryStreams(logStreamsMask),
 				allowHTTP: *allowHTTPMailboxes, trustRPC: *trustRPC, mailboxCA: *mailboxCA, genesis: genesisOpts.Explicit,
-				copyPath: copyPath,
+				copyPath: copyPath, observationKey: *logObservationKey,
 			}))
 			return exitCodeError{code: 4, msg: fmt.Sprintf("lease %d placed without its log grant", leaseID)}
 		}
@@ -638,7 +676,16 @@ func run(args []string) error {
 	if database != nil {
 		declaredCPU, declaredRAM, specRAM = declaredCPU+1, declaredRAM+1, 1
 	}
+	// ADR-052 amendment 2: a signer policy is checked before anything is paid. Refused, nothing is funded.
+	if *signerMode != "" && (vm != nil || database != nil) {
+		return tenantclient.ErrSignerPolicyKind
+	}
+	signerPolicy, checkProvider, err := signerPolicyFromFlags(ctx, client, genesis, *signerMode, *signerKeyIDs, *signerProvider, *signerMailboxes, imageSignatures)
+	if err != nil {
+		return fmt.Errorf("%w (nothing was paid by this run)", err)
+	}
 	spec := tenantclient.SpecInputs{
+		ImageSignerPolicy: signerPolicy,
 		WorkloadID:        workload,
 		Image:             *image,
 		Volumes:           volumes,
@@ -656,6 +703,7 @@ func run(args []string) error {
 		ImageSignatures:   imageSignatures,
 	}
 	// Every submit records its spec before it pays so a rerun with a changed option is refused.
+	var orderHash [32]byte
 	{
 		specBytes, err := tenantclient.BuildSpecBytes(spec, salt)
 		if err != nil {
@@ -665,6 +713,7 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
+		orderHash = specHash
 		if storedFound {
 			if err := checkSubmitRecord(stored, specHash); err != nil {
 				return err
@@ -694,9 +743,20 @@ func run(args []string) error {
 			return err
 		}
 	}
+	var beforeDelivery func(context.Context, uint64, tenantclient.FinalizedLease) error
+	if dbFiles != nil {
+		if err := databaseBalanceCheck(ctx, client, orderHash, len(locators), os.Stdout); err != nil {
+			return err
+		}
+		if err := claimDatabaseDirectory(*databaseDir, orderHash); err != nil {
+			return err
+		}
+		beforeDelivery = databaseEpochStep(client, *databaseDir, dbFiles.GroupID, [32]byte(dbFiles.Pin), os.Stdout)
+	}
 	result, err := tenantclient.Submit(ctx, client, tenantclient.SubmitOptions{
-		Spec: spec,
-		Salt: salt,
+		BeforeDelivery: beforeDelivery,
+		Spec:           spec,
+		Salt:           salt,
 		Params: tenantclient.ScheduleParams{
 			Profile:          uint8(profileV),
 			CPUMillicores:    declaredCPU,
@@ -713,7 +773,14 @@ func run(args []string) error {
 		PollInterval:   time.Second,
 		NoDeliver:      *noDeliver,
 		LocatorClients: locatorClients,
+		CheckProvider:  checkProvider,
 	})
+
+	if *databaseDir != "" && result.LeaseID != 0 {
+		if werr := writeDatabaseLease(*databaseDir, result.LeaseID, result.SpecHash); werr != nil {
+			return fmt.Errorf("the order is placed (lease %d) but its lease file is not written: %w", result.LeaseID, werr)
+		}
+	}
 
 	// Report what landed, whatever the outcome (a scheduling decision that
 	// exists but a delivery that failed is reported as such -- never a
@@ -722,6 +789,9 @@ func run(args []string) error {
 		fmt.Printf("lease:        %d\n", result.LeaseID)
 		fmt.Printf("provider:     %x\n", result.Provider)
 		fmt.Printf("check it:     tenantctl status --chain <rpc> --lease-id %d (it says what to do if the lease does not start)\n", result.LeaseID)
+		if errors.Is(err, tenantclient.ErrProviderRefused) {
+			return fmt.Errorf("%w\n%s", err, signerRefusalMoney(result.LeaseID, workload))
+		}
 		if len(volumes) > 0 {
 			fmt.Println(volumeRetentionNotice)
 		}

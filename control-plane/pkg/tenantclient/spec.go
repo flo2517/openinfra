@@ -110,6 +110,9 @@ type SpecInputs struct {
 	// (ADR-052 §4). They ride in the sealed spec, so the spec_hash commits to
 	// them. Optional: an unsigned spec encodes to its pre-change bytes.
 	ImageSignatures []*agentv1.ImageSignature
+	// ImageSignerPolicy, when set, is the signer policy of ADR-052 amendment 2. The caller checks it
+	// before payment (CheckSignerPolicy); the Agent checks it again at deployment.
+	ImageSignerPolicy *agentv1.ImageSignerPolicy
 	// Function, when set, makes this a serverless function spec (ADR-045 Amendment 5,
 	// ADR-061 Stage 1): one function under one reserved lease. The image is then
 	// carried by the function block, so Image must be empty, and deploy-time secrets
@@ -238,6 +241,10 @@ func ValidateFunction(f FunctionInputs) error {
 	return nil
 }
 
+// ErrSignerPolicyKind refuses a signer policy on a workload whose image signatures nobody checks (ADR-052
+// amendment 2).
+var ErrSignerPolicyKind = errors.New("tenantclient: image signatures are not checked for this kind of workload: a VM or a managed database takes no signer policy")
+
 // ErrSpecTooLarge is returned when a spec carrying secrets would not fit one
 // sealed mailbox envelope (tenantsecrets.MaxEnvelopeBytes, 256 KiB).
 var ErrSpecTooLarge = errors.New("tenantclient: the spec does not fit one sealed mailbox envelope")
@@ -282,6 +289,11 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 	// then not mounted, so the data the tenant meant to keep would be lost.
 	if len(inputs.Volumes) > 0 && (inputs.VM != nil || inputs.Function != nil || inputs.Database != nil) {
 		return nil, fmt.Errorf("tenantclient: a VM, a function or a database spec takes no volumes")
+	}
+	// Image signatures are checked for a container and for a function only: with a policy, every provider
+	// refuses a VM and a managed database, so the client refuses them before anything is signed or paid.
+	if inputs.ImageSignerPolicy != nil && (inputs.VM != nil || inputs.Database != nil) {
+		return nil, ErrSignerPolicyKind
 	}
 	if inputs.VM != nil {
 		// A VM spec is a VM and nothing else: no OCI image, no block, no layers, no secrets.
@@ -359,9 +371,10 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 			EgressMbps: inputs.EgressMbps,
 			GpuCount:   inputs.GPUCount,
 		},
-		Runtime:         inputs.Runtime,
-		ImageSignatures: inputs.ImageSignatures,
-		Volumes:         inputs.Volumes,
+		Runtime:           inputs.Runtime,
+		ImageSignatures:   inputs.ImageSignatures,
+		ImageSignerPolicy: inputs.ImageSignerPolicy,
+		Volumes:           inputs.Volumes,
 		// lease_id / lease_end / scheduling_block_hash: deliberately empty
 		// -- the Agent overwrites them from the finalized chain (the module
 		// doc's chain-fills-the-lease-sourced-fields rule).
@@ -373,20 +386,7 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 	}
 	if inputs.Database != nil {
 		request.Image = inputs.Database.Image
-		request.Database = &agentv1.DatabaseBlock{
-			Engine:       "postgres",
-			Version:      18,
-			Image:        inputs.Database.Image,
-			Members:      1,
-			StorageBytes: inputs.Database.StorageBytes,
-			MemoryBytes:  inputs.Database.MemoryBytes,
-			NanoCpus:     inputs.Database.NanoCPUs,
-			PidsLimit:    inputs.Database.PidsLimit,
-			Username:     "tenant",
-			Database:     "app",
-			ServerKey:    append([]byte(nil), inputs.Database.ServerKey...),
-			GroupId:      append([]byte(nil), inputs.Database.GroupID...),
-		}
+		request.Database = DatabaseBlock(*inputs.Database)
 	}
 	if inputs.ImageLayersDigest != "" {
 		request.ImageLayers = &agentv1.ImageLayers{ManifestDigest: inputs.ImageLayersDigest}
@@ -457,4 +457,23 @@ func sameNames(secrets []tenantsecrets.Secret, names []string) bool {
 		}
 	}
 	return len(seen) == len(names)
+}
+
+// DatabaseBlock is the spec's database block for these inputs. The engine and version are the constants the
+// group hash uses, so the order and its record name the same engine (the Agent accepts only these).
+func DatabaseBlock(d DatabaseInputs) *agentv1.DatabaseBlock {
+	return &agentv1.DatabaseBlock{
+		Engine:       DatabaseEngine,
+		Version:      DatabaseEngineVersion,
+		Image:        d.Image,
+		Members:      1,
+		StorageBytes: d.StorageBytes,
+		MemoryBytes:  d.MemoryBytes,
+		NanoCpus:     d.NanoCPUs,
+		PidsLimit:    d.PidsLimit,
+		Username:     "tenant",
+		Database:     "app",
+		ServerKey:    append([]byte(nil), d.ServerKey...),
+		GroupId:      append([]byte(nil), d.GroupID...),
+	}
 }

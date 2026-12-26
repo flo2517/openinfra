@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/envelopesig"
 	"github.com/openinfra/network/internal/hybridkem"
 )
@@ -43,7 +44,18 @@ type SubmitOptions struct {
 	HTTPClient *http.Client
 	// LocatorClients gives a locator its own client (an https mailbox verified against its certificate).
 	LocatorClients map[string]*http.Client
+	// CheckProvider, when set, is asked about the provider the chain chose, before the spec is sealed for it.
+	// The chain chooses, so it can differ from the provider the caller checked before the request. An error
+	// stops the flow with ErrProviderRefused: the lease exists and nothing is delivered.
+	CheckProvider func(ctx context.Context, provider [32]byte) error
+	// BeforeDelivery, when set, runs after CheckProvider and before the provider's encryption key is read and the
+	// spec is sealed. A managed database uses it to make its epoch record final first (ADR-076), so the Agent never
+	// meets a database without a record. An error stops the flow: the lease exists and nothing is delivered.
+	BeforeDelivery func(ctx context.Context, leaseID uint64, lease FinalizedLease) error
 }
+
+// ErrProviderRefused is returned when CheckProvider refuses the provider the chain chose.
+var ErrProviderRefused = errors.New("tenantclient: the provider the chain chose is refused, so nothing is delivered to it")
 
 // LocatorResult is one delivery locator's outcome.
 type LocatorResult struct {
@@ -104,6 +116,10 @@ func Submit(ctx context.Context, c *Client, opts SubmitOptions) (SubmitResult, e
 		return result, err
 	}
 
+	if err := c.refuseRotatedDelivery(ctx); err != nil {
+		return result, err
+	}
+
 	// -- Step 0: the spec's limits are checked once, before anything is signed.
 	if err := ValidateSpecLimits(opts.Spec); err != nil {
 		return result, err
@@ -143,7 +159,13 @@ func Submit(ctx context.Context, c *Client, opts SubmitOptions) (SubmitResult, e
 	if err != nil {
 		return result, err
 	}
-	if _, err := c.SignAndSubmit(ctx, call, nonce, version, genesis); err != nil {
+	// The finalized head before the submit: the extrinsic can only land after it.
+	startBlock, err := blockchainbridge.FinalizedEraAnchor(ctx, c.rpc)
+	if err != nil {
+		return result, fmt.Errorf("read the finalized head before the submit: %w", err)
+	}
+	submitted, err := c.SignAndSubmit(ctx, call, nonce, version, genesis)
+	if err != nil {
 		return result, fmt.Errorf("submit schedule_workload: %w", err)
 	}
 
@@ -158,6 +180,19 @@ func Submit(ctx context.Context, c *Client, opts SubmitOptions) (SubmitResult, e
 		poll = time.Second
 	}
 	leaseID, consumer, err := c.WaitForScheduledWorkload(ctx, result.SpecHash, timeout, poll)
+	if errors.Is(err, ErrTimedOut) {
+		if reason := c.refusalReason(ctx, submitted, startBlock.Number); reason != "" {
+			// Read the order once more: an order that is placed is never called refused, or the customer would
+			// order and pay twice.
+			placedLease, placedFor, placed, readErr := c.ScheduledWorkload(ctx, result.SpecHash)
+			if readErr == nil && !placed {
+				return result, errors.New(RefusalMessage(reason))
+			}
+			if readErr == nil {
+				leaseID, consumer, err = placedLease, placedFor, nil
+			}
+		}
+	}
 	if err != nil {
 		return result, fmt.Errorf("wait for the scheduling decision: %w (the request was submitted; re-running with the SAME spec bytes is the same request -- ADR-038 §2's idempotency returns the same decision)", err)
 	}
@@ -186,6 +221,17 @@ func Submit(ctx context.Context, c *Client, opts SubmitOptions) (SubmitResult, e
 		return result, err
 	}
 	result.Provider = lease.Provider
+	if opts.CheckProvider != nil {
+		if err := opts.CheckProvider(ctx, lease.Provider); err != nil {
+			return result, fmt.Errorf("%w: provider %x (lease %d): %w", ErrProviderRefused, lease.Provider, leaseID, err)
+		}
+	}
+
+	if opts.BeforeDelivery != nil {
+		if err := opts.BeforeDelivery(ctx, leaseID, lease); err != nil {
+			return result, err
+		}
+	}
 
 	// -- Step 3: the provider's published encryption key (absence = not
 	// eligible for v2 -- ADR-045 §3; a loud failure, never a fallback).

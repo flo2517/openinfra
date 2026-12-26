@@ -2,7 +2,26 @@
 
 OpenInfra Network is an MVP of a decentralized provider cloud. Independent providers offer CPU, RAM, storage and network capacity. Workloads are matched to providers and run as Docker containers. A Substrate blockchain records provider identity and stake, leases, availability, reputation, escrowed payments and Reward Points.
 
-> **Status: development MVP.** Everything here runs locally. The chain uses development keys and a `sudo` account, and must never be exposed or reused in production. The long-term goal ([ADR-043](docs/adr/043-control-plane-optional-end-state.md)) is a network where the Control Plane becomes optional. The work towards it is tracked in [issue #255](https://github.com/flo2517/openinfra/issues/255).
+> **Status: development software, not production.** The development stack runs on one machine. There is no public network and no paying customer yet. The chain uses development keys and a `sudo` account, and must never be exposed or reused in production. The long-term goal ([ADR-043](docs/adr/043-control-plane-optional-end-state.md)) is a network where the Control Plane becomes optional. Version-by-version progress is in [`ROADMAP.md`](ROADMAP.md), and the work towards the goal is tracked in [issue #255](https://github.com/flo2517/openinfra/issues/255).
+
+### What works today
+
+State on `main`, from [`ROADMAP.md`](ROADMAP.md) and the code. "Off by default" means an operator must turn it on.
+
+| Service | State |
+|---|---|
+| Containers (Docker, with quotas and isolation) | Works on the development stack. |
+| Private networks between a tenant's workloads (mesh) | On main, off by default. Proven in suite 99. |
+| Image sharing (images pinned by digest) | Works. Image layers are on when a layer source is set. Signature enforcement is off. |
+| Object storage | On main. The full version is in v5.0 (#58). |
+| Queues | On main. Suite 110 passes end to end. There is no on/off switch: a queue node runs only when it is started. |
+| Managed databases | On main, off by default. The Agent turns it on with `OPENINFRA_AGENT_MANAGED_DATABASES=1`. |
+| Virtual machines | On main, off by default. Needs a KVM host. |
+| Serverless functions | On main, off by default. Needs a security review before use. |
+| Own domains and public ingress (gateway) | Gateway on main, off by default. Names the network provides come in a later version (#55). |
+| Logs and metrics | On main, off by default. Logs need `OPENINFRA_TENANT_LOGS_ENABLED`. Metrics need `OPENINFRA_TENANT_METRICS_ENABLED` as well. |
+| Console | Stage C0 on main: a read-only page that reads finalized chain heads in the browser. It signs nothing and holds no key. Offer and provider views are not built yet. |
+| Snapshot restore on another provider | Planned for v4.1. |
 
 ## How it works
 
@@ -34,7 +53,7 @@ The chain lives in [`blockchain/`](blockchain/): a Cargo workspace containing th
 
 | | |
 |---|---|
-| Runtime | `openinfra-runtime`, `spec_version` 39, `transaction_version` 26 ([`runtime/src/lib.rs`](blockchain/runtime/src/lib.rs)) |
+| Runtime | `openinfra-runtime`, `spec_version` 46, `transaction_version` 29 ([`runtime/src/lib.rs`](blockchain/runtime/src/lib.rs)) |
 | SDK | `polkadot-sdk` 2606.0.0, solochain (not a parachain) |
 | Block production | Aura (sr25519), 3 s slots |
 | Finality | GRANDPA (ed25519), justification period 512 |
@@ -60,6 +79,7 @@ The index is the `#[runtime::pallet_index]` in `construct_runtime`. It is part o
 | 17 | `pallet-escrow` | Lease payments: escrow, metering-gated payout, streaming settlement, disputes ([ADR-029](docs/adr/029-metering-billing-escrow-settlement.md)) | `fund_escrow`, `complete_and_payout`, `stream_settle`, `release_payout`, `dispute_escrow` |
 | 18 | `pallet-provider-slashing` | Slashing stake for missed availability, with appeal ([ADR-036](docs/adr/036-provider-slashing-economics.md)) | `record_breach`, `appeal_slash`, `execute_slash` |
 | 19 | `pallet-scheduling` | The on-chain scheduling decision and deploy confirmation ([ADR-038](docs/adr/038-on-chain-workload-orchestration.md)) | `schedule_workload`, `confirm_deployed_by_provider`, `abandon_unstarted_lease`, `set_on_chain_scheduling` |
+| 20 | `pallet-transaction-payment` | Fee payment for signed calls ([ADR-046](docs/adr/046-transaction-fees-and-anti-spam.md)) | |
 | 21 | `pallet-governance` | Validator-quorum governance, two thirds of the active validator set plus a timelock ([ADR-049](docs/adr/049-decentralized-identity-governance-validators.md)) | `propose`, `vote`, `execute`, `expire` |
 | 22 | `pallet-mesh` | Membership of the peer-to-peer WireGuard mesh, by network ([ADR-065](docs/adr/065-p2p-wireguard-mesh.md)). The Agent's use of it is off by default. | see the pallet |
 | 23 | `pallet-storage` | On-chain pointer to a tenant's sealed bucket manifest ([ADR-068](docs/adr/068-storage-nodes-and-encrypted-objects.md) and [ADR-074](docs/adr/074-replicated-manifest-and-onchain-pointer.md)) | see the pallet |
@@ -85,8 +105,8 @@ For storage migrations, see [`blockchain/MIGRATION.md`](blockchain/MIGRATION.md)
 | Path | What it is |
 |---|---|
 | [`blockchain/`](blockchain/) | Substrate node, runtime and pallets (Rust workspace) |
-| [`control-plane/`](control-plane/) | Go module `github.com/openinfra/network`. Binaries in `cmd/` (`controlplane`, `controlplane-admin`, `networkvalidator`, `workloadctl`, `eventwitness`, `frontendrelease`); packages in `internal/` (`providerjoin`, `scheduler`, `orchestrator`, `blockchainbridge`, `workloadapi`, `openstackapi`, `wireguard`, `dashboard`, …); SQL migrations in `migrations/` |
-| [`provider-agent/`](provider-agent/) | Rust workspace with these crates: `agent-core` (identity, local state), `agent-api` (gRPC server), `agent-executor` (Docker/VM execution), `agent-inventory`, `agent-chain` (light client, verifier, chain writes), `agent-tls` (TLS policy), `agent-cli` (the `agent-cli` binary) |
+| [`control-plane/`](control-plane/) | Go module `github.com/openinfra/network`. Binaries in `cmd/`, among them `controlplane`, `controlplane-admin`, `networkvalidator`, `workloadctl`, `tenantctl`, `gateway`, `portal`, `queuenode` and `frontendrelease`; packages in `internal/` (`providerjoin`, `scheduler`, `orchestrator`, `blockchainbridge`, `workloadapi`, `openstackapi`, `wireguard`, `dashboard`, …); SQL migrations in `migrations/` |
+| [`provider-agent/`](provider-agent/) | Rust workspace in `crates/`: `agent-core` (identity, local state), `agent-api` (gRPC server), `agent-executor` (Docker/VM execution), `agent-inventory`, `agent-chain` (light client, verifier, chain writes), `agent-mesh` (WireGuard mesh), `agent-storage`, `agent-snapshot`, `agent-pgdb`, `agent-tls` (TLS policy), `agent-operator` and `agent-cli` (the `agent-cli` binary) |
 | [`protocol/`](protocol/) | Protobuf contracts (`proto/openinfra/{shared,agent,controlplane}/v1`), the source of truth for every cross-process message. Generated Go is committed in `protocol/generated/go`. |
 | [`deployments/`](deployments/) | Local Compose stack, three-node testnet, scripts and operator notes |
 | [`tests/e2e/`](tests/e2e/) | End-to-end suites against the running stack |
@@ -120,12 +140,12 @@ It also generates development certificates and keys, and registers the validator
 
 | Check | How |
 |---|---|
-| Dashboard (read-only): providers, heartbeats, finalized chain progress | <http://127.0.0.1:8080/dashboard/> |
+| Dashboard: providers, heartbeats, finalized chain progress, and the tenant submit and stop routes | <http://127.0.0.1:8080/dashboard/> |
 | Chain health | `curl -H 'content-type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"system_health","params":[]}' http://127.0.0.1:9944/` |
 | Stop, keeping data | `make dev-down` |
 | Stop and wipe PostgreSQL, Redis, chain data and the generated Agent config | `make dev-clean` |
 
-`agent-cli` subcommands: `init`, `doctor`, `join`, `start`, `heartbeat`. `status` is not implemented yet. To run an Agent that serves on a reachable address, see [`deployments/provider-agent.md`](deployments/provider-agent.md).
+The main `agent-cli` subcommands are `init`, `doctor`, `join`, `start`, `heartbeat`, `pause` and `resume`. `status` is not implemented yet and only prints that it is missing. Run `agent-cli --help` for the rest. To run an Agent that serves on a reachable address, see [`deployments/provider-agent.md`](deployments/provider-agent.md).
 
 ### Larger local networks
 
@@ -151,7 +171,7 @@ cd provider-agent && cargo test -p agent-chain
 cd control-plane && go test ./internal/providerjoin/ -run TestJoinCompletesOnlyWithValidSignature -v
 ```
 
-The **E2E suites** in [`tests/e2e/suites/`](tests/e2e/suites/) run against the live Compose stack. Use `make e2e` for all of them, or `tests/e2e/run.sh <suite>` for one.
+The **E2E suites** in [`tests/e2e/suites/`](tests/e2e/suites/) run against the live Compose stack. There are about forty of them, numbered by feature. Use `make e2e` for all of them, or `tests/e2e/run.sh <suite>` for one, for example `tests/e2e/run.sh 00-happy-path`. [`tests/e2e/AGENTS.md`](tests/e2e/AGENTS.md) describes each suite and what it needs. A selection:
 
 | Suite | Covers | In CI |
 |---|---|---|
@@ -164,15 +184,17 @@ The **E2E suites** in [`tests/e2e/suites/`](tests/e2e/suites/) run against the l
 | `60-agent-chain-verify` | Agent verify/pull against the chain | no |
 | `70-agent-spec-delivery` | Spec delivery to a pull Agent, with the attested check | no |
 | `76-secret-rotation` | Tenant secret rotation into a running workload | no |
+| `90-kill-control-plane` | The Control-Plane-kill test (ADR-043 rows K1 to K9), reported row by row | no |
 | `99-mesh` | The WireGuard mesh (needs a real host for the kernel check) | no |
 
-A suite is named as proof of a feature only with a passing run to point to. The passing runs are listed in [`ROADMAP.md`](ROADMAP.md).
+A suite counts as proof of a feature only with a passing run to point to. The passing runs are listed in [`ROADMAP.md`](ROADMAP.md).
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs these jobs:
-- the Control Plane, Provider Agent, Protocol and Blockchain jobs, each running fmt, lint and tests;
+- `control-plane`, `provider-agent`, `protocol` and `blockchain`, each running fmt, lint and tests;
 - `e2e-migrations`;
-- the ADR-048 NIST-curve denylist;
-- an optional runtime benchmarks job.
+- `adr-048-denylist`, which refuses NIST curves;
+- `console` and `tenant-sdk`;
+- `benchmarks`, the runtime benchmarks.
 
 ## Security model
 
@@ -184,6 +206,9 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs these jobs:
 
 ## Known limits
 
+- **Not in production.** There is no public network and no real customer yet. Nothing here should be used to run paid workloads.
+- **Roadmap.** v3.0 (decentralized Control Plane and data) is done. v4.0 (P2P mesh and global fabric) is in progress: the mesh passed its Control-Plane-kill test, while gateway nodes and tenant names are not finished. See [`ROADMAP.md`](ROADMAP.md).
+- **Off by default.** Optional features stay off unless an operator turns them on. These include the mesh, snapshots, VM execution, the image-layer mirror, secret sync, tenant networks, on-chain scheduling and the metering collector. Every switch and its default is in [`docs/feature-switches.md`](docs/feature-switches.md).
 - **Development-only chain.** The genesis authorities are Alice (and Bob), the chain has a development `sudo` account. None of this is production governance or consensus.
 - **The Control Plane is still on the critical path** for workload scheduling unless the on-chain switch is on, and for the parts of spec delivery that ADR-045 has not moved to the Agent yet. Every switch and its default is on [`docs/feature-switches.md`](docs/feature-switches.md).
 - **The scheduler** (`control-plane/internal/scheduler`) is a minimal scorer, not the reputation-vector scheduler described in [`docs/`](docs/).

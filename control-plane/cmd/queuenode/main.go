@@ -192,25 +192,9 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 		return fmt.Errorf("the chain cannot be read; refusing to start: %w", err)
 	}
 	admissions := queueregistry.NewStore()
-	bundleByQueue := map[string]*queueregistry.Bundle{}
-	for _, path := range bundles {
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		b, err := queueregistry.ParseBundle(raw)
-		if err != nil {
-			return fmt.Errorf("%s: %w", path, err)
-		}
-		a, err := admissions.Install(reader, b)
-		if err != nil {
-			return fmt.Errorf("%s: refused: %w", path, err)
-		}
-		bundleByQueue[hex.EncodeToString(b.QueueID)] = b
-		fmt.Fprintf(out, "admitted queue %s at version %d (finalized height %d)\n", hex.EncodeToString(a.QueueID), a.Version, height)
-	}
-	if len(bundles) == 0 {
-		return errors.New("no owner bundle: the node admits nothing without one (pass --bundle)")
+	bundleByQueue, err := admitBundles(reader, admissions, bundles, height, out)
+	if err != nil {
+		return err
 	}
 
 	presentKey, err := presentKeyReader(*chainRPC)
@@ -276,6 +260,7 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 	for _, qhex := range startOrder(bundleByQueue, store.QueueBytes) {
 		b := bundleByQueue[qhex]
 		store.SetQueueProducers(b.QueueID, len(b.Policy.Producers))
+		store.SetQueueRetentionDays(b.QueueID, b.Policy.RetentionDays)
 		closed, err := node.ReserveQueueAt(b.QueueID, b.Policy.MaxBytes)
 		if err != nil {
 			fmt.Fprintf(out, "queue %s is not served by this node: %v\n", qhex, err)
@@ -312,7 +297,8 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 		}
 	}
 	if *sweepEvery > 0 {
-		go sweepLoop(store, *sweepEvery, out, stop)
+		current := func() error { return refreshAdmissions(reader, admissions, bundleByQueue) }
+		go sweepLoop(store, current, *sweepEvery, out, stop)
 	}
 	if tlsSt != nil && signerAll != nil {
 		// a renewal gets the start's check, under the provider's present key at the finalized head.
@@ -330,6 +316,55 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 		go certReloadLoop(rl, certReloadEvery, stop)
 	}
 	<-stop
+	return nil
+}
+
+// admitBundles admits each bundle against the chain and returns the admitted ones by queue id. A bundle that does
+// not parse or that the chain refuses is named and left out, and the other queues are served. A chain that
+// cannot be read refuses nothing for good, so it stops the start, as before: a queue must not stay out until the next
+// restart because of one failed read.
+func admitBundles(chain queueregistry.Chain, admissions *queueregistry.Store, paths []string, height uint64,
+	out io.Writer) (map[string]*queueregistry.Bundle, error) {
+	byQueue := map[string]*queueregistry.Bundle{}
+	for _, path := range paths {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		b, err := queueregistry.ParseBundle(raw)
+		if err != nil {
+			fmt.Fprintf(out, "%s is not served by this node: %v\n", path, err)
+			continue
+		}
+		a, err := admissions.Install(chain, b)
+		if errors.Is(err, queueregistry.ErrChainUnreadable) {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		if err != nil {
+			fmt.Fprintf(out, "queue %x (%s) is not served by this node: refused: %v\n", b.QueueID, path, err)
+			continue
+		}
+		byQueue[hex.EncodeToString(b.QueueID)] = b
+		fmt.Fprintf(out, "admitted queue %x at version %d (finalized height %d)\n", a.QueueID, a.Version, height)
+	}
+	if len(byQueue) == 0 {
+		return nil, errors.New("no owner bundle was admitted: the node admits nothing without one (pass --bundle)")
+	}
+	return byQueue, nil
+}
+
+// refreshAdmissions re-checks every admitted queue against the chain, as a request does. A queue the chain has moved
+// past lapses here and is not an error; only a chain that cannot be read is.
+func refreshAdmissions(chain queueregistry.Chain, admissions *queueregistry.Store, byQueue map[string]*queueregistry.Bundle) error {
+	for _, b := range byQueue {
+		a, ok := admissions.Admitted(b.QueueID)
+		if !ok {
+			continue
+		}
+		if err := a.Current(chain); err != nil && !a.Lapsed() {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -352,8 +387,10 @@ func repairLoop(auto *queuenode.AutoRepair, stop <-chan struct{}) {
 
 // sweepLoop frees acked segments past retention on a timer and reports each
 // pass that freed something, with the running total. Without a consumer list
-// Sweep frees nothing, so the loop is harmless on a node with no policy.
-func sweepLoop(store *queuestore.Store, every time.Duration, out io.Writer, stop <-chan struct{}) {
+// Sweep frees nothing, so the loop is harmless on a node with no policy. current re-checks the admissions first
+// : a node that gets no request would otherwise free by a reader list the chain has moved past. A pass
+// whose check cannot read the chain frees nothing.
+func sweepLoop(store *queuestore.Store, current func() error, every time.Duration, out io.Writer, stop <-chan struct{}) {
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
@@ -361,6 +398,10 @@ func sweepLoop(store *queuestore.Store, every time.Duration, out io.Writer, stop
 		case <-stop:
 			return
 		case <-t.C:
+			if err := current(); err != nil {
+				fmt.Fprintf(out, "sweep: nothing is freed this time: %v\n", err)
+				continue
+			}
 			n, err := store.Sweep()
 			if err != nil {
 				fmt.Fprintf(out, "sweep: %v\n", err)

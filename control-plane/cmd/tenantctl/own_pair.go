@@ -121,7 +121,7 @@ func postOwnPair(base string, body []byte) (int, string, error) {
 	}
 	defer resp.Body.Close()
 	reply, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	return resp.StatusCode, strings.TrimSpace(string(reply)), nil
+	return resp.StatusCode, gatewayWords(reply), nil
 }
 
 // pairInputs are the lease and the chain facts the pair is built on.

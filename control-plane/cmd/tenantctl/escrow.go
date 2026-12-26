@@ -264,11 +264,14 @@ func runEscrowFund(ctx context.Context, req escrowFundRequest, stdin io.Reader, 
 	if err != nil {
 		return err
 	}
-	signer := client.Account()
 	genesis, err := resolveSigningGenesis(ctx, client, req.wallet, req.genesis, os.Stderr)
 	if err != nil {
 		return err
 	}
+	if err := client.ActForItsAccount(ctx); err != nil {
+		return err
+	}
+	signer := client.Account()
 	lease, leaseFound, err := client.Lease(ctx, req.lease)
 	if err != nil {
 		return fmt.Errorf("read lease %d: %w", req.lease, err)
@@ -279,6 +282,15 @@ func runEscrowFund(ctx context.Context, req escrowFundRequest, stdin io.Reader, 
 	}
 	if err := checkFundable(leaseFound, lease, signer, req.provider, existing, escrowFound); err != nil {
 		return fmt.Errorf("refusing to fund lease %d: %w", req.lease, err)
+	}
+	// A scheduled lease's usage limits must equal the figures it reserved, or the escrow call fails inside its block
+	// (UsageLimitsMismatch) and nothing says why. Refused here, with the figures to pass.
+	if scheduled, found, err := blockchainbridge.FinalizedScheduledLimits(ctx, client.RPC(), req.lease); err != nil {
+		return fmt.Errorf("read the scheduled figures of lease %d: %w", req.lease, err)
+	} else if found {
+		if err := checkEscrowLimitsAgainstSchedule(req.limits, scheduled); err != nil {
+			return err
+		}
 	}
 	free, err := client.FreeBalance(ctx)
 	if err != nil {
@@ -435,4 +447,15 @@ func describeUnfinalizedEscrow(ctx context.Context, client *tenantclient.Client,
 	}
 	free, _ := client.FreeBalance(ctx)
 	return fmt.Sprintf("submitted %s and not in the transaction pool any more: it was included and failed, or dropped. The tenant's free balance is %d; check the chain's events for that extrinsic before retrying", hash, free)
+}
+
+// checkEscrowLimitsAgainstSchedule refuses escrow limits that differ from the figures the lease reserved, and names
+// the figures to pass. The escrow call is only accepted with exactly these CPU, RAM and storage values.
+func checkEscrowLimitsAgainstSchedule(given, scheduled blockchainbridge.OnchainUsageLimits) error {
+	if given.CPUMillicores == scheduled.CPUMillicores && given.RAMMB == scheduled.RAMMB && given.StorageGB == scheduled.StorageGB {
+		return nil
+	}
+	return fmt.Errorf("the escrow's limits (cpu %d millicores, ram %d MB, storage %d GB) differ from the figures the lease reserved (cpu %d, ram %d, storage %d): pass --cpu-millicores %d --ram-mb %d --storage-gb %d",
+		given.CPUMillicores, given.RAMMB, given.StorageGB, scheduled.CPUMillicores, scheduled.RAMMB, scheduled.StorageGB,
+		scheduled.CPUMillicores, scheduled.RAMMB, scheduled.StorageGB)
 }

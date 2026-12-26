@@ -732,7 +732,7 @@ pub fn spec_hash_v2(spec_bytes: &[u8]) -> [u8; 32] {
 
 /// Fields whose absence from an old Agent would silently drop a block (ADR-045 Amendment 6):
 /// 17 (image layers), 18 (serverless function block), 19 (database block).
-pub const MUST_UNDERSTAND_FIELDS: &[u32] = &[17, 18, 19, 20];
+pub const MUST_UNDERSTAND_FIELDS: &[u32] = &[14, 17, 18, 19, 20];
 
 /// The commitment of a spec (ADR-045 Amendment 6). The domain is chosen from the spec's own
 /// top-level fields: v3 when any must-understand field is present, v2 otherwise. Only the
@@ -984,6 +984,20 @@ mod spec_commitment_tests {
             "a different key is a different spec, so the commitment refuses an altered key"
         );
         assert!(!needs_v3(&top_level_fields(&plain).unwrap()));
+    }
+
+    /// The database block (field 19) that tenantctl sends carries field 14 = 1. Admission on the
+    /// delivery path must not refuse it on the list alone: specdelivery owns the switch and refuses
+    /// the block there, with a named reason, unless the managed database switch is on.
+    #[test]
+    fn a_database_block_spec_is_admitted_to_specdelivery_by_this_build() {
+        let mut spec = vec![0xa5u8; SPEC_SALT_BYTES];
+        spec.extend_from_slice(&[0x9a, 0x01, 0x02, 0x70, 0x01]); // field 19 holding field 14 = 1
+        assert_eq!(
+            admit_spec_fields(&spec, crate::delivery::SUPPORTED_DEPLOY_FIELDS),
+            Ok(()),
+            "a build with the database path must pass field 19 on to specdelivery"
+        );
     }
 
     /// Field 20 is admitted only by a build that supports it: an Agent whose supported list

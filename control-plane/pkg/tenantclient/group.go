@@ -235,6 +235,9 @@ func SubmitGroup(ctx context.Context, c *Client, opts GroupSubmitOptions) (Group
 	if err != nil {
 		return plan.result, err
 	}
+	if err := c.refuseRotatedDelivery(ctx); err != nil {
+		return plan.result, err
+	}
 	result, specs, hashes, call, version := plan.result, plan.specs, plan.hashes, plan.call, plan.version
 	n := len(opts.Replicas)
 	genesis, err := c.signingGenesis(ctx)
