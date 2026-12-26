@@ -101,11 +101,14 @@ new_tenant() {
     "$account:storage-tenant" >"$work/fund-$name.log" 2>&1 || fail "funding $name: $(cat "$work/fund-$name.log")"
   echo "$account"
 }
-# The owner funds three escrows of up to ESCROW_MAX_CHARGE each (test money, as suite 108 does), so the owner's
+# The owner funds its two escrows (test money, as suite 108 does), so the owner's
 # wallet is funded with their total, and each escrow lasts through the suite at realistic use.
-ESCROW_MAX_CHARGE=250000
-owner_account="$(new_tenant owner $((3 * ESCROW_MAX_CHARGE + 1120)))"
-other_account="$(new_tenant other)"
+# The database lease gets 250000; the customer's and the other tenant's leases get 100000 each. Each tenant is
+# funded with what its own escrows need plus the fee float, so the two funds total under the funder's balance.
+DB_MAX_CHARGE=250000
+LEASE_MAX_CHARGE=100000
+owner_account="$(new_tenant owner $((DB_MAX_CHARGE + LEASE_MAX_CHARGE + 1120)))"
+other_account="$(new_tenant other $((LEASE_MAX_CHARGE + 1120)))"
 
 # One loopback mailbox for the Agent and the orders (as suites 99, 110 do).
 mailbox_port=$((28106 + ${OPENINFRA_PORT_OFFSET:-0}))
@@ -220,7 +223,7 @@ lease_line="$(grep -nE 'lease[ =:]+[0-9]+' "$work/order.txt" | head -1 | cut -d:
 # starts no container: "its escrow is refused: the lease has no escrow".
 owner_key="$work/owner.key"
 fund_escrow() {
-  local lease="$1" wallet="$2" out="$3" cpu="$4" ram="$5" provider state rc start end before after
+  local lease="$1" wallet="$2" out="$3" cpu="$4" ram="$5" max_charge="${6:-$LEASE_MAX_CHARGE}" provider state rc start end before after
   # The lease must be final on the chain before its escrow is funded: a lease read before its scheduling is final
   # has no state for the escrow to attach to.
   wait_until 120 3 "lease $lease is Created at the finalized head" bash -c "$tenantctl status --chain $chain --lease-id $lease | grep -qE 'state: +(Created|Active)$'" \
@@ -233,7 +236,7 @@ fund_escrow() {
   start="$(date +%s)"
   set +e
   "$tenantctl" escrow fund --wallet "$wallet" --chain "$chain" --lease "$lease" --provider "$provider" \
-    --max-charge "$ESCROW_MAX_CHARGE" --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 --schema 1 \
+    --max-charge "$max_charge" --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 --schema 1 \
     --cpu-millicores "$cpu" --ram-mb "$ram" --storage-gb 1 --network-mb-per-second 0 --yes >"$out" 2>&1
   rc=$?
   set -e
@@ -247,7 +250,7 @@ fund_escrow() {
 }
 # A database lease declares its block's limits plus 1 millicore and 1 MB (tenantctl main.go, DK1). The escrow must
 # name the declared figures exactly (UsageLimitsMismatch), so the database's escrow takes 501 and 129.
-fund_escrow "$db_lease" "$owner_key" "$work/escrow-db.txt" 501 129
+fund_escrow "$db_lease" "$owner_key" "$work/escrow-db.txt" 501 129 "$DB_MAX_CHARGE"
 
 log "2. the lease is active; a customer container of the same tenant logs in by name, certificate checked"
 wait_until 300 5 "the database lease reads as active" bash -c "$tenantctl status --chain $chain --lease-id $db_lease | grep -qE 'state: +Active$'" \
