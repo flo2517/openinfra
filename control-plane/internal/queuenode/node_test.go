@@ -55,12 +55,13 @@ func (f fakeAdmissions) Admitted(id []byte) (*queueregistry.Admitted, bool) {
 	return a, ok
 }
 
-// admitFor returns an admission for queueID listing the given producer and consumer.
+// admitFor returns an admission for queueID listing the given producer and consumer. The consumer is the owner
+// too: the owner's lease is the one a read names (the lease must belong to the queue's owner).
 func admitFor(queueID []byte, producer []byte, consumer [32]byte) fakeAdmissions {
 	return fakeAdmissions{string(queueID): &queueregistry.Admitted{
 		QueueID: queueID, AdmittedAt: 1000,
 		Policy: tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 14, MaxReceives: 3, MaxBytes: 16 << 20,
-			Owner: [32]byte{1}, Producers: [][]byte{producer}, Consumers: [][32]byte{consumer}},
+			Owner: consumer, Producers: [][]byte{producer}, Consumers: [][32]byte{consumer}},
 	}}
 }
 

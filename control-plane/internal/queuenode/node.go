@@ -320,7 +320,7 @@ func (n *Node) admitConsumer(queueID []byte, account [32]byte) error {
 		return err
 	}
 	if !a.AllowsConsumer(account) {
-		return errors.New("caller is not a listed consumer of this queue")
+		return errNotAReader
 	}
 	return nil
 }
@@ -597,27 +597,21 @@ func (n *Node) unary(path string, op func(msg []byte, caller callerauth.Request)
 		}
 		frame := frameOf(msg)
 		req.BodyHash = sha256.Sum256(frame)
-		// Order (ADR-067, QG200): the lease first, then the key in force, then the signature, then the replay
-		// record. A refused stranger cannot fill the replay log, and an unreadable key is never a fallback.
-		// Q3: the lease is checked before any replay record is written, so a
-		// refused stranger cannot fill the replay log. Append needs a known lease;
-		// Receive, Ack and DeadLetters need the caller to be its consumer.
-		if path == PathAppend {
-			// Producers append under a lease they hold; the queue registry (Q1)
-			// will decide which producers a queue accepts.
-			_, ok, err := n.consumerOf(req, req.LeaseID)
-			if err != nil {
+		// Order (ADR-067): the lease first, then the key in force, then the signature, then the queue's reader list,
+		// then the replay record. A refused stranger cannot fill the replay log, and an unreadable key is never a
+		// fallback. Before the signature only the stored policy and the bounded lease read are used, and every
+		// refusal reads the same: a caller who proved nothing causes no other chain read and learns no list.
+		var queueID []byte
+		if !nodeKeyRoute(path) {
+			if queueID, err = queueIDOf(path, msg); err != nil {
 				return nil, err
 			}
-			if !ok {
-				return nil, status.Error(codes.PermissionDenied, "append needs a known lease")
+			if err := n.ownersLease(req, queueID); err != nil {
+				return nil, refusal(err)
 			}
-		} else if path == PathRepairAnswer || path == PathRepairRead || path == PathSettledState {
-			// QG56: a repair caller is a provider of the replica set, not a lease consumer.
-			// The route checks that membership itself (repairCaller) against the admitted commitment.
-		} else if err := n.leaseConsumer(req); err != nil {
-			return nil, refusal(err)
 		}
+		// A repair caller is a provider of the replica set and holds no lease: its route checks that membership
+		// itself (repairCaller) against the admitted commitment.
 		// The signature is checked under the key in force for the account. An account whose key cannot
 		// be read is refused, not checked under the account bytes. The repair routes are signed by a node
 		// key, which is not a chain identity: repairCaller ties the account to the certificate's node key,
@@ -636,6 +630,12 @@ func (n *Node) unary(path string, op func(msg []byte, caller callerauth.Request)
 		}
 		if err := callerauth.VerifyUnder(req, n.cfg.Genesis, frame, key); err != nil {
 			return nil, status.Error(codes.PermissionDenied, err.Error())
+		}
+		if !nodeKeyRoute(path) && path != PathAppend {
+			// The stored list, so that an unlisted caller costs no chain read. The operation checks the current one.
+			if a, ok := n.cfg.Admissions.Admitted(queueID); !ok || !a.AllowsConsumer(req.Account) {
+				return nil, status.Error(codes.PermissionDenied, errNotAReader.Error())
+			}
 		}
 		if replayPaths[path] {
 			if err := n.replay.take(replayKey(req), req.ExpiresAt, uint64(n.cfg.Now().Unix())); err != nil {
@@ -723,8 +723,8 @@ func frameOf(msg []byte) []byte {
 	return out
 }
 
-// doAppend stores the entry. QG218: the caller's account is not passed on here. An append needs only a known
-// lease, so the account is not proven to be the lease's owner, and nothing below uses it. The entry's own
+// doAppend stores the entry. The caller's account is not used here: an append needs a live lease of the queue's
+// owner and a producer on the queue's list, and the account that signs the call proves neither. The entry's own
 // producer signature is what the store keeps.
 func (n *Node) doAppend(msg []byte, caller callerauth.Request) (proto.Message, error) {
 	var b queuev1.AppendRequest
@@ -887,11 +887,8 @@ func (n *Node) doReceive(msg []byte, caller callerauth.Request) (proto.Message, 
 	if err := proto.Unmarshal(msg, &b); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	if err := n.leaseConsumer(caller); err != nil {
-		return nil, refusal(err)
-	}
-	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
-		return nil, admitError(err)
+	if err := n.admitReader(caller, b.QueueId); err != nil {
+		return nil, err
 	}
 	var pk [32]byte
 	copy(pk[:], b.ProducerKey)
@@ -927,20 +924,14 @@ const DeadLetterPageBytes = 2 << 20
 
 // doDeadLetterRead returns the caller's own dead-lettered entries with their
 // bodies. It is read-only and uses the same checks as DeadLetters: the caller
-// must be the consumer on the policy and the consumer of the lease.
+// must be a listed consumer, under a live lease of the queue's owner.
 func (n *Node) doDeadLetterRead(msg []byte, caller callerauth.Request) (proto.Message, error) {
 	var b queuev1.DeadLetterReadRequest
 	if err := proto.Unmarshal(msg, &b); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
-		return nil, admitError(err)
-	}
-	if err := n.leaseConsumer(caller); err != nil {
-		return nil, refusal(err)
-	}
-	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
-		return nil, admitError(err)
+	if err := n.admitReader(caller, b.QueueId); err != nil {
+		return nil, err
 	}
 	var pk [32]byte
 	copy(pk[:], b.ProducerKey)
@@ -975,15 +966,67 @@ func (n *Node) doDeadLetterRead(msg []byte, caller callerauth.Request) (proto.Me
 	return out, nil
 }
 
-// leaseConsumer enforces E4: the caller must be the lease's consumer on
-// finalized chain state, even when the gate passed.
-func (n *Node) leaseConsumer(req callerauth.Request) error {
-	consumer, ok, err := n.consumerOf(req, req.LeaseID)
+var (
+	errNotAReader = errors.New("caller is not a listed consumer of this queue")
+	// errNoOwnersLease is one text for every case, so it tells a stranger nothing about the queue.
+	errNoOwnersLease = errors.New("the queue is not admitted to this node, or the lease named is not a live lease of the queue's owner on this provider")
+)
+
+// queueIDOf reads the queue id of a send, a read, an ack or a dead-letter request.
+func queueIDOf(path string, msg []byte) ([]byte, error) {
+	var b interface {
+		proto.Message
+		GetQueueId() []byte
+	}
+	switch path {
+	case PathAppend:
+		b = &queuev1.AppendRequest{}
+	case PathReceive:
+		b = &queuev1.ReceiveRequest{}
+	case PathAck:
+		b = &queuev1.AckRequest{}
+	case PathDeadLetters:
+		b = &queuev1.DeadLettersRequest{}
+	case PathDeadLetterRead:
+		b = &queuev1.DeadLetterReadRequest{}
+	default:
+		return nil, status.Error(codes.PermissionDenied, "no lease rule for this route")
+	}
+	if err := proto.Unmarshal(msg, b); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	return b.GetQueueId(), nil
+}
+
+// ownersLease is the lease rule of a queue (ADR-067 Amendment 3): the lease named must be live on this provider and
+// belong to the queue's owner. The queue's lists decide who may send or read under it. The owner comes from the
+// installed policy, whose owner never changes for a queue id (queueregistry.Store.Install).
+func (n *Node) ownersLease(req callerauth.Request, queueID []byte) error {
+	if n.cfg.Admissions == nil {
+		return errNoOwnersLease
+	}
+	a, ok := n.cfg.Admissions.Admitted(queueID)
+	if !ok {
+		return errNoOwnersLease
+	}
+	consumer, live, err := n.consumerOf(req, req.LeaseID)
 	if err != nil {
 		return err
 	}
-	if !ok || consumer != req.Account {
-		return errors.New("caller is not the consumer of this lease")
+	if !live || consumer != a.Policy.Owner {
+		return errNoOwnersLease
+	}
+	return nil
+}
+
+// admitReader is the check of every read, ack and dead-letter operation: the owner's lease, then the current
+// admission and its list. The admission is read last, so a slow lease read cannot let an old list through.
+func (n *Node) admitReader(caller callerauth.Request, queueID []byte) error {
+	if err := n.ownersLease(caller, queueID); err != nil {
+		return refusal(err)
+	}
+	if err := n.admitConsumer(queueID, caller.Account); err != nil {
+		return admitError(err)
 	}
 	return nil
 }
@@ -993,14 +1036,8 @@ func (n *Node) doAck(msg []byte, caller callerauth.Request) (proto.Message, erro
 	if err := proto.Unmarshal(msg, &b); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
-		return nil, admitError(err)
-	}
-	if err := n.leaseConsumer(caller); err != nil {
-		return nil, refusal(err)
-	}
-	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
-		return nil, admitError(err)
+	if err := n.admitReader(caller, b.QueueId); err != nil {
+		return nil, err
 	}
 	var pk [32]byte
 	copy(pk[:], b.ProducerKey)
@@ -1034,14 +1071,8 @@ func (n *Node) doDeadLetters(msg []byte, caller callerauth.Request) (proto.Messa
 	if err := proto.Unmarshal(msg, &b); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
-		return nil, admitError(err)
-	}
-	if err := n.leaseConsumer(caller); err != nil {
-		return nil, refusal(err)
-	}
-	if err := n.admitConsumer(b.QueueId, caller.Account); err != nil {
-		return nil, admitError(err)
+	if err := n.admitReader(caller, b.QueueId); err != nil {
+		return nil, err
 	}
 	var pk [32]byte
 	copy(pk[:], b.ProducerKey)

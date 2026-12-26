@@ -383,8 +383,8 @@ rotation makes an old ack unverifiable. A replica that removed an entry answers 
    gone. This amendment is the exception, and "Space" names it since the acceptance.
    **A consumer added later.** An entry freed under rule 4 is not kept for a consumer added to the policy after the mark,
    and this replica cannot restore it for that consumer. Decided 2026-12-25 by the owner (Florian): the owner may add such a
-   consumer, with a notice. The command that adds it states, for each producer, from which sequence the consumer starts, and
-   the freed entries before that sequence are not delivered to it.
+   consumer, with a notice. The command that writes the new policy version says that freed entries are not delivered to an added
+   consumer, and that consumer's first read states, for its producer, from which sequence it starts.
    **Providers that are only late.** A provider that has not caught up shows the entry as not held, but its first
    retained sequence is not above it, so it is not counted. Only a provider that has freed the entry counts.
 5. **Walk and limits.** The asker walks the whole queue, a window at a time, not the same oldest sequences each round

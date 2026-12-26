@@ -59,6 +59,11 @@ type callSpec struct {
 // manifestCalls is the allowed vocabulary. Order does not matter for lookup;
 // it follows the manifest for review.
 var manifestCalls = []callSpec{
+	// pallet-epoch: the database's record (ADR-076 Amendment 1). Create and remove only; advance is not in the vocabulary.
+	{Name: "create", Pallet: EpochPalletIndex, Index: EpochCreateCallIndex, Args: []argSpec{
+		{"resource", kindBytes32}, {"writer", kindAccount}, {"group_hash", kindBytes32},
+	}},
+	{Name: "remove", Pallet: EpochPalletIndex, Index: EpochRemoveCallIndex, Args: []argSpec{{"resource", kindBytes32}}},
 	{Name: "schedule_workload", Pallet: SchedulingPalletIndex, Index: ScheduleWorkloadCallIndex, Args: []argSpec{
 		{"workload_id_hash", kindBytes32}, {"profile", kindU8}, {"requirements", kindRequirements},
 		{"constraints", kindConstraints}, {"duration", kindU32}, {"spec_version", kindU8}, {"delivery", kindLocators},

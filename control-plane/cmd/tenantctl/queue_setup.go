@@ -168,6 +168,10 @@ func runQueueSetup(args []string, out io.Writer) error {
 	if err := writeStateAtomic(*outPath, blob); err != nil {
 		return fmt.Errorf("write --out: %w", err)
 	}
+	if v > 1 {
+		// ADR-084 Amendment 5, rule 4: the owner may add a consumer after entries were freed, with a notice.
+		fmt.Fprint(readNoticeWriter, "notice: a consumer that this version adds does not receive the entries the replicas have already freed; its first read states the sequence it starts at\n")
+	}
 	return json.NewEncoder(out).Encode(map[string]any{"queue_id": hex.EncodeToString(queueID), "version": v, "file": *outPath})
 }
 

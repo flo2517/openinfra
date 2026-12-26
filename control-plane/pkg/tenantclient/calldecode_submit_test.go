@@ -40,6 +40,8 @@ func (n *fakeSubmitNode) serve(t *testing.T) *httptest.Server {
 			result = `{"number":"0x2a"}`
 		case "system_accountNextIndex":
 			result = `0`
+		case "state_getStorage":
+			result = `null` // no rotation on this chain: the key acts for itself
 		case "author_submitExtrinsic":
 			n.submitted++
 			result = `"0x` + fmt.Sprintf("%064x", 1) + `"`
