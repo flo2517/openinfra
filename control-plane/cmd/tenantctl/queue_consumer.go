@@ -21,11 +21,17 @@ import (
 // reorders, skips or forks the chain is refused by the record, though not
 // prevented: nothing here can be proven against a lying node.
 type consumerRecord struct {
-	QueueID        string         `json:"queue_id"`
-	ProducerKey    string         `json:"producer_key"`
-	AckedSequence  uint64         `json:"acked_sequence"`
-	AckedEntryHash string         `json:"acked_entry_hash"`
-	Delivered      *consumerEntry `json:"delivered,omitempty"`
+	QueueID        string `json:"queue_id"`
+	ProducerKey    string `json:"producer_key"`
+	AckedSequence  uint64 `json:"acked_sequence"`
+	AckedEntryHash string `json:"acked_entry_hash"`
+	// StartedAt is the first sequence this reader took when it had no record and
+	// the replicas no longer offered the entries before it: they were freed
+	// (ADR-084 Amendment 5), or this account settled them before its record was
+	// lost. Zero for a reader that
+	// started at the queue's first entry.
+	StartedAt uint64         `json:"started_at,omitempty"`
+	Delivered *consumerEntry `json:"delivered,omitempty"`
 	// Owed lists replicas that have not yet accepted an ack this consumer
 	// reached a quorum on. The next run retries them before it reads (Amendment 5).
 	Owed []owedAck `json:"owed,omitempty"`
@@ -169,7 +175,8 @@ func (r *consumerRecord) acceptDelivery(seq uint64, entryHash, prev [32]byte) er
 	if err != nil {
 		return err
 	}
-	if !bytes.Equal(prev[:], last[:]) {
+	// A reader that started here has no acknowledged entry before it to check against.
+	if !(r.StartedAt != 0 && r.AckedSequence+1 == r.StartedAt) && !bytes.Equal(prev[:], last[:]) {
 		return fmt.Errorf("sequence %d does not continue the acknowledged chain: refused", seq)
 	}
 	r.Delivered = &consumerEntry{Sequence: seq, EntryHash: hex.EncodeToString(entryHash[:])}
@@ -218,4 +225,16 @@ func receivedEntryHash(resp *queuev1.ReceiveResponse, queueID []byte, producer [
 		Deadline: resp.Deadline,
 	}
 	return queueentry.EntryHash(e)
+}
+
+// startAt makes a reader with no record begin at sequence start: the first
+// sequence a quorum of replicas offers it. No ack of an entry before it is
+// recorded here, so none can be checked, and the record names the start.
+func (r *consumerRecord) startAt(start uint64) error {
+	if start < 2 || r.AckedSequence != 0 || r.Delivered != nil || r.StartedAt != 0 || r.Quorum || len(r.Owed) != 0 {
+		return errors.New("a reader that already has a record cannot start at a later sequence: refused")
+	}
+	r.AckedSequence = start - 1
+	r.StartedAt = start
+	return nil
 }

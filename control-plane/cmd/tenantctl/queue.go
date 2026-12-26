@@ -231,14 +231,14 @@ func runQueueReceive(args []string, out io.Writer) error {
 		})
 	}
 	producer := [32]byte(req.ProducerKey)
-	return recordAndOpen(out, consumerRecordPath(f.wallet, queueBytes), queueBytes, producer, &resp, pinned, sk)
+	return recordAndOpen(out, consumerRecordPath(f.wallet, queueBytes), queueBytes, producer, &resp, pinned, sk, 0)
 }
 
 // recordAndOpen opens a received entry, checks that it continues the consumer's
 // record, records the delivery and prints the plaintext. The delivery is
 // recorded before anything is printed, so an ack can only follow it.
 func recordAndOpen(out io.Writer, recPath string, queueBytes []byte, producer [32]byte,
-	resp *queuev1.ReceiveResponse, pinned []byte, sk *hybridkem.PrivateKey) error {
+	resp *queuev1.ReceiveResponse, pinned []byte, sk *hybridkem.PrivateKey, start uint64) error {
 	plaintext, err := openReceived(resp, queueBytes, producer, pinned, sk)
 	if err != nil {
 		// Nothing is printed, and nothing is acknowledged.
@@ -254,11 +254,20 @@ func recordAndOpen(out io.Writer, recPath string, queueBytes []byte, producer [3
 	if err != nil {
 		return fmt.Errorf("refused: %w", err)
 	}
+	if start > 0 {
+		if err := rec.startAt(start); err != nil {
+			return fmt.Errorf("refused: %w", err)
+		}
+	}
 	if err := rec.acceptDelivery(resp.Sequence, eh, [32]byte(resp.PrevEntryHash)); err != nil {
 		return fmt.Errorf("refused: %w", err)
 	}
 	if err := saveConsumerRecord(recPath, rec); err != nil {
 		return fmt.Errorf("record the delivery; nothing printed: %w", err)
+	}
+	if start > 0 {
+		// Once per reader: the record now names the start, so no later read prints it again.
+		fmt.Fprint(readNoticeWriter, startNotice(recPath, producer, start))
 	}
 	return writeOpened(out, resp.Sequence, plaintext)
 }
