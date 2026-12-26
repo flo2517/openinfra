@@ -179,8 +179,8 @@ func (s *SnapshotOrderStore) PutFor(leaseID uint64, consumer, signer [32]byte, s
 			return false, ErrOrderConsumerLeases
 		}
 	}
-	// A lease that holds no entry yet takes one of the store's slots.
-	if !ok || len(lease.entries) == len(replaced) {
+	// A lease that holds no entry yet takes one of the store's slots; one whose waiting orders are replaced keeps its own.
+	if !ok || len(lease.entries) == 0 {
 		if s.holdingLeasesLocked() >= s.maxLeases {
 			return false, ErrOrderStoreFull
 		}

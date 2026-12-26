@@ -181,3 +181,84 @@ func TestAWaitingOrderOfTheReplacedKeyIsDropped(t *testing.T) {
 		t.Fatal("a sequence at or below the recorded highest must not be reused")
 	}
 }
+
+// The replaced key held every place of the lease, at the highest version and deadline: the new key's own secret still
+// gets in. While there is room, an update that nobody replaces stays, and another customer's updates always do.
+func TestTheReplacedKeysSecretUpdatesGiveTheirPlacesUp(t *testing.T) {
+	store := NewSecretUpdateStore()
+	consumer, other := [32]byte{0x40}, [32]byte{0x44}
+	oldKey, newKey := [32]byte{0x41}, [32]byte{0x42}
+	put := func(lease uint64, account, key [32]byte, secret byte, version uint64) error {
+		return store.PutFor(lease, account, key, [32]byte{secret}, version, ^uint64(0), []byte("sig"), []byte("env"))
+	}
+	if err := put(72, other, other, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	for i := range MaxSecretsPerLease - 1 {
+		if err := put(71, consumer, oldKey, byte(i+1), ^uint64(0)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := put(71, consumer, newKey, 0x80, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := store.Get(71, [32]byte{1}); !ok {
+		t.Fatal("an update nobody replaces must stay while there is room")
+	}
+	if err := put(71, consumer, newKey, 0x81, 1); err != nil {
+		t.Fatalf("the replaced key's updates kept every place: %v", err)
+	}
+	if _, ok := store.Get(71, [32]byte{1}); ok {
+		t.Fatal("the replaced key's updates must be gone once their places are needed")
+	}
+	for _, secret := range []byte{0x80, 0x81} {
+		if _, ok := store.Get(71, [32]byte{secret}); !ok {
+			t.Fatalf("the new key's update %x is gone", secret)
+		}
+	}
+	if _, ok := store.Get(72, [32]byte{1}); !ok {
+		t.Fatal("another customer's update was dropped")
+	}
+	size := len("sig") + len("env")
+	if store.Bytes() != 3*size || store.perConsumer[consumer] != 2*size || store.leases[71].bytes != 2*size {
+		t.Fatalf("the counts are wrong: %d %d %d", store.Bytes(), store.perConsumer[consumer], store.leases[71].bytes)
+	}
+}
+
+// The customer's share of bytes was used up by the replaced key on another lease; a refused update drops nothing.
+func TestTheReplacedKeysSecretUpdatesGiveTheShareBack(t *testing.T) {
+	store := NewSecretUpdateStore()
+	consumer := [32]byte{0x40}
+	oldKey, newKey := [32]byte{0x41}, [32]byte{0x42}
+	store.maxPerConsumer = 100
+	if err := store.PutFor(73, consumer, oldKey, [32]byte{1}, 1, 100, nil, make([]byte, 90)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutFor(74, consumer, newKey, [32]byte{1}, 1, 100, nil, make([]byte, 101)); err != ErrSecretShare {
+		t.Fatalf("beyond the share: got %v, want ErrSecretShare", err)
+	}
+	if _, ok := store.Get(73, [32]byte{1}); !ok {
+		t.Fatal("a refused update must leave the store as it was")
+	}
+	if err := store.PutFor(74, consumer, newKey, [32]byte{1}, 1, 100, nil, make([]byte, 90)); err != nil {
+		t.Fatalf("the replaced key kept the customer's share: %v", err)
+	}
+	if store.Bytes() != 90 || len(store.LeaseIDs()) != 1 {
+		t.Fatalf("the replaced key's update must be gone: %d bytes, leases %v", store.Bytes(), store.LeaseIDs())
+	}
+}
+
+// A full store: the lease whose waiting order is replaced keeps its own slot, so the new key's order is taken.
+func TestANewKeysOrderTakesTheReplacedOrdersSlotInAFullStore(t *testing.T) {
+	store := NewSnapshotOrderStore(1)
+	consumer := [32]byte{0x50}
+	if _, err := store.PutFor(81, consumer, [32]byte{0x51}, 1, []byte("old-1"), 10); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.PutFor(81, consumer, [32]byte{0x52}, 2, []byte("new-2"), 10); err != nil {
+		t.Fatalf("the new key's order was refused: %v", err)
+	}
+	if _, held := store.Get(81, 1); held {
+		t.Fatal("the replaced key's waiting order must be gone")
+	}
+}
