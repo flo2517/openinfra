@@ -26,8 +26,23 @@ the chain moves to the next version, and each provider must restart its node wit
 - Every reader and writer of the queue needs the new bundle too.
 - A removed reader keeps the private key it read with. For the messages sent from now on, the owner makes a new key
   (`tenantctl queue consumer-key`) and gives it to the readers that stay and to the writers.
+- After a list change, each writer's first send at the new version must add `--first-send`. Without it the send is refused
+  by name, and nothing is sent. Only that first send needs it; later sends need nothing. A writer whose pin file was lost is
+  refused even with `--first-send`: restore the file from a backup.
+- Messages sent before a reader was removed, or before it was added, are sealed to the keys of the readers they were sent to.
+  A reader opens only its own messages. A reader that meets a message it cannot open skips it with
+  `tenantctl queue ack --skip-unopened --sequence N --entry-hash H` (the command and hash are printed by the receive), and
+  that message is then a dead letter for that reader only.
 
 ## Gather the nodes (the owner)
 A queue is stored on five nodes (R = 5, W = 3), run by at least three independent operators (ADR-060 section 4).
-The owner lists the five provider ids in the replica file. Nothing announces a node, places a queue, or pays for it:
-those are not built (see the issue to be opened).
+The commands do not check who runs a node: the owner does.
+
+- The owner needs a live lease on each of the five providers (ADR-067 Amendment 3). Every send and read names it. When the lease
+  on a provider ends, that node refuses sends and reads for this queue.
+- The replica file has one entry per node: `provider`, `url`, `lease_id` (the owner's lease on that provider) and
+  `certificate`. The owner gives it to every reader and writer, with the bundle.
+- An entry is freed only when every reader on the list has acknowledged it. A reader that stops fills the queue, and sends
+  are then refused until the owner takes that reader off the list.
+
+Nothing announces a node or places a queue on one, and messages are not billed: those are not built.
