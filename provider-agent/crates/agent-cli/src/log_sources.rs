@@ -105,11 +105,16 @@ impl LogSources for ChainLogSources {
             .map_err(|error| error.to_string())
     }
 
+    /// The key in force for the lease's consumer, read at the lease's finalized head (ADR-044 Amendment 10):
+    /// a log grant is signed by it, not by the account's first key.
     fn consumer(&self, lease_id: u64) -> Result<[u8; 32], String> {
         self.runtime
-            .block_on(self.verifier.read_lease(lease_id))
+            .block_on(agent_chain::callerauth_leases::read_lease_and_signer(
+                self.verifier.as_ref(),
+                lease_id,
+            ))
             .map_err(|error| error.to_string())?
-            .map(|lease| lease.consumer)
+            .map(|(_, signer)| signer)
             .ok_or_else(|| "the lease has no record on the finalized chain".to_string())
     }
 
