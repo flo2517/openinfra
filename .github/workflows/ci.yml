@@ -53,7 +53,7 @@ jobs:
           --health-retries 12
     steps:
       - name: Check out repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Full history so the Path guard below can compute the PR's
           # three-dot diff against the base branch. Cheap here: the whole
@@ -160,7 +160,7 @@ jobs:
           echo "run=false" >> "${GITHUB_OUTPUT}"
       - name: Set up Go
         if: steps.guard.outputs.run == 'true'
-        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: control-plane/go.mod
           cache-dependency-path: |
@@ -174,7 +174,7 @@ jobs:
       # runner image happens to ship.
       - name: Set up Node
         if: steps.guard.outputs.run == 'true'
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
       # The snapshot tests (pkg/tenantsnapshot) run the Rust archiver through
@@ -247,7 +247,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Check out repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Path guard
@@ -326,7 +326,7 @@ jobs:
           components: rustfmt, clippy
       - name: Cache Rust build
         if: steps.guard.outputs.run == 'true'
-        uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           workspaces: provider-agent -> target
           # Only main saves this cache. PRs and manual runs restore main's
@@ -430,7 +430,7 @@ jobs:
           grep -q '^reached: ' found.log
       - name: Set up Go, for the ingress relay
         if: steps.guard.outputs.run == 'true'
-        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: control-plane/go.mod
           cache-dependency-path: control-plane/go.sum
@@ -485,7 +485,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Check out repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Path guard
@@ -538,7 +538,7 @@ jobs:
           echo "run=false" >> "${GITHUB_OUTPUT}"
       - name: Set up Go
         if: steps.guard.outputs.run == 'true'
-        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           # Buf v1.72.0 requires at least Go 1.25.10.
           go-version: 1.26.12
@@ -601,7 +601,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Check out repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Path guard
@@ -705,7 +705,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - name: Check out repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Path guard
@@ -797,7 +797,7 @@ jobs:
       # would keep serving the old contents.
       - name: Cache Rust build
         if: steps.guard.outputs.run == 'true'
-        uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           prefix-key: v2-rust
           workspaces: blockchain -> target
@@ -923,7 +923,7 @@ jobs:
           echo "Runtime metadata, call manifest, type graph and runtime version match."
       - name: Upload the runtime metadata
         if: always() && steps.guard.outputs.run == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: runtime-metadata
           path: ${{ runner.temp }}/runtime-metadata.hex
@@ -1004,7 +1004,7 @@ jobs:
         contains(github.event.pull_request.labels.*.name, 'run-benchmarks'))
     steps:
       - name: Check out repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Full history so the Path guard below can compute the PR's
           # three-dot diff against the base branch (same as the other jobs).
@@ -1061,7 +1061,7 @@ jobs:
           components: rustfmt, rust-src
       - name: Cache Rust build
         if: steps.guard.outputs.run == 'true'
-        uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           # Separate prefix from the blockchain job's v1-rust cache: this
           # job's target/ holds the release + runtime-benchmarks artifacts,
@@ -1143,7 +1143,7 @@ jobs:
           cat bench-weights.json
       - name: Upload benchmark weights
         if: steps.guard.outputs.run == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bench-weights
           path: blockchain/bench-weights.json
@@ -1167,7 +1167,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Check out repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Self-test the denylist (fixtures must fail, legal material must pass)
         run: deployments/scripts/check-no-nist-curves.sh --self-test
       - name: Scan the repository for prohibited NIST curve usage
@@ -1219,7 +1219,7 @@ jobs:
       actions: write
     steps:
       - name: Check out repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -1239,7 +1239,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Check out repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Decide whether the console or the SDK changed
@@ -1258,7 +1258,7 @@ jobs:
           fi
       - name: Set up Node
         if: steps.changed.outputs.run == 'true'
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
       - name: Run the console tests
@@ -1283,16 +1283,16 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Check out repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Go
-        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: control-plane/go.mod
           cache-dependency-path: |
             control-plane/go.sum
             terraform/provider-openinfra/go.sum
       - name: Set up Node
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
       - name: Install TypeScript SDK dependencies
