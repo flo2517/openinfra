@@ -330,7 +330,7 @@ pub async fn replaced_keys<V: ChainVerifier + ?Sized>(
 
 /// `Keys::KeyHistory[account][rotation]` (`Blake2_128Concat`, then
 /// `Twox64Concat`), as Go's `keyHistoryStorageKey` builds it.
-fn key_history_storage_key(account: &[u8; 32], rotation: u32) -> Vec<u8> {
+pub fn key_history_storage_key(account: &[u8; 32], rotation: u32) -> Vec<u8> {
     let index = rotation.to_le_bytes();
     let mut key = map_storage_key("Keys", "KeyHistory", account);
     key.extend_from_slice(&twox_hash::XxHash64::oneshot(0, &index).to_le_bytes());

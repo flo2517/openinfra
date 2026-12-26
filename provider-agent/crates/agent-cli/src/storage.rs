@@ -595,6 +595,63 @@ mod tests {
         assert_eq!(reader(storage).await, Some([4; 32]));
     }
 
+    #[tokio::test]
+    async fn a_tenants_keys_and_the_lease_are_read_together() {
+        use agent_chain::codec::map_storage_key;
+        use agent_chain::rotation::key_history_storage_key;
+        let lease = Lease {
+            provider: [1; 32],
+            consumer: [2; 32],
+            resource_hash: [3; 32],
+            start: 10,
+            end: 100,
+            state: LeaseState::Active,
+        };
+        // The consumer rotated to 5 at block 40. 6 signed for another account
+        // and was replaced.
+        let mut past = vec![2; 32];
+        past.extend_from_slice(&0u32.to_le_bytes());
+        past.extend_from_slice(&40u32.to_le_bytes());
+        let storage = std::collections::HashMap::from([
+            (agent_chain::codec::leases_storage_key(7), lease.encode()),
+            (map_storage_key("Keys", "CurrentKey", &[2; 32]), vec![5; 32]),
+            (
+                map_storage_key("Keys", "Rotations", &[2; 32]),
+                1u32.to_le_bytes().to_vec(),
+            ),
+            (key_history_storage_key(&[2; 32], 0), past),
+            (
+                map_storage_key("Keys", "RetiredKeys", &[6; 32]),
+                30u32.to_le_bytes().to_vec(),
+            ),
+        ]);
+        let chain = ChainLeases(Arc::new(Chain(storage)));
+        let rotated = Signer {
+            key: [5; 32],
+            retired: false,
+            replaced: vec![Replaced {
+                key: [2; 32],
+                at: 40,
+            }],
+        };
+        let listed = |key: u8, retired| Signer {
+            key: [key; 32],
+            retired,
+            replaced: Vec::new(),
+        };
+        assert_eq!(
+            chain.signers(&[[2; 32], [4; 32], [6; 32]]).await.unwrap(),
+            vec![rotated.clone(), listed(4, false), listed(6, true)]
+        );
+        let seen = chain.observed_lease(&[9; 32], 7).await.unwrap().unwrap();
+        assert_eq!(seen.lease, Some(([1; 32], 100)));
+        assert_eq!(seen.provider_key, Some([1; 32]));
+        assert_eq!(seen.consumer, Some(([2; 32], rotated)));
+        assert_eq!(seen.finalized, 50);
+        let unknown = chain.observed_lease(&[9; 32], 8).await.unwrap().unwrap();
+        assert_eq!((unknown.lease, unknown.consumer), (None, None));
+    }
+
     #[test]
     fn the_quota_is_not_advertised_twice() {
         let mut resources = SystemResources {
