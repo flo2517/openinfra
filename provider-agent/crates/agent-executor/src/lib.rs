@@ -22343,6 +22343,7 @@ mod routing_tests {
 
     fn container_request(workload_id: &str, runtime: i32) -> DeployRequest {
         DeployRequest {
+            image_signer_policy: None,
             tenant_public_key: Vec::new(),
             workload_id: workload_id.to_string(),
             lease_id: Uuid::new_v4().to_string(),
@@ -22376,6 +22377,7 @@ mod routing_tests {
 
     fn vm_request(workload_id: &str) -> DeployRequest {
         DeployRequest {
+            image_signer_policy: None,
             tenant_public_key: Vec::new(),
             workload_id: workload_id.to_string(),
             lease_id: Uuid::new_v4().to_string(),
@@ -23659,5 +23661,124 @@ mod tenant_network_conflict_tests {
         ));
         docker(&["rm", &forged]);
         docker(&["volume", "rm", &ordinary]);
+    }
+
+    /// DP21, on a real daemon: what each state of a container does to the volume it mounts. A database's own volume goes
+    /// only with a container that does not run (created or exited); every other state keeps every byte. A customer's volume
+    /// is kept in every state. The states are read back from Docker first, so a container that never ran proves nothing.
+    #[tokio::test]
+    #[ignore = "needs a real Docker daemon"]
+    async fn dp21_every_container_state_that_may_run_keeps_the_volume() {
+        let engine = BollardEngine::connect().expect("docker");
+        // The pinned probe image: the workflow fetches it as a shared image, so no pull from the tag.
+        let busybox = agent_core::default_isolation_probe_image();
+        let docker = |args: &[&str]| {
+            let out = std::process::Command::new("docker")
+                .args(args)
+                .output()
+                .expect("docker");
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        for state in ["created", "running", "paused", "restarting", "exited"] {
+            for database in [true, false] {
+                let record = format!("pgdb-{}", Uuid::new_v4());
+                let volume = if database {
+                    agent_core::local_state::database_volume_name(&record)
+                } else {
+                    format!("dp21-state-{}", Uuid::new_v4())
+                };
+                let mount = format!("{volume}:/data");
+                docker(&[
+                    "run",
+                    "--rm",
+                    "--network",
+                    "none",
+                    "-v",
+                    &mount,
+                    &busybox,
+                    "sh",
+                    "-c",
+                    "echo customer > /data/file",
+                ]);
+                let command = match state {
+                    "restarting" | "exited" => "exit 1",
+                    _ => "sleep 300",
+                };
+                let restart = if state == "restarting" {
+                    "always"
+                } else {
+                    "no"
+                };
+                let workload = format!("openinfra.workload={record}");
+                let id = docker(&[
+                    "create",
+                    "--network",
+                    "none",
+                    "--restart",
+                    restart,
+                    "-v",
+                    &mount,
+                    "--label",
+                    "openinfra.kind=managed-postgres",
+                    "--label",
+                    &workload,
+                    &busybox,
+                    "sh",
+                    "-c",
+                    command,
+                ]);
+                if state != "created" {
+                    docker(&["start", &id]);
+                }
+                if state == "paused" {
+                    docker(&["pause", &id]);
+                }
+                let mut read = String::new();
+                for _ in 0..200 {
+                    read = docker(&["inspect", "-f", "{{.State.Status}}", &id]);
+                    // A restart loop is waited for until its pause is long enough to be read twice.
+                    let count = docker(&["inspect", "-f", "{{.RestartCount}}", &id]);
+                    if read == state
+                        && (state != "restarting" || count.parse::<u32>().unwrap_or(0) >= 5)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                assert_eq!(
+                    read, state,
+                    "the container is not in the state this row is about"
+                );
+                let outcome = engine.remove_volume_securely(&volume).await;
+                if database && matches!(state, "created" | "exited") {
+                    outcome.unwrap_or_else(|error| panic!("{state}: {error}"));
+                    assert!(
+                        !engine.volume_exists(&volume).await.expect("read"),
+                        "{state}"
+                    );
+                    continue;
+                }
+                assert!(
+                    outcome.is_err(),
+                    "{state}, database {database}: the volume was erased"
+                );
+                // Read through a container: the volume's host directory belongs to root.
+                let kept = docker(&[
+                    "run",
+                    "--rm",
+                    "--network",
+                    "none",
+                    "-v",
+                    &mount,
+                    &busybox,
+                    "cat",
+                    "/data/file",
+                ]);
+                assert_eq!(kept, "customer", "{state}, database {database}");
+                docker(&["rm", "-f", &id]);
+                docker(&["volume", "rm", &volume]);
+            }
+        }
     }
 }

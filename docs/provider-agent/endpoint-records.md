@@ -216,3 +216,18 @@ it only when **both** hold:
    record was signed, or the future `signed_at` plus one day has passed.
 
 Do not delete the file unless both hold.
+
+## Published ports (the ingress range)
+
+When the relay serves leases, each lease gets one published port from
+`OPENINFRA_AGENT_INGRESS_PORT_RANGE` (`low-high`, inclusive). A port stays reserved for
+one hour after its lease ends (`FREED_HOLD_SECS = 3600`), so a re-used port cannot reach
+the next customer while the old record can still be served.
+
+Size the range to at least the number of leases that start within any one hour, plus
+the ones still running: each keeps its port while it runs, and for one hour after it
+ends. For example, 30 leases started in one hour need at least 30 ports.
+
+When the range is full, the lease gets no endpoint. The Agent logs a warning once per
+lease, names the range, and the lease record names "no free port is left in the
+published range" as its skip reason. Widen the range and restart the Agent to fix it.

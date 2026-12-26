@@ -296,6 +296,9 @@ row5_key_rotation() {
       --data '{"jsonrpc":"2.0","id":1,"method":"chain_getBlockHash","params":[0]}' "$chain" \
       | python3 -c 'import sys,json; print(json.load(sys.stdin)["result"][2:])')" \
     --out "$test_dir/statement") >/dev/null || { log "row 5: no new statement"; return 1; }
+  # Without the shared dev identity, as suite 112 does: with TLS_CERT_FILE set a join stores no new certificate, and the
+  # rotated Agent would present its old one for ever. This row runs in its own subshell.
+  unset TLS_CERT_FILE TLS_KEY_FILE
   launch_agent "$log_dir" "$log_pid_file" || { log "row 5: the rotated log Agent did not start"; return 1; }
   wait_until 300 3 "the rotated log Agent to join again and have its heartbeat accepted" \
     bash -c "grep -q 'joining again' '$log_dir/start.log' && grep -q 'heartbeat accepted' '$log_dir/start.log'" \

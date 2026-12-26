@@ -43,7 +43,14 @@ type SubmitOptions struct {
 	HTTPClient *http.Client
 	// LocatorClients gives a locator its own client (an https mailbox verified against its certificate).
 	LocatorClients map[string]*http.Client
+	// CheckProvider, when set, is asked about the provider the chain chose, before the spec is sealed for it.
+	// The chain chooses, so it can differ from the provider the caller checked before the request. An error
+	// stops the flow with ErrProviderRefused: the lease exists and nothing is delivered.
+	CheckProvider func(ctx context.Context, provider [32]byte) error
 }
+
+// ErrProviderRefused is returned when CheckProvider refuses the provider the chain chose.
+var ErrProviderRefused = errors.New("tenantclient: the provider the chain chose is refused, so nothing is delivered to it")
 
 // LocatorResult is one delivery locator's outcome.
 type LocatorResult struct {
@@ -186,6 +193,11 @@ func Submit(ctx context.Context, c *Client, opts SubmitOptions) (SubmitResult, e
 		return result, err
 	}
 	result.Provider = lease.Provider
+	if opts.CheckProvider != nil {
+		if err := opts.CheckProvider(ctx, lease.Provider); err != nil {
+			return result, fmt.Errorf("%w: provider %x (lease %d): %w", ErrProviderRefused, lease.Provider, leaseID, err)
+		}
+	}
 
 	// -- Step 3: the provider's published encryption key (absence = not
 	// eligible for v2 -- ADR-045 §3; a loud failure, never a fallback).

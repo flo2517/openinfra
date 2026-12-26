@@ -796,6 +796,71 @@ fn storage_address(advertised: &str, allow_private: bool) -> anyhow::Result<Stri
     Ok(address)
 }
 
+/// ADR-052 amendment 2, stage 2: publishes this provider's signer statement to the mailboxes, while the
+/// provider enforces image signers (OPENINFRA_AGENT_IMAGE_SIGNATURE_ENFORCE=true). Off, nothing is published, except right after a
+/// start with it on: a statement that may still be served is taken back, so no customer pays on it.
+async fn publish_signer_statement(
+    config: &AgentConfig,
+    identity_manager: &Ed25519IdentityManager,
+    chain: Option<Arc<dyn agent_chain::ChainVerifier>>,
+    published_mailboxes: Option<&serde_json::Value>,
+) -> anyhow::Result<()> {
+    let enforcing = std::env::var("OPENINFRA_AGENT_IMAGE_SIGNATURE_ENFORCE")
+        .map(|value| value.trim() == "true")
+        .unwrap_or(false);
+    let state_path = PathBuf::from(format!(
+        "{}-signer-signed-at",
+        config.executor.state_path.display()
+    ));
+    if !enforcing
+        && !endpoint_publish::signed_within(
+            &state_path,
+            agent_core::signer_statement::PUBLISH_LIFETIME_SECS,
+        )
+    {
+        return Ok(());
+    }
+    let settings = endpoint_publish::Settings::load(published_mailboxes)?;
+    let (Some(settings), Some(verifier)) = (settings, chain) else {
+        if !enforcing {
+            return Ok(());
+        }
+        tracing::error!(
+            "image signature enforcement is on, but publishing the signer statement needs a chain (chain_mode) and mailboxes: it is NOT published, so tenants will refuse this provider's policies"
+        );
+        return Ok(());
+    };
+    let composite = identity_manager
+        .composite_identity()
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let mut ed25519 = [0u8; 32];
+    ed25519.copy_from_slice(&composite.public_key()[..32]);
+    let account = identity_manager.account().await?;
+    if enforcing {
+        info!("signer statements: published while this provider enforces image signers");
+    } else {
+        info!("signer statements: image signers are no longer enforced; the last statement is taken back");
+    }
+    endpoint_publish::spawn_signer(
+        settings,
+        composite,
+        ed25519,
+        account,
+        enforcing,
+        state_path,
+        move || {
+            let verifier = Arc::clone(&verifier);
+            async move {
+                verifier
+                    .signing_genesis_hash()
+                    .await
+                    .map_err(|error| anyhow::anyhow!("{error}"))
+            }
+        },
+    );
+    Ok(())
+}
+
 /// ADR-068 Amendment 3: with `storage.advertised_address` set, signs the
 /// address and keeps it in the mailboxes. Nothing is published without it.
 async fn publish_storage_address(
@@ -2213,8 +2278,9 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     let disconnect_state = DisconnectState::new();
     // The stored leaf is used only by an Agent that enrols: a --dev Agent or one with TLS_CERT_FILE never stores a new
     // leaf, so an old one is not a reason to join again. Say so in the log when TLS_CERT_FILE is set.
-    let stored_leaf_used = stored_leaf_is_used(dev, env::var("TLS_CERT_FILE").is_ok());
-    if env::var("TLS_CERT_FILE").is_ok() {
+    let static_identity = env::var("TLS_CERT_FILE").is_ok();
+    let stored_leaf_used = stored_leaf_is_used(dev, static_identity);
+    if static_identity {
         info!("TLS_CERT_FILE is set: the stored leaf is not used, so its expiry is not checked");
     }
     // ADR-064 Amendment 2: each Portal is heartbeated on its own, with its own
@@ -2233,6 +2299,9 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         tokio::spawn(async move {
             // Consecutive joins again that did not end in a stored certificate.
             let mut rejoin_attempts: u32 = 0;
+            // The one error for a refusal that a join cannot cure while TLS_CERT_FILE is set: said once, not on every
+            // heartbeat, and again for a later refusal once a heartbeat was accepted in between.
+            let mut static_identity_reported = false;
             loop {
                 // An expired leaf is not sent to the Control Plane, whose answer would never come back.
                 let outcome =
@@ -2253,6 +2322,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                         // join that stored a certificate the Control Plane then
                         // refuses again must keep backing off.
                         rejoin_attempts = 0;
+                        static_identity_reported = false;
                         heartbeat_disconnect_state.record_success()
                     }
                     Err(error) => {
@@ -2276,27 +2346,38 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                         // this Agent's own fault. The Agent joins again by itself, on a
                         // growing jittered wait, and stores the new leaf in the state it
                         // holds open. Containers that run are not touched by a join.
-                        if asks_to_join_again(&error) {
-                            let delay = rejoin_delay(rejoin_attempts, jitter_fraction());
-                            rejoin_attempts = rejoin_attempts.saturating_add(1);
-                            warn!(
+                        match rejoin_action(static_identity, &error) {
+                            RejoinAction::RefuseStaticIdentity => {
+                                if !std::mem::replace(&mut static_identity_reported, true) {
+                                    error!("{}", static_identity_advice(&heartbeat_state, portal));
+                                }
+                            }
+                            RejoinAction::JoinAgain => {
+                                let delay = rejoin_delay(rejoin_attempts, jitter_fraction());
+                                rejoin_attempts = rejoin_attempts.saturating_add(1);
+                                warn!(
                                 wait_secs = delay.as_secs(),
                                 "this Agent's certificate was refused or has expired: joining again"
                             );
-                            tokio::time::sleep(delay).await;
-                            match join_with_state(
-                                dev,
-                                Some(heartbeat_state.as_ref()),
-                                heartbeat_chain.clone(),
-                                portal,
-                            )
-                            .await
-                            {
-                                Ok(()) => info!("joined again: the new certificate is stored"),
-                                Err(error) => {
-                                    error!(%error, "joining again failed; the next heartbeat asks again");
+                                tokio::time::sleep(delay).await;
+                                match join_with_state(
+                                    dev,
+                                    Some(heartbeat_state.as_ref()),
+                                    heartbeat_chain.clone(),
+                                    portal,
+                                )
+                                .await
+                                {
+                                    Ok(()) if static_identity => {
+                                        info!("joined again: no new certificate is stored while TLS_CERT_FILE is set");
+                                    }
+                                    Ok(()) => info!("joined again: the new certificate is stored"),
+                                    Err(error) => {
+                                        error!(%error, "joining again failed; the next heartbeat asks again");
+                                    }
                                 }
                             }
+                            RejoinAction::None => {}
                         }
                     }
                 }
@@ -3244,6 +3325,13 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         )
         .await?;
     }
+    publish_signer_statement(
+        &config,
+        &identity_manager,
+        chain_verifier.clone(),
+        published_mailboxes.as_ref(),
+    )
+    .await?;
 
     let addr: SocketAddr = config.agent.listen_address.parse()?;
     let functions_settings = config.functions.clone();
@@ -4598,6 +4686,59 @@ fn leaf_expired_on_this_clock(state: &LocalState, portal: Option<[u8; 32]>) -> b
 /// Whether the stored leaf is used at all: not by a --dev Agent, and not by one that has TLS_CERT_FILE set.
 fn stored_leaf_is_used(dev: bool, tls_cert_file_set: bool) -> bool {
     !dev && !tls_cert_file_set
+}
+
+/// The Control Plane's refusal text for a certificate issued before a key rotation (the Control Plane's pki registry).
+const PRE_ROTATION_REFUSAL: &str = "issued before a key rotation";
+
+/// What a failed heartbeat makes this Agent do about its certificate.
+#[derive(Debug, PartialEq, Eq)]
+enum RejoinAction {
+    /// Join again by itself: the stored certificate is what the Control Plane refused, and the join stores a new one.
+    JoinAgain,
+    /// TLS_CERT_FILE is set, so a join stores no new certificate, and the next heartbeat presents the refused one again: joining
+    /// again cannot cure a refusal for a certificate issued before a key rotation. The operator must change the setting.
+    RefuseStaticIdentity,
+    /// Nothing to do about the certificate (a transport fault, or a refusal this Agent does not act on by itself).
+    None,
+}
+
+/// What the operator is told when a join cannot cure the refusal because TLS_CERT_FILE is set. A certificate that an earlier
+/// join stored is presented before the one of TLS_CERT_FILE (`control_plane_client_identity`), so the text names the right one.
+fn static_identity_advice(state: &LocalState, portal: Option<[u8; 32]>) -> String {
+    let presented = match state.leaf_certificate_of(portal) {
+        Ok(Some(_)) => "the certificate that an earlier join stored, not the one of TLS_CERT_FILE",
+        _ => "the certificate of TLS_CERT_FILE",
+    };
+    format!(
+        "the Control Plane refuses this Agent's certificate. This Agent presents {presented}, and a join stores no new \
+         certificate while TLS_CERT_FILE is set, so the Agent cannot recover by itself. Unset TLS_CERT_FILE and TLS_KEY_FILE \
+         in this Agent's environment and restart it: it then joins again and presents the certificate it stores. Its \
+         containers keep running, and its heartbeats go on."
+    )
+}
+
+/// Decides the rejoin for one failed heartbeat. The provider's configured identity is never replaced by another one.
+fn rejoin_action(static_identity: bool, error: &anyhow::Error) -> RejoinAction {
+    if static_identity && refused_before_rotation(error) {
+        return RejoinAction::RefuseStaticIdentity;
+    }
+    if asks_to_join_again(error) {
+        return RejoinAction::JoinAgain;
+    }
+    RejoinAction::None
+}
+
+/// Whether the Control Plane refused this Agent's certificate because it was issued before a key rotation.
+fn refused_before_rotation(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<tonic::Status>().is_some_and(|status| {
+        status
+            .metadata()
+            .get(JOIN_AGAIN_TRAILER)
+            .and_then(|value| value.to_str().ok())
+            == Some(JOIN_AGAIN_VALUE)
+            && status.message().contains(PRE_ROTATION_REFUSAL)
+    })
 }
 
 /// Whether a failed heartbeat asks this Agent to join again by itself: a refusal the Control Plane marked with its
@@ -8330,6 +8471,90 @@ mod join_probe_order {
             .insert(JOIN_AGAIN_TRAILER, "try-later".parse().unwrap());
         assert!(!asks_to_join_again(&anyhow::Error::new(other)));
         assert!(!asks_to_join_again(&anyhow::anyhow!("connection reset")));
+    }
+
+    fn join_again_refusal(message: &str) -> anyhow::Error {
+        use super::{JOIN_AGAIN_TRAILER, JOIN_AGAIN_VALUE};
+        let mut status = tonic::Status::new(tonic::Code::Unauthenticated, message.to_string());
+        status
+            .metadata_mut()
+            .insert(JOIN_AGAIN_TRAILER, JOIN_AGAIN_VALUE.parse().unwrap());
+        anyhow::Error::new(status)
+    }
+
+    #[test]
+    fn a_static_identity_refused_before_a_rotation_is_not_joined_again() {
+        use super::{rejoin_action, RejoinAction};
+        let refusal = join_again_refusal("this certificate was issued before a key rotation");
+        assert_eq!(
+            rejoin_action(true, &refusal),
+            RejoinAction::RefuseStaticIdentity
+        );
+    }
+
+    #[test]
+    fn the_advice_names_the_certificate_the_agent_really_presents() {
+        use super::{control_plane_client_identity, static_identity_advice};
+        let dir = tempfile::tempdir().unwrap();
+        let state = super::LocalState::open(dir.path().join("state")).unwrap();
+        assert!(control_plane_client_identity(&state, None)
+            .unwrap()
+            .is_none());
+        assert!(static_identity_advice(&state, None)
+            .contains("presents the certificate of TLS_CERT_FILE,"));
+        state
+            .store_leaf_certificate_of(
+                None,
+                &super::LeafCertificate {
+                    private_key_pem: "key".to_string(),
+                    certificate_pem: "certificate".to_string(),
+                    serial: "1".to_string(),
+                    expires_at_unix: 1,
+                },
+            )
+            .unwrap();
+        assert!(control_plane_client_identity(&state, None)
+            .unwrap()
+            .is_some());
+        assert!(static_identity_advice(&state, None).contains("not the one of TLS_CERT_FILE"));
+    }
+
+    #[test]
+    fn a_stored_identity_refused_before_a_rotation_still_joins_again() {
+        use super::{rejoin_action, RejoinAction};
+        let refusal = join_again_refusal("this certificate was issued before a key rotation");
+        assert_eq!(rejoin_action(false, &refusal), RejoinAction::JoinAgain);
+    }
+
+    #[test]
+    fn a_static_identity_refused_for_another_reason_keeps_the_join_again_path() {
+        use super::{rejoin_action, RejoinAction};
+        let refusal = join_again_refusal("this certificate is not on record for its provider");
+        assert_eq!(rejoin_action(true, &refusal), RejoinAction::JoinAgain);
+    }
+
+    #[test]
+    fn a_transport_fault_asks_for_nothing_on_either_identity() {
+        use super::{rejoin_action, RejoinAction};
+        let fault = anyhow::anyhow!("connection reset");
+        assert_eq!(rejoin_action(true, &fault), RejoinAction::None);
+        assert_eq!(rejoin_action(false, &fault), RejoinAction::None);
+    }
+
+    #[test]
+    fn the_refusal_text_must_match_as_well_as_the_trailer() {
+        use super::refused_before_rotation;
+        let mut untagged = tonic::Status::new(
+            tonic::Code::Unauthenticated,
+            "this certificate was issued before a key rotation".to_string(),
+        );
+        assert!(!refused_before_rotation(&anyhow::Error::new(
+            untagged.clone()
+        )));
+        untagged
+            .metadata_mut()
+            .insert(super::JOIN_AGAIN_TRAILER, "try-later".parse().unwrap());
+        assert!(!refused_before_rotation(&anyhow::Error::new(untagged)));
     }
 
     #[test]

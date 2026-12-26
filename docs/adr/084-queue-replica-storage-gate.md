@@ -347,9 +347,10 @@ Further precision:
 - For messages delivered again, the reference is the consumer's record, not the producer's.
 - Between "the two sets are both stopped" and the commit, neither set can confirm. That is the aim of the freeze.
 
-## Amendment 5: settled state across replicas (proposed, no decision applied yet)
+## Amendment 5: settled state across replicas (accepted 2026-12-25)
 
-Proposed. Nothing here is accepted. It adds a route and a rule for entries a replica holds but missed the consumer's
+Status: Accepted on 2026-12-25 by the owner (Florian), through the coordinator. Acceptance authorizes the design only: the code
+stays off by default, and nothing in it opens a listener to the internet. It adds a route and a rule for entries a replica holds but missed the consumer's
 acknowledgement of, and for entries the other replicas have already removed.
 
 **Problem.** An acknowledgement reaches a replica only with a repair answer for a missing entry. A replica that holds
@@ -377,6 +378,15 @@ rotation makes an old ack unverifiable. A replica that removed an entry answers 
 4. **Freed elsewhere.** Three providers whose first retained sequence is above a sequence say that it is gone there.
    The entry then counts as settled for the free only, and only past this replica's own retention. No state is written
    for it.
+   **Against ADR-060 Amendment 5, "Space".** That amendment frees a segment only when every entry in it is acked by every
+   consumer on the policy's list. Rule 4 frees an entry with no ack from any consumer, once three providers say it is
+   gone. This amendment is the exception, and "Space" names it since the acceptance.
+   **A consumer added later.** An entry freed under rule 4 is not kept for a consumer added to the policy after the mark,
+   and this replica cannot restore it for that consumer. Decided 2026-12-25 by the owner (Florian): the owner may add such a
+   consumer, with a notice. The command that adds it states, for each producer, from which sequence the consumer starts, and
+   the freed entries before that sequence are not delivered to it.
+   **Providers that are only late.** A provider that has not caught up shows the entry as not held, but its first
+   retained sequence is not above it, so it is not counted. Only a provider that has freed the entry counts.
 5. **Walk and limits.** The asker walks the whole queue, a window at a time, not the same oldest sequences each round
    (so that a replica that is far behind is not starved). Each answer is limited and checked before any of it is kept:
    the sequence range, the count, the signature, the node key, the provider and the challenge.

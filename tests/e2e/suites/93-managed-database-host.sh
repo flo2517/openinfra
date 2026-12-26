@@ -42,6 +42,10 @@ mdb_quota_docker_start || fail "the quota disk cannot be prepared on this runner
 
 log "1. Enforced quota on the pinned image: writing past the limit must fail"
 docker pull "$MDB_PG18_IMAGE" >/dev/null
+# The busybox that the five-state row runs (the pinned probe image; single mode does not fetch shared images).
+busybox_digest="$(sed -n 's/.*busybox[@]sha256[:]\([0-9a-f]\{64\}\).*/\1/p' "$repo_root/provider-agent/crates/agent-core/src/lib.rs" | head -n 1)"
+[[ ${#busybox_digest} -eq 64 ]] || fail "the busybox digest is not in agent-core"
+docker pull -q "busybox@sha256:$busybox_digest" >/dev/null || fail "the busybox image for the five-state row cannot be pulled"
 mdb_expect_quota_enforced "$MDB_PG18_IMAGE" 512m "mdb93-quota" || fail "write past quota succeeded"
 
 log "2. Hybrid TLS group on the PostgreSQL 18 server (plain X25519 refused)"
@@ -69,12 +73,17 @@ echo "[93] real path: uid $(id -u), capabilities of the test binary: $(getcap "$
 # shows all of them. A failed row prints its own last lines: the server's state and masked log lines are in them.
 real_rows="tests::real_path_create_attach_remove
 tests::caller_tests::real_path_restart_runs_without_root_and_without_a_capability
-tests::caller_tests::real_path_hard_stop_during_setup_is_set_up_again"
+tests::caller_tests::real_path_hard_stop_during_setup_is_set_up_again
+tests::real_path_name_reaches_the_database_only_from_its_own_tenant
+tests::real_path_erase_with_a_leftover_stopped_container
+tests::real_path_erase_refuses_while_a_container_runs_on_the_volume"
 real_failed=""
 while read -r row; do
   real_log="$(mktemp)"
+  # Exit 0 is not enough: with --exact a name that matches nothing exits 0 and runs zero tests.
   if (cd "$repo_root/provider-agent" && OPENINFRA_PGDB_TEST_IMAGE="$MDB_PG18_IMAGE" \
-    "$pgdb_bin" --ignored --exact --test-threads=1 "$row") >"$real_log" 2>&1; then
+    "$pgdb_bin" --ignored --exact --test-threads=1 "$row") >"$real_log" 2>&1 \
+    && grep -q "^test result: ok. 1 passed" "$real_log"; then
     echo "[93] row ok: $row"
   else
     # The test's own output, last lines only; the test prints secret values as <redacted>.
@@ -84,6 +93,30 @@ while read -r row; do
   fi
   rm -f "$real_log"
 done <<<"$real_rows"
+# DP21 states (agent-executor, a real daemon): created, running, paused, restarting and exited keep
+# the volume of a database and of a customer. It lives in the executor crate, so it is run here,
+# and it must run exactly one passing test.
+dp21_out="$(cd "$repo_root/provider-agent" && CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo_root/provider-agent/target}" \
+  cargo test -p agent-executor --lib tenant_network_conflict_tests::dp21_every_container_state_that_may_run_keeps_the_volume -- --ignored --exact 2>&1)" || dp21_failed=1
+if [[ -z "${dp21_failed:-}" ]] && grep -q "^test result: ok. 1 passed" <<<"$dp21_out"; then
+  echo "[93] row ok: dp21 states (executor)"
+else
+  echo "[93] row FAILED: dp21 states (executor): it did not run exactly one passing test" >&2
+  tail -n 60 <<<"$dp21_out" >&2
+  real_failed="$real_failed dp21-states"
+fi
+# DP130 (a plain unit test, not a daemon row): a failed database keeps its volume while its lease runs. It must
+# run, so the block fails when no test matched (a filter that matches nothing would pass silently).
+dp130_out="$(cd "$repo_root/provider-agent" && CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo_root/provider-agent/target}" \
+  cargo test -p agent-pgdb --lib tests::caller_tests::dp130_a_failed_database_keeps_its_volume_while_its_lease_runs -- --exact 2>&1)" || dp130_failed=1
+if [[ -z "${dp130_failed:-}" ]] && grep -q "1 passed" <<<"$dp130_out"; then
+  echo "[93] row ok: dp130 (unit)"
+else
+  echo "[93] row FAILED: dp130 (unit): it did not run exactly one passing test" >&2
+  tail -n 40 <<<"$dp130_out" >&2
+  real_failed="$real_failed dp130"
+fi
+# Every row has run by now: the verdict comes last, so one failed row does not hide the others.
 [ -z "$real_failed" ] || fail "real path rows failed:$real_failed"
 
 log "4. Source database on the tenant network, then a consistent base backup"

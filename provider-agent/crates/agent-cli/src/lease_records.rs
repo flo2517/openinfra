@@ -86,6 +86,39 @@ pub fn publish_relay_endpoints(
     let _ = RELAY_ENDPOINTS.set(Box::new(source));
 }
 
+/// The leases the ingress pass could not give a published port, with the range it searched. Set by
+/// the pass, cleared when the lease gets one; it names the cause in the lease record's skip reason.
+static NO_FREE_PORT: std::sync::Mutex<BTreeMap<u64, String>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// Records that the range `range` has no free port for `lease`.
+pub fn note_no_free_port(lease: u64, range: &str) {
+    if let Ok(mut m) = NO_FREE_PORT.lock() {
+        m.insert(lease, range.to_string());
+    }
+}
+
+/// Clears the note for `lease` once it has a port, or its lease has ended.
+pub fn clear_no_free_port(lease: u64) {
+    if let Ok(mut m) = NO_FREE_PORT.lock() {
+        m.remove(&lease);
+    }
+}
+
+/// Keeps the notes of the leases in `visited` (sorted) only: the others have ended.
+pub fn keep_no_free_port(visited: &[u64]) {
+    if let Ok(mut m) = NO_FREE_PORT.lock() {
+        m.retain(|lease, _| visited.binary_search(lease).is_ok());
+    }
+}
+
+fn no_free_port_range(lease: u64) -> Option<String> {
+    NO_FREE_PORT
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&lease).cloned())
+}
+
 /// A lease the relay serves is signed as version 2: the relay's `public_ip:P`, its port, and C
 /// (ADR-069 Amendment 5). The others keep the Agent's own endpoint, as version 1.
 fn served_by_relay(spec: &mut LeaseSpec, endpoint: Option<(String, u16)>) {
@@ -98,6 +131,29 @@ fn served_by_relay(spec: &mut LeaseSpec, endpoint: Option<(String, u16)>) {
     spec.host_port = host_port;
     spec.port = port;
     spec.container_port = container_port;
+}
+
+/// Gives each lease its endpoint for this pass: the relay's when the relay serves it, else the
+/// Agent's advertised endpoint. A lease with no relay endpoint whose advertised endpoint is not a
+/// literal address:port (a host name, say) cannot be signed: it is left out of this pass and
+/// returned with the endpoint it would have named, so the provider can see why. Other leases are
+/// unaffected.
+pub fn apply_relay_endpoints(
+    specs: &mut Vec<LeaseSpec>,
+    endpoint_of: impl Fn(u64) -> Option<(String, u16)>,
+) -> Vec<(u64, String)> {
+    let mut skipped = Vec::new();
+    specs.retain_mut(|spec| {
+        let endpoint = endpoint_of(spec.lease_id);
+        let relayed = endpoint.is_some();
+        served_by_relay(spec, endpoint);
+        if !relayed && spec.host_port.parse::<std::net::SocketAddr>().is_err() {
+            skipped.push((spec.lease_id, spec.host_port.clone()));
+            return false;
+        }
+        true
+    });
+    skipped
 }
 
 /// The port of a record endpoint (`host:port` or `[v6]:port`). The record's port must be the
@@ -177,6 +233,8 @@ async fn run(
     let mut publisher = LeaseRecordPublisher::new(SignedAtStore::new(inputs.store_path.clone()));
     let mut ticker = tokio::time::interval(Duration::from_secs(TICK_SECS));
     let mut skipped: BTreeMap<u64, String> = BTreeMap::new();
+    // The skip warning is written once per lease and reason, not on every pass.
+    let mut logged_skip: BTreeMap<u64, String> = BTreeMap::new();
     info!(
         mailboxes = settings.mailboxes.len(),
         "lease record publisher started"
@@ -216,15 +274,32 @@ async fn run(
                 port,
             )
         });
+        let mut skipped_now: Vec<(u64, String)> = Vec::new();
         let leases = leases.map(|mut specs| {
-            for spec in &mut specs {
-                let endpoint = RELAY_ENDPOINTS
-                    .get()
-                    .and_then(|source| source(spec.lease_id));
-                served_by_relay(spec, endpoint);
-            }
+            skipped_now = apply_relay_endpoints(&mut specs, |lease| {
+                RELAY_ENDPOINTS.get().and_then(|source| source(lease))
+            });
             specs
         });
+        for (lease, endpoint) in &skipped_now {
+            if logged_skip.get(lease) != Some(endpoint) {
+                if let Some(range) = no_free_port_range(*lease) {
+                    warn!(
+                        lease = *lease,
+                        range = %range,
+                        "lease record: skipped: no free port is left in the published range {range}; the lease has no endpoint, and a port stays reserved one hour after a lease ends, so the range needs one more port per lease kept in that hour"
+                    );
+                } else {
+                    warn!(
+                        lease = *lease,
+                        endpoint = %endpoint,
+                        "lease record: skipped: the lease has no relay endpoint and the advertised endpoint is not a literal address:port, so no record can name it; the record is not renewed (logged once until it changes)"
+                    );
+                }
+                logged_skip.insert(*lease, endpoint.clone());
+            }
+        }
+        logged_skip.retain(|lease, _| skipped_now.iter().any(|(l, _)| l == lease));
         let seed = inputs.seed;
         let mailboxes = settings.mailboxes.clone();
         let tls = Arc::clone(&settings.tls);
@@ -333,6 +408,20 @@ mod tests {
     }
 
     #[test]
+    fn a_note_of_no_free_port_goes_with_its_lease() {
+        note_no_free_port(9_000_001, "20000-20001");
+        note_no_free_port(9_000_002, "20000-20001");
+        keep_no_free_port(&[9_000_002]);
+        assert_eq!(no_free_port_range(9_000_001), None);
+        assert_eq!(
+            no_free_port_range(9_000_002).as_deref(),
+            Some("20000-20001")
+        );
+        clear_no_free_port(9_000_002);
+        assert_eq!(no_free_port_range(9_000_002), None);
+    }
+
+    #[test]
     fn only_an_active_lease_of_this_provider_is_published() {
         let me = [1u8; 32];
         let other = [2u8; 32];
@@ -411,6 +500,36 @@ mod tests {
         );
         let served = step(Some(("203.0.113.9:20443".to_string(), 8080)));
         assert!(matches!(served[0].1, Ok(Sent::Signed(_))), "{served:?}");
+    }
+
+    #[test]
+    fn a_lease_without_a_relay_endpoint_is_skipped_when_the_advertised_name_is_a_host_name() {
+        let spec = |lease_id: u64, host: &str| LeaseSpec {
+            container_port: 0,
+            lease_id,
+            provider: [1; 32],
+            genesis: [2; 32],
+            port: 8443,
+            key_fingerprint: [3; 32],
+            lifetime: LIFETIME_SECS,
+            host_port: host.to_string(),
+        };
+        let mut specs = vec![
+            spec(1, "host.docker.internal:8443"),
+            spec(2, "host.docker.internal:8443"),
+            spec(3, "203.0.113.5:8443"),
+        ];
+        let skipped = apply_relay_endpoints(&mut specs, |lease| {
+            (lease == 1).then(|| ("127.0.0.1:8443".to_string(), 8080))
+        });
+        let kept: Vec<u64> = specs.iter().map(|s| s.lease_id).collect();
+        assert_eq!(
+            kept,
+            vec![1, 3],
+            "lease 2 has no literal endpoint and must not be signed"
+        );
+        assert_eq!(specs[0].host_port, "127.0.0.1:8443");
+        assert_eq!(skipped, vec![(2, "host.docker.internal:8443".to_string())]);
     }
 
     #[test]
