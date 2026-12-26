@@ -275,8 +275,16 @@ customer="$(docker ps -q --filter "label=openinfra.workload_id=$customer_wid" | 
 login='PGPASSWORD="$(cat /run/openinfra/secrets/db-password)" psql "$(cat /run/openinfra/secrets/db-connection)"'
 # The row as the customer reads it: 42 when the login by name works. Runs in the container's shell only.
 read_row() { docker exec "$1" sh -c "$login -Atc 'select v from t'" | grep -qx 42; }
+# Layer by layer, from the customer's container, each with its own message: the name, the TCP port at the address
+# the connection string carries, then the login. The address and the name are printed so a mismatch shows.
+echo "[106] connection address written for the customer: $db_ip (database container $db_container)" >&2
+wait_until 120 3 "the customer's container resolves the database's name" bash -c "docker exec '$customer' getent hosts '$db_wid.pgdb.openinfra.internal' >/dev/null" \
+  || fail "layer name: the customer's container does not resolve $db_wid.pgdb.openinfra.internal (see the Agent log below)"
+wait_until 120 3 "TCP to the database address" bash -c "docker exec '$customer' bash -c 'exec 3<>/dev/tcp/$db_ip/5432' >/dev/null 2>&1" \
+  || fail "layer tcp: the customer's container cannot open TCP to $db_ip:5432 (see the Agent log below)"
 wait_until 120 3 "the database accepts the customer's login by name" bash -c "docker exec '$customer' sh -c \"$login -Atc 'select 1'\" >/dev/null 2>&1" \
-  || fail "the database does not accept the customer's login by name (see the Agent log below)"
+  || { echo "[106] layer login: psql output from the customer's container:" >&2; docker exec "$customer" sh -c "$login -Atc 'select 1'" 2>&1 | tail -n 5 | sed -E 's/password[^ ]*/password=[redacted]/Ig' >&2 || true
+       fail "layer login: the database does not accept the customer's login by name (see the Agent log below)"; }
 docker exec "$customer" sh -c "$login -qc 'create table t(v int); insert into t values (42)'" >/dev/null 2>&1 \
   || fail "the customer container could not write the row by name with the certificate checked"
 docker exec "$customer" sh -c "$login -Atc 'select v from t'" | grep -qx 42 \
