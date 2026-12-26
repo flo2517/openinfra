@@ -7,11 +7,14 @@
 //! wire it in (PR #273 review, N2 convergence):
 //!
 //! - `agent-cli`'s `mtls.rs`: the mTLS gRPC server (`ServerConfig`), tonic's
-//!   outbound Control-Plane connection and `reqwest`'s qcow2 fetches (all via
-//!   the process-default install), re-exporting [`openinfra_crypto_provider`]
+//!   outbound Control-Plane connection (via the process-default install),
+//!   re-exporting [`openinfra_crypto_provider`]
 //!   and [`install_default_crypto_provider`];
 //! - `agent-chain`'s `source_operator.rs`: the operator-node source's
 //!   `https://` client config.
+//!
+//! One exception: `agent-executor`'s VM image client takes
+//! [`image_client_crypto_provider`] (ADR-048 Amendment 1), and nothing else does.
 //!
 //! # Why a dedicated crate (the dependency-graph choice, documented)
 //!
@@ -64,6 +67,40 @@ static ED25519_ONLY_MAPPING: &[(
     &[&dyn rustls::pki_types::SignatureVerificationAlgorithm],
 )] = &[(rustls::SignatureScheme::ED25519, ED25519_ONLY_ALGORITHMS)];
 
+/// What the VM image client may verify besides Ed25519 (ADR-048 Amendment 1): in the handshake,
+/// RSA-PSS with SHA-256 for a key of 2048 bits or more; in a certificate chain, RSA PKCS#1 v1.5 with
+/// SHA-256 for a key of 2048 bits or more. No SHA-1, no ECDSA.
+static IMAGE_CLIENT_ALGORITHMS: &[&dyn rustls::pki_types::SignatureVerificationAlgorithm] = &[
+    webpki::aws_lc_rs::ED25519,
+    webpki::aws_lc_rs::RSA_PKCS1_2048_8192_SHA256,
+];
+static IMAGE_CLIENT_MAPPING: &[(
+    rustls::SignatureScheme,
+    &[&dyn rustls::pki_types::SignatureVerificationAlgorithm],
+)] = &[
+    (
+        rustls::SignatureScheme::ED25519,
+        &[webpki::aws_lc_rs::ED25519],
+    ),
+    (
+        rustls::SignatureScheme::RSA_PSS_SHA256,
+        &[webpki::aws_lc_rs::RSA_PSS_2048_8192_SHA256_LEGACY_KEY],
+    ),
+];
+
+/// The provider of the VM image client only (ADR-048 Amendment 1, the one exception to §2's
+/// ED25519-only rule): the same groups and cipher suites as [`openinfra_crypto_provider`], with the
+/// signature set widened as above. It is never installed process-wide: the image client takes it
+/// through its own TLS configuration, and every other client keeps the ED25519-only provider.
+pub fn image_client_crypto_provider() -> rustls::crypto::CryptoProvider {
+    let mut provider = openinfra_crypto_provider();
+    provider.signature_verification_algorithms = rustls::crypto::WebPkiSupportedAlgorithms {
+        all: IMAGE_CLIENT_ALGORITHMS,
+        mapping: IMAGE_CLIENT_MAPPING,
+    };
+    provider
+}
+
 /// The `CryptoProvider` every Agent TLS endpoint uses: aws-lc-rs's
 /// default backend with ADR-048 §2's restrictions applied -- the strictest
 /// of the two former copies (#258's in agent-cli, agent-chain's in
@@ -78,7 +115,7 @@ static ED25519_ONLY_MAPPING: &[(
 /// preference order, which `retain` preserves) closes that gap for every
 /// endpoint resolving through this provider: agent-cli's mTLS
 /// `ServerConfig`, tonic's `ClientTlsConfig` (the Agent's outbound
-/// connection to the Control Plane), `reqwest`'s qcow2 image fetches, and
+/// connection to the Control Plane), and
 /// agent-chain's operator-node client.
 ///
 /// ADR-048 §1/§2 (issue #242 owner review, #260 item 2) restricts
@@ -255,5 +292,44 @@ mod tests {
         let provider = openinfra_crypto_provider();
         assert!(!provider.kx_groups.is_empty());
         assert!(!provider.cipher_suites.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod image_client_tests {
+    use super::*;
+
+    #[test]
+    fn image_provider_adds_only_the_amendment_1_rsa_algorithms() {
+        let provider = image_client_crypto_provider();
+        let algorithms = provider.signature_verification_algorithms;
+        // The whole list, so that anything added is seen: no SHA-1, no NIST curve, no other hash.
+        assert_eq!(
+            algorithms.supported_schemes(),
+            vec![
+                rustls::SignatureScheme::ED25519,
+                rustls::SignatureScheme::RSA_PSS_SHA256
+            ]
+        );
+        assert_eq!(
+            format!("{:?}", algorithms.all),
+            format!(
+                "{:?}",
+                [
+                    webpki::aws_lc_rs::ED25519,
+                    webpki::aws_lc_rs::RSA_PKCS1_2048_8192_SHA256
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn the_process_default_provider_keeps_ed25519_only() {
+        // The image client's widening must not leak into the provider every other endpoint uses.
+        let provider = openinfra_crypto_provider();
+        let schemes = provider
+            .signature_verification_algorithms
+            .supported_schemes();
+        assert_eq!(schemes, vec![rustls::SignatureScheme::ED25519]);
     }
 }
