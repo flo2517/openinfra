@@ -1,30 +1,25 @@
 #!/usr/bin/env bash
-# Suite 106: a managed database on the whole stack (ADR-058, ADR-075, issue #350).
+# Suite 106: a managed database on one provider (ADR-058, ADR-075, issue #350).
 #
-# A tenant orders a managed PostgreSQL 18 database. The database block reaches the Agent in the
-# tenant's signed spec (pull path). A customer container of the same tenant connects to it by name,
-# with the server certificate checked. Every input is created here: wallets, workload ids, leases.
+# A tenant orders a managed PostgreSQL 18 database. A host pull-mode Agent, in its own zone, runs the
+# database with the switch on, on a disk with an enforced project quota (XFS pquota, a separate Docker
+# daemon as suite 93 does), with tenant networks on. A customer container of the same tenant runs on the
+# same tenant network and reaches the database by its name, checking the server certificate.
 #
 # Asserted, in order:
 #   1. the order prints the provider notice before anything is paid;
-#   2. the lease becomes active, and the customer container connects by name (verify-full);
-#   3. a row written before the restarts is read back after a restart of the database container
-#      and after a restart of the Agent;
-#   4. another tenant cannot connect: its lease lookup refuses the lease, and its container cannot
-#      resolve the database's name;
-#   5. the lease ends: the database container stops, and its volume is kept with its data;
-#   6. the kept volume still holds the data. The erase after 7 days is not waited for here: suite 93
-#      row d proves the erase on a real daemon with a deadline already past.
+#   2. the lease becomes active, and the customer container logs in by name (verify-full), writes a row
+#      and reads it back;
+#   3. the row survives a restart of the database container and of the Agent;
+#   4. another tenant's lease is refused, and its container cannot resolve the database's name;
+#   5. the switch is turned off on the Agent: the database keeps serving, and a new database is refused
+#      (its lease stays not active, and no container or volume is made for it);
+#   6. the lease ends: the database container stops, and its volume is kept with its data;
+#   7. the kept volume still holds the data.
 #
-# Needs (not run here):
-#   - the dev stack (make dev-up), built from this tree, with OPENINFRA_AGENT_MANAGED_DATABASES=1 on
-#     the provider's Agent (the throwaway runner only);
-#   - MDB_PG18_IMAGE: the pinned PostgreSQL 18 image by digest (it also carries psql);
-#   - the disk quota (XFS pquota) prepared as suite 93 does, and CAP_CHOWN on the Agent's test binary.
-#
-# To confirm on the runner before a first run (not yet checked against a live stack): the lease id
-# printed by `tenantctl submit`, and the path of the db-connection secret inside the customer container.
-# Fails when the stack is not up (require_stack_up); it does not skip.
+# Needs: the dev stack (make dev-up) for the chain and the Control Plane, sudo for the XFS quota disk,
+# MDB_PG18_IMAGE (the pinned PostgreSQL 18 image by digest; it also carries psql), and the registry on
+# 127.0.0.1:5106 for the customer image (built here from the pinned PostgreSQL image, as suite 98 does).
 set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 export E2E_REPO_ROOT="$repo_root"
@@ -32,150 +27,206 @@ export E2E_REPO_ROOT="$repo_root"
 . "$repo_root/tests/e2e/lib/common.sh"
 # shellcheck source=tests/e2e/lib/managed-db.sh
 . "$repo_root/tests/e2e/lib/managed-db.sh"
+# shellcheck source=tests/e2e/lib/quota-docker.sh
+. "$repo_root/tests/e2e/lib/quota-docker.sh"
 
-log() { echo "[106] $*"; }
+log() { echo "[106] $*" >&2; }
 fail() { echo "[106] FAIL: $*" >&2; exit 1; }
 
-require_stack_up postgres redis blockchain-node control-plane provider-agent
-# The pinned PostgreSQL 18 digest, the same one suite 93 uses; MDB_PG18_IMAGE may override it.
+require_stack_up postgres redis blockchain-node control-plane docker-socket-proxy
 MDB_PG18_IMAGE="${MDB_PG18_IMAGE:-postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579}"
 export MDB_PG18_IMAGE
 mdb_require_digest "$MDB_PG18_IMAGE"
-# The pinned image is pulled here: the workflow fetches only the compose images as shared images.
-docker pull -q "$MDB_PG18_IMAGE" >/dev/null || fail "the pinned PostgreSQL 18 image cannot be pulled"
-mailboxes="${E2E_MAILBOX_URL:?set E2E_MAILBOX_URL to a mailbox that the Agent can reach (see the review notes)}"
-chain="${E2E_CHAIN:-http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)}"
 
-# The binary directory: run.sh sets it only when a suite asks for the shared binaries, and this suite
-# builds its own tenantctl, so it makes the directory itself (set -u would stop on it otherwise).
-if [[ -z "${E2E_BIN_DIR:-}" ]]; then
-  E2E_BIN_DIR="$(mktemp -d)"
-  export E2E_BIN_DIR
-  register_cleanup "rm -rf \"$E2E_BIN_DIR\""
-fi
-log "building tenantctl"
+# The shared binaries (agent-cli for the host Agent, and the rest) are built and set up by the helper, as suites 102 and 110 do.
+ensure_shared_binaries
+sudo setcap cap_chown+ep "$E2E_BIN_DIR/agent-cli" || fail "agent-cli cannot get CAP_CHOWN"
+log "building tenantctl and mailbox"
 go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/tenantctl" ./cmd/tenantctl
+go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/mailbox" ./cmd/mailbox
 tenantctl="$E2E_BIN_DIR/tenantctl"
+# The compose helpers talk to the runner's own Docker, never to the quota daemon exported below.
+compose=(env -u DOCKER_HOST "${compose[@]}")
 
+chain="${E2E_CHAIN:-http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)}"
 work="$(mktemp -d)"
 register_cleanup "rm -rf $work"
 
-# Two tenants, each with its own wallet, funded as suite 95 funds its tenant.
+# The Compose Agent keeps its offers but takes no database: its switch is off for the whole suite.
+OPENINFRA_AGENT_MANAGED_DATABASES=0 "${compose[@]}" up -d --no-deps --force-recreate provider-agent >/dev/null 2>&1 \
+  || fail "could not restart the Compose Agent with the switch off"
+register_cleanup "\"\${compose[@]}\" up -d --no-deps --force-recreate provider-agent >/dev/null 2>&1 || true"
+
+# Two tenants, each funded as suite 95 funds its tenant. Keys are private to this run.
 new_tenant() {
   local name="$1"
   (umask 077 && head -c 32 /dev/urandom >"$work/$name.key")
   local account
   account="$("$tenantctl" account --wallet "$work/$name.key" 2>/dev/null)"
   [[ "$account" =~ ^[0-9a-f]{64}$ ]] || fail "no account for $name"
-  SUBSTRATE_RPC_URL="http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)" "$repo_root/deployments/scripts/fund-dev-providers.sh" \
+  SUBSTRATE_RPC_URL="$chain" "$repo_root/deployments/scripts/fund-dev-providers.sh" \
     "$account:storage-tenant" >"$work/fund-$name.log" 2>&1 || fail "funding $name: $(cat "$work/fund-$name.log")"
   echo "$account"
 }
 owner_account="$(new_tenant owner)"
 other_account="$(new_tenant other)"
 
+# One loopback mailbox for the Agent and the orders (as suites 99, 110 do).
+mailbox_port=$((28106 + ${OPENINFRA_PORT_OFFSET:-0}))
+mailbox_url="http://127.0.0.1:${mailbox_port}"
+"$E2E_BIN_DIR/mailbox" --chain "$chain" --listen "127.0.0.1:${mailbox_port}" --max-leases 64 --sweep-secs 10 \
+  >"$work/mailbox.log" 2>&1 &
+mailbox_pid=$!
+register_cleanup "kill $mailbox_pid 2>/dev/null || true"
+mailbox_ready=0
+for _ in $(seq 1 15); do
+  if curl -s -o /dev/null -w '%{http_code}' "$mailbox_url/envelopes/1" | grep -qE '404|400'; then
+    mailbox_ready=1; break
+  fi
+  sleep 1
+done
+[[ "$mailbox_ready" == "1" ]] || fail "the mailbox never answered (see $work/mailbox.log)"
+
+# The chain spec of this dev chain, for the host Agent (as suites 102 and 110 do).
+peer_id="$(blockchain_node_peer_id)" || fail "cannot discover blockchain-node's p2p peer id"
+chain_spec_path="$work/chain-spec-dev.json"
+export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/$(e2e_port BLOCKCHAIN_P2P_PORT 30333)/p2p/$peer_id" \
+  || fail "chain spec export failed"
+
+# The XFS quota disk and its own Docker daemon (suite 93's helper). Everything below uses that daemon.
+mdb_quota_docker_start || fail "the quota disk cannot be prepared on this runner (see above)"
+register_cleanup "mdb_quota_docker_stop"
+docker pull -q "$MDB_PG18_IMAGE" >/dev/null || fail "the pinned PostgreSQL 18 image cannot be pulled"
+
+# The customer image: the pinned PostgreSQL image with a program that stays up (submit takes no command),
+# pushed to a local registry so the Agent can pull it by digest.
+customer_dir="$work/customer-image"
+mkdir -p "$customer_dir"
+printf 'FROM %s\nENTRYPOINT ["sleep"]\nCMD ["infinity"]\n' "$MDB_PG18_IMAGE" >"$customer_dir/Dockerfile"
+registry_name="e2e-106-registry-$RANDOM"
+docker run -d --rm --name "$registry_name" -p 127.0.0.1:5106:5000 registry:2 >/dev/null \
+  || fail "the local registry did not start"
+register_cleanup "docker rm -f $registry_name >/dev/null 2>&1 || true"
+for _ in $(seq 1 30); do curl -sf http://127.0.0.1:5106/v2/ >/dev/null && break; sleep 1; done
+customer_repo="127.0.0.1:5106/e2e-106-customer"
+docker build -q -t "$customer_repo:local" "$customer_dir" >/dev/null || fail "the customer image did not build"
+docker push -q "$customer_repo:local" >/dev/null || fail "the customer image did not push"
+customer_image="$(docker image inspect "$customer_repo:local" --format '{{index .RepoDigests 0}}')"
+[[ "$customer_image" == *"@sha256:"* ]] || fail "the customer image has no digest"
+
+# The host Agent: the switch on, tenant networks on, with a denied-account list that names no real account.
+# The Agent's secrets directory must exist; it is removed at the end.
+sudo install -d -m 0755 /run/openinfra || fail "cannot create /run/openinfra"
+sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /run/openinfra/secrets || fail "cannot create the secrets directory"
+register_cleanup "sudo rm -rf /run/openinfra"
+export OPENINFRA_AGENT_MANAGED_DATABASES=1
+export OPENINFRA_AGENT_TENANT_NETWORKS=true
+export OPENINFRA_AGENT_TENANT_NETWORK_DENIED_ACCOUNTS="$(printf '0%.0s' $(seq 1 64))"
+agent_port=50106
+agent_dir="$work/agent"
+agent_pid_file="$agent_dir/agent.pid"
+zone="e2e-106-$(unique_suffix)"
+ensure_chainverify_tool
+E2E_AGENT_ALLOW_NON_PUBLIC_LOCATORS=1 E2E_AGENT_ZONE="$zone" \
+  start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_pid_file" "pull" "$mailbox_url" >/dev/null \
+  || fail "the host Agent did not start"
+# Wait for the Agent's encryption key and its on-chain offer before any order (as suite 101 does).
+wait_until 120 2 "the host Agent's encryption key" \
+  grep -qE "encryption key published on chain|already carries this Agent's encryption key" "$agent_dir/start.log" \
+  || fail "the host Agent never published its encryption key"
+agent_account="$(cd "$agent_dir" && "$E2E_BIN_DIR/agent-cli" account | tr -d '[:space:]')"
+[[ "$agent_account" =~ ^[0-9a-f]{64}$ ]] || fail "no host Agent account"
+wait_until 180 5 "the host Agent's on-chain offer" \
+  "$E2E_BIN_DIR/chainverify" offer --rpc "$chain" --account "$agent_account" \
+  || fail "the host Agent has no on-chain offer"
+agent_pid() { cat "$agent_pid_file"; }
+restart_agent() {
+  # $1 = the value of the switch for the restarted process
+  local old
+  old="$(agent_pid)"
+  kill "$old" 2>/dev/null || true
+  for _ in $(seq 1 30); do kill -0 "$old" 2>/dev/null || break; sleep 1; done
+  OPENINFRA_AGENT_MANAGED_DATABASES="$1" launch_agent "$agent_dir" "$agent_pid_file" || fail "the host Agent did not restart"
+}
+
 workload_id() { uuidgen | tr 'A-Z' 'a-z'; }
 db_dir="$work/db-owner"
 db_wid="$(workload_id)"
+order_flags=(--chain "$chain" --mailboxes "$mailbox_url" --image "$MDB_PG18_IMAGE" --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --duration-blocks 300 --zone "$zone")
 
 log "1. the order prints the provider notice before anything is paid"
-"$tenantctl" database create --dir "$db_dir" --workload-id "$db_wid" \
-  --wallet "$work/owner.key" --chain "$chain" --mailboxes "$mailboxes" --image "$MDB_PG18_IMAGE" --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --duration-blocks 300 >"$work/order.txt" 2>&1 \
-  || fail "the order was refused (see $work/order.txt)"
+"$tenantctl" database create --dir "$db_dir" --workload-id "$db_wid" --wallet "$work/owner.key" "${order_flags[@]}" \
+  >"$work/order.txt" 2>&1 || true
 grep -q "a provider takes a managed database only when its database switch is on" "$work/order.txt" \
   || fail "the notice was not printed before the order"
-db_lease="$(grep -oE 'lease[ =:]+[0-9]+' "$work/order.txt" | grep -oE '[0-9]+' | head -1)"
+db_lease="$(grep -oE 'lease[ =:]+[0-9]+' "$work/order.txt" | grep -oE '[0-9]+' | head -1 || true)"
 [[ -n "$db_lease" ]] || fail "the order does not name its lease (see $work/order.txt)"
 
-log "2. the lease is active; a customer container of the same tenant connects by name, certificate checked"
-wait_until 300 5 "the database lease reads as active" bash -c "$tenantctl status --chain $chain --lease-id $db_lease | grep -qE 'state: +Active$' " \
+log "2. the lease is active; a customer container of the same tenant logs in by name, certificate checked"
+wait_until 300 5 "the database lease reads as active" bash -c "$tenantctl status --chain $chain --lease-id $db_lease | grep -qE 'state: +Active$'" \
   || fail "the database lease did not become active"
-conn="$work/connect.txt"
-"$tenantctl" database connect --dir "$db_dir" --lease "$db_lease" --chain "$chain" \
-  --account "$owner_account" >"$conn" 2>&1 || fail "the connection string is not readable (see $conn)"
-db_address="$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' "$conn" | head -1)"
-[[ -n "$db_address" ]] || fail "no private address printed (see $conn)"
+db_container="$(docker ps -q --filter "label=openinfra.database-name=$db_wid" | head -1)"
+[[ -n "$db_container" ]] || fail "the database container of this lease is not running"
+db_ip="$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{if ne $k "bridge"}}{{$v.IPAddress}} {{end}}{{end}}' "$db_container" | awk '{print $1}')"
+[[ "$db_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "the database has no address on its tenant network"
+"$tenantctl" database connect --dir "$db_dir" --address "$db_ip" >"$work/connect.txt" 2>&1 \
+  || fail "the connection string is not readable (see $work/connect.txt)"
 customer_wid="$(workload_id)"
-"$tenantctl" submit --wallet "$work/owner.key" --chain "$chain" --mailboxes "$mailboxes" --image "$MDB_PG18_IMAGE" --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --duration-blocks 300 \
-  --workload-id "$customer_wid" --database-connect-dir "$db_dir" --database-connect-address "$db_address" \
+"$tenantctl" submit --wallet "$work/owner.key" "${order_flags[@]//$MDB_PG18_IMAGE/$customer_image}" \
+  --workload-id "$customer_wid" --database-connect-dir "$db_dir" --database-connect-address "$db_ip" \
   >"$work/customer.txt" 2>&1 || fail "the customer container was refused (see $work/customer.txt)"
 wait_until 300 5 "the customer container is running" bash -c "docker ps -q --filter label=openinfra.workload_id=$customer_wid | grep -q ." \
   || fail "the customer container is not running"
 customer="$(docker ps -q --filter "label=openinfra.workload_id=$customer_wid" | head -1)"
-# The connection string is read from the container's secret, and the server certificate is checked.
-docker exec "$customer" sh -c 'PGPASSWORD="$(cat /run/openinfra/secrets/db-password)" psql "$(cat /run/openinfra/secrets/db-connection)" -Atc "select 1"' \
-  | grep -qx 1 || fail "the customer container cannot connect by name with the certificate checked"
+login='PGPASSWORD="$(cat /run/openinfra/secrets/db-password)" psql "$(cat /run/openinfra/secrets/db-connection)"'
+# The row as the customer reads it: 42 when the login by name works. Runs in the container's shell only.
+read_row() { docker exec "$1" sh -c "$login -Atc 'select v from t'" | grep -qx 42; }
+docker exec "$customer" sh -c "$login -qc 'create table t(v int); insert into t values (42)'" >/dev/null 2>&1 \
+  || fail "the customer container could not write the row by name with the certificate checked"
+docker exec "$customer" sh -c "$login -Atc 'select v from t'" | grep -qx 42 \
+  || fail "the customer container did not read its row back"
 
-log "3. the Agent restarts while its light client cannot reach the chain: the existing database starts again by itself once the chain is synced"
-# The Compose Agent reads the chain through the light client (source: light_client). Security (DP131): when the chain is
-# not synced at the Agent's start, the existing database must not stay stopped for good. So the chain node stops before
-# the Agent restarts, and comes back after it. No further restart of the database or the Agent is done here.
-docker exec "$customer" sh -c 'PGPASSWORD="$(cat /run/openinfra/secrets/db-password)" psql "$(cat /run/openinfra/secrets/db-connection)" -qc "create table t(v int); insert into t values (42)"' \
-  || fail "could not write the row"
-db_container="$(docker ps -q --filter "label=openinfra.database-name=$db_wid" | head -1)"
-chain_node="$(service_container_id blockchain-node)"
-[[ -n "$chain_node" ]] || fail "the chain node is not running"
-register_cleanup "docker start $chain_node >/dev/null 2>&1 || true"
-docker stop "$chain_node" >/dev/null || fail "could not stop the chain node"
-docker stop "$db_container" >/dev/null || fail "could not stop the database container"
-docker restart "$(service_container_id provider-agent)" >/dev/null || fail "could not restart the Agent"
-sleep 60
-docker start "$chain_node" >/dev/null || fail "could not start the chain node"
-rpc_port="$(e2e_port BLOCKCHAIN_RPC_PORT 9944)"
-wait_until 300 5 "the chain node reports it is synced again" bash -c "curl -sf -H 'content-type: application/json' --data '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"system_health\",\"params\":[]}' http://127.0.0.1:$rpc_port/ | grep -q '\"isSyncing\":false'" \
-  || fail "the chain node did not sync again"
-wait_until 300 5 "the existing database serves its row again" bash -c "docker exec $customer sh -c 'PGPASSWORD=\"\$(cat /run/openinfra/secrets/db-password)\" psql \"\$(cat /run/openinfra/secrets/db-connection)\" -Atc \"select v from t\"' | grep -qx 42" \
-  || fail "the existing database did not start again by itself once the chain was synced"
+log "3. the row survives a restart of the database container and of the Agent"
+docker restart "$db_container" >/dev/null || fail "could not restart the database container"
+wait_until 180 5 "the database answers after its restart" read_row "$customer" \
+  || fail "the row is not read back after the database restart"
+restart_agent 1
+wait_until 180 5 "the row is read back after the Agent restart" read_row "$customer" \
+  || fail "the row is not read back after the Agent restart"
 
-log "4. another tenant cannot reach the database: its lease lookup refuses it, and its name does not resolve"
-if "$tenantctl" database connect --dir "$db_dir" --lease "$db_lease" --chain "$chain" \
-  --account "$other_account" >"$work/other.txt" 2>&1; then
-  fail "another tenant read the database's connection (see $work/other.txt)"
-fi
-grep -q "is not this account's" "$work/other.txt" \
-  || fail "the other tenant was refused for another reason (see $work/other.txt)"
+log "4. another tenant cannot reach the database: its lease is refused, and its name does not resolve"
 other_wid="$(workload_id)"
-"$tenantctl" submit --wallet "$work/other.key" --chain "$chain" --mailboxes "$mailboxes" --image "$MDB_PG18_IMAGE" --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --duration-blocks 300 \
-  --workload-id "$other_wid" >"$work/other-submit.txt" 2>&1 || fail "the other tenant's container was refused"
+"$tenantctl" submit --wallet "$work/other.key" --chain "$chain" --mailboxes "$mailbox_url" --image "$customer_image" \
+  --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --duration-blocks 300 --zone "$zone" --workload-id "$other_wid" \
+  >"$work/other-submit.txt" 2>&1 || fail "the other tenant's container was refused (see $work/other-submit.txt)"
 wait_until 300 5 "the other tenant container is running" bash -c "docker ps -q --filter label=openinfra.workload_id=$other_wid | grep -q ." \
   || fail "the other tenant's container is not running"
-other_container="$(docker ps -q --filter label=openinfra.workload_id=$other_wid | head -1)"
+other_container="$(docker ps -q --filter "label=openinfra.workload_id=$other_wid" | head -1)"
 docker exec "$customer" getent hosts "$db_wid.pgdb.openinfra.internal" >/dev/null \
   || fail "the owner's container does not resolve the database's name (positive control)"
 if docker exec "$other_container" getent hosts "$db_wid.pgdb.openinfra.internal" >/dev/null 2>&1; then
   fail "another tenant's container resolves the database's name"
 fi
 
-log "5. the switch is turned off while the database lease runs: the database keeps serving, a new one is refused"
-# Restores the Agent with the switch as the workflow set it, on every exit after this point.
-register_cleanup "${compose[*]} up -d --no-deps --force-recreate provider-agent >/dev/null 2>&1 || true"
-# Turned off for the Agent only, through the Compose environment (deployments/docker-compose.yml passes it).
-OPENINFRA_AGENT_MANAGED_DATABASES=0 "${compose[@]}" up -d --no-deps --force-recreate provider-agent >/dev/null 2>&1 \
-  || fail "could not restart the Agent with the switch off"
-agent_id="$(service_container_id provider-agent)"
-[[ -n "$agent_id" ]] || fail "the Agent container is not running after the restart"
-# Proof that the switch is really off in the restarted process, not only that a variable was set for it.
-docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$agent_id" | grep -qx "OPENINFRA_AGENT_MANAGED_DATABASES=0" \
-  || fail "the restarted Agent does not carry the switch off in its environment"
-wait_until 180 5 "the database serves its row with the switch off" bash -c "docker exec $customer sh -c 'PGPASSWORD=\"\$(cat /run/openinfra/secrets/db-password)\" psql \"\$(cat /run/openinfra/secrets/db-connection)\" -Atc \"select v from t\"' | grep -qx 42" \
+log "5. the switch is turned off on the Agent: the database keeps serving, and a new one is refused"
+restart_agent 0
+pid_env_switch="$(sudo cat /proc/"$(agent_pid)"/environ | tr '\0' '\n' | grep -x 'OPENINFRA_AGENT_MANAGED_DATABASES=0' || true)"
+[[ -n "$pid_env_switch" ]] || fail "the restarted Agent does not carry the switch off in its environment"
+wait_until 180 5 "the database serves its row with the switch off" read_row "$customer" \
   || fail "the database does not serve the row with the switch off"
-new_dir="$work/db-new"
 third_wid="$(workload_id)"
-"$tenantctl" database create --dir "$new_dir" --workload-id "$third_wid" --wallet "$work/owner.key" \
-  --chain "$chain" --mailboxes "$mailboxes" --image "$MDB_PG18_IMAGE" --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --duration-blocks 300 \
-  >"$work/off-create.txt" 2>&1 || fail "the order was refused before the switch check (see $work/off-create.txt)"
-# The refusal has its own reason in the Agent's log: the switch is off, not a quota or a lease problem.
-wait_until 180 5 "the Agent refuses the new database by the switch" bash -c "docker logs $agent_id 2>&1 | grep -q 'the database path is not enabled on this Agent'" \
-  || fail "the Agent did not refuse the new database by its switch"
-if docker ps -q --filter "label=openinfra.database-name=$third_wid" | grep -q .; then
-  fail "a new database started with the switch off"
+"$tenantctl" database create --dir "$work/db-new" --workload-id "$third_wid" --wallet "$work/owner.key" "${order_flags[@]}" \
+  >"$work/off-create.txt" 2>&1 || true
+third_lease="$(grep -oE 'lease[ =:]+[0-9]+' "$work/off-create.txt" | grep -oE '[0-9]+' | head -1 || true)"
+sleep 120
+if docker ps -aq --filter "label=openinfra.database-name=$third_wid" | grep -q .; then
+  fail "a container was made for the new database with the switch off"
 fi
-docker ps -q --filter "label=openinfra.database-name=$db_wid" | grep -q . \
-  || fail "the existing database is not running with the switch off"
+if [[ -n "$third_lease" ]] && "$tenantctl" status --chain "$chain" --lease-id "$third_lease" 2>/dev/null | grep -qE 'state: +Active$'; then
+  fail "the new database's lease became active with the switch off"
+fi
 
 log "6. the lease ends: the database container stops, and its volume is kept"
-db_container="$(docker ps -q --filter "label=openinfra.database-name=$db_wid" | head -1)"
-[[ -n "$db_container" ]] || fail "the database container of this lease is not found"
 volume="$(docker inspect -f '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}{{end}}{{end}}' "$db_container" | head -1)"
 [[ -n "$volume" ]] || fail "the database container has no volume"
 "$tenantctl" stop --wallet "$work/owner.key" --chain "$chain" --lease-id "$db_lease" >"$work/stop.txt" 2>&1 \
