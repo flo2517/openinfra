@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc/credentials"
@@ -278,6 +279,7 @@ func finishAck(recPath string, rec *consumerRecord, replicas []replicaRef, quoru
 		copy(deliveredHash[:], b)
 	}
 	accepted := map[string]bool{}
+	var reasons []string
 	type res struct {
 		name string
 		err  error
@@ -292,6 +294,8 @@ func finishAck(recPath string, rec *consumerRecord, replicas []replicaRef, quoru
 		case g := <-ch:
 			if g.err == nil {
 				accepted[g.name] = true
+			} else {
+				reasons = append(reasons, g.name+": "+g.err.Error())
 			}
 		case <-deadline:
 			n = len(replicas)
@@ -301,8 +305,11 @@ func finishAck(recPath string, rec *consumerRecord, replicas []replicaRef, quoru
 		if err := saveConsumerRecord(recPath, *rec); err != nil {
 			return err
 		}
-		return fmt.Errorf("sequence %d is opened and acknowledged by %d of %d replicas; below the write quorum of %d; it stays opened, and the next run finishes it",
-			seq, len(accepted), len(replicas), quorum)
+		if first, ok := listedRefusal(reasons, quorum, len(replicas)); ok {
+			return fmt.Errorf("%s; sequence %d stays opened; replicas said: %s", first, seq, strings.Join(reasons, "; "))
+		}
+		return fmt.Errorf("sequence %d is opened and acknowledged by %d of %d replicas; below the write quorum of %d; it stays opened, and the next run finishes it; replicas said: %s",
+			seq, len(accepted), len(replicas), quorum, strings.Join(reasons, "; "))
 	}
 	var moved error
 	if dead {
@@ -434,10 +441,39 @@ func receiveQuorum(out io.Writer, f *queueFlags, queueBytes []byte, req *queuev1
 		}
 		return markQuorum(recPath, queueBytes, producer)
 	case queueconsume.NotDelivered:
+		if first, ok := listedRefusal(d.Refused, pol.quorum, len(replicas)); ok {
+			return fmt.Errorf("%s; %s", first, d.Detail)
+		}
 		return fmt.Errorf("not delivered: %s; replicas that disagree: %v; nothing is recorded or acknowledged", d.Detail, d.Disagree)
 	default:
+		if first, ok := listedRefusal(d.Refused, pol.quorum, len(replicas)); ok {
+			return fmt.Errorf("%s; %s", first, d.Detail)
+		}
+		if len(d.Refused) > 0 {
+			return fmt.Errorf("refused: %s; replicas said: %s", d.Detail, strings.Join(d.Refused, "; "))
+		}
 		return fmt.Errorf("refused: %s", d.Detail)
 	}
+}
+
+// notAListed is the node's refusal for a key that is not on the queue's consumer list (ADR-060 Amendment 2, E4 and
+// the reader list). A removed reader gets this text from the nodes, so it is named first, not as a missing message.
+const notAListed = "caller is not a listed consumer of this queue"
+
+// listedRefusal gives the first line of a refusal when a quorum of the replicas said the key is not listed: the key
+// was removed from the list, and that is the reason, whatever else the replicas said. reasons are "replica: error"
+// lines, as the quorum read keeps them. It reports false when fewer than a quorum said so.
+func listedRefusal(reasons []string, quorum, total int) (string, bool) {
+	n := 0
+	for _, r := range reasons {
+		if strings.Contains(r, notAListed) {
+			n++
+		}
+	}
+	if n == 0 || n < quorum {
+		return "", false
+	}
+	return fmt.Sprintf("refused: %s: %d of %d replicas refuse this key because it is no longer on the queue's list, so it was removed and cannot read this queue", notAListed, n, total), true
 }
 
 // handleOpened deals with an entry the consumer opened and has not acknowledged
@@ -472,16 +508,24 @@ func handleOpened(out io.Writer, f *queueFlags, queueBytes []byte, producer [32]
 	}
 	req := &queuev1.ReceiveRequest{QueueId: queueBytes, ProducerKey: producer[:], VisibilityBlocks: 0}
 	read := receiveFrom(*f, req)
+	var reasons []string
 	for _, r := range replicas {
 		resp, err := read(r)
-		if err != nil || resp == nil || resp.Sequence != seq {
+		if err != nil {
+			reasons = append(reasons, r.providerHex+": "+err.Error())
+			continue
+		}
+		if resp == nil || resp.Sequence != seq {
+			reasons = append(reasons, fmt.Sprintf("%s: does not hold sequence %d", r.providerHex, seq))
 			continue
 		}
 		if h, err := receivedEntryHash(resp, queueBytes, producer); err != nil || h != want {
+			reasons = append(reasons, fmt.Sprintf("%s: returns a different entry for sequence %d", r.providerHex, seq))
 			continue
 		}
 		plaintext, err := openReceived(resp, queueBytes, producer, pinned, sk)
 		if err != nil {
+			reasons = append(reasons, r.providerHex+": the entry does not open: "+err.Error())
 			continue
 		}
 		rec.Attempts++
@@ -490,7 +534,17 @@ func handleOpened(out io.Writer, f *queueFlags, queueBytes []byte, producer [32]
 		}
 		return writeOpened(out, seq, plaintext)
 	}
-	return fmt.Errorf("refused: sequence %d is opened and no replica returns it; it stays opened", seq)
+	return handoverRefusal(seq, pol.quorum, len(replicas), reasons)
+}
+
+// handoverRefusal is the refusal of a handover that no replica completed. A removed reader is named first; otherwise
+// the refusal says the replicas do not hold the entry, with each replica's reason.
+func handoverRefusal(seq uint64, quorum, total int, reasons []string) error {
+	if first, ok := listedRefusal(reasons, quorum, total); ok {
+		return fmt.Errorf("%s; sequence %d stays opened; replicas said: %s", first, seq, strings.Join(reasons, "; "))
+	}
+	return fmt.Errorf("refused: sequence %d is opened and no replica returns it; it stays opened; replicas said: %s",
+		seq, strings.Join(reasons, "; "))
 }
 
 // ackQuorum is the quorum form of queue ack: it acknowledges the opened sequence
