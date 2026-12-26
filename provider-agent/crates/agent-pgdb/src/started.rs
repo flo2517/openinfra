@@ -177,6 +177,10 @@ impl ContainerEngine for GuardedEngine {
         self.inner.apply_security_groups(container_id, rules).await
     }
 
+    async fn security_groups_in_place(&self, container_id: &str) -> Result<bool, ExecutorError> {
+        self.inner.security_groups_in_place(container_id).await
+    }
+
     async fn verify_isolation(&self) -> Result<(), ExecutorError> {
         self.inner.verify_isolation().await
     }

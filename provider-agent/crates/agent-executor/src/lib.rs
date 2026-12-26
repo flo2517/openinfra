@@ -433,6 +433,11 @@ pub trait ContainerEngine: Send + Sync {
             "this engine does not support Neutron security groups".to_string(),
         ))
     }
+    /// Whether the rules [`Self::apply_security_groups`] installed are still on
+    /// the host. The default says no, so that they are applied again.
+    async fn security_groups_in_place(&self, _container_id: &str) -> Result<bool, ExecutorError> {
+        Ok(false)
+    }
     /// ADR-079: succeeds only if the host refuses workloads the addresses
     /// the default policy names. Called before a workload is created or
     /// started; a failure refuses the deploy. Engines without a network of
@@ -3076,6 +3081,12 @@ impl ContainerEngine for BollardEngine {
             .apply(Path::new("/"), pid, rules)
     }
 
+    async fn security_groups_in_place(&self, container_id: &str) -> Result<bool, ExecutorError> {
+        let pid = self.container_pid(container_id).await?;
+        self.security_group_enforcer
+            .is_in_place(Path::new("/"), pid)
+    }
+
     async fn ensure_volume(
         &self,
         name: &str,
@@ -4002,6 +4013,8 @@ pub struct DockerExecutor {
     sampling: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Failed CPU and memory samples in a row, by workload.
     unmeasured_samples: std::sync::Mutex<HashMap<String, u32>>,
+    /// Failed attempts in a row to put security rules back, by workload.
+    failed_rule_restores: std::sync::Mutex<HashMap<String, u32>>,
     tenant_policy: TenantNetworkPolicy,
 }
 
@@ -4010,6 +4023,9 @@ const UNMEASURED_SAMPLES_ALERT: u32 = 3;
 /// How often every running workload's container is checked. With the 15 s
 /// heartbeat, a stop that Docker's events missed is reported within a minute.
 const EXIT_CHECK_INTERVAL: Duration = Duration::from_secs(20);
+/// After this many failures in a row to put its security rules back, a workload
+/// that still runs is stopped.
+const RULE_RESTORE_ATTEMPTS: u32 = 3;
 
 /// The container that must be running, when the record says that it does.
 fn watched_container(record: &WorkloadRecord) -> Option<&str> {
@@ -4234,6 +4250,7 @@ impl DockerExecutor {
             usage_meters: Default::default(),
             sampling: Default::default(),
             unmeasured_samples: Default::default(),
+            failed_rule_restores: Default::default(),
             network_meters: Default::default(),
         };
         executor.recover().await?;
@@ -4275,6 +4292,7 @@ impl DockerExecutor {
             usage_meters: Default::default(),
             sampling: Default::default(),
             unmeasured_samples: Default::default(),
+            failed_rule_restores: Default::default(),
             network_meters: Default::default(),
         })
     }
@@ -5729,19 +5747,18 @@ impl DockerExecutor {
     }
 
     /// The soft-failure counterpart to `apply_security_groups_or_fail`
-    /// above, used only by `recover()` -- mirrors
+    /// above, used for a workload that already runs -- mirrors
     /// `apply_rate_limit_if_needed`'s log-and-retry-later posture exactly,
     /// deliberately, because by the time `recover()` runs, `container_id`
     /// has already been running (potentially for a long time, across an
     /// Agent restart) with whatever nftables state the kernel already
     /// held before this process restarted (ADR-035 §3 point 3: nftables
     /// state, like `tc` qdiscs, is interface-scoped kernel state, not
-    /// Agent-process state). A failed reapplication attempt here is a
-    /// drift-reconciliation miss to retry next time, not evidence that a
-    /// previously-installed enforcement has disappeared -- so, unlike the
-    /// fresh-deploy path above, tearing down an already-running workload
-    /// on this failure would be a strictly worse outcome than leaving it
-    /// running with its last-known-good nftables state intact.
+    /// Agent-process state). One failed reapplication is not evidence that
+    /// a previously-installed enforcement has disappeared -- so, unlike the
+    /// fresh-deploy path above, it does not stop the workload.
+    /// [`Self::restore_missing_rules`] tries again on every check, and stops
+    /// the workload after [`RULE_RESTORE_ATTEMPTS`] failures in a row.
     ///
     /// Deliberately does **not** early-return on an already-`true`
     /// `record.security_groups_applied` (Finding 2, internal security
@@ -5779,7 +5796,7 @@ impl DockerExecutor {
                     workload_id = %record.workload_id,
                     %container_id,
                     %error,
-                    "security-group enforcement not applied for a running workload; will retry on the next recover() call"
+                    "security-group enforcement not applied for a running workload; will retry on the next check"
                 );
                 false
             }
@@ -6125,8 +6142,10 @@ impl DockerExecutor {
                         // It stays Failed; the lease pass stops it.
                     } else if observation.running {
                         // A record whose rules could not be put back still
-                        // runs: they are retried at the next start.
+                        // runs: they are retried on the periodic check, where
+                        // this failure counts.
                         if !self.take_back(&mut record).await {
+                            self.count_failed_restore(&record.workload_id);
                             record.phase = WorkloadPhase::Running;
                         }
                     } else {
@@ -6246,7 +6265,8 @@ impl DockerExecutor {
 
     /// Notices the containers that stop by themselves: at once through Docker's
     /// events, and on every [`EXIT_CHECK_INTERVAL`] whatever the events said.
-    /// The lost ones are looked at again on that interval.
+    /// On that interval the lost ones are looked at again, and security rules
+    /// that are gone from the host are put back.
     /// Never returns.
     pub async fn watch_containers(&self) {
         let mut tick = tokio::time::interval(EXIT_CHECK_INTERVAL);
@@ -6284,6 +6304,9 @@ impl DockerExecutor {
             if exited.is_none() {
                 if let Err(error) = self.recheck_lost().await {
                     error!(%error, "could not look again at the lost containers");
+                }
+                if let Err(error) = self.restore_missing_rules().await {
+                    error!(%error, "could not check the security rules of the running workloads");
                 }
             }
         }
@@ -6388,6 +6411,92 @@ impl DockerExecutor {
             found.push(record.workload_id);
         }
         Ok(found)
+    }
+
+    fn failed_restores(&self) -> std::sync::MutexGuard<'_, HashMap<String, u32>> {
+        self.failed_rule_restores
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Returns the failures in a row, this one included.
+    fn count_failed_restore(&self, workload_id: &str) -> u32 {
+        let mut failures = self.failed_restores();
+        let count = failures.entry(workload_id.to_string()).or_insert(0);
+        *count += 1;
+        *count
+    }
+
+    /// Puts back the security rules of running workloads that are gone from the
+    /// host, such as after a flush of its firewall. A workload that Docker says
+    /// runs, and whose rules could not be put back [`RULE_RESTORE_ATTEMPTS`]
+    /// times in a row, is stopped with its data kept.
+    async fn restore_missing_rules(&self) -> Result<()> {
+        let has_rules = |record: &WorkloadRecord| {
+            watched_container(record).is_some() && record.security_group_rules.is_some()
+        };
+        let mut ruled = self.state.workloads()?;
+        ruled.retain(has_rules);
+        self.failed_restores()
+            .retain(|id, _| ruled.iter().any(|record| record.workload_id == *id));
+        let database_containers = self.database_container_ids()?;
+        for seen in ruled {
+            // Read again under the lock: a stop, or a new start, may have been
+            // under way.
+            let _guard = self.operation_lock.lock().await;
+            let mut record = match self.state.workload(&seen.workload_id) {
+                Ok(record) if has_rules(&record) => record,
+                Ok(_) | Err(LocalStateError::WorkloadNotFound(_)) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let Some(container) = record.container_id.clone() else {
+                continue;
+            };
+            // A failed attempt may leave the chains without all their rules, so
+            // after one the rules are applied again whatever the check says.
+            let failed_before = self.failed_restores().contains_key(&record.workload_id);
+            if !failed_before
+                && matches!(
+                    self.engine.security_groups_in_place(&container).await,
+                    Ok(true)
+                )
+            {
+                continue;
+            }
+            if self
+                .apply_security_groups_if_needed(&mut record, &container)
+                .await
+            {
+                self.failed_restores().remove(&record.workload_id);
+                warn!(workload_id = %record.workload_id, "security rules were missing from the host; they are back");
+                self.save_workload(&record)?;
+                continue;
+            }
+            // Without an answer from Docker the failure says nothing about the
+            // rules; a container that stopped is `note_exits`'s.
+            if !matches!(self.engine.inspect(&container).await, Ok(seen) if seen.running) {
+                continue;
+            }
+            if self.count_failed_restore(&record.workload_id) < RULE_RESTORE_ATTEMPTS {
+                continue;
+            }
+            self.failed_restores().remove(&record.workload_id);
+            // The rules are owed as on a first start: installed now, or the
+            // container is stopped.
+            record.security_groups_applied = false;
+            if !database_containers.contains(&container) {
+                self.take_back(&mut record).await;
+            } else if self
+                .apply_security_groups_or_fail(&mut record, &container)
+                .await
+                .is_err()
+            {
+                // Its start loop starts it again, with its rules.
+                record.phase = WorkloadPhase::Starting;
+            }
+            self.save_workload(&record)?;
+        }
+        Ok(())
     }
 
     /// `None` while the container runs, or when Docker gives no answer.
@@ -9691,6 +9800,17 @@ mod tests {
                 .expect("ruled lock")
                 .insert(container_id.to_string());
             Ok(())
+        }
+
+        async fn security_groups_in_place(
+            &self,
+            container_id: &str,
+        ) -> Result<bool, ExecutorError> {
+            Ok(self
+                .ruled
+                .lock()
+                .expect("ruled lock")
+                .contains(container_id))
         }
 
         async fn verify_disk_quota(&self) -> Result<(), ExecutorError> {
@@ -18430,6 +18550,25 @@ mod tests {
     /// A running workload whose rules recovery fails to install, with the
     /// record saying whether they were installed for this start.
     async fn recover_with_failing_rules(applied: bool) -> (WorkloadRecord, bool) {
+        let (_directory, engine, executor, workload_id) =
+            recovered_with_failing_rules(applied).await;
+        ruled_state(&engine, &executor, &workload_id)
+    }
+
+    /// The record, and whether its container runs.
+    fn ruled_state(
+        engine: &FakeEngine,
+        executor: &DockerExecutor,
+        workload_id: &str,
+    ) -> (WorkloadRecord, bool) {
+        let record = executor.state.workload(workload_id).expect("record");
+        let running = engine.observations.lock().expect("lock")["container-1"].running;
+        (record, running)
+    }
+
+    async fn recovered_with_failing_rules(
+        applied: bool,
+    ) -> (tempfile::TempDir, Arc<FakeEngine>, DockerExecutor, String) {
         let directory = tempfile::tempdir().expect("directory");
         let engine = Arc::new(FakeEngine::default());
         let executor = executor(engine.clone(), directory.path(), 1);
@@ -18446,15 +18585,87 @@ mod tests {
         );
 
         executor.recover().await.expect("recover");
-
-        let record = executor.state.workload(&workload_id).expect("record");
-        let running = engine.observations.lock().expect("lock")["container-1"].running;
-        (record, running)
+        (directory, engine, executor, workload_id)
     }
 
     #[tokio::test]
-    async fn recover_keeps_a_workload_whose_installed_rules_cannot_be_reapplied() {
-        let (record, running) = recover_with_failing_rules(true).await;
+    async fn recover_counts_a_failed_restore_and_the_third_in_a_row_stops_the_workload() {
+        let (_directory, engine, executor, id) = recovered_with_failing_rules(true).await;
+        // The chains may be there without their rules after a failed attempt:
+        // that does not end the count.
+        engine
+            .ruled
+            .lock()
+            .expect("lock")
+            .insert("container-1".to_string());
+        // The failure on recovery is the first, the next check has the second.
+        for _ in 0..2 {
+            let (record, running) = ruled_state(&engine, &executor, &id);
+            assert_eq!(record.phase, WorkloadPhase::Running);
+            assert!(running);
+            executor.restore_missing_rules().await.expect("check");
+        }
+        let (record, running) = ruled_state(&engine, &executor, &id);
+        assert_eq!(record.phase, WorkloadPhase::Failed);
+        assert!(record.container_id.is_some() && !running);
+        assert!(dropped_volumes(&engine).is_empty());
+    }
+
+    /// The host firewall is flushed while the Agent runs.
+    #[tokio::test(start_paused = true)]
+    async fn restores_rules_flushed_from_host() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = Arc::new(executor(engine.clone(), directory.path(), 1));
+        let container = executor.deploy(ruled_request()).await.expect("deploy");
+        let calls = || engine.security_group_calls.lock().expect("calls").clone();
+        let watch = tokio::spawn({
+            let executor = Arc::clone(&executor);
+            async move { executor.watch_containers().await }
+        });
+        tokio::time::sleep(EXIT_CHECK_INTERVAL * 2).await;
+        assert_eq!(calls().len(), 1, "rules in place are left alone");
+
+        engine.ruled.lock().expect("lock").clear();
+        tokio::time::sleep(EXIT_CHECK_INTERVAL * 2).await;
+        watch.abort();
+
+        assert!(engine.ruled.lock().expect("lock").contains(&container));
+        let calls = calls();
+        assert_eq!(calls.len(), 2, "put back once");
+        assert_eq!(calls[0], calls[1], "with the same rules");
+    }
+
+    #[tokio::test]
+    async fn failed_restores_do_not_count_while_docker_does_not_answer() {
+        let (_directory, engine, executor, id) = recovered_with_failing_rules(true).await;
+        set(&engine.fail_inspect, true);
+        for _ in 0..5 {
+            executor.restore_missing_rules().await.expect("check");
+        }
+        let (record, running) = ruled_state(&engine, &executor, &id);
+        assert_eq!(record.phase, WorkloadPhase::Running);
+        assert!(running);
+    }
+
+    #[tokio::test]
+    async fn a_successful_restore_ends_the_count_of_failures() {
+        let (_directory, engine, executor, id) = recovered_with_failing_rules(true).await;
+        executor
+            .restore_missing_rules()
+            .await
+            .expect("second failure");
+        let failures = std::mem::take(&mut *engine.security_group_failures.lock().expect("lock"));
+        executor.restore_missing_rules().await.expect("success");
+        assert!(engine.ruled.lock().expect("lock").contains("container-1"));
+
+        // Flushed again: the count starts again from the first failure.
+        engine.ruled.lock().expect("lock").clear();
+        *engine.security_group_failures.lock().expect("lock") = failures;
+        for _ in 0..2 {
+            executor.restore_missing_rules().await.expect("check");
+        }
+        let (record, running) = ruled_state(&engine, &executor, &id);
         assert_eq!(record.phase, WorkloadPhase::Running);
         assert!(running);
     }
