@@ -199,7 +199,5 @@ Status: **Proposed**. Not decided. Florian decides the security posture; this te
 
 **What does not change.** Appends (producer side) are not changed by this amendment. A key that is not listed is refused. The lease must be live here and belong to the owner, so a lease that has ended, or that belongs to a third party, is refused. The Agent and the node still hold no Control Plane authority, and no chain write is added. Other kinds of workload keep the §1.2 rule unchanged.
 
-**Open question for the security review (not changed here).** An Append accepts any known live lease; the producer list is the real access check. So a listed producer could send with a lease that belongs to someone else. Whether an Append should also require the lease to belong to the queue owner is the same question, and is not decided by this amendment.
-
 **Tests this amendment requires** (ADR-060 Amendment 2, E4, restated): a listed reader reads and acks under the owner's lease; a caller not on the list is refused before the replay record; a listed caller with a third party's lease is refused; a listed caller with an ended lease is refused; a reader removed from the list is refused on the next check.
 
