@@ -404,12 +404,13 @@ cpu_at_check="$(vmm_cpu_seconds)" || fail "row 2c: the VMM process of lease $lea
 age_at_check="$(vmm_age_seconds)" || fail "row 2c: the VMM's age cannot be read"
 charged_now="$("$E2E_BIN_DIR/killchain" escrow-charged -rpc "$chain_rpc" -lease "$lease" 2>/dev/null | awk '{print $2}')"
 # Expected: one CPU unit a core-second plus one RAM unit a MB-second for 512 MB over the VMM's age.
-# The charge trails the host by up to two statement periods (20 s each, set by start_provider_agent)
-# plus 30 s for finality, so the low bound allows that lag; the high bound allows 10% and 10 units of
-# slack. Too much is a fault too.
+# The Agent looks at its leases every 60 s (POLL_EVERY in partial.rs and escrowwatch.rs), whatever the
+# shorter partial_statement_secs says. The first look only sets the baseline, so up to 60 s are never
+# billed, and the last statement is up to 60 s old, plus 30 s for finality. The low bound allows that
+# lag; the high bound allows 10% and 10 units of slack. Too much is a fault too.
 expected="$(awk -v cpu="$cpu_at_check" -v age="$age_at_check" 'BEGIN { printf "%.0f", cpu + 512 * age }')"
 log "row 2c plausibility: charged=$charged_now expected=$expected host_cpu_s=$cpu_at_check age_s=$age_at_check memory_mb=512"
-awk -v c="$charged_now" -v e="$expected" -v lag="$((512 * (2 * 20 + 30)))" \
+awk -v c="$charged_now" -v e="$expected" -v lag="$((512 * (2 * 60 + 30)))" \
   'BEGIN { lo = e - lag - 0; hi = e * 1.1 + 10; exit !(c >= lo && c <= hi) }' \
   || { host_settler_lines; fail "row 2c: the charge $charged_now is not within the expected $expected for 512 MB and one core over $age_at_check s"; }
 
@@ -424,13 +425,26 @@ start_watcher() {
 shared_loaded() { sudo -n nft list table inet openinfra_isolation >/dev/null 2>&1; }
 own_loaded() { sudo -n nft list table inet "$vm_table" >/dev/null 2>&1; }
 vmm_gone() { ! sudo pgrep -f 'cloud-h[y]pervisor' >/dev/null 2>&1; }
+# vm_shut_down: no VM runs. The Agent's shutdown that keeps the disk ends the VM, not its VMM process, so
+# each VMM is asked for its VM's state. A VMM that does not answer is not a VM that is shut down.
+vm_shut_down() {
+  local sock info seen=1
+  vmm_gone && return 0
+  while IFS= read -r sock; do
+    info="$(sudo -n curl -sf --noproxy '*' --max-time 5 --unix-socket "$sock" http://localhost/api/v1/vm.info 2>/dev/null)" || return 1
+    grep -Eq '"state": *"Shutdown"' <<<"$info" || return 1
+    seen=0
+  done < <(sudo -n find /var/lib/openinfra-vm -name api.sock 2>/dev/null)
+  return "$seen"
+}
 # refused_for_missing_table <lease>: the Agent's refusal line for this lease names a table that is not loaded.
 refused_for_missing_table() {
   awk -v id="lease_id=$1" '
     /deploy hook refused/ && /not loaded/ { for (i = 1; i <= NF; i++) if ($i == id) found = 1 }
     END { exit !found }' "$agent_dir/start.log"
 }
-disk_files() { sudo -n find "$agent_dir" -type f -size +100M 2>/dev/null | wc -l; }
+# The VMs' own disks, in the Agent's VM folder; the Agent's work folder holds only the image cache.
+disk_files() { sudo -n find /var/lib/openinfra-vm -type f -name '*.disk.qcow2' 2>/dev/null | wc -l; }
 
 log "row 2d: the watcher is stopped with the VM running: the rules stay and the VM goes on"
 "${compose[@]}" stop workload-network-policy >"$test_dir/watcher-stop.out" 2>&1 \
@@ -445,7 +459,7 @@ log "row 2d: the rules stayed and the VMM kept running with the watcher stopped"
 
 log "row 2e: the watcher is stopped and the rules are erased: the VM is shut down, its disk kept"
 disks_before="$(disk_files)"
-[[ "$disks_before" -ge 1 ]] || fail "row 2e: no VM disk found under $agent_dir before the erase"
+[[ "$disks_before" -ge 1 ]] || fail "row 2e: no VM disk found under /var/lib/openinfra-vm before the erase"
 "${compose[@]}" stop workload-network-policy >"$test_dir/watcher-stop2.out" 2>&1 \
   || { cat "$test_dir/watcher-stop2.out" >&2; fail "row 2e: could not stop the watcher"; }
 # The whole ruleset is saved first and put back after, so the runner's other tables (Docker's
@@ -453,9 +467,9 @@ disks_before="$(disk_files)"
 sudo -n nft list ruleset >"$test_dir/ruleset-before-2e.nft" || fail "row 2e: could not save the ruleset"
 sudo -n nft flush ruleset || fail "row 2e: nft flush ruleset failed"
 erased_at="$(date +%s)"
-wait_until 120 5 "the VMM is shut down after the rules are erased" vmm_gone \
-  || { tail -60 "$agent_dir/start.log" >&2 || true; fail "row 2e: the VMM still runs 120 s after the rules were erased"; }
-log "row 2e: the VMM was shut down $(( $(date +%s) - erased_at )) s after the rules were erased"
+wait_until 120 5 "the VM is shut down after the rules are erased" vm_shut_down \
+  || { tail -60 "$agent_dir/start.log" >&2 || true; fail "row 2e: the VM still runs 120 s after the rules were erased"; }
+log "row 2e: the VM was shut down $(( $(date +%s) - erased_at )) s after the rules were erased"
 [[ "$(disk_files)" -ge "$disks_before" ]] || fail "row 2e: a VM disk was removed with the rules"
 grep -q "not loaded" "$agent_dir/start.log" || { tail -60 "$agent_dir/start.log" >&2 || true; fail "row 2e: the Agent did not say why the VM was stopped (no 'not loaded' message)"; }
 sudo -n nft flush ruleset || fail "row 2e: could not clear the rules before the restore"
