@@ -464,6 +464,8 @@ func run(args []string) error {
 			return err
 		}
 		secrets = append(secrets, connection...)
+		// Read before anything is paid.
+		fmt.Println("notice: " + databaseSameProviderNotice())
 	}
 	var database *tenantclient.DatabaseInputs
 	// With a database block the managed container is the lease's only container, so the lease's limits

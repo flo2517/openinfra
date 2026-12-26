@@ -158,10 +158,10 @@ func ScramVerifier(password string) (string, error) {
 
 // ConnectionString is the string the tenant uses (section 7): verify-full with the database's own root
 // certificate, and channel_binding=disable, which an Ed25519 certificate needs. It never skips verification.
-// The name is the one the server certificate carries, and the connection goes to it: the name follows the
-// container when it moves, and the check is made against it. An address is optional and, when given, is sent
-// separately as hostaddr; the name is never replaced by it. Without an address the string holds the name only,
-// so a database that moves to another address still answers. rootCertPath is where the tenant stores the root.
+// The name is the one the server certificate carries, and the check is made against it. On the tenant's network
+// it is an alias of the database's container, so it still leads there when a restart changes the address. An
+// address is optional and goes separately, as hostaddr: it never replaces the name, so the check cannot be
+// weakened to pass one. rootCertPath is where the tenant stores the root certificate.
 func ConnectionString(role, name, address, database, rootCertPath string) string {
 	q := url.Values{}
 	q.Set("sslmode", "verify-full")
