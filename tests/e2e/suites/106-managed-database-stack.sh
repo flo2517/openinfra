@@ -152,7 +152,7 @@ restart_agent() {
 workload_id() { uuidgen | tr 'A-Z' 'a-z'; }
 db_dir="$work/db-owner"
 db_wid="$(workload_id)"
-order_flags=(--chain "$chain" --mailboxes "$mailbox_url" --image "$MDB_PG18_IMAGE" --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --duration-blocks 300 --zone "$zone")
+order_flags=(--chain "$chain" --mailboxes "$mailbox_url" --image "$MDB_PG18_IMAGE" --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --duration-blocks 20000 --zone "$zone")
 
 log "1. the order prints the provider notice before anything is paid"
 "$tenantctl" database create --dir "$db_dir" --workload-id "$db_wid" --wallet "$work/owner.key" "${order_flags[@]}" \
@@ -197,14 +197,19 @@ wait_until 180 5 "the row is read back after the Agent restart" read_row "$custo
 log "4. another tenant cannot reach the database: its lease is refused, and its name does not resolve"
 other_wid="$(workload_id)"
 "$tenantctl" submit --wallet "$work/other.key" --chain "$chain" --mailboxes "$mailbox_url" --image "$customer_image" \
-  --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --duration-blocks 300 --zone "$zone" --workload-id "$other_wid" \
+  --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --duration-blocks 20000 --zone "$zone" --workload-id "$other_wid" \
   >"$work/other-submit.txt" 2>&1 || fail "the other tenant's container was refused (see $work/other-submit.txt)"
 wait_until 300 5 "the other tenant container is running" bash -c "docker ps -q --filter label=openinfra.workload_id=$other_wid | grep -q ." \
   || fail "the other tenant's container is not running"
 other_container="$(docker ps -q --filter "label=openinfra.workload_id=$other_wid" | head -1)"
 docker exec "$customer" getent hosts "$db_wid.pgdb.openinfra.internal" >/dev/null \
   || fail "the owner's container does not resolve the database's name (positive control)"
-if docker exec "$other_container" getent hosts "$db_wid.pgdb.openinfra.internal" >/dev/null 2>&1; then
+docker exec "$other_container" getent hosts localhost >/dev/null || fail "the other tenant container cannot run its lookup"
+set +e
+docker exec "$other_container" getent hosts "$db_wid.pgdb.openinfra.internal" >/dev/null 2>&1
+lookup_rc=$?
+set -e
+if [[ "$lookup_rc" != "2" ]]; then
   fail "another tenant's container resolves the database's name"
 fi
 
