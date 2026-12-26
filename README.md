@@ -18,7 +18,7 @@ State on `main`, from [`ROADMAP.md`](ROADMAP.md) and the code. "Off by default" 
 | Managed databases | On main, off by default. The Agent turns it on with `OPENINFRA_AGENT_MANAGED_DATABASES=1`. |
 | Virtual machines | On main, off by default. Needs a KVM host. |
 | Serverless functions | On main, off by default. Needs a security review before use. |
-| Own domains and public ingress (gateway) | Gateway on main, off by default. Names the network provides come in a later version (#55). |
+| Own domains and public ingress (gateway) | Gateway on main, off by default. A customer's own domain is proven end to end (suite 109). The public listener is not open yet (#1681). Names the network provides come in a later version (#55). |
 | Logs and metrics | On main, off by default. Logs need `OPENINFRA_TENANT_LOGS_ENABLED`. Metrics need `OPENINFRA_TENANT_METRICS_ENABLED` as well. |
 | Console | Stage C0 on main: a read-only page that reads finalized chain heads in the browser. It signs nothing and holds no key. Offer and provider views are not built yet. |
 | Snapshot restore on another provider | Planned for v4.1. |
@@ -207,7 +207,7 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs these jobs:
 ## Known limits
 
 - **Not in production.** There is no public network and no real customer yet. Nothing here should be used to run paid workloads.
-- **Roadmap.** v3.0 (decentralized Control Plane and data) is done. v4.0 (P2P mesh and global fabric) is in progress: the mesh passed its Control-Plane-kill test, while gateway nodes and tenant names are not finished. See [`ROADMAP.md`](ROADMAP.md).
+- **Roadmap.** v3.0 (decentralized Control Plane and data) is done. v4.0 (P2P mesh, private networks, gateway ingress and own domains) is done on a tested tree; the limits are in [`ROADMAP.md`](ROADMAP.md). The gateway does not listen publicly yet.
 - **Off by default.** Optional features stay off unless an operator turns them on. These include the mesh, snapshots, VM execution, the image-layer mirror, secret sync, tenant networks, on-chain scheduling and the metering collector. Every switch and its default is in [`docs/feature-switches.md`](docs/feature-switches.md).
 - **Development-only chain.** The genesis authorities are Alice (and Bob), the chain has a development `sudo` account. None of this is production governance or consensus.
 - **The Control Plane is still on the critical path** for workload scheduling unless the on-chain switch is on, and for the parts of spec delivery that ADR-045 has not moved to the Agent yet. Every switch and its default is on [`docs/feature-switches.md`](docs/feature-switches.md).
