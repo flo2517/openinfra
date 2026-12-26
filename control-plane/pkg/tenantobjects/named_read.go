@@ -26,6 +26,8 @@ func (s *Store) ReadNamedBlob(ctx context.Context, address NodeAddress, blobID [
 	if err != nil {
 		return err
 	}
+	// A node takes few connections of one tenant, so a read of many objects must give each one back.
+	defer n.close()
 	var id Hash
 	copy(id[:], blobID)
 	remaining := size

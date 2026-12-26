@@ -228,7 +228,7 @@ func TestAPlainRerunAfterALogsSubmitIsCheckedAgainstTheRecord(t *testing.T) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}))
 	t.Cleanup(route.Close)
-	logs := []string{"--logs", "--salt-hex", strings.Repeat("07", 32), "--log-key", logKey, "--log-day-bytes", "1000", "--log-total-bytes", "10000",
+	logs := []string{"--logs", "--salt-hex", strings.Repeat("07", 32), "--log-key", logKey, "--log-observation-key", observationKeyFile(t), "--log-day-bytes", "1000", "--log-total-bytes", "10000",
 		"--allow-http-mailboxes", "--log-copy", filepath.Join(dir, "copy.json"), "--mailboxes", route.URL}
 	t.Setenv(logsSwitchVar, "true")
 	_ = run(submitArgv(chain, wallet, logs...))

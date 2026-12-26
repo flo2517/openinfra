@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use agent_chain::delivery::{DeliveryOptions, SpecDelivery};
 use agent_chain::finalized_cache::{FinalizedHeadCache, HEAD_MAX_AGE, HEAD_REFRESH};
 use agent_chain::log_grant_part::LogGrantPart;
-use agent_chain::storage_directory::dial_targets;
+use agent_chain::storage_directory::dial_targets_with;
 use agent_chain::storage_mailboxes::list_storage_nodes;
 use agent_chain::verifier::ChainVerifier;
 
@@ -71,7 +71,8 @@ impl LogSources for ChainLogSources {
             genesis,
             self.now_unix(),
         ))?;
-        let (targets, problems) = dial_targets(&listing);
+        let (targets, problems) =
+            dial_targets_with(&listing, self.options.allow_non_public_locators_dev);
         if !problems.is_empty() {
             tracing::warn!(
                 refused = problems.len(),
