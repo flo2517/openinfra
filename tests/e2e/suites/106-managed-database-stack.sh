@@ -176,6 +176,7 @@ db_dir="$work/db-owner"
 db_wid="$(workload_id)"
 order_flags=(--chain "$chain" --mailboxes "$mailbox_url" --image "$MDB_PG18_IMAGE" --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --duration-blocks 20000 --zone "$zone")
 
+for kept in order.txt connect.txt customer.txt other-submit.txt off-create.txt stop.txt; do remember_work_log "$work/$kept"; done
 log "1. the order prints the provider notice before anything is paid"
 "$tenantctl" database create --dir "$db_dir" --workload-id "$db_wid" --wallet "$work/owner.key" "${order_flags[@]}" \
   >"$work/order.txt" 2>&1 || true
@@ -190,7 +191,7 @@ lease_line="$(grep -nE 'lease[ =:]+[0-9]+' "$work/order.txt" | head -1 | cut -d:
 # starts no container: "its escrow is refused: the lease has no escrow".
 owner_key="$work/owner.key"
 fund_escrow() {
-  local lease="$1" wallet="$2" out="$3" provider state rc start end before after
+  local lease="$1" wallet="$2" out="$3" cpu="$4" ram="$5" provider state rc start end before after
   # The lease must be final on the chain before its escrow is funded: a lease read before its scheduling is final
   # has no state for the escrow to attach to.
   wait_until 120 3 "lease $lease is Created at the finalized head" bash -c "$tenantctl status --chain $chain --lease-id $lease | grep -qE 'state: +(Created|Active)$'" \
@@ -204,7 +205,7 @@ fund_escrow() {
   set +e
   "$tenantctl" escrow fund --wallet "$wallet" --chain "$chain" --lease "$lease" --provider "$provider" \
     --max-charge 400 --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 --schema 1 \
-    --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --network-mb-per-second 0 --yes >"$out" 2>&1
+    --cpu-millicores "$cpu" --ram-mb "$ram" --storage-gb 1 --network-mb-per-second 0 --yes >"$out" 2>&1
   rc=$?
   set -e
   end="$(date +%s)"
@@ -215,7 +216,9 @@ fund_escrow() {
   echo "[106] after escrow fund of lease $lease: state $state; owner balance: $after" >&2
   [[ "$rc" -eq 0 ]] || fail "the escrow of lease $lease could not be funded (exit $rc)"
 }
-fund_escrow "$db_lease" "$owner_key" "$work/escrow-db.txt"
+# A database lease declares its block's limits plus 1 millicore and 1 MB (tenantctl main.go, DK1). The escrow must
+# name the declared figures exactly (UsageLimitsMismatch), so the database's escrow takes 501 and 129.
+fund_escrow "$db_lease" "$owner_key" "$work/escrow-db.txt" 501 129
 
 log "2. the lease is active; a customer container of the same tenant logs in by name, certificate checked"
 wait_until 300 5 "the database lease reads as active" bash -c "$tenantctl status --chain $chain --lease-id $db_lease | grep -qE 'state: +Active$'" \
@@ -236,7 +239,7 @@ wait_until 300 5 "the customer container is running" bash -c "docker ps -q --fil
   || fail "the customer container is not running"
 customer_lease="$(grep -oE 'lease[ =:]+[0-9]+' "$work/customer.txt" | grep -oE '[0-9]+' | head -1 || true)"
 [[ -n "$customer_lease" ]] || fail "the customer order names no lease (see $work/customer.txt)"
-fund_escrow "$customer_lease" "$owner_key" "$work/escrow-customer.txt"
+fund_escrow "$customer_lease" "$owner_key" "$work/escrow-customer.txt" 500 128
 customer="$(docker ps -q --filter "label=openinfra.workload_id=$customer_wid" | head -1)"
 login='PGPASSWORD="$(cat /run/openinfra/secrets/db-password)" psql "$(cat /run/openinfra/secrets/db-connection)"'
 # The row as the customer reads it: 42 when the login by name works. Runs in the container's shell only.
@@ -261,7 +264,7 @@ other_wid="$(workload_id)"
   >"$work/other-submit.txt" 2>&1 || fail "the other tenant's container was refused (see $work/other-submit.txt)"
 other_lease="$(grep -oE 'lease[ =:]+[0-9]+' "$work/other-submit.txt" | grep -oE '[0-9]+' | head -1 || true)"
 [[ -n "$other_lease" ]] || fail "the other tenant's order names no lease (see $work/other-submit.txt)"
-fund_escrow "$other_lease" "$work/other.key" "$work/escrow-other.txt"
+fund_escrow "$other_lease" "$work/other.key" "$work/escrow-other.txt" 500 128
 wait_until 300 5 "the other tenant container is running" bash -c "docker ps -q --filter label=openinfra.workload_id=$other_wid | grep -q ." \
   || fail "the other tenant's container is not running"
 other_container="$(docker ps -q --filter "label=openinfra.workload_id=$other_wid" | head -1)"
@@ -283,7 +286,7 @@ pid_env_switch="$(sudo cat /proc/"$(agent_pid)"/environ | tr '\0' '\n' | grep -x
 wait_until 180 5 "the database serves its row with the switch off" read_row "$customer" \
   || fail "the database does not serve the row with the switch off"
 third_wid="$(workload_id)"
-volumes_before="$(docker volume ls -q | sort)"
+volumes_before="$(docker volume ls -q | { grep -vE '^[0-9a-f]{64}$' || true; } | sort)"
 "$tenantctl" database create --dir "$work/db-new" --workload-id "$third_wid" --wallet "$work/owner.key" "${order_flags[@]}" \
   >"$work/off-create.txt" 2>&1 || true
 third_lease="$(grep -oE 'lease[ =:]+[0-9]+' "$work/off-create.txt" | grep -oE '[0-9]+' | head -1 || true)"
@@ -297,7 +300,7 @@ fi
 if docker ps -aq --filter "label=openinfra.database-name=$third_wid" | grep -q .; then
   fail "a container was made for the new database with the switch off"
 fi
-if [[ "$(docker volume ls -q | sort)" != "$volumes_before" ]]; then
+if [[ "$(docker volume ls -q | { grep -vE '^[0-9a-f]{64}$' || true; } | sort)" != "$volumes_before" ]]; then
   fail "a volume was made for the new database with the switch off"
 fi
 
