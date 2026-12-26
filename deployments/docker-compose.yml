@@ -481,11 +481,11 @@ services:
       - /tmp:size=8m,noexec,nosuid
     cap_drop:
       - ALL
-    # ADR-025 §3: the Agent process runs `tc qdisc replace` against the
-    # host side of each workload's veth pair for its reserved egress
-    # rate, which needs CAP_NET_ADMIN. That limit is not enforced yet:
-    # the rule slows what the container receives, not what it sends, and
-    # an Agent that is not root cannot put it. This is the one capability
+    # ADR-025 §3: the Agent process runs `tc` against the host side of
+    # each workload's veth pair, to drop what the workload sends over its
+    # egress limit and to hold what it receives to the same rate. That
+    # needs CAP_NET_ADMIN. In this stack the limits are not in place: the
+    # Agent is not root and its image does not install `tc`. This is the one capability
     # added back after `cap_drop: ALL` above -- the workload containers
     # the Agent creates via Docker are unaffected (their own HostConfig
     # keeps `cap_drop: ALL`/`no-new-privileges` independently, applied by

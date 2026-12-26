@@ -42,13 +42,13 @@ type qosPolicyEnvelopeBody struct {
 // resource shape. XOpeninfraEnforced is a clearly-namespaced, additive
 // extension field (real OpenStack clients ignore unrecognized JSON
 // fields, per ADR-031 §1) stating plainly whether tc actually programs a
-// kernel-enforced ceiling for this direction today: false for both
-// directions. The egress rule in agent-executor's rate_limit.rs (ADR-025
-// §3) shapes what the host transmits, which is what the container
-// receives, so what the container sends is not limited. Ingress is a
-// real, committed reservation in the capacity ledger but not kernel-
-// enforced on the host side either. Stating
-// this directly in the response, rather than only in a code comment, is
+// kernel-enforced ceiling for this direction today. Egress is true:
+// agent-executor's rate_limit.rs (ADR-025 §3) drops what the workload
+// sends over the rate. It says the rule exists for this direction, not
+// that this provider's Agent installed it: an Agent that may not run tc
+// logs that and runs the workload without it. Ingress is false: the
+// reservation is real and committed in the capacity ledger, but no rule
+// uses the ingress figure. Stating this directly in the response, rather than only in a code comment, is
 // the same "never silently claim more than is true" discipline ADR-031
 // §4 applies to Nova's approximated container "reboot."
 type bandwidthLimitRuleBody struct {
@@ -88,9 +88,9 @@ func bandwidthLimitRuleBodiesFrom(reservation BandwidthReservation) []bandwidthL
 			ID:                 bandwidthRuleID(reservation.WorkloadID, "egress"),
 			Type:               "bandwidth_limit",
 			MaxKbps:            reservation.ReservedEgressMbps * 1000,
-			MaxBurstKbps:       tcBurstKbps,
+			MaxBurstKbps:       egressBurstKbps(reservation.ReservedEgressMbps),
 			Direction:          "egress",
-			XOpeninfraEnforced: false,
+			XOpeninfraEnforced: true,
 		})
 	}
 	if reservation.ReservedIngressMbps > 0 {
