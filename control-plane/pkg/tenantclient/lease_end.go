@@ -45,17 +45,16 @@ func CancelledUnstarted(reason byte) bool {
 	return reason == EndReasonCancelledBeforeStart || reason == EndReasonAbandonedBeforeStart
 }
 
-// The balance a database order needs, in the runtime's units. The scheduling reservation and its per-100-byte term are
-// the runtime's SchedulingDeposit and SchedulingDepositPerHundredBytes; the record deposit is ADR-076 Amendment 1's.
-// FeeAllowance is an estimate for the signed transactions, not read from the chain: a fee query would replace it.
+// The balance a database order needs, in the runtime's units: the lease's scheduling deposit, the record's deposit
+// (ADR-076 Amendment 1) and an allowance for the fees of the two signed transactions. The allowance is an estimate,
+// not read from the chain: a fee query would replace it.
 const (
-	schedulingDepositUnits           uint64 = 10
-	schedulingDepositPerHundredBytes uint64 = 1
-	recordDepositUnits               uint64 = 10
-	FeeAllowance                     uint64 = 10
+	recordDepositUnits uint64 = 10
+	FeeAllowance       uint64 = 10
 )
 
-// RequiredDatabaseBalance is what the customer must hold free before a database order is paid.
-func RequiredDatabaseBalance(specBytes int) uint64 {
-	return schedulingDepositUnits + schedulingDepositPerHundredBytes*uint64(specBytes/100) + recordDepositUnits + FeeAllowance
+// RequiredDatabaseBalance is what the customer must hold free before a database order is paid. The scheduling deposit
+// grows with the delivery locators, not with the spec, which never goes on chain.
+func RequiredDatabaseBalance(locators int) uint64 {
+	return GroupDepositPerReplica(locators) + recordDepositUnits + FeeAllowance
 }

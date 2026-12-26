@@ -690,17 +690,17 @@ func run(args []string) error {
 		ImageSignatures:   imageSignatures,
 	}
 	// Every submit records its spec before it pays so a rerun with a changed option is refused.
-	specLen := 0
+	var orderHash [32]byte
 	{
 		specBytes, err := tenantclient.BuildSpecBytes(spec, salt)
 		if err != nil {
 			return err
 		}
-		specLen = len(specBytes)
 		specHash, err := tenantclient.SpecHash(specBytes)
 		if err != nil {
 			return err
 		}
+		orderHash = specHash
 		if storedFound {
 			if err := checkSubmitRecord(stored, specHash); err != nil {
 				return err
@@ -732,12 +732,13 @@ func run(args []string) error {
 	}
 	var beforeDelivery func(context.Context, uint64, tenantclient.FinalizedLease) error
 	if dbFiles != nil {
-		beforeDelivery = databaseEpochStep(client, dbFiles.GroupID, [32]byte(dbFiles.Pin), os.Stdout)
-	}
-	if dbFiles != nil {
-		if err := databaseBalanceCheck(ctx, client, specLen, os.Stdout); err != nil {
+		if err := databaseBalanceCheck(ctx, client, orderHash, len(locators), os.Stdout); err != nil {
 			return err
 		}
+		if err := claimDatabaseDirectory(*databaseDir, orderHash); err != nil {
+			return err
+		}
+		beforeDelivery = databaseEpochStep(client, *databaseDir, dbFiles.GroupID, [32]byte(dbFiles.Pin), os.Stdout)
 	}
 	result, err := tenantclient.Submit(ctx, client, tenantclient.SubmitOptions{
 		BeforeDelivery: beforeDelivery,

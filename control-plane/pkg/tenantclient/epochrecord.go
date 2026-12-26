@@ -221,6 +221,9 @@ func (a clientEpochChain) Storage(ctx context.Context, key, head string) ([]byte
 }
 
 func (a clientEpochChain) SubmitCall(ctx context.Context, call []byte) error {
+	if err := a.c.EnsureVersion(ctx); err != nil {
+		return err
+	}
 	version, err := a.c.RuntimeVersion(ctx)
 	if err != nil {
 		return err
