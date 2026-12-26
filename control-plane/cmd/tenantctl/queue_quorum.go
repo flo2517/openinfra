@@ -428,6 +428,12 @@ func receiveQuorum(out io.Writer, f *queueFlags, queueBytes []byte, req *queuev1
 			return err
 		})
 		if i < 0 {
+			if start > 0 {
+				// The refusal names the skip of the entry this reader starts at. Nothing is saved here.
+				if err := rec.startAt(start); err != nil {
+					return fmt.Errorf("refused: %w", err)
+				}
+			}
 			return refuseUnopened(rec, d, responses, queueBytes, producer, pinned, sk)
 		}
 		if err := recordAndOpen(out, recPath, queueBytes, producer, responses[i], pinned, sk, start); err != nil {

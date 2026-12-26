@@ -329,3 +329,66 @@ func TestAStartedReaderReadsTheNextEntryWithNoSecondNotice(t *testing.T) {
 		t.Fatalf("out %q notice %q err %v", out, notice, err)
 	}
 }
+
+// The entries before 3 are freed on a quorum, and entry 3 is sealed to an earlier reader. The new reader is told how to
+// skip it, can skip only that one, is told where it starts, and then receives entry 4.
+func TestFreshReaderSkipsItsUnreadableFirstMessageAfterFreedOnes(t *testing.T) {
+	p := quorumProducer(t)
+	earlierPub, _, err := hybridkem.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	myPub, mine, err := hybridkem.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var all []storedEntry
+	hashes := map[uint64][32]byte{}
+	var prev [32]byte
+	for seq := uint64(1); seq <= 4; seq++ {
+		pk := earlierPub
+		if seq == 4 {
+			pk = myPub
+		}
+		e, h := sealedFor(t, p, pk, seq, prev, fmt.Sprintf("order #%d", seq))
+		all, hashes[seq], prev = append(all, e), h, h
+	}
+	freed := freedReplica{held: all, freed: []uint64{1, 2}}
+	// One replica is behind and one claims a later start: neither moves it.
+	w := newFreedWorld(t, p, freed, freed, freed, freedReplica{held: all}, freedReplica{held: all, freed: []uint64{1, 2, 3}})
+	s := newReaderStart(t, w, p, mine)
+	out, notice, err := s.read(t)
+	want := fmt.Sprintf("--skip-unopened --sequence 3 --entry-hash %x", hashes[3])
+	if err == nil || !strings.Contains(err.Error(), want) || out != "" || notice != "" {
+		t.Fatalf("the read must name the skip of entry 3 and print nothing, got %q, %q, %v", out, notice, err)
+	}
+	skip := func(seq uint64) (string, error) {
+		prevLoader, prevNotice := recoverPolicyLoader, readNoticeWriter
+		var said bytes.Buffer
+		recoverPolicyLoader = func(string, string, string, []byte) (recoverPolicy, error) { return s.pol, nil }
+		readNoticeWriter = &said
+		defer func() { recoverPolicyLoader, readNoticeWriter = prevLoader, prevNotice }()
+		err := skipUnopened(&bytes.Buffer{}, &w.flags, []byte("orders"), p.ShortID(), seq, hashes[seq], mine, p.PublicKey(), s.src)
+		return said.String(), err
+	}
+	for _, seq := range []uint64{1, 2, 4} {
+		if said, err := skip(seq); err == nil || !strings.Contains(err.Error(), "expected 3") || said != "" {
+			t.Fatalf("only entry 3 may be skipped, got %q, %v for %d", said, err, seq)
+		}
+	}
+	if !recordIsNew(s.recPath) {
+		t.Fatal("a refused skip must leave no record")
+	}
+	said, err := skip(3)
+	if err != nil || !strings.Contains(said, "starts at sequence 3") {
+		t.Fatalf("the skip of entry 3 must pass and state the start, got %q, %v", said, err)
+	}
+	out, notice, err = s.read(t)
+	if err != nil || !strings.Contains(out, openedText(4)) || notice != "" {
+		t.Fatalf("entry 4 must follow, got %q, %q, %v", out, notice, err)
+	}
+	rec, err := loadConsumerRecord(s.recPath, []byte("orders"), p.ShortID())
+	if err != nil || rec.StartedAt != 3 || rec.AckedSequence != 3 || len(rec.Dead) != 1 || rec.Delivered == nil || rec.Delivered.Sequence != 4 {
+		t.Fatalf("record after the skip and the read = %+v, %v", rec, err)
+	}
+}
