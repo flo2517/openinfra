@@ -386,20 +386,7 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 	}
 	if inputs.Database != nil {
 		request.Image = inputs.Database.Image
-		request.Database = &agentv1.DatabaseBlock{
-			Engine:       "postgres",
-			Version:      18,
-			Image:        inputs.Database.Image,
-			Members:      1,
-			StorageBytes: inputs.Database.StorageBytes,
-			MemoryBytes:  inputs.Database.MemoryBytes,
-			NanoCpus:     inputs.Database.NanoCPUs,
-			PidsLimit:    inputs.Database.PidsLimit,
-			Username:     "tenant",
-			Database:     "app",
-			ServerKey:    append([]byte(nil), inputs.Database.ServerKey...),
-			GroupId:      append([]byte(nil), inputs.Database.GroupID...),
-		}
+		request.Database = DatabaseBlock(*inputs.Database)
 	}
 	if inputs.ImageLayersDigest != "" {
 		request.ImageLayers = &agentv1.ImageLayers{ManifestDigest: inputs.ImageLayersDigest}
@@ -470,4 +457,23 @@ func sameNames(secrets []tenantsecrets.Secret, names []string) bool {
 		}
 	}
 	return len(seen) == len(names)
+}
+
+// DatabaseBlock is the spec's database block for these inputs. The engine and version are the constants the
+// group hash uses, so the order and its record name the same engine (the Agent accepts only these).
+func DatabaseBlock(d DatabaseInputs) *agentv1.DatabaseBlock {
+	return &agentv1.DatabaseBlock{
+		Engine:       DatabaseEngine,
+		Version:      DatabaseEngineVersion,
+		Image:        d.Image,
+		Members:      1,
+		StorageBytes: d.StorageBytes,
+		MemoryBytes:  d.MemoryBytes,
+		NanoCpus:     d.NanoCPUs,
+		PidsLimit:    d.PidsLimit,
+		Username:     "tenant",
+		Database:     "app",
+		ServerKey:    append([]byte(nil), d.ServerKey...),
+		GroupId:      append([]byte(nil), d.GroupID...),
+	}
 }

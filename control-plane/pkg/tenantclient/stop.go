@@ -23,11 +23,12 @@ const (
 	RequestCompletionCallIndex = 2
 	// CancelUnstartedLeaseCallIndex is pallet-scheduling's cancel_unstarted_lease.
 	CancelUnstartedLeaseCallIndex = 6
-	// LeaseStateCreated, LeaseStateActive and LeaseStateCompleted are LeaseState's
+	// LeaseStateCreated, LeaseStateActive, LeaseStateCompleted and LeaseStateExpired are LeaseState's
 	// SCALE discriminants (Created, Active, Completed, Expired, Disputed).
 	LeaseStateCreated   = 0
 	LeaseStateActive    = 1
 	LeaseStateCompleted = 2
+	LeaseStateExpired   = 3
 	// CancelFeeWindowBlocks is the runtime's CancelFeeWindow: a cancel this soon
 	// after scheduling burns the base scheduling deposit.
 	CancelFeeWindowBlocks = 200

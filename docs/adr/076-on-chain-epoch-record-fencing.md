@@ -71,3 +71,11 @@ These notes say how `pallet-epoch` applies Amendment 1. They are not part of the
    every removed id would be state that no deposit pays for.
 
 `advance` by an account with no record for that id is refused as `UnknownResource`.
+
+## Proposed correction to Amendment 1 (not accepted)
+
+Status: Proposed. The accepted sentence in Amendment 1 says the deposit comes back when the resource is removed "through the Agent". The Agent cannot sign the removal; only the customer's key can (implementation note 2). Proposed replacement for the customer-facing text:
+
+> When the database or the volume is over, the customer removes its record with their own key, and the whole deposit comes back.
+
+Accepting this correction is the owner's decision. Until it is accepted, the accepted text stands.
