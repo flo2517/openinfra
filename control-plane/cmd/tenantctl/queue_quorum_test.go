@@ -47,7 +47,7 @@ func signedEntry(t *testing.T, producer *compositesig.PrivateKey, seq uint64, pa
 
 // startEntryNode starts a loopback node that admits the producer and the
 // consumer and holds exactly the given entries. An empty list holds nothing.
-func startEntryNode(t *testing.T, consumer, genesis, provider [32]byte, producer *compositesig.PrivateKey, held []storedEntry) string {
+func startEntryNode(t *testing.T, consumer, genesis, provider [32]byte, producer *compositesig.PrivateKey, held []storedEntry, freed ...uint64) string {
 	t.Helper()
 	dir := t.TempDir()
 	store, err := queuestore.Open(queuestore.Config{
@@ -61,6 +61,22 @@ func startEntryNode(t *testing.T, consumer, genesis, provider [32]byte, producer
 	for _, s := range held {
 		if err := store.Append(s.e, s.sig, s.ct); err != nil {
 			t.Fatal(err)
+		}
+	}
+	// A freed sequence is settled for the consumer here: this replica no longer
+	// answers it, as a replica that freed the entry does not.
+	for _, seq := range freed {
+		for _, h := range held {
+			if h.e.Sequence != seq {
+				continue
+			}
+			eh, err := queueentry.EntryHash(h.e)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.ApplySettled([]byte("orders"), producer.ShortID(), consumer, seq, eh, false); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	node, err := queuenode.New(queuenode.Config{MaxQueueBytes: 1 << 30, MaxTotalBytes: 8 << 30,
