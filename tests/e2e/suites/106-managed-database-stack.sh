@@ -45,6 +45,13 @@ mdb_require_digest "$MDB_PG18_IMAGE"
 docker pull -q "$MDB_PG18_IMAGE" >/dev/null || fail "the pinned PostgreSQL 18 image cannot be pulled"
 chain="${E2E_CHAIN:-ws://127.0.0.1:9944}"
 
+# The binary directory: run.sh sets it only when a suite asks for the shared binaries, and this suite
+# builds its own tenantctl, so it makes the directory itself (set -u would stop on it otherwise).
+if [[ -z "${E2E_BIN_DIR:-}" ]]; then
+  E2E_BIN_DIR="$(mktemp -d)"
+  export E2E_BIN_DIR
+  register_cleanup "rm -rf \"$E2E_BIN_DIR\""
+fi
 log "building tenantctl"
 go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/tenantctl" ./cmd/tenantctl
 tenantctl="$E2E_BIN_DIR/tenantctl"
