@@ -1947,7 +1947,10 @@ mod tests {
         .expect("its container");
         assert_eq!(held.container_id, "managed-held");
         assert!(!held.created_here);
-        assert_eq!(admission.admitted.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            admission.admitted.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
 
         // A lease that holds nothing is refused with the switch off, and nothing is admitted.
         let refused = decide_database_block(
@@ -1959,7 +1962,10 @@ mod tests {
         .await
         .expect_err("a new database is refused with the switch off");
         assert!(refused.contains("managed databases are off"), "{refused}");
-        assert_eq!(admission.admitted.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            admission.admitted.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
     }
 
     /// The managed database's admission in the delivery test: it names one container.

@@ -6250,7 +6250,10 @@ mod start_pass_tests {
             inner: Arc::new(h.admission),
         };
         use agent_api::specdelivery::DatabaseAdmission as _;
-        assert!(closed.serves_held(&block, &held), "the held lease is served");
+        assert!(
+            closed.serves_held(&block, &held),
+            "the held lease is served"
+        );
         assert!(!closed.serves_held(&block, &other), "another lease is not");
         assert!(!closed.accepting_new());
         let served = closed

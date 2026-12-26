@@ -3036,7 +3036,8 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                         } else {
                             // ADR-058: off means no new one. The held ones are served from their records, so the
                             // admission stays attached for them; SwitchOffAdmission refuses every other lease.
-                            let inner: Arc<dyn agent_api::specdelivery::DatabaseAdmission> = deferred;
+                            let inner: Arc<dyn agent_api::specdelivery::DatabaseAdmission> =
+                                deferred;
                             handler = handler.with_database_admission(Arc::new(
                                 agent_pgdb::epoch_source::SwitchOffAdmission { inner },
                             ));
