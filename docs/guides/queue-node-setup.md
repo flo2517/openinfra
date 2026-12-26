@@ -21,8 +21,8 @@ the chain moves to the next version, and each provider must restart its node wit
 
 - A removed reader can still read from a node that has not re-checked the chain: for 100 blocks (about 5 minutes at 3 seconds a block)
   after the change is final, and for 300 blocks (about 15 minutes) if that node cannot read the chain.
-- A node still on the old bundle stops serving the queue after that delay. A node restarted with the old bundle does not start
-  at all, so the other queues it holds are not served either: replace the file, or take that `--bundle` out, before the restart.
+- A node still on the old bundle stops serving the queue after that delay. A node restarted with the old bundle
+  prints that this queue is not served and serves its other queues. If no bundle it was given is admitted, it does not start.
 - Every reader and writer of the queue needs the new bundle too.
 - A removed reader keeps the private key it read with. For the messages sent from now on, the owner makes a new key
   (`tenantctl queue consumer-key`) and gives it to the readers that stay and to the writers.
