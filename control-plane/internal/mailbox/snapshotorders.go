@@ -87,6 +87,8 @@ var (
 type snapshotOrderEntry struct {
 	envelope []byte
 	received uint64
+	// signer is the key the order was put under (ADR-045 Amendment 12).
+	signer [32]byte
 }
 
 type snapshotOrderLease struct {
@@ -126,6 +128,13 @@ func NewSnapshotOrderStore(maxLeases int) *SnapshotOrderStore {
 // held, is refused even though its entry is gone. Returns created=false for
 // the identical resend.
 func (s *SnapshotOrderStore) Put(leaseID uint64, consumer [32]byte, sequence uint64, envelope []byte, head uint64) (bool, error) {
+	return s.PutFor(leaseID, consumer, [32]byte{}, sequence, envelope, head)
+}
+
+// PutFor is Put for an order signed by signer (ADR-045 Amendment 12). The waiting orders of another key, which the
+// account has since replaced, are dropped once the order is accepted, so they cannot fill the lease's places.
+// The highest sequence stays on the lease record: a new key's orders go above it.
+func (s *SnapshotOrderStore) PutFor(leaseID uint64, consumer, signer [32]byte, sequence uint64, envelope []byte, head uint64) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if sequence == 0 {
@@ -134,8 +143,16 @@ func (s *SnapshotOrderStore) Put(leaseID uint64, consumer [32]byte, sequence uin
 	// Every lease is pruned first, so the count of leases that hold entries is current.
 	s.pruneAllLocked(head)
 	lease, ok := s.leases[leaseID]
+	var replaced []uint64 // the sequences of the other key's waiting orders
+	replacedBytes := 0
 	if ok {
-		if held, taken := lease.entries[sequence]; taken {
+		for seq, entry := range lease.entries {
+			if entry.signer != signer {
+				replaced = append(replaced, seq)
+				replacedBytes += len(entry.envelope)
+			}
+		}
+		if held, taken := lease.entries[sequence]; taken && held.signer == signer {
 			if bytes.Equal(held.envelope, envelope) {
 				return false, nil
 			}
@@ -147,10 +164,10 @@ func (s *SnapshotOrderStore) Put(leaseID uint64, consumer [32]byte, sequence uin
 		if sequence-lease.highest > MaxSnapshotOrderSequenceGap {
 			return false, ErrOrderSequenceTooFar
 		}
-		if len(lease.entries) >= MaxSnapshotOrdersPerLease {
+		if len(lease.entries)-len(replaced) >= MaxSnapshotOrdersPerLease {
 			return false, ErrOrderLeaseFull
 		}
-		if lease.bytes+len(envelope) > MaxSnapshotOrderBytesPerLease {
+		if lease.bytes-replacedBytes+len(envelope) > MaxSnapshotOrderBytesPerLease {
 			return false, ErrOrderLeaseBytes
 		}
 	} else {
@@ -163,7 +180,7 @@ func (s *SnapshotOrderStore) Put(leaseID uint64, consumer [32]byte, sequence uin
 		}
 	}
 	// A lease that holds no entry yet takes one of the store's slots.
-	if !ok || len(lease.entries) == 0 {
+	if !ok || len(lease.entries) == len(replaced) {
 		if s.holdingLeasesLocked() >= s.maxLeases {
 			return false, ErrOrderStoreFull
 		}
@@ -179,7 +196,11 @@ func (s *SnapshotOrderStore) Put(leaseID uint64, consumer [32]byte, sequence uin
 		lease = &snapshotOrderLease{consumer: consumer, entries: make(map[uint64]snapshotOrderEntry)}
 		s.leases[leaseID] = lease
 	}
-	lease.entries[sequence] = snapshotOrderEntry{envelope: append([]byte(nil), envelope...), received: head}
+	for _, seq := range replaced {
+		delete(lease.entries, seq)
+	}
+	lease.bytes -= replacedBytes
+	lease.entries[sequence] = snapshotOrderEntry{envelope: append([]byte(nil), envelope...), received: head, signer: signer}
 	lease.bytes += len(envelope)
 	if sequence > lease.highest {
 		lease.highest = sequence
@@ -401,7 +422,7 @@ func (s *Server) putSnapshotOrder(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusRequestEntityTooLarge, err.Error())
 		return
 	}
-	facts, exists, err := s.validator.Lease(r.Context(), leaseID)
+	facts, exists, signer, err := s.validator.LeaseSigner(r.Context(), leaseID)
 	if err != nil {
 		s.log.Warn("snapshot order PUT validation failed (chain unavailable); refusing", "lease_id", leaseID)
 		writeError(w, http.StatusServiceUnavailable, "mailbox: the finalized chain is unavailable; refusing")
@@ -428,7 +449,7 @@ func (s *Server) putSnapshotOrder(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "mailbox: the chain genesis is unavailable; refusing")
 		return
 	}
-	if !VerifySnapshotOrderPut(genesis, leaseID, sequence, body, facts.Consumer, sig) {
+	if !VerifySnapshotOrderPut(genesis, leaseID, sequence, body, signer, sig) {
 		s.log.Warn("snapshot order PUT refused: the signature does not verify against the lease's consumer", "lease_id", leaseID)
 		writeError(w, http.StatusForbidden, "mailbox: the signature does not verify against the lease's consumer")
 		return
@@ -444,7 +465,7 @@ func (s *Server) putSnapshotOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	err = s.admit(len(body), func() error {
-		_, err := s.orders.Put(leaseID, facts.Consumer, sequence, body, head)
+		_, err := s.orders.PutFor(leaseID, facts.Consumer, signer, sequence, body, head)
 		return err
 	})
 	if err != nil {

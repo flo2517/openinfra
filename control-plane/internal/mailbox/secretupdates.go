@@ -71,6 +71,8 @@ type pendingUpdate struct {
 	notAfterBlock uint64
 	tsiSignature  []byte
 	envelope      []byte
+	// signer is the key the update was put under (ADR-045 Amendment 12).
+	signer [32]byte
 }
 
 // size is what the update counts for against the store's byte bound.
@@ -133,6 +135,12 @@ func newSecretUpdateStore(maxLeases, maxBytes, maxPerConsumer int) *SecretUpdate
 // per-lease count, and anything that would take the lease, the consumer or the
 // store past its bound. A refused Put leaves the store as it was.
 func (s *SecretUpdateStore) Put(leaseID uint64, consumer [32]byte, secretID [32]byte, version, notAfterBlock uint64, tsiSignature, envelope []byte) error {
+	return s.PutFor(leaseID, consumer, [32]byte{}, secretID, version, notAfterBlock, tsiSignature, envelope)
+}
+
+// PutFor is Put for an update signed by signer (ADR-045 Amendment 12). An update held under another key, which the
+// account has since replaced, is replaced whatever its version, so that the replaced key cannot block the new one.
+func (s *SecretUpdateStore) PutFor(leaseID uint64, consumer, signer [32]byte, secretID [32]byte, version, notAfterBlock uint64, tsiSignature, envelope []byte) error {
 	if len(envelope) > MaxSecretUpdateBytes {
 		return ErrUpdateTooLarge
 	}
@@ -143,8 +151,9 @@ func (s *SecretUpdateStore) Put(leaseID uint64, consumer [32]byte, secretID [32]
 		lease = &heldSecrets{consumer: consumer, updates: map[[32]byte]pendingUpdate{}}
 	}
 	held, ok := lease.updates[secretID]
+	replacing := ok && held.signer != signer
 	switch {
-	case ok && version <= held.version:
+	case ok && !replacing && version <= held.version:
 		return ErrUpdateStale
 	case !ok && len(lease.updates) >= MaxSecretsPerLease:
 		return ErrTooManySecrets
@@ -163,6 +172,7 @@ func (s *SecretUpdateStore) Put(leaseID uint64, consumer [32]byte, secretID [32]
 		notAfterBlock: notAfterBlock,
 		tsiSignature:  append([]byte(nil), tsiSignature...),
 		envelope:      append([]byte(nil), envelope...),
+		signer:        signer,
 	}
 	s.leases[leaseID] = lease
 	lease.bytes += grown
