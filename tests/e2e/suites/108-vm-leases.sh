@@ -22,6 +22,8 @@ export E2E_REPO_ROOT="$repo_root"
 # hosts; a run that does must come after that rule is decided.
 vm_source_url="https://cloud-images.ubuntu.com/minimal/releases/noble/release-20261211/ubuntu-24.04-minimal-cloudimg-amd64.img"
 vm_sha="998917f30f02a11770923b651ee0b8526b54096b375981b4b3d1fbf232e59b60"
+# The image's virtual size is 3.5 GiB (3758096384 bytes). The Agent refuses a VM whose image is larger than the ordered
+# storage, so the VM orders 4 GB. Storage is priced at 0 in these rows, so the charge does not change.
 vm_firmware="${OPENINFRA_AGENT_VM_FIRMWARE:-/usr/local/share/openinfra-vm/hypervisor-fw}"
 preflight_missing=()
 need() { # need <description> <command...>: records the failure, runs on
@@ -257,7 +259,7 @@ set +e
   --mailboxes "http://127.0.0.1:${mailbox_port}" \
   --vm-image-url "$vm_url" --vm-image-sha256 "$vm_sha" --requires-vm \
   --workload-id "$workload" \
-  --cpu-millicores 1000 --ram-mb 512 --storage-gb 1 \
+  --cpu-millicores 1000 --ram-mb 512 --storage-gb 4 \
   --duration-blocks 20000 \
   --wait-secs 300 >"$submit_out" 2>&1
 submit_rc=$?
@@ -283,7 +285,7 @@ FUND_AMOUNT=250000 "$repo_root/deployments/scripts/fund-dev-providers.sh" "$tena
   || { cat "$test_dir/fund-escrow.out" >&2; fail "row 2: could not fund the tenant for the escrow"; }
 "$tenantctl" escrow fund --wallet "$tenant_seed" --chain "$chain_rpc" --lease "$lease" --provider "$agent_account" \
   --max-charge 200000 --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 --schema 1 \
-  --cpu-millicores 1000 --ram-mb 512 --storage-gb 1 --network-mb-per-second 0 --yes >"$test_dir/escrow.out" 2>&1 \
+  --cpu-millicores 1000 --ram-mb 512 --storage-gb 4 --network-mb-per-second 0 --yes >"$test_dir/escrow.out" 2>&1 \
   || { cat "$test_dir/escrow.out" >&2; fail "row 2: the escrow of lease $lease could not be funded"; }
 
 vm_running() {
@@ -512,7 +514,7 @@ set +e
   --mailboxes "http://127.0.0.1:${mailbox_port}" \
   --vm-image-url "$vm_url" --vm-image-sha256 "$vm_sha" --requires-vm \
   --workload-id "$workload2" \
-  --cpu-millicores 1000 --ram-mb 512 --storage-gb 1 \
+  --cpu-millicores 1000 --ram-mb 512 --storage-gb 4 \
   --duration-blocks 20000 \
   --wait-secs 60 >"$test_dir/tenant-submit-3b.out" 2>&1
 set -e
@@ -522,7 +524,7 @@ lease2="$(sed -n 's/^lease: *//p' "$test_dir/tenant-submit-3b.out" | head -1)"
   || { cat "$test_dir/fund-3b.out" >&2; fail "row 3b: could not fund the tenant for the escrow"; }
 "$tenantctl" escrow fund --wallet "$tenant_seed" --chain "$chain_rpc" --lease "$lease2" --provider "$agent_account" \
   --max-charge 600 --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 --schema 1 \
-  --cpu-millicores 1000 --ram-mb 512 --storage-gb 1 --network-mb-per-second 0 --yes >"$test_dir/escrow-3b.out" 2>&1 \
+  --cpu-millicores 1000 --ram-mb 512 --storage-gb 4 --network-mb-per-second 0 --yes >"$test_dir/escrow-3b.out" 2>&1 \
   || { cat "$test_dir/escrow-3b.out" >&2; fail "row 3b: the escrow of lease $lease2 could not be funded"; }
 wait_until 120 5 "the Agent refuses the VM of lease $lease2 and names the missing table" \
   refused_for_missing_table "$lease2" \
