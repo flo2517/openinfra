@@ -236,13 +236,14 @@ provider_id="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_MIN_FUNDED_SECS=1 E2E_AGENT_CHAIN_M
   start_provider_agent "$agent_dir" 18108)" \
   || { tail -60 "$agent_dir/start.log" >&2 2>/dev/null || true; fail "row 1: the host Agent did not join"; }
 log "row 1: the host Agent joined as provider $provider_id with the VM option on"
-# The offer is on chain before any lease is submitted (as suite 110 waits for it).
+# The offer is on chain, with the VM capability, before any lease is submitted. The Announce step makes an
+# offer before DeclareAttributes sets virtualization_capable, and the chain refuses a VM order until it is set.
 agent_account="$(cd "$agent_dir" && ${E2E_AGENT_WRAPPER:-} "$E2E_BIN_DIR/agent-cli" account)" \
   || fail "row 1: agent-cli account failed"
 [[ "$agent_account" =~ ^[0-9a-f]{64}$ ]] || fail "row 1: the Agent's account is not 64 hex: '$agent_account'"
 wait_until_reporting 180 5 "the VM host's on-chain resource offer" --fatal 3 -- \
-  "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$agent_account" \
-  || fail "row 1: the on-chain resource offer never landed (account $agent_account)"
+  "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$agent_account" --require-vm \
+  || fail "row 1: the on-chain resource offer with the VM capability never landed (account $agent_account)"
 log "row 1: the offer of account $agent_account is on chain"
 
 dump_isolation "before row 2"
