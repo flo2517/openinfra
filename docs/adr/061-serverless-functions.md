@@ -216,7 +216,7 @@ Every invocation runs in a **fresh container**, started and removed per invocati
 - `nano_cpus` bounded by `max_cpu_cores`; `pids_limit` as set (`lib.rs:520-521`);
 - `security_opt: no-new-privileges:true` and `cap_drop: ALL` (`lib.rs:522-523`), unchanged;
 - a hard **timeout** enforced by the Agent (the container is killed and removed when it expires);
-- no network unless a lease-gated overlay (ADR-010) is attached; egress is rate-limited by `max_egress_mbps`.
+- no network unless a lease-gated overlay (ADR-010) is attached; an egress limit is bounded by `max_egress_mbps` but not enforced yet ([ADR-025](025-bandwidth-usage-reporting-and-rate-limit-enforcement.md), correction of 2026-12-26).
 
 **Maximum-count rule.** A warm or running invocation container occupies a `reserve_workload` slot
 (`lib.rs:1435`). Concurrency is therefore bounded by `max_workloads` on each Agent, and the per-tenant

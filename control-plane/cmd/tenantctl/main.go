@@ -210,7 +210,7 @@ func run(args []string) error {
 	zone := flags.String("zone", "", "the required zone (\"\" = no zone constraint)")
 	minReputation := flags.Uint("min-reputation-bps", 0, "the reputation floor in basis points (0 = none)")
 	requiresVM := flags.Bool("requires-vm", false, "require a VM-capable provider (fail-closed candidate set)")
-	egressMbps := flags.Int("egress-mbps", 0, "the egress limit the Agent enforces (Mbps)")
+	egressMbps := flags.Int("egress-mbps", 0, "the egress limit to declare (Mbps). NOT ENFORCED yet: what the workload sends is not limited")
 	gpuCount := flags.Int("gpu-count", 0, "whole GPUs the Agent must assign (0 = none). The chain only schedules on a provider with that many free")
 	saltHex := flags.String("salt-hex", "", "the spec's 32-byte salt in hex (default: generated; PASS THE ORIGINAL ON RETRY -- the same bytes are the same request)")
 	waitSeconds := flags.Int("wait-secs", 120, "how long to wait for the finalized scheduling decision")
