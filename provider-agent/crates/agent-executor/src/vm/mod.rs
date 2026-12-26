@@ -5817,6 +5817,7 @@ mod tests {
 
     fn proto_vm_deploy_request(workload_id: &str, digest: &str) -> agent_api::proto::DeployRequest {
         agent_api::proto::DeployRequest {
+            image_signer_policy: None,
             tenant_public_key: Vec::new(),
             workload_id: workload_id.to_string(),
             lease_id: Uuid::new_v4().to_string(),

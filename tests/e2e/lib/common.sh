@@ -586,7 +586,8 @@ register_and_verify_agent_provider() {
 withdraw_agent_offer() {
   local work_dir="$1" output
   [[ -f "$work_dir/config.yaml" ]] || return 0
-  if output="$(cd "$work_dir" && timeout 180 "$E2E_BIN_DIR/agent-cli" pause 2>&1)"; then
+  # The state folder of a wrapped (root) Agent is root-only, so the pause goes through the same wrapper.
+  if output="$(cd "$work_dir" && timeout 180 ${E2E_AGENT_WRAPPER:-} "$E2E_BIN_DIR/agent-cli" pause 2>&1)"; then
     log "the offer of the agent in $work_dir is off the chain"
   else
     log "WARNING: the agent in $work_dir may still have an offer on chain; a later suite's lease can go to it: $(tail -n 3 <<<"$output")"
@@ -692,7 +693,11 @@ start_provider_agent() {
   agent_disk_settings
   local work_dir="$1" listen_port="$2" storage_section="${3:-}" extra_section="${4:-}"
   mkdir -p "$work_dir"
-  register_cleanup "rm -rf \"$work_dir\""
+  if [[ -n "${E2E_AGENT_WRAPPER:-}" ]]; then
+    register_cleanup "sudo rm -rf \"$work_dir\""  # root-owned state inside
+  else
+    register_cleanup "rm -rf \"$work_dir\""
+  fi
   (
     cd "$work_dir"
     "$E2E_BIN_DIR/agent-cli" init --chain-mode off >/dev/null
@@ -725,6 +730,12 @@ start_provider_agent() {
   # these suites have had since the bond gate (#303) made unbonded joins
   # impossible.
   prepare_agent_for_bonded_join "$work_dir" "e2e-agent" || return 1
+  # A root Agent (E2E_AGENT_WRAPPER runs it through sudo) refuses a config.yaml that belongs to the
+  # runner's uid (trusted_file: it must belong to the Agent's user or to root). Hand it to root
+  # after the last edit, before the join.
+  if [[ -n "${E2E_AGENT_WRAPPER:-}" ]]; then
+    sudo chown root:root "$work_dir/config.yaml" || return 1
+  fi
 
   local join_output provider_id
   eval "$(agent_client_tls_env)"
@@ -758,7 +769,23 @@ start_provider_agent() {
       || { log "config.yaml: chain_spec_path was not set"; return 1; }
   fi
 
+  # A suite whose Agent pulls its work from a mailbox names it here (ADR-045 section 4), as
+  # start_chain_mode_agent takes it.
+  if [[ -n "${E2E_AGENT_MAILBOXES:-}" ]]; then
+    sed -i "s|^  mailboxes: \[\]$|  mailboxes: [${E2E_AGENT_MAILBOXES}]|" "$work_dir/config.yaml"
+    grep -q "^  mailboxes: \[${E2E_AGENT_MAILBOXES}\]$" "$work_dir/config.yaml" \
+      || { log "config.yaml: mailboxes was not set to ${E2E_AGENT_MAILBOXES}"; return 1; }
+  fi
+
   eval "$(agent_server_tls_env)"
+  # The sed edits above replace config.yaml as the runner, so it belongs to the runner again: hand it
+  # to root once more, before the wrapped start.
+  if [[ -n "${E2E_AGENT_WRAPPER:-}" ]]; then
+    sudo chown root:root "$work_dir/config.yaml" || return 1
+    # The Portal keys file is read by the root Agent through a trusted-file check too; it is the
+    # checkout's copy, which the runner owns.
+    [[ -z "${OPENINFRA_AGENT_PORTAL_KEYS_FILE:-}" ]] || sudo chown root:root "$OPENINFRA_AGENT_PORTAL_KEYS_FILE" || return 1
+  fi
   # `exec` here, not `cd ... && agent-cli start`: without it, bash forks a
   # subshell process to run this pipeline and $! below would be *that*
   # subshell's pid, not agent-cli's -- kill $! would then have nothing to
@@ -766,7 +793,8 @@ start_provider_agent() {
   # `exec` replaces the subshell's own process image with agent-cli, so
   # $! is agent-cli's real pid and `kill $!` reaches it directly.
   ( cd "$work_dir" || exit 1
-    exec "$E2E_BIN_DIR/agent-cli" start >"$work_dir/start.log" 2>&1
+    # Suite 108: a host Agent that runs VMs must be root; its wrapper (sudo -E) is given here.
+    exec ${E2E_AGENT_WRAPPER:-} "$E2E_BIN_DIR/agent-cli" start >"$work_dir/start.log" 2>&1
   ) &
   local agent_pid=$!
   echo "$agent_pid" >"$work_dir/agent.pid"

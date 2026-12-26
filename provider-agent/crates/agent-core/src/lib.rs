@@ -45,6 +45,7 @@ pub mod queue_replica_cert;
 pub mod secret_pull;
 pub mod secret_rotation;
 pub mod secret_update;
+pub mod signer_statement;
 pub mod storage_record;
 pub mod tenant_metrics;
 pub mod trusted_file;

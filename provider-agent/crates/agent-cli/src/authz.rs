@@ -428,8 +428,9 @@ pub async fn build_tenant_gate(
         started_at,
     );
     let limiter = FailureLimiter::new(20, 60, 10_000);
-    let leases: Arc<dyn FinalizedLeases> =
-        Arc::new(agent_chain::callerauth_leases::CachedLeases::new(chain));
+    let leases: Arc<dyn FinalizedLeases> = Arc::new(
+        agent_chain::callerauth_leases::CachedLeases::new(chain, provider),
+    );
     TenantGate::new(verifier, limiter, leases, genesis, TENANT_RPCS)
         .map_err(|error| anyhow::anyhow!("tenant RPC table is invalid: {error}"))
 }
@@ -521,8 +522,8 @@ pub async fn authorize_tenant_rpc(
         gate.leases.as_ref(),
     )
     .await
-    .map(|()| VerifiedTenant {
-        account: req.account,
+    .map(|consumer| VerifiedTenant {
+        account: consumer,
         lease_id: req.lease_id,
     })
 }
@@ -674,7 +675,12 @@ where
                     }
                     Err(error) => {
                         warn!(path = path.as_str(), ?error, "tenant RPC refused");
-                        Ok(refused())
+                        if matches!(error, CallerAuthError::ChainRead(_)) {
+                            // The chain view cannot be read or is not current: a named, temporary refusal.
+                            Ok(unavailable_chain_view())
+                        } else {
+                            Ok(refused())
+                        }
                     }
                 }
             });
@@ -760,6 +766,12 @@ impl<S> tower::Layer<S> for GateLayer {
 
 fn refused() -> http::Response<BoxBody> {
     Status::permission_denied(TENANT_REFUSED).into_http()
+}
+
+/// The answer while the chain view is stale or unreadable: a temporary refusal that names the cause,
+/// so the caller retries instead of treating the key or lease as refused.
+fn unavailable_chain_view() -> http::Response<BoxBody> {
+    Status::unavailable("the chain view is not current; retry shortly").into_http()
 }
 
 fn now_secs() -> u64 {
@@ -1324,14 +1336,17 @@ mod tests {
 #[cfg(test)]
 mod tenant_tests {
     use super::*;
-    use agent_core::callerauth::{CallerAuthConfig, LeaseView};
+    use agent_core::callerauth::CallerAuthConfig;
 
     const PATH: &str = "/openinfra.tenant.v1.Invoke/Call";
 
     struct NoLeases;
     #[async_trait::async_trait]
     impl FinalizedLeases for NoLeases {
-        async fn lease(&self, _: u64) -> Result<Option<LeaseView>, CallerAuthError> {
+        async fn authority(
+            &self,
+            _: u64,
+        ) -> Result<Option<agent_core::callerauth::Authority>, CallerAuthError> {
             Ok(None)
         }
     }
@@ -1756,11 +1771,19 @@ mod transport_tests {
     }
 
     /// One lease: provider `AGENT`, consumer the test caller, active.
-    struct OneLease(LeaseView);
+    struct OneLease(LeaseView, [u8; 32]);
     #[async_trait::async_trait]
     impl FinalizedLeases for OneLease {
-        async fn lease(&self, lease_id: u64) -> Result<Option<LeaseView>, CallerAuthError> {
-            Ok((lease_id == 7).then_some(self.0))
+        async fn authority(
+            &self,
+            lease_id: u64,
+        ) -> Result<Option<agent_core::callerauth::Authority>, CallerAuthError> {
+            Ok(
+                (lease_id == 7).then_some(agent_core::callerauth::Authority {
+                    lease: self.0,
+                    key_in_force: Some(self.1),
+                }),
+            )
         }
     }
 
@@ -1788,7 +1811,12 @@ mod transport_tests {
     }
 
     fn serving_gate() -> TenantGate {
-        let consumer = caller().verifying_key().to_bytes();
+        gate_for(caller().verifying_key().to_bytes())
+    }
+
+    /// A gate whose lease belongs to `consumer`; the test caller's key is the one in force for it.
+    fn gate_for(consumer: [u8; 32]) -> TenantGate {
+        let key_in_force = caller().verifying_key().to_bytes();
         TenantGate::new(
             CallerVerifier::new(
                 CallerAuthConfig {
@@ -1799,15 +1827,41 @@ mod transport_tests {
                 0,
             ),
             FailureLimiter::new(100, 60, 64),
-            Arc::new(OneLease(LeaseView::new(
-                AGENT,
-                consumer,
-                LeaseViewState::Active,
-            ))),
+            Arc::new(OneLease(
+                LeaseView::new(AGENT, consumer, LeaseViewState::Active),
+                key_in_force,
+            )),
             GENESIS,
             &[PATH],
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_handler_of_a_rotated_customer_gets_the_lease_consumer_not_the_signing_key() {
+        let (consumer, nonce, expires) = ([0x77; 32], [9; 16], now_secs() + 60);
+        let mut headers = http::HeaderMap::new();
+        for (name, value) in [
+            (
+                CALLER_ACCOUNT,
+                hex::encode(caller().verifying_key().to_bytes()),
+            ),
+            (CALLER_PROVIDER, hex::encode(AGENT)),
+            (CALLER_LEASE_ID, "7".to_string()),
+            (CALLER_NONCE, hex::encode(nonce)),
+            (CALLER_EXPIRES_AT, expires.to_string()),
+            (CALLER_SIGNATURE, sign(&EMPTY_FRAME, nonce, expires)),
+        ] {
+            headers.insert(name, value.parse().unwrap());
+        }
+        let gate = gate_for(consumer);
+        let source = Some([1; 16]);
+        let verified =
+            authorize_tenant_rpc(&gate, source, &headers, PATH, &EMPTY_FRAME, now_secs())
+                .await
+                .expect("the key in force is accepted");
+        assert_eq!(verified.account, consumer);
+        assert_eq!(verified.lease_id, 7);
     }
 
     async fn serve_gate(gate: Arc<TenantGate>) -> SocketAddr {

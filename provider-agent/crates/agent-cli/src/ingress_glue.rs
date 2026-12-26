@@ -8,7 +8,7 @@
 //! the folder's group. The relay shares the Agent's network namespace, where the Agent reads
 //! whether P listens.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,6 +20,7 @@ use agent_chain::gateway_registry::read_gateway_entry;
 use agent_chain::hybridkem::PrivateKey;
 use agent_chain::ingress_slots::SlotFloors;
 use agent_chain::ingress_wiring::{pass, GatewayEntries, PassInput, RunningContainers};
+use agent_chain::published_ports::PortError;
 use agent_chain::published_ports::{PortRange, PublishedPorts};
 use agent_chain::relay_link::RelayLink;
 use agent_chain::verifier::{ChainError, ChainVerifier, LagStatus};
@@ -28,7 +29,10 @@ use agent_core::local_state::LocalState;
 use agent_executor::LeaseContainers;
 use tracing::{info, warn};
 
-use crate::lease_records::{local_lease_ids, publish_relay_endpoints};
+use crate::lease_records::{
+    clear_no_free_port, keep_no_free_port, local_lease_ids, note_no_free_port,
+    publish_relay_endpoints,
+};
 
 pub const PORT_RANGE_ENV: &str = "OPENINFRA_AGENT_INGRESS_PORT_RANGE";
 pub const PUBLIC_IP_ENV: &str = "OPENINFRA_AGENT_INGRESS_PUBLIC_IP";
@@ -254,6 +258,25 @@ fn end_lease(
     floors.forget_lease(lease).map_err(|e| e.to_string())
 }
 
+/// The reasons of this pass that the lease was not refused for on its last one. Only the last pass
+/// is kept, so what a lease can make the Agent remember is one plan's reasons.
+fn newly_refused(
+    said: &mut BTreeMap<u64, Vec<String>>,
+    lease: u64,
+    refused: Vec<String>,
+) -> Vec<String> {
+    let before = said.remove(&lease).unwrap_or_default();
+    let new = refused
+        .iter()
+        .filter(|why| !before.contains(why))
+        .cloned()
+        .collect();
+    if !refused.is_empty() {
+        said.insert(lease, refused);
+    }
+    new
+}
+
 /// The leases a pass visits: the local ones, and those that still hold a port or a line, so that
 /// one which ended while the Agent was down is freed too.
 fn leases_to_visit(local: Vec<u64>, ports: &PublishedPorts, relay: &RelayLink) -> Vec<u64> {
@@ -373,6 +396,8 @@ pub fn spawn(
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(30));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // What each lease was refused on its last pass: a reason is logged when it is new.
+        let mut said: BTreeMap<u64, Vec<String>> = BTreeMap::new();
         loop {
             tick.tick().await;
             let head = match verifier.finalized_head().await {
@@ -391,16 +416,18 @@ pub fn spawn(
                 Vec::new()
             });
             let (sender, mut fetches) = tokio::sync::mpsc::unbounded_channel();
-            delivery.fetch_ingress_slots_each(
-                &leases_to_visit(local_ids, &ports, &relay),
-                account,
-                sender,
-            );
+            let visited = leases_to_visit(local_ids, &ports, &relay);
+            // A lease that is no longer visited has ended: nothing is kept for it.
+            said.retain(|lease, _| visited.binary_search(lease).is_ok());
+            keep_no_free_port(&visited);
+            delivery.fetch_ingress_slots_each(&visited, account, sender);
             // Each lease is applied as soon as it is read: a slow one holds no other back.
             while let Some((lease, outcome)) = fetches.recv().await {
                 let fetched = match outcome {
                     Ok(Some(fetched)) => fetched,
                     Ok(None) => {
+                        said.remove(&lease);
+                        clear_no_free_port(lease);
                         if let Err(e) = end_lease(lease, &relay, &mut ports, &mut floors) {
                             warn!(lease, error = %e, "ingress: the ended lease could not be cleared");
                         }
@@ -414,6 +441,8 @@ pub fn spawn(
                 match serves(verifier.as_ref(), lease).await {
                     Some(true) => {}
                     Some(false) => {
+                        said.remove(&lease);
+                        clear_no_free_port(lease);
                         relay.remove_lease(lease);
                         continue;
                     }
@@ -441,8 +470,27 @@ pub fn spawn(
                 };
                 match pass(input, &fetched, &entries, containers.as_ref()).await {
                     Ok(plan) => {
-                        for why in plan.refused {
-                            info!(lease, "ingress: {why}");
+                        // Each refusal is said once per lease, not on every pass.
+                        let range = format!("{}-{}", config.range.low, config.range.high);
+                        if plan
+                            .refused
+                            .iter()
+                            .any(|why| why.ends_with(&PortError::Exhausted.to_string()))
+                        {
+                            note_no_free_port(lease, &range);
+                        } else {
+                            clear_no_free_port(lease);
+                        }
+                        for why in newly_refused(&mut said, lease, plan.refused) {
+                            if why.ends_with(&PortError::Exhausted.to_string()) {
+                                warn!(
+                                    lease,
+                                    range = %range,
+                                    "ingress: the lease has no published port: {why}; no endpoint is given to it"
+                                );
+                            } else {
+                                info!(lease, "ingress: {why}");
+                            }
                         }
                     }
                     Err(e) => {
@@ -466,6 +514,24 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         move |k: &str| map.get(k).cloned()
+    }
+
+    #[test]
+    fn a_refusal_is_new_once_and_only_the_last_pass_is_remembered() {
+        let mut said = BTreeMap::new();
+        let full = || vec!["slot 0: full".to_string()];
+        assert_eq!(newly_refused(&mut said, 7, full()), full());
+        assert!(newly_refused(&mut said, 7, full()).is_empty());
+        assert_eq!(newly_refused(&mut said, 8, full()), full());
+        // A tenant that changes its declaration at will makes the Agent remember one pass, not all.
+        for n in 0..100 {
+            newly_refused(&mut said, 7, vec![format!("slot 0: reason {n}")]);
+        }
+        assert_eq!(said[&7], vec!["slot 0: reason 99".to_string()]);
+        // A pass with no refusal forgets the lease, so the next refusal is said again.
+        assert!(newly_refused(&mut said, 7, Vec::new()).is_empty());
+        assert!(!said.contains_key(&7));
+        assert_eq!(newly_refused(&mut said, 7, full()), full());
     }
 
     #[test]
