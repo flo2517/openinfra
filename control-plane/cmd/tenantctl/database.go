@@ -15,7 +15,7 @@ import (
 // a database is never created whose keys the tenant does not hold. If the submit fails, the keys are kept and
 // the command prints how to retry with them.
 const databaseUsage = `usage: tenantctl database create --dir <new-directory> --workload-id <uuid> [the same flags as tenantctl submit]
-       tenantctl database connect --dir <database-directory> --address <private-ipv4> [--show-password]
+       tenantctl database connect --dir <database-directory> [--lease <n> --chain <json-rpc> --account <hex32>] [--address <private-ipv4>] [--show-password]
        tenantctl database remove-record --dir <database-directory> --wallet <seed-file> --chain <json-rpc> --lease-id <n> [--trust-rpc]`
 
 func runDatabase(args []string, stdout, stderr io.Writer) error {
@@ -95,6 +95,14 @@ func takeValue(args []string, flag string) (string, []string, error) {
 // it, and a refused lease stays pending. It names the way back, as the image-layer advice does.
 func databaseProviderNotice() string {
 	return "notice: a provider takes a managed database only when its database switch is on and every prerequisite is present, " +
-		"so it may refuse this one. A refused lease stays pending and does not start. " +
+		"so it may refuse this one. " + databaseSameProviderNotice() + " " +
+		"A refused lease stays pending and does not start. " +
 		"To get the deposit and the escrow back, run `tenantctl stop` from the block it names, or `tenantctl abandon` later."
+}
+
+// databaseSameProviderNotice is also read before paying for a container that connects to a database: the chain
+// chooses that container's provider too, and from another provider it cannot reach the database.
+func databaseSameProviderNotice() string {
+	return "For now only a container on the database's own provider can reach it, and you cannot choose a container's provider yet (issue #1577): " +
+		"with several providers, yours may land on another one, where it is billed and cannot connect."
 }
