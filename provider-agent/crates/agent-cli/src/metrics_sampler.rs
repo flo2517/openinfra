@@ -3,8 +3,10 @@
 //!
 //! The sampler reads the container's counters through the engine, the same reads the billing path
 //! makes, and never calls `usage_summary`: billing keeps its own meters and totals, and nothing a
-//! sample does changes them. A sample that cannot be read is logged and skipped; it never ends the
-//! container's logs, and while it cannot read, only the metrics heads are held.
+//! sample does changes them. A counter that cannot be read is logged and left out of the sample, never
+//! written as zero, and the others are still written. A sample with no counter at all is logged and
+//! skipped; it never ends the container's logs, and while nothing can be read, only the metrics heads
+//! are held.
 //!
 //! Each sample is three records: `cpu_ns_total` (cumulative CPU nanoseconds), `memory_bytes` (the
 //! working set, when Docker reports it) and `egress_bytes_total` (cumulative egress bytes). Storage,
@@ -19,7 +21,7 @@ use agent_executor::{ContainerEngine, ContainerUsage, ExecutorError};
 
 /// How long between two samples of a container. One minute is the interval the tenant reads at.
 pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(60);
-/// The most time one sample may take to read. A read that takes longer is a failed sample.
+/// The most time one read of a sample may take. A read that takes longer is a failed read.
 pub const SAMPLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What a sample reads from the engine. A counter the engine cannot give is `None`.
@@ -27,7 +29,7 @@ pub const SAMPLE_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct Reading {
     pub cpu_total_ns: Option<u64>,
     pub memory_bytes: Option<u64>,
-    pub egress_bytes_total: u64,
+    pub egress_bytes_total: Option<u64>,
 }
 
 /// Where the samples go. The session implements it; a test records them.
@@ -59,7 +61,9 @@ pub fn encode_samples(at_ms: u64, reading: &Reading) -> Vec<Vec<u8>> {
     if let Some(memory) = reading.memory_bytes {
         push("memory_bytes", memory);
     }
-    push("egress_bytes_total", reading.egress_bytes_total);
+    if let Some(egress) = reading.egress_bytes_total {
+        push("egress_bytes_total", egress);
+    }
     out
 }
 
@@ -87,13 +91,37 @@ impl CounterReads for EngineReads {
     }
 }
 
-/// One read of the counters.
+/// One read, given up after `SAMPLE_TIMEOUT`.
+async fn bounded<T>(
+    read: impl std::future::Future<Output = Result<T, ExecutorError>>,
+) -> Result<T, ExecutorError> {
+    tokio::time::timeout(SAMPLE_TIMEOUT, read)
+        .await
+        .unwrap_or_else(|_| Err(ExecutorError::Engine("the read timed out".to_string())))
+}
+
+/// One read of the counters. A counter that cannot be read is `None` and logged; the read fails only
+/// when it gives no counter at all.
 pub async fn read_counters(
     reads: &dyn CounterReads,
     container: &str,
 ) -> Result<Reading, ExecutorError> {
-    let usage = reads.usage(container).await?;
-    let egress_bytes_total = reads.egress(container).await?;
+    let (usage, egress) = tokio::join!(
+        bounded(reads.usage(container)),
+        bounded(reads.egress(container))
+    );
+    let (usage, egress_bytes_total) = match (usage, egress) {
+        (Err(error), Err(_)) | (Ok(None), Err(error)) => return Err(error),
+        (Ok(usage), Ok(egress)) => (usage, Some(egress)),
+        (Ok(usage), Err(error)) => {
+            tracing::warn!(container_id = container, %error, "tenant metrics: egress could not be read; it is missing from this sample");
+            (usage, None)
+        }
+        (Err(error), Ok(egress)) => {
+            tracing::warn!(container_id = container, %error, "tenant metrics: CPU and memory could not be read; they are missing from this sample");
+            (None, Some(egress))
+        }
+    };
     Ok(Reading {
         cpu_total_ns: usage.as_ref().map(|usage| usage.cpu_total_ns),
         memory_bytes: usage.as_ref().and_then(|usage| usage.memory_bytes),
@@ -122,11 +150,8 @@ pub fn run_sampler(
             Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }
-        let read = runtime.block_on(async {
-            tokio::time::timeout(SAMPLE_TIMEOUT, read_counters(reads.as_ref(), &container)).await
-        });
-        match read {
-            Ok(Ok(reading)) => {
+        match runtime.block_on(read_counters(reads.as_ref(), &container)) {
+            Ok(reading) => {
                 let at_ms = clock();
                 // A record the queue does not take is a hole the pipeline declares. One that gets no number
                 // leaves no hole: the metrics heads are held, as for a sample that cannot be read.
@@ -146,18 +171,8 @@ pub fn run_sampler(
                     unreadable = true;
                 }
             }
-            Ok(Err(error)) => {
+            Err(error) => {
                 tracing::warn!(container_id = container.as_str(), %error, "tenant metrics: a sample could not be read; the logs go on");
-                if !unreadable {
-                    sink.unreadable();
-                    unreadable = true;
-                }
-            }
-            Err(_) => {
-                tracing::warn!(
-                    container_id = container.as_str(),
-                    "tenant metrics: a sample timed out; the logs go on"
-                );
                 if !unreadable {
                     sink.unreadable();
                     unreadable = true;
@@ -181,6 +196,7 @@ mod tests {
     /// `fail_first` reads.
     struct Script {
         reads: AtomicU64,
+        egress_reads: AtomicU64,
         fail_first: u64,
     }
 
@@ -198,6 +214,9 @@ mod tests {
         }
 
         async fn egress(&self, _container: &str) -> Result<u64, ExecutorError> {
+            if self.egress_reads.fetch_add(1, Ordering::SeqCst) < self.fail_first {
+                return Err(ExecutorError::Engine("the script fails".to_string()));
+            }
             Ok(300)
         }
     }
@@ -343,6 +362,7 @@ mod tests {
                 tests_runtime(),
                 Arc::new(Script {
                     reads: AtomicU64::new(0),
+                    egress_reads: AtomicU64::new(0),
                     fail_first: 0,
                 }),
                 "c1".to_string(),
@@ -377,7 +397,7 @@ mod tests {
             &Reading {
                 cpu_total_ns: Some(5_000),
                 memory_bytes: Some(6_000),
-                egress_bytes_total: 700,
+                egress_bytes_total: Some(700),
             },
         );
         assert_eq!(
@@ -397,7 +417,7 @@ mod tests {
             &Reading {
                 cpu_total_ns: None,
                 memory_bytes: None,
-                egress_bytes_total: 700,
+                egress_bytes_total: Some(700),
             },
         );
         assert_eq!(
@@ -414,7 +434,7 @@ mod tests {
             &Reading {
                 cpu_total_ns: Some(u64::MAX),
                 memory_bytes: None,
-                egress_bytes_total: 0,
+                egress_bytes_total: Some(0),
             },
         );
         assert_eq!(decode_all(&payloads)[0].1, i64::MAX);
@@ -424,6 +444,7 @@ mod tests {
     fn the_sampler_samples_each_interval_and_stops_when_told() {
         let reads: Arc<dyn CounterReads> = Arc::new(Script {
             reads: AtomicU64::new(0),
+            egress_reads: AtomicU64::new(0),
             fail_first: 0,
         });
         let sink = Arc::new(Recorder::default());
@@ -461,6 +482,7 @@ mod tests {
     fn a_failed_read_is_reported_once_and_the_recovery_balances_it() {
         let reads: Arc<dyn CounterReads> = Arc::new(Script {
             reads: AtomicU64::new(0),
+            egress_reads: AtomicU64::new(0),
             fail_first: 3,
         });
         let sink = Arc::new(Recorder::default());
@@ -494,5 +516,97 @@ mod tests {
         let first_unreadable = events.iter().position(|e| e == "unreadable").unwrap();
         let first_readable = events.iter().position(|e| e == "readable").unwrap();
         assert!(first_unreadable < first_readable);
+    }
+
+    /// One counter's read fails or hangs; the other answers.
+    enum Broken {
+        Egress,
+        Usage,
+        EgressHangs,
+    }
+
+    #[async_trait::async_trait]
+    impl CounterReads for Broken {
+        async fn usage(&self, _container: &str) -> Result<Option<ContainerUsage>, ExecutorError> {
+            if matches!(self, Broken::Usage) {
+                return Err(ExecutorError::Engine("no usage reading".to_string()));
+            }
+            Ok(Some(ContainerUsage {
+                cpu_total_ns: 5_000,
+                memory_bytes: Some(6_000),
+            }))
+        }
+
+        async fn egress(&self, _container: &str) -> Result<u64, ExecutorError> {
+            match self {
+                // What an Agent that may not look into the container's /proc gets.
+                Broken::Egress => Err(ExecutorError::Engine(
+                    "read iflink: Permission denied (os error 13)".to_string(),
+                )),
+                Broken::EgressHangs => std::future::pending().await,
+                Broken::Usage => Ok(700),
+            }
+        }
+    }
+
+    /// The records of one sample taken with `reads`.
+    async fn sample_with(reads: Broken) -> Vec<(String, i64)> {
+        let reading = read_counters(&reads, "c1")
+            .await
+            .expect("one counter that cannot be read does not lose the others");
+        decode_all(&encode_samples(7, &reading))
+    }
+
+    #[tokio::test]
+    async fn an_egress_that_cannot_be_read_is_missing_and_the_others_are_written() {
+        assert_eq!(
+            sample_with(Broken::Egress).await,
+            vec![
+                ("cpu_ns_total".to_string(), 5_000),
+                ("memory_bytes".to_string(), 6_000),
+            ],
+            "the egress has no record, never a zero"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_usage_that_cannot_be_read_is_missing_and_the_egress_is_written() {
+        assert_eq!(
+            sample_with(Broken::Usage).await,
+            vec![("egress_bytes_total".to_string(), 700)]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_egress_read_that_hangs_does_not_lose_the_others() {
+        assert_eq!(sample_with(Broken::EgressHangs).await.len(), 2);
+    }
+
+    /// A sample with a counter missing is still a sample: the metrics heads are not held.
+    #[test]
+    fn a_missing_counter_does_not_hold_the_metrics_heads() {
+        let sink = Arc::new(Recorder::default());
+        let for_thread: Arc<dyn SampleSink> = sink.clone();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let sampler = std::thread::spawn(move || {
+            run_sampler(
+                tests_runtime(),
+                Arc::new(Broken::Egress),
+                "c1".to_string(),
+                for_thread,
+                stop_rx,
+                Duration::from_millis(5),
+                clock,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        stop_tx.send(()).unwrap();
+        sampler.join().unwrap();
+        let events = sink.events.lock().unwrap().clone();
+        assert!(events.len() >= 2, "samples were written: {events:?}");
+        assert!(
+            events.iter().all(|event| event.starts_with("offer:")),
+            "{events:?}"
+        );
     }
 }
