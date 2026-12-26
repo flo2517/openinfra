@@ -46,11 +46,12 @@ func CancelledUnstarted(reason byte) bool {
 }
 
 // The balance a database order needs, in the runtime's units: the lease's scheduling deposit, the record's deposit
-// (ADR-076 Amendment 1) and an allowance for the fees of the two signed transactions. The allowance is an estimate,
-// not read from the chain: a fee query would replace it.
+// (ADR-076 Amendment 1) and an allowance for the fee of the signed record transaction. Measured on a local dev chain
+// (runtime 46): creating the record cost 3 units beyond its 10-unit deposit, and removing it cost 2 units, so the
+// allowance is 6, twice the create fee. Still not read from the chain: a fee query would replace it.
 const (
 	recordDepositUnits uint64 = 10
-	FeeAllowance       uint64 = 10
+	FeeAllowance       uint64 = 6
 )
 
 // RequiredDatabaseBalance is what the customer must hold free before a database order is paid. The scheduling deposit
