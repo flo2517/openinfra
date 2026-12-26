@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Suite 82: the ADR-069 gateway, first request. Scope of this file as written:
-#   check 1 (off by default) runs here: the gateway binary without --enable listens on
-#   nothing and exits 0, and --enable without its required flags is refused before any
-#   listener starts.
-# NOT written yet, so this suite does not cover them: checks 2 to 9 of
-# /mnt/project-files/gateway-g1/G1-STATUS.md (publish, signed read, budgets, address,
-# challenge, end of lease, mailbox outage, chain-read 503). They need the gateway pallet
-# on the chain and the full stack, which is not on main.
+#   check 1 (off by default): the gateway binary without --enable listens on nothing, exits 0 and
+#   says it is off; --enable without its required flags is refused before any listener starts.
+#   checks 2 to 6, 8 and 9 run on the full stack: the Agent signs the record of a lease and the
+#   mailbox stores it (2); a registered gateway reads it with a signed GET (3); unregistered and
+#   wrong-key gateways get 404 after a good read (4, 5); a block outside the window is refused (6);
+#   a stopped workload's record stops being served (8); the refusals look the same (9).
+#   Check 7 of this file (a lease whose consumer is the wallet, with a running gateway intake) is
+#   not written here. Suite 102 covers it: its steps 2, 4 and 6 to 8 use a wallet-consumer lease
+#   and the gateway intake, and its requests go through the gateway.
 set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 export E2E_REPO_ROOT="$repo_root"

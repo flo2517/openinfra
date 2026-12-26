@@ -174,6 +174,12 @@ fn flush_chain_args(hook: Hook, iface: &str) -> Vec<String> {
     args
 }
 
+fn list_chain_args(hook: Hook, iface: &str) -> Vec<String> {
+    let mut args = strings(&["list", "chain", "netdev", TABLE_NAME]);
+    args.push(chain_name(hook, iface));
+    args
+}
+
 /// Builds one `nft add rule netdev openinfra_sg <chain> [<protocol match>]
 /// ip <daddr|saddr> <remote_ip_prefix> accept` invocation for `rule` on
 /// `hook`. Only called for a `rule` this `hook` actually
@@ -260,6 +266,16 @@ impl SecurityGroupEnforcer {
             }
         }
         Ok(())
+    }
+
+    /// Whether both of the workload's chains are in the host kernel. A flush of
+    /// the host firewall removes them. A failed `nft` counts as absent: applying
+    /// the rules again is idempotent, and it reports the real error.
+    pub fn is_in_place(&self, sys_root: &Path, container_pid: i64) -> Result<bool, ExecutorError> {
+        let veth = resolve_veth_name(sys_root, container_pid)?;
+        Ok([Hook::Ingress, Hook::Egress]
+            .into_iter()
+            .all(|hook| self.run(list_chain_args(hook, &veth)).is_ok()))
     }
 
     fn run(&self, args: Vec<String>) -> Result<(), ExecutorError> {

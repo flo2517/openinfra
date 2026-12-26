@@ -58,7 +58,7 @@ func TestTakeValueRemovesTheFlagInBothForms(t *testing.T) {
 
 func TestDatabaseProviderNoticeIsShownBeforePaying(t *testing.T) {
 	notice := databaseProviderNotice()
-	for _, want := range []string{"may refuse", "stays pending", "tenantctl stop", "tenantctl abandon"} {
+	for _, want := range []string{"may refuse", "own provider can reach it", "stays pending", "tenantctl stop", "tenantctl abandon"} {
 		if !strings.Contains(notice, want) {
 			t.Fatalf("the notice lacks %q: %s", want, notice)
 		}

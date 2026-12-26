@@ -122,8 +122,10 @@ use crate::verifier::{ChainError, ChainVerifier};
 /// layers source is on (off by default). Field 18 is the function block (ADR-045 Amendment 5):
 /// it is admitted only to the function table. Field 14 (the image signer policy, ADR-052 amendment 2)
 /// is admitted here so that `specdelivery` answers it: it refuses every policy unless enforcement is on.
+/// Field 19 (the database block, ADR-058) is admitted here for the same reason: `specdelivery` owns
+/// the managed database switch and refuses the block with a named reason while the switch is off.
 pub const SUPPORTED_DEPLOY_FIELDS: &[u32] = &[
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 20,
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20,
 ];
 
 /// The ADR-045 §4 size bound on an envelope (256 KiB): a larger answer is

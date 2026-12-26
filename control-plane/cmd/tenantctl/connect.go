@@ -27,9 +27,6 @@ const (
 	leaseStateDisputed = 4
 )
 
-// connectMaxSlots is the number of slots a mesh network has (ADR-065 §5).
-const connectMaxSlots = 16
-
 // The user and database the Agent's database block carries (control-plane/pkg/tenantclient/spec.go).
 const (
 	databaseUser = "tenant"
@@ -44,21 +41,21 @@ const (
 )
 
 const connectUsage = `usage: tenantctl database connect --dir <database-directory> [--lease <n> --chain <json-rpc> --account <hex32>] [--address <private-ipv4>] [--show-password] [--updated <lease>]
-The string uses hostaddr, which needs a libpq built with OpenSSL 3.5 or later; other drivers refuse it, and that refusal must not be answered by lowering sslmode.`
+The string holds the database's name, which only your containers on the database's own provider can resolve. With --address it also holds hostaddr, which some drivers refuse. A refusal must never be answered by lowering sslmode.`
 
-// runConnect prints the connection string of a managed database. Its address is the slot's overlay address on
-// the network the database's lease joined (ADR-065 §5): --lease finds the slot on the chain, with --account to
-// check that the lease is the tenant's own. --address overrides it. The password is printed only with
+// runConnect prints the connection string of a managed database: its name, and an address only when --address
+// gives one. --lease, with --chain and --account, checks on the chain that the database's lease is the tenant's
+// own and still runs, and leaves ended leases out of the list below. The password is printed only with
 // --show-password. Containers that were given the old string are listed, with the command that updates them.
 func runConnect(args []string, stdout, stderr io.Writer) error {
 	flags := flag.NewFlagSet("tenantctl database connect", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	dir := flags.String("dir", "", "the database's directory, written by `tenantctl database create`")
-	lease := flags.Uint64("lease", 0, "the database's lease: its slot on the network gives the private address")
+	lease := flags.Uint64("lease", 0, "the database's lease: checked on the chain to be yours and still running")
 	chainRPC := flags.String("chain", "", "the chain's JSON-RPC endpoint (with --lease)")
 	accountHex := flags.String("account", "", "the tenant's account in hex (with --lease): the lease must be this account's")
 	trustRPC := flags.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint (as for mesh status)")
-	address := flags.String("address", "", "the database's private address, instead of the chain's (an override)")
+	address := flags.String("address", "", "an address for the connection, optional: without it the string names the database only")
 	showPassword := flags.Bool("show-password", false, "also print the password (never printed otherwise)")
 	updated := flags.Uint64("updated", 0, "confirm that a lease's container now holds the current string (after its secret-update)")
 	if err := flags.Parse(args); err != nil {
@@ -72,7 +69,6 @@ func runConnect(args []string, stdout, stderr io.Writer) error {
 		return confirmUpdate(*dir, *updated, stdout)
 	}
 	var report movedReport
-	chainAddress := ""
 	if *lease != 0 {
 		if *chainRPC == "" || *accountHex == "" {
 			return errors.New("--lease needs --chain and --account")
@@ -87,11 +83,10 @@ func runConnect(args []string, stdout, stderr io.Writer) error {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
-		derived, head, err := addressOfLease(ctx, client, *lease, account)
+		head, err := checkDatabaseLease(ctx, client, *lease, account)
 		if err != nil {
 			return err
 		}
-		chainAddress = derived
 		report.chainURL = *chainRPC
 		report.notAfter = head + secretUpdateMaxWindowBlocks
 		report.over = func(leaseID uint64) bool {
@@ -102,14 +97,7 @@ func runConnect(args []string, stdout, stderr io.Writer) error {
 	}
 	chosen := *address
 	if chosen == "" {
-		chosen = chainAddress
-	}
-	if chosen == "" {
-		fmt.Fprintln(stderr, connectUsage)
-		return errors.New("give --lease (with --chain and --account) or --address")
-	}
-	if chainAddress != "" && *address != "" && *address != chainAddress {
-		fmt.Fprintf(stderr, "warning: --address %s overrides the chain's %s\n", *address, chainAddress)
+		chosen = nameOnly
 	}
 	line, password, err := connectionLine(*dir, chosen)
 	if err != nil {
@@ -147,31 +135,31 @@ func connectClient(chainRPC string, trustRPC bool) (*tenantclient.Client, error)
 	return tenantclient.NewFailoverClient(endpoints, make([]byte, tenantkeystore.SeedLen), &http.Client{Timeout: 15 * time.Second})
 }
 
-// addressOfLease reads the lease's mesh membership at the finalized head and returns its overlay address and that
-// head's number. The lease must be the account's own and must hold a valid slot on a network.
-func addressOfLease(ctx context.Context, client *tenantclient.Client, lease uint64, account [32]byte) (string, uint64, error) {
+// checkDatabaseLease checks at the finalized head that the lease is the account's own and not over, and returns
+// that head's number. It asks nothing of the network the lease may have joined: the string holds the name.
+func checkDatabaseLease(ctx context.Context, client *tenantclient.Client, lease uint64, account [32]byte) (uint64, error) {
 	headHash, err := client.FinalizedHead(ctx)
 	if err != nil {
-		return "", 0, fmt.Errorf("read the finalized head: %w", err)
+		return 0, fmt.Errorf("read the finalized head: %w", err)
 	}
 	head, err := finalizedHeadNumberAt(ctx, client, headHash)
 	if err != nil {
-		return "", 0, err
+		return 0, err
 	}
-	membership, found, err := client.MeshMembership(ctx, lease)
+	record, found, err := client.LeaseAt(ctx, lease, headHash)
 	if err != nil {
-		return "", 0, err
+		return 0, err
 	}
 	if !found {
-		return "", 0, fmt.Errorf("lease %d is not in any network in finalized state", lease)
+		return 0, fmt.Errorf("lease %d is not in finalized state", lease)
 	}
-	if membership.Consumer != account {
-		return "", 0, fmt.Errorf("lease %d is not this account's", lease)
+	if record.Consumer != account {
+		return 0, fmt.Errorf("lease %d is not this account's", lease)
 	}
-	if membership.Slot >= connectMaxSlots {
-		return "", 0, fmt.Errorf("lease %d has no valid slot (slot %d)", lease, membership.Slot)
+	if leaseRecordIsOver(record, head) {
+		return 0, fmt.Errorf("lease %d is over: its database no longer runs", lease)
 	}
-	return overlayAddress(int(membership.Slot)), head, nil
+	return head, nil
 }
 
 // leaseIsOver reports whether the chain says a lease has ended: not active, past its end, or gone.
@@ -188,12 +176,13 @@ func leaseIsOver(ctx context.Context, client *tenantclient.Client, lease uint64)
 	if err != nil {
 		return false, err
 	}
-	// Over: gone, past its end, or completed, expired or disputed. A lease still Created or Active is not over.
-	if !found {
-		return true, nil
-	}
+	return !found || leaseRecordIsOver(record, head), nil
+}
+
+// leaseRecordIsOver: past its end, or completed, expired or disputed. A lease still Created or Active is not over.
+func leaseRecordIsOver(record tenantclient.FinalizedLease, head uint64) bool {
 	ended := record.State == tenantclient.LeaseStateCompleted || record.State == leaseStateExpired || record.State == leaseStateDisputed
-	return ended || uint64(record.End) <= head, nil
+	return ended || uint64(record.End) <= head
 }
 
 // connectedLeasesFile records the customer containers given this database's string: one line per lease, with
@@ -274,8 +263,9 @@ func connectionLine(dir, address string) (string, string, error) {
 }
 
 // connectionLineFor builds the string from the directory: the name the server certificate carries, the
-// address, and the root certificate at rootPath. It returns the password separately.
-func connectionLineFor(dir, address, rootPath string) (string, string, error) {
+// address (none for the nameOnly token), and the root certificate at rootPath. It returns the password separately.
+func connectionLineFor(dir, token, rootPath string) (string, string, error) {
+	address := wireAddress(token)
 	serverCert, err := os.ReadFile(filepath.Join(dir, "server.crt"))
 	if err != nil {
 		return "", "", fmt.Errorf("the server certificate: %w", err)
@@ -342,9 +332,21 @@ func addressOfConnectionFile(dir string, lease uint64) (string, error) {
 	}
 	address := u.Query().Get("hostaddr")
 	if address == "" {
-		return "", fmt.Errorf("lease %d: the string names no address", lease)
+		return nameOnly, nil
 	}
 	return address, nil
+}
+
+// nameOnly is the address token of a string that names the database and no address. It is written to the
+// records in place of an address, so a string without one is tracked like any other.
+const nameOnly = "name"
+
+// wireAddress is the address the string is built with: none for the name-only token.
+func wireAddress(token string) string {
+	if token == nameOnly {
+		return ""
+	}
+	return token
 }
 
 // currentAddressFile holds the address the last database connect printed (0600).

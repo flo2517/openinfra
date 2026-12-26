@@ -986,6 +986,20 @@ mod spec_commitment_tests {
         assert!(!needs_v3(&top_level_fields(&plain).unwrap()));
     }
 
+    /// The database block (field 19) that tenantctl sends carries field 14 = 1. Admission on the
+    /// delivery path must not refuse it on the list alone: specdelivery owns the switch and refuses
+    /// the block there, with a named reason, unless the managed database switch is on.
+    #[test]
+    fn a_database_block_spec_is_admitted_to_specdelivery_by_this_build() {
+        let mut spec = vec![0xa5u8; SPEC_SALT_BYTES];
+        spec.extend_from_slice(&[0x9a, 0x01, 0x02, 0x70, 0x01]); // field 19 holding field 14 = 1
+        assert_eq!(
+            admit_spec_fields(&spec, crate::delivery::SUPPORTED_DEPLOY_FIELDS),
+            Ok(()),
+            "a build with the database path must pass field 19 on to specdelivery"
+        );
+    }
+
     /// Field 20 is admitted only by a build that supports it: an Agent whose supported list
     /// lacks 20 refuses the spec as an unknown must-understand field.
     #[test]

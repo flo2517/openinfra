@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
-# Suite 109, step 1 of the own-domain live proof (ADR-082 Amendment 1, v4.0):
-# the three local DNSSEC-capable resolvers that the gateway's start check and its votes will use.
-#
-# It starts them (lib/own-resolvers.sh: nsd with a signed zone, three unbound instances validating
-# it, DNS over TLS with a test CA) and checks, over TLS with that CA, that each resolver:
-#   1. answers the signed name good.<zone> with NOERROR and the AD flag (it validates);
-#   2. answers the broken name bad.<zone> with SERVFAIL (a validator refuses it).
-# Both are the start check's two names. It does not touch any stack: no Compose, no chain.
-#
-# Still to come in this suite (steps 2 to 9 of the proof): the lease that serves TLS under the
-# customer's name, the gateway with --own-domain and the three operators, tenantctl declare, open,
-# the request through the gateway, status, a second lease, a gateway restart, a key change with
-# resign, and withdraw. Not written yet: this step only proves the resolvers.
+# Suite 109: the own-domain proof (ADR-082 Amendment 1, v4.0), run end to end on the Compose stack
+# with a real gateway. Rows, each reported on its own:
+#   1. the customer's name is declared, its record is published, the three resolvers answer it, and
+#      the gateway serves its TLS page through the lease.
+#   2. the CAA refusal, and a name with no record is not proven.
+#   3. the customer's TLS page through the gateway, by its name (the gateway passes TLS through).
+#   4. renewal: the same name with a later expiry is a new revision, published, and the page follows it.
+#   5. two leases for one name, one customer: a second replica group of the same tenant.
+#   6. withdrawal of the lease and its names: the page is gone and stays gone after a gateway restart.
+#   7. the operator's own replica group is refused on the pair route.
+#   8. a name under the gateway's own suffix is refused once its record is published.
+# The three resolvers are local DNSSEC-capable servers (lib/own-resolvers.sh: nsd with a signed zone,
+# three validating unbound instances, DNS over TLS with a test CA); the start check's two names
+# (good.<zone> and bad.<zone>) are checked before any row runs.
 set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 export E2E_REPO_ROOT="$repo_root"

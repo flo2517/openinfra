@@ -231,7 +231,7 @@ func run(args []string) error {
 	functionMaxDurationMs := flags.Uint64("function-max-duration-ms", 0, "the function's max duration in ms (0 = the Agent's default, at most 300000)")
 	databaseDir := flags.String("database-dir", "", "a managed database (ADR-058): the directory of its keys, written by `tenantctl database create`; the spec carries the database block and its three secrets")
 	connectDir := flags.String("database-connect-dir", "", "a customer container that connects to a managed database: the database's directory; its connection string, pin and password go in as three sealed secrets (db-connection, db-pin, db-password), read-only, never in clear (ADR-051 §3)")
-	connectAddress := flags.String("database-connect-address", "", "the database's private address, for --database-connect-dir")
+	connectAddress := flags.String("database-connect-address", "", "an address for the connection, optional: without it the string names the database only")
 	var secretFlags repeatedFlag
 	flags.Var(&secretFlags, "secret", "a deploy-time secret NAME=FILE (repeatable, ADR-051): the file's bytes are written to the workload's read-only secret mount; at most 16, 64 KiB each, and the sealed spec must fit one 256 KiB envelope")
 	var volumeFlags repeatedFlag
@@ -455,14 +455,17 @@ func run(args []string) error {
 		return err
 	}
 	if *connectDir != "" {
-		if *connectAddress == "" {
-			return errors.New("--database-connect-dir needs --database-connect-address")
+		token := *connectAddress
+		if token == "" {
+			token = nameOnly
 		}
-		connection, err := connectionSecrets(*connectDir, *connectAddress)
+		connection, err := connectionSecrets(*connectDir, token)
 		if err != nil {
 			return err
 		}
 		secrets = append(secrets, connection...)
+		// Read before anything is paid.
+		fmt.Println("notice: " + databaseSameProviderNotice())
 	}
 	var database *tenantclient.DatabaseInputs
 	// With a database block the managed container is the lease's only container, so the lease's limits
@@ -813,10 +816,14 @@ func run(args []string) error {
 		}
 	}
 	if result.LeaseID != 0 && *connectDir != "" {
-		if err := recordConnectedLease(*connectDir, result.LeaseID, *connectAddress); err != nil {
+		token := *connectAddress
+		if token == "" {
+			token = nameOnly
+		}
+		if err := recordConnectedLease(*connectDir, result.LeaseID, token); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: the lease is not recorded in %s: %v\n", *connectDir, err)
 		}
-		if err := os.WriteFile(joinPath(*connectDir, currentAddressFile), []byte(*connectAddress+"\n"), 0o600); err != nil {
+		if err := os.WriteFile(joinPath(*connectDir, currentAddressFile), []byte(token+"\n"), 0o600); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: the current address is not recorded in %s: %v\n", *connectDir, err)
 		}
 	}

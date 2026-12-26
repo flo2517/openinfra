@@ -207,7 +207,8 @@ head -c 32 /dev/urandom >"$tenant_seed"
 chmod 600 "$tenant_seed"
 tenant_account="$("$stack_dir/tenantctl" account --wallet "$tenant_seed")"
 [[ "$tenant_account" =~ ^[0-9a-f]{64}$ ]] || fail "tenantctl account did not print 64 hex"
-SUBSTRATE_RPC_URL="$chain_rpc" "$repo_root/deployments/scripts/fund-dev-providers.sh" "$tenant_account:suite102-tenant" >/dev/null 2>&1 \
+# The tenant needs money for its escrow: suite 108 funds its tenant the same way (250000).
+FUND_AMOUNT=250000 SUBSTRATE_RPC_URL="$chain_rpc" "$repo_root/deployments/scripts/fund-dev-providers.sh" "$tenant_account:suite102-tenant" >/dev/null 2>&1 \
   || fail "could not fund the tenant"
 
 # --- the lease: a replica group of one (ADR-038 Amendment 1), the gateway's route ----------
@@ -238,7 +239,7 @@ provider="$(sed -n 's/^lease: *replica 0 -> [0-9]* (provider \([0-9a-f]*\)).*/\1
 [[ "$provider" == "$agent_account" ]] || fail "the replica landed on $provider, not on the pull Agent $agent_account"
 log "replica group $commitment: lease $lease is on the pull Agent, consumer = the tenant's wallet"
 "$stack_dir/tenantctl" escrow fund --wallet "$tenant_seed" --chain "$chain_rpc" --lease "$lease" \
-  --provider "$agent_account" --max-charge 300 --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 \
+  --provider "$agent_account" --max-charge 200000 --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 \
   --schema 1 --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --network-mb-per-second 0 --yes >"$stack_dir/escrow.out" 2>&1 \
   || { cat "$stack_dir/escrow.out" >&2; fail "the tenant could not fund the escrow of lease $lease"; }
 log "the tenant funded the escrow of lease $lease"
