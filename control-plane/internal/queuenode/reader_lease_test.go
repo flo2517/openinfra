@@ -3,12 +3,16 @@ package queuenode
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/openinfra/network/internal/callerauth"
 	"github.com/openinfra/network/internal/queueregistry"
 	"github.com/openinfra/network/pkg/tenantclient"
 	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/proto"
 )
 
 // readerFixture is a fixture whose queue lists the owner (who holds lease 7) and one reader, reader B.
@@ -87,4 +91,80 @@ func TestARemovedReaderIsRefused(t *testing.T) {
 	f.start(t)
 	rr := &queuev1.ReceiveRequest{QueueId: f.queueID, ProducerKey: e.ProducerKey[:], VisibilityBlocks: 0, MaxReceives: 3}
 	wantCode(t, f.signed(t, PathReceive, rr, &queuev1.ReceiveResponse{}, bKey, 7), codes.PermissionDenied, "removed reader")
+}
+
+// countingRegistry counts the admission's chain reads.
+type countingRegistry struct {
+	fakeRegistry
+	reads *atomic.Int32
+}
+
+func (c countingRegistry) FinalizedHeight() (uint64, error) {
+	c.reads.Add(1)
+	return c.fakeRegistry.FinalizedHeight()
+}
+
+// A caller who proved nothing causes no read of the registry, and cannot tell a listed account from another one.
+func TestAnUnsignedCallerCausesNoRegistryReadAndLearnsNoList(t *testing.T) {
+	f, _, bAccount := readerFixture(t)
+	var reads atomic.Int32
+	f.registry = countingRegistry{fakeRegistry: fakeRegistry{height: 500}, reads: &reads}
+	f.start(t)
+	pid := f.producer.ShortID()
+	body, err := proto.Marshal(&queuev1.ReceiveRequest{QueueId: f.queueID, ProducerKey: pid[:]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ask := func(account [32]byte) string {
+		req := callerauth.Request{Account: account, Provider: f.provider, LeaseID: 7,
+			ExpiresAt: uint64(f.now.Add(time.Minute).Unix()), Signature: make([]byte, ed25519.SignatureSize)}
+		err := f.send(t, PathReceive, req, body, &queuev1.ReceiveResponse{})
+		wantCode(t, err, codes.PermissionDenied, "a call with no valid signature")
+		return err.Error()
+	}
+	other, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if listed, unlisted := ask(bAccount), ask([32]byte(other)); listed != unlisted {
+		t.Fatalf("a listed account answers %q, another one %q: the list can be guessed", listed, unlisted)
+	}
+	if n := reads.Load(); n != 0 {
+		t.Fatalf("calls with no valid signature caused %d registry reads, want none", n)
+	}
+}
+
+// A signed caller who is not on the list causes no read of the registry either.
+func TestAnUnlistedCallerCausesNoRegistryRead(t *testing.T) {
+	f, _, _ := readerFixture(t)
+	var reads atomic.Int32
+	f.registry = countingRegistry{fakeRegistry: fakeRegistry{height: 500}, reads: &reads}
+	f.start(t)
+	_, stranger, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, msg := range map[string]proto.Message{
+		PathReceive:        &queuev1.ReceiveRequest{QueueId: f.queueID},
+		PathAck:            &queuev1.AckRequest{QueueId: f.queueID},
+		PathDeadLetters:    &queuev1.DeadLettersRequest{QueueId: f.queueID},
+		PathDeadLetterRead: &queuev1.DeadLetterReadRequest{QueueId: f.queueID},
+	} {
+		wantCode(t, f.signed(t, path, msg, &queuev1.AckResponse{}, stranger, 7), codes.PermissionDenied, path)
+	}
+	if n := reads.Load(); n != 0 {
+		t.Fatalf("an unlisted caller caused %d registry reads, want none", n)
+	}
+}
+
+// A send needs a lease of the queue's owner too: a listed producer cannot use another customer's lease.
+func TestASendUnderAnotherCustomersLeaseIsRefused(t *testing.T) {
+	f, bKey, bAccount := readerFixture(t)
+	f.leases[8] = bAccount
+	f.start(t)
+	req, _ := f.appendReq(t, 1, [32]byte{}, []byte("x"))
+	wantCode(t, f.signed(t, PathAppend, req, &queuev1.AppendResponse{}, bKey, 8), codes.PermissionDenied, "a send under another lease")
+	if err := f.signed(t, PathAppend, req, &queuev1.AppendResponse{}, bKey, 7); err != nil {
+		t.Fatalf("the same send under the owner's lease must be stored: %v", err)
+	}
 }

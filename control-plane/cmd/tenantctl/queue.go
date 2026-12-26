@@ -62,7 +62,7 @@ func registerQueueFlags(fs *flag.FlagSet, f *queueFlags) {
 	fs.StringVar(&f.agent, "agent", "", "Agent queue endpoint, loopback host:port (required)")
 	fs.StringVar(&f.genesisHex, "genesis-hex", "", "chain genesis hash, 32 bytes hex (required)")
 	fs.StringVar(&f.providerHex, "provider-hex", "", "receiving Agent's provider account, 32 bytes hex (required)")
-	fs.Uint64Var(&f.leaseID, "lease-id", 0, "lease the consumer holds (required)")
+	fs.Uint64Var(&f.leaseID, "lease-id", 0, "live lease of the queue's owner on this provider (required)")
 	fs.StringVar(&f.queueID, "queue-id", "", "queue name (required)")
 	fs.StringVar(&f.producerHex, "producer-hex", "", "producer short id, 32 bytes hex (required)")
 	fs.DurationVar(&f.ttl, "ttl", 5*time.Minute, "how long the signed request stays valid")
