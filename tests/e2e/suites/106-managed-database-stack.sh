@@ -445,8 +445,8 @@ before_remove="$(settle_balance)" || fail "the balance does not settle after the
   >"$work/remove.txt" 2>&1 || fail "remove-record was refused after the lease ended (see $work/remove.txt)"
 after_remove="$(settle_balance)" || fail "the balance does not settle after the removal"
 moved=$(( after_remove - before_remove ))
-# The deposit is 10 units and the removal's fee is 2 (measured on the local chain): the net is +8.
-[[ "$moved" -eq 8 ]] || fail "the removal moved $moved units, expected +8 (the deposit of 10 minus the fee of 2)"
+# The deposit is 10 units and the removal's fee is 4 (runtime test the_prices_of_a_tenants_calls): the net is +6.
+[[ "$moved" -eq 6 ]] || fail "the removal moved $moved units, expected +6 (the deposit of 10 minus the fee of 4)"
 # The answer is on stdout; the plaintext-seed warning is on stderr and is not part of the answer.
 held="$("$tenantctl" database record-held --dir "$db_dir" --wallet "$work/owner.key" --chain "$chain" 2>/dev/null)" \
   || fail "the record cannot be read after the removal: $held"

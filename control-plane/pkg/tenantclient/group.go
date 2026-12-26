@@ -261,6 +261,9 @@ func SubmitGroup(ctx context.Context, c *Client, opts GroupSubmitOptions) (Group
 		return result, err
 	}
 	if !placed {
+		if err := c.checkOrderBalance(ctx, RequiredGroupBalance(n, len(opts.Params.DeliveryLocators))); err != nil {
+			return result, err
+		}
 		nonce, err := c.AccountNonce(ctx)
 		if err != nil {
 			return result, err

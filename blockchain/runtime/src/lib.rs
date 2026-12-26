@@ -503,7 +503,10 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 45 -> 46, transaction_version stays 29: a ruling that upholds a dispute
     // sets the provider's score and judges a storage challenge round again
     // (ADR-018 Amendment 3). No call, event or storage changes.
-    spec_version: 46,
+    // 46 -> 47, transaction_version stays 29: the weight part of a fee is
+    // charged as computed, and an order pays for the candidates it scanned
+    // (ADR-046 Amendment 3). No call, event or storage changes.
+    spec_version: 47,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -1465,8 +1468,7 @@ impl pallet_balances::Config for Runtime {
 //
 // Fee = base fee + length fee + weight fee (the pallet's formula), all
 // integer-only (AGENTS.md), with a CONSTANT fee multiplier to start
-// (FeeMultiplierUpdate = (): NextFeeMultiplier never moves off its
-// genesis value; ADR-046 §1 names the dynamic, congestion-driven
+// (`ConstFeeMultiplier` of 1: the end of every block writes it; ADR-046 §1 names the dynamic, congestion-driven
 // multiplier as a later change, made only once real load data exists).
 //
 // The unit is too coarse to price a single extrinsic finely (ADR-046
@@ -1531,6 +1533,12 @@ impl frame_support::weights::WeightToFeePolynomial for FeeLengthToFee {
     }
 }
 
+parameter_types! {
+    /// ADR-046 §1: the weight part of a fee is charged as computed.
+    pub const ConstantFeeMultiplier: pallet_transaction_payment::Multiplier =
+        pallet_transaction_payment::Multiplier::from_u32(1);
+}
+
 impl pallet_transaction_payment::Config for Runtime {
     type RuntimeEvent = RuntimeEvent;
     // ADR-046 §1: "Fees and tips are burned. They go to no account."
@@ -1544,10 +1552,10 @@ impl pallet_transaction_payment::Config for Runtime {
     type OnChargeTransaction = pallet_transaction_payment::FungibleAdapter<Balances, ()>;
     type WeightToFee = FeeWeightToFee;
     type LengthToFee = FeeLengthToFee;
-    // ADR-046 §1: a constant fee multiplier to start -- the SDK's `()`
-    // MultiplierUpdate is the identity, so NextFeeMultiplier stays at
-    // its genesis value (1.0) forever.
-    type FeeMultiplierUpdate = ();
+    // ADR-046 §1: a constant fee multiplier of one. The end of every block
+    // writes it, so it needs no migration.
+    type FeeMultiplierUpdate =
+        pallet_transaction_payment::ConstFeeMultiplier<ConstantFeeMultiplier>;
     // No extrinsic in this runtime is DispatchClass::Operational (every
     // call is Normal; the Aura/GRANDPA inheritables are bare, unsigned,
     // and never reach this extension), so the multiplier is inert. 1 =
@@ -2030,20 +2038,24 @@ impl pallet_openinfra_lease::OnLeaseTerminal<interface::AccountId, BlockNumberFo
 pub struct SchedulingWeightInfo;
 
 impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
-    fn schedule_replica_group(n: u32, _delivery_locators: u32) -> Weight {
-        // Measured over the full candidate mirror with two locators per
-        // replica and a GPU in each request. A candidate is read from the
-        // database once however many replicas scan it. The reads assume the
-        // candidate bound the suite runs at. The time per replica is 10% above
-        // the slowest Benchmarks job seen, at eight replicas (364 ms).
+    fn schedule_replica_group(n: u32, _delivery_locators: u32, candidates: u32) -> Weight {
+        // Measured with two locators per replica and a GPU in each request,
+        // over 1 to 8 replicas and 8 to 1024 candidates. Every replica scans
+        // every candidate, and a candidate is read from the database once
+        // however many replicas scan it. At 1024 candidates the time per
+        // replica is 10% above the slowest Benchmarks job seen, at eight
+        // replicas (364 ms).
         let n = u64::from(n);
-        measured(45_389_477_000, 3_439_529, 6_154 + 2 * n, 6 + 8 * n)
-            .saturating_add(Weight::from_parts(44_500_000_000, 2_475).saturating_mul(n))
+        let c = u64::from(candidates);
+        measured(500_000_000, 3_951, 10 + 2 * n + 6 * c, 6 + 8 * n)
+            .saturating_add(Weight::from_parts(43_837_380, 3_358).saturating_mul(c))
+            .saturating_add(Weight::from_parts(140_000_000, 2_476).saturating_mul(n))
+            .saturating_add(Weight::from_parts(43_320_313, 0).saturating_mul(n * c))
     }
-    fn schedule_workload() -> Weight {
+    fn schedule_workload(candidates: u32) -> Weight {
         // Measured on the heaviest path (a version 2 spec, two locators, a
-        // GPU), fitted over 1 to 1024 candidates and charged at the bound.
-        let n = u64::from(MaxSchedulableProviders::get());
+        // GPU), fitted over 1 to 1024 candidates.
+        let n = u64::from(candidates);
         measured(138_637_000, 4_015, 11 + 6 * n, 13)
             .saturating_add(Weight::from_parts(46_684_921, 3_358).saturating_mul(n))
     }
@@ -3953,7 +3965,7 @@ mod tests {
             // Committed ledger keeps nothing (the atomicity ADR-038 §2
             // demands, exercised against the real pallets).
             assert_noop!(
-                pallet_scheduling::Pallet::<Runtime>::schedule_workload(
+                outcome(pallet_scheduling::Pallet::<Runtime>::schedule_workload(
                     RuntimeOrigin::signed(caller.clone()),
                     [43_u8; 32],
                     pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
@@ -3971,7 +3983,7 @@ mod tests {
                     0, // duration -> pallet-lease's ZeroDuration
                     pallet_scheduling::SPEC_VERSION_V1,
                     pallet_scheduling::BoundedDelivery::default(),
-                ),
+                )),
                 pallet_openinfra_lease::Error::<Runtime>::ZeroDuration
             );
             assert!(pallet_scheduling::ScheduledWorkloads::<Runtime>::get([43_u8; 32]).is_none());
@@ -4071,7 +4083,7 @@ mod tests {
             // idempotency key names one workload commitment exactly once,
             // and only its consumer may replay it.
             assert_noop!(
-                pallet_scheduling::Pallet::<Runtime>::schedule_workload(
+                outcome(pallet_scheduling::Pallet::<Runtime>::schedule_workload(
                     RuntimeOrigin::signed(interface::AccountId::from([9_u8; 32])),
                     hash,
                     pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
@@ -4089,7 +4101,7 @@ mod tests {
                     100,
                     pallet_scheduling::SPEC_VERSION_V1,
                     pallet_scheduling::BoundedDelivery::default(),
-                ),
+                )),
                 pallet_scheduling::Error::<Runtime>::WorkloadIdTaken
             );
             assert_eq!(
@@ -4513,7 +4525,7 @@ mod tests {
                 )
             );
             let schedule = |seed: u8| {
-                Scheduling::<Runtime>::schedule_workload(
+                outcome(Scheduling::<Runtime>::schedule_workload(
                     RuntimeOrigin::signed(tenant.clone()),
                     [seed; 32],
                     pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
@@ -4531,7 +4543,7 @@ mod tests {
                     100,
                     pallet_scheduling::SPEC_VERSION_V1,
                     pallet_scheduling::BoundedDelivery::default(),
-                )
+                ))
             };
             let leases: Vec<u64> = (0x60..0x66)
                 .map(|seed| {
@@ -4650,7 +4662,7 @@ mod tests {
                 )
             };
             let schedule = |seed: u8, cpu_millicores, ram_mb, storage_gb, gpu_count| {
-                Scheduling::<Runtime>::schedule_workload(
+                outcome(Scheduling::<Runtime>::schedule_workload(
                     RuntimeOrigin::signed(tenant.clone()),
                     [seed; 32],
                     pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
@@ -4668,7 +4680,7 @@ mod tests {
                     100,
                     pallet_scheduling::SPEC_VERSION_V1,
                     pallet_scheduling::BoundedDelivery::default(),
-                )
+                ))
             };
             assert_ok!(declare_gpus());
             // Of 4 000 millicores, 4 096 MB, 512 GB and 2 GPUs.
@@ -5420,6 +5432,7 @@ mod tests {
                 <SchedulingWeightInfo as pallet_scheduling::WeightInfo>::schedule_replica_group(
                     replicas,
                     replicas * 2,
+                    MaxSchedulableProviders::get(),
                 );
             assert!(weight.all_lte(max), "{replicas} replicas: {weight:?}");
         }
@@ -6379,7 +6392,7 @@ mod tests {
                 )
             );
             assert_noop!(
-                pallet_scheduling::Pallet::<Runtime>::schedule_workload(
+                outcome(pallet_scheduling::Pallet::<Runtime>::schedule_workload(
                     RuntimeOrigin::signed(caller.clone()),
                     [0xE1; 32],
                     pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
@@ -6397,7 +6410,7 @@ mod tests {
                     100,
                     pallet_scheduling::SPEC_VERSION_V1,
                     delivery_two_locators(),
-                ),
+                )),
                 pallet_scheduling::Error::<Runtime>::NoEligibleProvider
             );
             assert!(
@@ -6559,6 +6572,13 @@ mod tests {
         let mut extrinsic = codec::Compact(body.len() as u32).encode();
         extrinsic.extend_from_slice(&body);
         extrinsic
+    }
+
+    /// How a placement ended, without the weight it used.
+    fn outcome(
+        result: frame_support::dispatch::DispatchResultWithPostInfo,
+    ) -> frame_support::dispatch::DispatchResult {
+        result.map(|_| ()).map_err(|refused| refused.error)
     }
 
     /// Build a tenant's `schedule_workload` call -- the shape a tenant
@@ -6815,7 +6835,7 @@ mod tests {
 
             // The v2 refusal: NoEligibleProvider, nothing committed.
             assert_noop!(
-                pallet_scheduling::Pallet::<Runtime>::schedule_workload(
+                outcome(pallet_scheduling::Pallet::<Runtime>::schedule_workload(
                     RuntimeOrigin::signed(tenant.clone()),
                     [0xD1_u8; 32],
                     pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
@@ -6833,7 +6853,7 @@ mod tests {
                     100,
                     pallet_scheduling::SPEC_VERSION_V2,
                     pallet_scheduling::BoundedDelivery::default(),
-                ),
+                )),
                 pallet_scheduling::Error::<Runtime>::NoEligibleProvider
             );
             assert!(pallet_scheduling::ScheduledWorkloads::<Runtime>::get([0xD1_u8; 32]).is_none());
@@ -7065,11 +7085,11 @@ mod tests {
             .saturating_add(db.reads(BASE_READS + PER_CAND_READS * n))
             .saturating_add(db.writes(BASE_WRITES));
         assert_eq!(
-            SchedulingWeightInfo::schedule_workload(),
+            SchedulingWeightInfo::schedule_workload(MaxSchedulableProviders::get()),
             expected,
             "the measured formula, evaluated at MaxSchedulableProviders"
         );
-        let sched = SchedulingWeightInfo::schedule_workload();
+        let sched = SchedulingWeightInfo::schedule_workload(MaxSchedulableProviders::get());
         // The O(N) scan term is present and dominates: not the flat ()
         // stub's 10_000 ref_time, and the scan outweighs the O(1)
         // extrinsics at the bound.
@@ -8214,7 +8234,7 @@ mod tests {
             ));
 
             let schedule = |who: interface::AccountId, seed: u8| {
-                pallet_scheduling::Pallet::<Runtime>::schedule_workload(
+                outcome(pallet_scheduling::Pallet::<Runtime>::schedule_workload(
                     RuntimeOrigin::signed(who),
                     [seed; 32],
                     pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
@@ -8232,7 +8252,7 @@ mod tests {
                     100,
                     pallet_scheduling::SPEC_VERSION_V1,
                     pallet_scheduling::BoundedDelivery::default(),
-                )
+                ))
             };
 
             // --- the deposit: held at schedule, under its reason -------
@@ -9837,6 +9857,7 @@ mod tests {
     }
 
     mod duties;
+    mod fees;
     #[cfg(not(feature = "fast-challenges"))]
     mod storage_challenges;
     mod threats;
