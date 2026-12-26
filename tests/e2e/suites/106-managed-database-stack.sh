@@ -401,6 +401,15 @@ if [[ "$(docker volume ls -q | { grep -vE '^[0-9a-f]{64}$' || true; } | sort)" !
   fail "a volume was made for the new database with the switch off"
 fi
 
+log "5c. with the switch off, the held database's own lease is not refused: its customer connects and no refusal names it"
+# The held lease keeps its record across the restart with the switch off. Its delivery, if the Agent sends it again, is
+# answered from the record: no line may refuse this lease with the switch's message, and the customer still connects.
+wait_until 180 5 "the customer connects with the switch off" read_row "$customer" \
+  || fail "the customer cannot read its row with the switch off"
+if grep -F 'the database path is not enabled on this Agent' "$agent_dir/start.log" | grep -q "lease_id=$db_lease"; then
+  fail "the held database's lease (lease $db_lease) is refused with the switch off"
+fi
+
 log "5b. removal is refused while the lease is open"
 remember_work_log "$work/remove-open.txt"
 if "$tenantctl" database remove-record --dir "$db_dir" --wallet "$work/owner.key" --chain "$chain" --lease-id "$db_lease" \
