@@ -276,7 +276,9 @@ lease="$(sed -n 's/^lease: *//p' "$submit_out" | head -1)"
 [[ "$lease" =~ ^[0-9]+$ ]] || fail "row 2: tenantctl did not report a lease id (see $submit_out)"
 log "row 2: the VM is submitted on lease $lease"
 # The escrow reserves the max charge from the tenant, so the tenant is funded for it first (as suite 110 does).
-"$repo_root/deployments/scripts/fund-dev-providers.sh" "$tenant_account:suite108-tenant-escrow" >"$test_dir/fund-escrow.out" 2>&1 \
+# The tenant holds the reservations of every lease open at once (row 2 at 200000, row 2e at 10000,
+# row 3b at 600), with the fees and deposits. A customer amount; the default funding is too small.
+FUND_AMOUNT=250000 "$repo_root/deployments/scripts/fund-dev-providers.sh" "$tenant_account:suite108-tenant-escrow" >"$test_dir/fund-escrow.out" 2>&1 \
   || { cat "$test_dir/fund-escrow.out" >&2; fail "row 2: could not fund the tenant for the escrow"; }
 "$tenantctl" escrow fund --wallet "$tenant_seed" --chain "$chain_rpc" --lease "$lease" --provider "$agent_account" \
   --max-charge 200000 --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 --schema 1 \
@@ -596,7 +598,7 @@ disk_lease="$(sed -n 's/^lease: *//p' "$disk_out" | head -1)"
 "$repo_root/deployments/scripts/fund-dev-providers.sh" "$tenant_account:suite108-tenant-disk-escrow" >"$test_dir/fund-disk.out" 2>&1 \
   || { cat "$test_dir/fund-disk.out" >&2; fail "row 2e: could not fund the tenant for the escrow"; }
 "$tenantctl" escrow fund --wallet "$tenant_seed" --chain "$chain_rpc" --lease "$disk_lease" --provider "$agent_account" \
-  --max-charge 10000000 --price-cpu 0 --price-ram 0 --price-storage 1 --price-network 0 --schema 1 \
+  --max-charge 10000 --price-cpu 0 --price-ram 0 --price-storage 1 --price-network 0 --schema 1 \
   --cpu-millicores 1000 --ram-mb 512 --storage-gb "$order_gb" --network-mb-per-second 0 --yes >"$test_dir/escrow-disk.out" 2>&1 \
   || { cat "$test_dir/escrow-disk.out" >&2; fail "row 2e: the escrow of lease $disk_lease could not be funded"; }
 wait_until 240 10 "the VM of lease $disk_lease runs" vm_running \

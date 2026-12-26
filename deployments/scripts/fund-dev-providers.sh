@@ -98,7 +98,8 @@ FEE_FLOAT=${FEE_FLOAT:-100}
 # not cover the bond ... missing N". The headroom covers the registration and
 # a few retried submissions; it is spendable float, not part of the bond.
 REGISTRATION_HEADROOM=${REGISTRATION_HEADROOM:-20}
-FUND_AMOUNT=$((PROVIDER_STAKE + FEE_FLOAT + REGISTRATION_HEADROOM))
+# FUND_AMOUNT may be set by a caller that funds a customer (suite 108 funds its tenant for its escrows).
+FUND_AMOUNT=${FUND_AMOUNT:-$((PROVIDER_STAKE + FEE_FLOAT + REGISTRATION_HEADROOM))}
 
 # The dev FUNDER key (issue #312): this script's own signing identity for
 # the funding transfers -- never the bridge key (the Control Plane's;
