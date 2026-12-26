@@ -2,7 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"time"
 
 	"github.com/openinfra/network/internal/tenantdbkeys"
 	"github.com/openinfra/network/pkg/tenantclient"
@@ -33,4 +37,45 @@ func databaseHoldNotice(held bool, dir, wallet, chain string, leaseID uint64) st
 	return fmt.Sprintf("the database's deposit (10 units) is still held: its record is not removed. "+
 		"It comes back only with: tenantctl database remove-record --dir %s --wallet %s --chain %s --lease-id %d",
 		dir, wallet, chain, leaseID)
+}
+
+// runDatabaseRecordHeld is `tenantctl database record-held --dir D --wallet W --chain C`: a read-only check that prints
+// "record held: true" or "record held: false" at the finalized head. Nothing is sent.
+func runDatabaseRecordHeld(args []string, stdout, stderr io.Writer) error {
+	dir, rest, err := takeValue(args, "--dir")
+	if err != nil {
+		return err
+	}
+	walletPath, rest, err := takeValue(rest, "--wallet")
+	if err != nil {
+		return err
+	}
+	chain, _, err := takeValue(rest, "--chain")
+	if err != nil {
+		return err
+	}
+	if dir == "" || walletPath == "" || chain == "" {
+		fmt.Fprintln(stderr, databaseUsage)
+		return errors.New("--dir, --wallet and --chain are required")
+	}
+	seed, err := loadWalletSeed(walletPath)
+	if err != nil {
+		return fmt.Errorf("load wallet: %w", err)
+	}
+	defer zeroBytes(seed)
+	client, err := tenantclient.NewClient(chain, seed, &http.Client{Timeout: 30 * time.Second})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	if _, err := resolveSigningGenesis(ctx, client, walletPath, genesisOptions{}, stderr); err != nil {
+		return err
+	}
+	held, err := databaseRecordHeld(ctx, client, dir)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "record held: %t\n", held)
+	return nil
 }

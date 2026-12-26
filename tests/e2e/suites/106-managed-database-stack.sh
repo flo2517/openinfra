@@ -244,6 +244,7 @@ if [[ "$(docker volume ls -q | sort)" != "$volumes_before" ]]; then
 fi
 
 log "5b. removal is refused while the lease is open"
+remember_work_log "$work/remove-open.txt"
 if "$tenantctl" database remove-record --dir "$db_dir" --wallet "$work/owner.key" --chain "$chain" --lease-id "$db_lease" \
   >"$work/remove-open.txt" 2>&1; then
   fail "remove-record succeeded while the lease was open"
@@ -267,16 +268,33 @@ sysid_after="$(docker run --rm -v "$volume:/data:ro" --entrypoint sh "$MDB_PG18_
 [[ -n "$sysid_after" && "$sysid_after" == "$sysid_before" ]] \
   || fail "the kept volume is not the data of the database that ran (identifier $sysid_after, expected $sysid_before)"
 
-log "8. after the lease ends, the record is removed and the deposit comes back"
+log "8. after the lease ends, the record is removed and the deposit minus the fee comes back"
+remember_work_log "$work/remove.txt"
 balance_of() { "$tenantctl" account balance --wallet "$work/owner.key" --chain "$chain" | sed -n 's/^free: //p'; }
-before_remove="$(balance_of)"
+# The stop's own refund settles over the next blocks: read the balance until it stops moving, before and after.
+settle_balance() {
+  local prev="" cur="" i
+  for i in $(seq 1 30); do
+    cur="$(balance_of)"
+    if [[ -n "$cur" && "$cur" == "$prev" ]]; then echo "$cur"; return 0; fi
+    prev="$cur"
+    sleep 10
+  done
+  return 1
+}
+before_remove="$(settle_balance)" || fail "the balance does not settle after the stop"
 "$tenantctl" database remove-record --dir "$db_dir" --wallet "$work/owner.key" --chain "$chain" --lease-id "$db_lease" \
   >"$work/remove.txt" 2>&1 || fail "remove-record was refused after the lease ended (see $work/remove.txt)"
-after_remove="$(balance_of)"
-[[ -n "$before_remove" && -n "$after_remove" ]] || fail "the balance cannot be read before and after the removal"
-(( after_remove > before_remove )) || fail "the deposit did not come back ($before_remove -> $after_remove)"
+after_remove="$(settle_balance)" || fail "the balance does not settle after the removal"
+moved=$(( after_remove - before_remove ))
+# The deposit is 10 units and the removal's fee is 2 (measured on the local chain): the net is +8.
+[[ "$moved" -eq 8 ]] || fail "the removal moved $moved units, expected +8 (the deposit of 10 minus the fee of 2)"
+held="$("$tenantctl" database record-held --dir "$db_dir" --wallet "$work/owner.key" --chain "$chain" 2>&1)" \
+  || fail "the record cannot be read after the removal: $held"
+[[ "$held" == "record held: false" ]] || fail "the record is still on chain after the removal: $held"
 
 log "9. a removed directory takes no new order"
+remember_work_log "$work/reuse.txt"
 if "$tenantctl" submit --database-dir "$db_dir" --workload-id "$(workload_id)" --wallet "$work/owner.key" "${order_flags[@]}" \
   >"$work/reuse.txt" 2>&1; then
   fail "a new order was accepted for a directory whose record was removed"
