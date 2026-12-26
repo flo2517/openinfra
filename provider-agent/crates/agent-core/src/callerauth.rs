@@ -37,7 +37,7 @@ pub const TENANT_MAX_BODY_BYTES: usize = 1024 * 1024;
 /// handler never trusts an account or lease the caller states in the body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedTenant {
-    /// The consumer account the signature verified.
+    /// The lease's consumer, for whom the verified signing key acts. Not the signing key: a rotation changes it.
     pub account: [u8; 32],
     /// The lease the signed header named and the consumer holds.
     pub lease_id: u64,
@@ -133,17 +133,18 @@ impl LeaseView {
 }
 
 /// What the caller check reads at one finalized head (ADR-044 Amendment 9): the lease, and the key
-/// in force for its consumer. The consumer's own account when it never rotated.
+/// in force for its consumer (the consumer's own account when it never rotated). `None` is a key that was not
+/// read, because the lease is not active or names another provider: no caller matches it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Authority {
     pub lease: LeaseView,
-    pub key_in_force: [u8; 32],
+    pub key_in_force: Option<[u8; 32]>,
 }
 
-#[async_trait::async_trait]
 /// Read access to finalized lease state. The Agent's implementation is the
 /// adapter in `agent-chain` (`callerauth_leases`), which reads
 /// `pallet-lease::Leases` at the verified finalized head (ADR-044 §2).
+#[async_trait::async_trait]
 pub trait FinalizedLeases: Send + Sync {
     /// The lease and the consumer's key in force, read at one finalized head.
     /// `Ok(None)` when no lease with this id is finalized.
@@ -363,7 +364,7 @@ impl CallerVerifier {
         }
         // The signing key must be the key in force for the lease's consumer, so a
         // rotated customer signs with the new key and the replaced one is refused.
-        if authority.key_in_force != req.account {
+        if authority.key_in_force != Some(req.account) {
             return Err(CallerAuthError::NotConsumer);
         }
 
@@ -775,6 +776,8 @@ pub async fn authorize_tenant(
         .verify(req, body, genesis_hash, expected_method, now, leases)
         .await;
     match &outcome {
+        // The chain view is at fault, not the caller: an honest source must not be locked out when it returns.
+        Err(CallerAuthError::ChainRead(_)) => {}
         Err(_) => limiter.record_failure(source, now),
         Ok(_) => limiter.record_success(source, now),
     }
@@ -802,7 +805,7 @@ mod tests {
         async fn authority(&self, lease_id: u64) -> Result<Option<Authority>, CallerAuthError> {
             Ok(self.0.get(&lease_id).map(|lease| Authority {
                 lease: *lease,
-                key_in_force: lease.consumer,
+                key_in_force: Some(lease.consumer),
             }))
         }
     }
@@ -1006,7 +1009,7 @@ mod tests {
         async fn authority(&self, _lease_id: u64) -> Result<Option<Authority>, CallerAuthError> {
             Ok(Some(Authority {
                 lease: LeaseView::new(AGENT, self.consumer, LeaseViewState::Active),
-                key_in_force: self.key_in_force,
+                key_in_force: Some(self.key_in_force),
             }))
         }
     }
@@ -1564,6 +1567,54 @@ mod tests {
         let other = source_key("2001:db8:1:3::1".parse().unwrap());
         assert_eq!(a, b);
         assert_ne!(a, other);
+    }
+
+    #[tokio::test]
+    async fn a_chain_view_that_cannot_be_read_never_locks_out_its_callers() {
+        struct NoView;
+        #[async_trait::async_trait]
+        impl FinalizedLeases for NoView {
+            async fn authority(&self, _: u64) -> Result<Option<Authority>, CallerAuthError> {
+                Err(CallerAuthError::ChainRead("stalled".to_string()))
+            }
+        }
+        let v = enabled();
+        let limiter = FailureLimiter::new(1, 60, 16);
+        let source: SourceKey = [42; 16];
+        let req = signed(7, [32; NONCE_LEN], 1_000, b"b");
+        for _ in 0..3 {
+            let outcome = authorize_tenant(
+                &v,
+                &limiter,
+                &source,
+                &req,
+                b"b",
+                &genesis(),
+                METHOD,
+                800,
+                &NoView,
+            )
+            .await;
+            assert!(
+                matches!(outcome, Err(CallerAuthError::ChainRead(_))),
+                "{outcome:?}"
+            );
+        }
+        // The view is back: the same signed request passes.
+        let leases = table(req.account, true);
+        let outcome = authorize_tenant(
+            &v,
+            &limiter,
+            &source,
+            &req,
+            b"b",
+            &genesis(),
+            METHOD,
+            800,
+            &leases,
+        )
+        .await;
+        assert_eq!(outcome, Ok(req.account));
     }
 
     #[tokio::test]
