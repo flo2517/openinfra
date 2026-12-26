@@ -22,7 +22,7 @@ use agent_core::local_state::{
 use agent_core::{ExecutorSettings, TenantAccount};
 use anyhow::Result;
 use async_trait::async_trait;
-pub use bandwidth::WorkloadBandwidth;
+pub use bandwidth::{NetworkCounters, WorkloadBandwidth};
 use bollard::container::{
     Config, CreateContainerOptions, DownloadFromContainerOptions, MemoryStatsStats,
     RemoveContainerOptions, StopContainerOptions,
@@ -237,9 +237,17 @@ pub struct ContainerUsage {
     /// Total CPU time the container has used, in nanoseconds.
     pub cpu_total_ns: u64,
     /// Working set now, in bytes: usage minus reclaimable file cache, never
-    /// below zero (see `usage_counters`). `None` when Docker reports no cache
+    /// below zero (see `counters`). `None` when Docker reports no cache
     /// breakdown, so memory is not billed for that sample.
     pub memory_bytes: Option<u64>,
+}
+
+/// What one stats answer says about a container. A counter that is not there was
+/// not read: it is never zero, and one that is missing does not lose the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ContainerCounters {
+    pub usage: Option<ContainerUsage>,
+    pub network: Option<NetworkCounters>,
 }
 
 /// See [`ContainerEngine::exits`].
@@ -386,18 +394,16 @@ pub trait ContainerEngine: Send + Sync {
     async fn remove_workload_volumes(&self, _workload_id: &str) -> Result<(), ExecutorError> {
         Ok(())
     }
-    /// ADR-025 §2: this workload's cumulative bandwidth counters, read
-    /// from the host side of its veth pair. See `bandwidth::read_bandwidth`
-    /// for the exact mechanism.
+    /// ADR-025 §2: this workload's cumulative bandwidth counters, the ones
+    /// [`Self::counters`] gives, and when they started.
     async fn bandwidth(&self, container_id: &str) -> Result<WorkloadBandwidth, ExecutorError>;
-    /// #146: one sample of this container's CPU and memory counters. `None`
-    /// means the engine cannot sample (the default, so test fakes need no
-    /// change); the caller then bills nothing for the interval.
-    async fn usage_counters(
-        &self,
-        _container_id: &str,
-    ) -> Result<Option<ContainerUsage>, ExecutorError> {
-        Ok(None)
+    /// #146: one sample of this container's CPU, memory and network counters,
+    /// from one call to the engine. The one source of a container's counters:
+    /// billing, the heartbeat and the tenant metrics read no other. The default
+    /// reads none (so test fakes need no change); the caller then bills nothing
+    /// for the interval.
+    async fn counters(&self, _container_id: &str) -> Result<ContainerCounters, ExecutorError> {
+        Ok(ContainerCounters::default())
     }
     /// ADR-025 §3: applies this workload's reserved egress rate as a host-
     /// side `tc` ceiling against its veth pair. Callers must only invoke
@@ -1562,8 +1568,7 @@ impl BollardEngine {
     }
 
     /// Resolves `container_id`'s host-visible PID via Docker inspect --
-    /// the same lookup `bandwidth()` needs (for `read_bandwidth`) and
-    /// `rate_limit()` needs (for `RateLimiter::apply`), factored out so
+    /// the same lookup `apply_security_groups()` and `rate_limit()` need, factored out so
     /// neither re-implements "container has no state"/"container has no
     /// pid" error handling independently.
     async fn container_pid(&self, container_id: &str) -> Result<i64, ExecutorError> {
@@ -2982,30 +2987,27 @@ impl ContainerEngine for BollardEngine {
     }
 
     async fn bandwidth(&self, container_id: &str) -> Result<WorkloadBandwidth, ExecutorError> {
-        let response = self
-            .docker
-            .inspect_container(container_id, None)
-            .await
-            .map_err(|error| ExecutorError::Engine(error.to_string()))?;
-        let state = response
-            .state
-            .ok_or_else(|| ExecutorError::Engine("container has no state".to_string()))?;
-        let pid = state
-            .pid
-            .filter(|pid| *pid > 0)
-            .ok_or_else(|| ExecutorError::Engine("container has no pid".to_string()))?;
-        let started_at = state
-            .started_at
-            .as_deref()
-            .ok_or_else(|| ExecutorError::Engine("container has no started_at".to_string()))
-            .and_then(parse_docker_timestamp)?;
-        bandwidth::read_bandwidth(Path::new("/"), pid, started_at)
+        let started_at = async {
+            self.docker
+                .inspect_container(container_id, None)
+                .await
+                .map_err(|error| ExecutorError::Engine(error.to_string()))?
+                .state
+                .and_then(|state| state.started_at)
+                .ok_or_else(|| ExecutorError::Engine("container has no started_at".to_string()))
+                .and_then(|started_at| parse_docker_timestamp(&started_at))
+        };
+        let (counters, window_started_at) =
+            tokio::try_join!(self.counters(container_id), started_at)?;
+        let network = counters.network.ok_or_else(no_network_reading)?;
+        Ok(WorkloadBandwidth {
+            ingress_bytes_total: network.ingress_bytes_total,
+            egress_bytes_total: network.egress_bytes_total,
+            window_started_at,
+        })
     }
 
-    async fn usage_counters(
-        &self,
-        container_id: &str,
-    ) -> Result<Option<ContainerUsage>, ExecutorError> {
+    async fn counters(&self, container_id: &str) -> Result<ContainerCounters, ExecutorError> {
         // One cumulative reading per call. Not `one_shot`: Docker 28 and older
         // leave `name` and `id` out of that answer, bollard refuses it without
         // them, and nothing is ever measured. This form takes Docker a second
@@ -3016,16 +3018,25 @@ impl ContainerEngine for BollardEngine {
         };
         let mut stats = self.docker.stats(container_id, Some(options));
         let Some(reading) = futures_util::StreamExt::next(&mut stats).await else {
-            return Ok(None);
+            return Ok(ContainerCounters::default());
         };
         let reading = reading.map_err(container_error)?;
         // When Docker could not collect, it answers with an empty reading, dated
-        // in year 1. That is no measurement: a container that runs has used CPU.
-        let cpu_total_ns = reading.cpu_stats.cpu_usage.total_usage;
-        if cpu_total_ns == 0 || reading.read.starts_with("0001-") {
+        // in year 1. That is no measurement.
+        if reading.read.starts_with("0001-") {
             return Err(ExecutorError::Engine(
                 "Docker answered with an empty usage reading".to_string(),
             ));
+        }
+        let network = bandwidth::network_counters(reading.networks.as_ref());
+        // No measurement either: a container that runs has used CPU. The network
+        // counters are judged on their own.
+        let cpu_total_ns = reading.cpu_stats.cpu_usage.total_usage;
+        if cpu_total_ns == 0 {
+            return Ok(ContainerCounters {
+                usage: None,
+                network,
+            });
         }
         // Billing rule (to confirm by Florian): memory is the working set,
         // usage minus reclaimable file cache, so the kernel's page cache is
@@ -3046,10 +3057,13 @@ impl ContainerEngine for BollardEngine {
                 None
             }
         };
-        Ok(Some(ContainerUsage {
-            cpu_total_ns,
-            memory_bytes,
-        }))
+        Ok(ContainerCounters {
+            usage: Some(ContainerUsage {
+                cpu_total_ns,
+                memory_bytes,
+            }),
+            network,
+        })
     }
 
     async fn rate_limit(&self, container_id: &str, egress_mbps: i32) -> Result<(), ExecutorError> {
@@ -6728,13 +6742,26 @@ pub(crate) fn kept_until(record: &WorkloadRecord, now_unix: i64) -> i64 {
     })
 }
 
+/// A stats answer that has no counters for the container's `eth0`.
+fn no_network_reading() -> ExecutorError {
+    ExecutorError::Engine("no network reading for eth0".to_string())
+}
+
+/// The most time a heartbeat waits for the bandwidth readings, all containers
+/// together. Docker takes a second or two for each, and a heartbeat that is late
+/// makes the provider look disconnected.
+const BANDWIDTH_DEADLINE: Duration = Duration::from_secs(5);
+
 /// ADR-025 §2: reads bandwidth for every locally-known workload the
 /// Agent currently believes is `Running`, using `engine` (a caller-
 /// supplied `ContainerEngine` so this stays testable against `FakeEngine`
 /// without a real Docker daemon or a full `DockerExecutor`).
 ///
-/// A workload whose reading fails (container briefly unreachable, veth
-/// not resolvable, etc.) is skipped with a warning rather than aborting
+/// The containers are read all at once, within `BANDWIDTH_DEADLINE`: one that
+/// has not answered by then is left out, and the others are reported.
+///
+/// A workload whose reading fails (container briefly unreachable, no
+/// network counters, etc.) is skipped with a warning rather than aborting
 /// the whole heartbeat -- one bad workload must not blank out every
 /// other workload's legitimate data for this round, mirroring
 /// `active_validators`' identical single-bad-entry tolerance on the
@@ -6753,26 +6780,32 @@ pub async fn collect_workload_bandwidth(
         }
     };
 
-    let mut readings = Vec::new();
-    for record in workloads {
-        if record.phase != WorkloadPhase::Running {
-            continue;
-        }
-        let Some(container_id) = record.container_id.as_deref() else {
-            continue;
-        };
-        match engine.bandwidth(container_id).await {
-            Ok(reading) => readings.push((record.workload_id, reading)),
-            Err(error) => {
-                warn!(
-                    workload_id = %record.workload_id,
-                    %error,
-                    "bandwidth usage unavailable for workload; omitting from this heartbeat"
-                );
+    let deadline = tokio::time::Instant::now() + BANDWIDTH_DEADLINE;
+    let reads = workloads
+        .into_iter()
+        .filter(|record| record.phase == WorkloadPhase::Running)
+        .filter_map(|record| Some((record.workload_id, record.container_id?)))
+        .map(|(workload_id, container_id)| async move {
+            let reading = tokio::time::timeout_at(deadline, engine.bandwidth(&container_id))
+                .await
+                .unwrap_or_else(|_| Err(ExecutorError::Engine("the read timed out".to_string())));
+            match reading {
+                Ok(reading) => Some((workload_id, reading)),
+                Err(error) => {
+                    warn!(
+                        %workload_id,
+                        %error,
+                        "bandwidth usage unavailable for workload; omitting from this heartbeat"
+                    );
+                    None
+                }
             }
-        }
-    }
-    readings
+        });
+    futures_util::future::join_all(reads)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// Exit status 0 reached since the host booted. A time that cannot be read
@@ -8559,13 +8592,13 @@ impl Executor for DockerExecutor {
     /// agent-api's `executor_status_error` maps it to `NotFound`, the
     /// same way `get_status` already does for a missing workload.
     ///
-    /// #146 (ADR-078): CPU and RAM come from Docker's container stats,
-    /// metered by `usage_meter` with the cumulative floors ADR-078 requires.
+    /// #146 (ADR-078): CPU, RAM and network egress come from one reading of
+    /// Docker's container stats, metered by `usage_meter` with the cumulative floors ADR-078 requires.
     /// A failed sample bills nothing now and is billed by the next
     /// successful one, since its usage is inside that sample's delta.
     ///
-    /// Still zero: storage (no per-container disk metric yet) and network
-    /// and GPU (bandwidth needs a container PID per call, a separate slice).
+    /// Still zero: storage (no per-container disk metric yet), network ingress
+    /// and GPU.
     async fn usage_summary(
         &self,
         workload_id: &str,
@@ -8606,19 +8639,31 @@ impl Executor for DockerExecutor {
                 .remove(workload_id);
         }
         let sampled_container = record.container_id.as_deref().filter(|_| !failed);
+        // One call to the engine gives every counter of the sample.
+        let mut egress_bytes = None;
         let sampled = match sampled_container {
             Some(container_id) => {
-                match self
-                    .engine
-                    .usage_counters(container_id)
-                    .await
-                    .and_then(|counters| {
-                        counters
-                            .ok_or_else(|| ExecutorError::Engine("no usage reading".to_string()))
-                    }) {
-                    Ok(counters) => {
+                let counters = self.engine.counters(container_id).await;
+                match &counters {
+                    Ok(ContainerCounters {
+                        network: Some(network),
+                        ..
+                    }) => egress_bytes = Some(network.egress_bytes_total),
+                    Ok(_) => {
+                        warn!(workload_id, error = %no_network_reading(), "egress sample failed; billing deferred to the next sample");
+                    }
+                    Err(error) => {
+                        warn!(workload_id, %error, "egress sample failed; billing deferred to the next sample");
+                    }
+                }
+                match counters.and_then(|counters| {
+                    counters
+                        .usage
+                        .ok_or_else(|| ExecutorError::Engine("no usage reading".to_string()))
+                }) {
+                    Ok(usage) => {
                         self.note_measured(workload_id);
-                        Some(counters)
+                        Some(usage)
                     }
                     Err(error) => {
                         // The container of a workload that ended may be gone: its
@@ -8630,18 +8675,6 @@ impl Executor for DockerExecutor {
                     }
                 }
             }
-            None => None,
-        };
-        // Egress comes from the workload's veth byte counter (the same host-side read the
-        // bandwidth limiter uses).
-        let egress_bytes = match sampled_container {
-            Some(container_id) => match self.engine.bandwidth(container_id).await {
-                Ok(bandwidth) => Some(bandwidth.egress_bytes_total),
-                Err(error) => {
-                    warn!(workload_id, error = %error, "egress sample failed; billing deferred to the next sample");
-                    None
-                }
-            },
             None => None,
         };
         // The statement carries the lease's running totals (ADR-029
@@ -9260,6 +9293,8 @@ mod tests {
         // for a configured reading, `Err` (or simply absent) to exercise
         // collect_workload_bandwidth's skip-and-warn degrade path.
         bandwidth_readings: StdMutex<HashMap<String, Result<WorkloadBandwidth, String>>>,
+        // How long each bandwidth reading takes, by container.
+        bandwidth_delays: StdMutex<HashMap<String, Duration>>,
         // #146: the next CPU and memory reading of every container.
         usage_reading: StdMutex<Option<ContainerUsage>>,
         fail_usage_reading: std::sync::atomic::AtomicBool,
@@ -9668,27 +9703,43 @@ mod tests {
             Ok(())
         }
 
-        async fn usage_counters(
-            &self,
-            _container_id: &str,
-        ) -> Result<Option<ContainerUsage>, ExecutorError> {
+        async fn counters(&self, container_id: &str) -> Result<ContainerCounters, ExecutorError> {
             if self
                 .fail_usage_reading
                 .load(std::sync::atomic::Ordering::SeqCst)
             {
                 return Err(ExecutorError::Engine("no stats".to_string()));
             }
-            let reading = *self.usage_reading.lock().expect("usage reading lock");
+            let usage = *self.usage_reading.lock().expect("usage reading lock");
+            let network = match self
+                .bandwidth_readings
+                .lock()
+                .expect("bandwidth readings lock")
+                .get(container_id)
+            {
+                Some(Ok(reading)) => Some(NetworkCounters {
+                    ingress_bytes_total: reading.ingress_bytes_total,
+                    egress_bytes_total: reading.egress_bytes_total,
+                }),
+                _ => None,
+            };
             let delay = self
                 .usage_reading_delays
                 .lock()
                 .expect("delays lock")
                 .pop_front();
             tokio::time::sleep(delay.unwrap_or_default()).await;
-            Ok(reading)
+            Ok(ContainerCounters { usage, network })
         }
 
         async fn bandwidth(&self, container_id: &str) -> Result<WorkloadBandwidth, ExecutorError> {
+            let delay = self
+                .bandwidth_delays
+                .lock()
+                .expect("bandwidth delays lock")
+                .get(container_id)
+                .copied();
+            tokio::time::sleep(delay.unwrap_or_default()).await;
             match self
                 .bandwidth_readings
                 .lock()
@@ -17716,9 +17767,8 @@ mod tests {
                     );
                 if reads_between && step > 0 {
                     for _ in 0..5 {
-                        // What the sampler does: the same two counter reads, straight on the engine.
-                        let _ = shared.usage_counters(&container).await.expect("counters");
-                        let _ = shared.bandwidth(&container).await.expect("bandwidth");
+                        // What the sampler does: the same counter read, straight on the engine.
+                        let _ = shared.counters(&container).await.expect("counters");
                     }
                 }
                 let sample = executor
@@ -18077,6 +18127,53 @@ mod tests {
         assert_eq!(readings.len(), 1);
         assert_eq!(readings[0].0, ok_request.workload_id);
         assert_eq!(readings[0].1, reading);
+    }
+
+    /// Every container takes 2 s to answer and one never does: the heartbeat waits
+    /// for the shared deadline once, and still reports the others.
+    #[tokio::test]
+    async fn the_heartbeat_reads_all_containers_at_once_and_leaves_out_one_that_hangs() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 6);
+        let mut answering = Vec::new();
+        for number in 0..6 {
+            let workload = request(Uuid::new_v4(), Uuid::new_v4());
+            let container = executor.deploy(workload.clone()).await.expect("deploy");
+            let hangs = number == 0;
+            let delay = Duration::from_secs(if hangs { 3600 } else { 2 });
+            let reading = WorkloadBandwidth {
+                ingress_bytes_total: 1,
+                egress_bytes_total: 2,
+                window_started_at: std::time::UNIX_EPOCH,
+            };
+            engine
+                .bandwidth_delays
+                .lock()
+                .unwrap()
+                .insert(container.clone(), delay);
+            engine
+                .bandwidth_readings
+                .lock()
+                .unwrap()
+                .insert(container, Ok(reading));
+            if !hangs {
+                answering.push(workload.workload_id);
+            }
+        }
+
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let readings = collect_workload_bandwidth(&executor.state, engine.as_ref()).await;
+        assert!(
+            started.elapsed() < BANDWIDTH_DEADLINE + Duration::from_millis(100),
+            "waited {:?}",
+            started.elapsed()
+        );
+        let mut reported: Vec<String> = readings.into_iter().map(|(id, _)| id).collect();
+        reported.sort();
+        answering.sort();
+        assert_eq!(reported, answering);
     }
 
     // ADR-025 §3: deploy() must apply the fourth quota (egress rate) only
@@ -20169,6 +20266,13 @@ mod tests {
     /// `None` for the empty answer Docker gives when it could not collect. A
     /// one-shot answer has no `name` and no `id`. Any other request finds nothing.
     async fn docker_28_stats_server(readings: Vec<Option<u64>>) -> BollardEngine {
+        let no_networks = |cpu| (cpu, serde_json::Value::Null);
+        docker_stats_server(readings.into_iter().map(no_networks).collect()).await
+    }
+
+    /// The same, with the `networks` of each answer. It answers one stats call for each
+    /// reading and no more, and says of any container when it started.
+    async fn docker_stats_server(readings: Vec<(Option<u64>, serde_json::Value)>) -> BollardEngine {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -20186,6 +20290,15 @@ mod tests {
                     request.extend_from_slice(&chunk[..read]);
                 }
                 let request = String::from_utf8_lossy(&request);
+                if request.contains("/json ") || request.contains("/json?") {
+                    let body = r#"{"State":{"StartedAt":"2026-12-23T13:00:00Z"}}"#;
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(answer.as_bytes()).await.expect("write");
+                    continue;
+                }
                 if !request.contains("/stats?") {
                     stream
                         .write_all(b"HTTP/1.1 404 Not Found\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{}")
@@ -20193,7 +20306,7 @@ mod tests {
                         .expect("write");
                     continue;
                 }
-                let reading = readings.next().expect("a reading for each request");
+                let (reading, networks) = readings.next().expect("a reading for each request");
                 let cpu = serde_json::json!({
                     "cpu_usage": {
                         "total_usage": reading.unwrap_or(0) * 1_000_000_000,
@@ -20218,6 +20331,7 @@ mod tests {
                     "memory_stats": {},
                     "cpu_stats": cpu,
                     "precpu_stats": cpu,
+                    "networks": networks,
                 });
                 if !request.contains("one-shot=true") {
                     body["name"] = "/probe".into();
@@ -20556,11 +20670,92 @@ mod tests {
     async fn usage_is_read_from_a_docker_that_names_no_container_in_a_one_shot_answer() {
         let engine = docker_28_stats_server(vec![Some(5)]).await;
         let usage = engine
-            .usage_counters("probe")
+            .counters("probe")
             .await
             .expect("sample")
+            .usage
             .expect("reading");
         assert_eq!(usage.cpu_total_ns, 5_000_000_000);
+    }
+
+    /// The `networks` of a stats answer: what each interface sent.
+    fn sent(interfaces: &[(&str, u64)]) -> serde_json::Value {
+        let counters = |tx_bytes: u64| {
+            serde_json::json!({
+                "rx_bytes": 0, "rx_packets": 0, "rx_errors": 0, "rx_dropped": 0,
+                "tx_bytes": tx_bytes, "tx_packets": 0, "tx_errors": 0, "tx_dropped": 0
+            })
+        };
+        interfaces
+            .iter()
+            .map(|(name, tx_bytes)| (name.to_string(), counters(*tx_bytes)))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    }
+
+    /// The server answers one stats call for each sample.
+    #[tokio::test]
+    async fn one_stats_call_gives_all_counters_and_no_cpu_does_not_lose_the_egress() {
+        let engine = docker_stats_server(vec![
+            (Some(5), sent(&[("eth0", 700)])),
+            (Some(0), sent(&[("eth0", 800)])),
+            (None, sent(&[("eth0", 0)])),
+        ])
+        .await;
+        let egress = |counters: &ContainerCounters| {
+            counters.network.map(|network| network.egress_bytes_total)
+        };
+
+        let whole = engine.counters("probe").await.expect("sample");
+        assert_eq!(whole.usage.expect("usage").cpu_total_ns, 5_000_000_000);
+        assert_eq!(egress(&whole), Some(700));
+
+        let no_cpu = engine.counters("probe").await.expect("sample");
+        assert_eq!(no_cpu.usage, None);
+        assert_eq!(egress(&no_cpu), Some(800));
+
+        // Dated in year 1: Docker read nothing, so its zero is not a reading.
+        engine.counters("probe").await.expect_err("no reading");
+    }
+
+    #[tokio::test]
+    async fn billing_and_the_heartbeat_read_the_same_egress_and_a_missing_one_bills_nothing() {
+        const MB: u64 = 1024 * 1024;
+        let directory = tempfile::tempdir().expect("directory");
+        let workload = request(Uuid::new_v4(), Uuid::new_v4());
+        let workload_id = workload.workload_id.clone();
+        let fake = executor(Arc::new(FakeEngine::default()), directory.path(), 1);
+        fake.deploy(workload).await.expect("record");
+        let engine = docker_stats_server(vec![
+            (Some(1), sent(&[("eth0", 0)])),
+            (Some(2), sent(&[("eth0", 3 * MB), ("eth1", 50 * MB)])),
+            (Some(3), serde_json::Value::Null),
+            (Some(4), sent(&[("eth1", 90 * MB)])),
+            (Some(5), sent(&[("eth0", 5 * MB)])),
+            (Some(6), sent(&[("eth0", 5 * MB), ("eth1", 90 * MB)])),
+            (Some(7), sent(&[("eth1", 90 * MB)])),
+        ])
+        .await;
+        let executor = DockerExecutor {
+            engine: Arc::new(engine),
+            ..fake
+        };
+
+        let mut now = 1_700_000_000;
+        for egress_mb in [0, 3, 3, 3, 5] {
+            now += 60;
+            let sample = executor
+                .usage_summary(&workload_id, now, 3600)
+                .await
+                .expect("sample");
+            assert_eq!(sample.network_egress_mb, egress_mb);
+        }
+
+        let heartbeat = || collect_workload_bandwidth(&executor.state, executor.engine.as_ref());
+        let readings = heartbeat().await;
+        assert_eq!(readings.len(), 1);
+        assert_eq!(readings[0].1.egress_bytes_total, 5 * MB);
+        assert!(heartbeat().await.is_empty(), "no eth0 is no reading");
     }
 
     #[tokio::test]
@@ -21045,8 +21240,8 @@ mod tests {
     }
 
     /// Issue #174 regression: ADR-010's WireGuard `AttachNamespace`
-    /// backend and this crate's own ADR-025 §2/§3 bandwidth/rate-limit
-    /// paths all resolve a workload's veth by matching its container
+    /// backend and this crate's own ADR-025 §3 rate-limit
+    /// path both resolve a workload's veth by matching its container
     /// PID's `eth0` `iflink` against a host-side interface (see
     /// `bandwidth::resolve_veth_name`'s doc comment) -- a mechanism that
     /// works purely off the container's network *namespace*, never off
@@ -21066,8 +21261,8 @@ mod tests {
     /// default bridge) -- the part that genuinely proves `deploy()`
     /// itself changed. `resolve_veth_name`'s *matching algorithm* is
     /// then exercised end-to-end against a second, disposable container
-    /// on the same network rather than by calling `engine.bandwidth()`
-    /// on the deployed workload directly: `bandwidth()`'s own
+    /// on the same network rather than by calling `resolve_veth_name`
+    /// on the deployed workload directly: its own
     /// `/proc/<pid>/root/...` read requires the same privilege as
     /// `ptrace(2)` over that pid (matching UID, or `CAP_SYS_PTRACE`),
     /// which this test process does not have for a container process
