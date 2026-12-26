@@ -190,13 +190,30 @@ lease_line="$(grep -nE 'lease[ =:]+[0-9]+' "$work/order.txt" | head -1 | cut -d:
 # starts no container: "its escrow is refused: the lease has no escrow".
 owner_key="$work/owner.key"
 fund_escrow() {
-  local provider
-  provider="$("$tenantctl" status --chain "$chain" --lease-id "$1" | sed -n 's/^provider: *//p')"
-  [[ "$provider" =~ ^[0-9a-f]{64}$ ]] || fail "no provider for lease $1 to fund its escrow"
-  "$tenantctl" escrow fund --wallet "$2" --chain "$chain" --lease "$1" --provider "$provider" \
+  local lease="$1" wallet="$2" out="$3" provider state rc start end before after
+  # The lease must be final on the chain before its escrow is funded: a lease read before its scheduling is final
+  # has no state for the escrow to attach to.
+  wait_until 120 3 "lease $lease is Created at the finalized head" bash -c "$tenantctl status --chain $chain --lease-id $lease | grep -qE 'state: +(Created|Active)$'" \
+    || fail "lease $lease is not Created at the finalized head within 120 s"
+  provider="$("$tenantctl" status --chain "$chain" --lease-id "$lease" | sed -n 's/^provider: *//p')"
+  [[ "$provider" =~ ^[0-9a-f]{64}$ ]] || fail "no provider for lease $lease to fund its escrow"
+  before="$("$tenantctl" account balance --wallet "$wallet" --chain "$chain" 2>&1 | tr '\n' ' ')"
+  state="$("$tenantctl" status --chain "$chain" --lease-id "$lease" | sed -n 's/^state: *//p')"
+  echo "[106] before escrow fund of lease $lease: state $state; owner balance: $before" >&2
+  start="$(date +%s)"
+  set +e
+  "$tenantctl" escrow fund --wallet "$wallet" --chain "$chain" --lease "$lease" --provider "$provider" \
     --max-charge 400 --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 --schema 1 \
-    --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --network-mb-per-second 0 --yes >"$3" 2>&1 \
-    || { cat "$3" >&2; fail "the escrow of lease $1 could not be funded"; }
+    --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --network-mb-per-second 0 --yes >"$out" 2>&1
+  rc=$?
+  set -e
+  end="$(date +%s)"
+  echo "[106] escrow fund of lease $lease: exit $rc after $((end - start)) s; output:" >&2
+  cat "$out" >&2
+  after="$("$tenantctl" account balance --wallet "$wallet" --chain "$chain" 2>&1 | tr '\n' ' ')"
+  state="$("$tenantctl" status --chain "$chain" --lease-id "$lease" | sed -n 's/^state: *//p')"
+  echo "[106] after escrow fund of lease $lease: state $state; owner balance: $after" >&2
+  [[ "$rc" -eq 0 ]] || fail "the escrow of lease $lease could not be funded (exit $rc)"
 }
 fund_escrow "$db_lease" "$owner_key" "$work/escrow-db.txt"
 
