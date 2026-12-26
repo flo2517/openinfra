@@ -3,7 +3,7 @@ package main
 // tenantctl abandon: a tenant's own tool for a lease that never started. Anyone may abandon it at the
 // deployment timeout; the call is signed by the tenant's wallet and changes no money rule.
 //
-//	tenantctl abandon --wallet <seed> --chain <rpc> --lease <id> [--genesis ...] [--yes]
+//	tenantctl abandon --wallet <seed> --chain <rpc> --lease <id> [--database-dir <dir>] [--genesis ...] [--yes]
 //
 // abandon reads the finalized chain first. Before the deployment timeout it refuses, with the block
 // and an approximate time it can be sent. A lease whose deployment was confirmed cannot be
@@ -37,6 +37,8 @@ type leaseAbandonRequest struct {
 	lease   uint64
 	yes     bool
 	genesis genesisOptions
+	// databaseDir, when set, names the managed database of the lease: its deposit is reported.
+	databaseDir string
 }
 
 // runAbandon is `tenantctl abandon`.
@@ -55,6 +57,7 @@ func parseLeaseAbandon(args []string, stderr io.Writer) (leaseAbandonRequest, er
 	var lease string
 	fs.StringVar(&req.wallet, "wallet", "", "tenant wallet seed (the consumer)")
 	fs.StringVar(&req.chain, "chain", "", "chain RPC endpoint")
+	fs.StringVar(&req.databaseDir, "database-dir", "", "the database directory of the lease, if it is a managed database: its deposit is reported")
 	fs.StringVar(&lease, "lease", "", "lease id (u64)")
 	fs.BoolVar(&req.yes, "yes", false, "sign without asking for confirmation (scripts)")
 	genesisOpts := genesisFlags(fs)
@@ -121,6 +124,9 @@ func approxWait(blocks uint64) string {
 }
 
 func runLeaseAbandon(ctx context.Context, req leaseAbandonRequest, stdin io.Reader, stdout io.Writer) error {
+	if err := checkDatabaseDirOfLease(req.databaseDir, req.lease); err != nil {
+		return err
+	}
 	seed, err := loadWalletSeed(req.wallet)
 	if err != nil {
 		return fmt.Errorf("load wallet: %w", err)
@@ -148,6 +154,7 @@ func runLeaseAbandon(ctx context.Context, req leaseAbandonRequest, stdin io.Read
 	if err := leaseAbandonDecision(state, req.lease, escrowFound && escrow.State == "Funded"); err != nil {
 		if errors.Is(err, errDone) {
 			fmt.Fprintf(stdout, "lease %d: %v\n", req.lease, err)
+			fmt.Fprintln(stdout, databaseDeposit(ctx, client, req.databaseDir, req.wallet, req.chain, req.lease))
 			return nil
 		}
 		return fmt.Errorf("refusing to abandon lease %d: %w", req.lease, err)
@@ -182,6 +189,7 @@ func runLeaseAbandon(ctx context.Context, req leaseAbandonRequest, stdin io.Read
 		return fmt.Errorf("submit abandon_unstarted_lease: %w", err)
 	}
 	fmt.Fprintf(stdout, "abandon_unstarted_lease submitted (%s); run the command again to see it released\n", hash)
+	fmt.Fprintln(stdout, databaseDeposit(ctx, client, req.databaseDir, req.wallet, req.chain, req.lease))
 	return nil
 }
 

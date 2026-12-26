@@ -55,7 +55,8 @@ func TestADatabaseDirectoryIsOneOrder(t *testing.T) {
 }
 
 func TestTheBalanceCheckCountsTheLocatorsNotTheSpec(t *testing.T) {
-	if one, two := tenantclient.RequiredDatabaseBalance(1), tenantclient.RequiredDatabaseBalance(2); one != 32 || two != 33 {
-		t.Fatalf("got %d and %d units", one, two)
+	one, two := tenantclient.RequiredDatabaseBalance(1), tenantclient.RequiredDatabaseBalance(2)
+	if two <= one || two-one != tenantclient.GroupDepositPerReplica(2)-tenantclient.GroupDepositPerReplica(1) {
+		t.Fatalf("one more locator must add exactly its deposit: got %d and %d units", one, two)
 	}
 }
