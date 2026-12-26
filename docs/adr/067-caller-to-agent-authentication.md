@@ -36,6 +36,7 @@ An invocation or request to an Agent passes two checks, in this order:
 
 1. **Transport: the Agent is who the chain says it is.** The caller connects to an address and key read from finalized chain state (ADR-045 §3 pattern). The Agent presents a self-signed TLS certificate whose public key is the one registered for that provider on chain. The caller pins that key. No CA is involved.
 2. **Request: the caller is who the lease says it is.** Each request carries a signature by the caller's key over the request body, the lease id, a nonce and an expiry. The Agent verifies the signature, then checks on finalized chain state that the key belongs to the lease's `consumer`. A request from any other key is refused before any container is created.
+For queues only, Amendment 3 (Proposed) changes which lease and which key count: see there.
 
 Transport authenticates the Agent to the caller. Request signing authenticates the caller to the Agent. Neither depends on the Control Plane.
 
@@ -61,7 +62,7 @@ Transport authenticates the Agent to the caller. Request signing authenticates t
 | Part | Shared by | Notes |
 |---|---|---|
 | Transport: Agent key pinned from chain (§1.1) | Serverless (ADR-061), queues (ADR-060), autoscaling entry points (ADR-056) | One primitive. Peer traffic between replicas uses the mesh instead (ADR-065). |
-| Request signature and consumer check (§1.2) | Serverless, queues, load balancer entry | Same rule for each: the signer must be the lease consumer. |
+| Request signature and consumer check (§1.2) | Serverless, queues, load balancer entry | Same rule for each: the signer must be the lease consumer. Queues: Amendment 3 (Proposed). |
 | Nonce and expiry (§3) | Serverless, queues | Each consumer keeps its own nonce set. |
 | Event log signing (#339, K9) | Not shared as a caller check | Provider-signed events are written by the Agent, not received from a caller. It reuses the key registration only. |
 
@@ -183,3 +184,22 @@ These run without the Control Plane process, so they prove the independence clai
 - Open PR numbers checked: `065` (#447), `066` (#448), `067` unclaimed.
 - Documentation only. No build or test was run because no code changed.
 - Not verified: how `mtls.rs` pins raw keys in practice beyond the allowlist described in ADR-027.
+
+## Amendment 3: queues, reads and acks under the queue owner's lease (Proposed, 2026-12-26)
+
+Status: **Proposed**. Not decided. Florian decides the security posture; this text is for review only. Scope: queues (ADR-060) only.
+
+**What changes.** For a queue, a read, an ack, a dead-letter read and a dead-letter list are authenticated as follows, instead of the rule in §1.2:
+
+- The lease named in the request must be live on this provider and its `consumer` must be the queue's owner (the account in the queue's signed policy, which the on-chain commitment covers).
+- The request must be signed by a key that is on the queue's consumer list in the finalized current policy. The key does not have to be the lease's consumer.
+- The signature, nonce, expiry and replay checks are unchanged, and each is still checked in the order of §1.2 (lease, then key in force, then signature, then replay record). A caller that is not on the list is refused before the replay record is written.
+
+**What gets weaker.** A listed reader can read and ack a queue without holding a lease of its own. Someone other than the lease's consumer can therefore use the owner's node for that queue, only while that key stays on the list, and only for that queue. Removing the key from the list ends it on the next check, as §1.2 already does for a revoked key.
+
+**What does not change.** Appends (producer side) are not changed by this amendment. A key that is not listed is refused. The lease must be live here and belong to the owner, so a lease that has ended, or that belongs to a third party, is refused. The Agent and the node still hold no Control Plane authority, and no chain write is added. Other kinds of workload keep the §1.2 rule unchanged.
+
+**Open question for the security review (not changed here).** An Append accepts any known live lease; the producer list is the real access check. So a listed producer could send with a lease that belongs to someone else. Whether an Append should also require the lease to belong to the queue owner is the same question, and is not decided by this amendment.
+
+**Tests this amendment requires** (ADR-060 Amendment 2, E4, restated): a listed reader reads and acks under the owner's lease; a caller not on the list is refused before the replay record; a listed caller with a third party's lease is refused; a listed caller with an ended lease is refused; a reader removed from the list is refused on the next check.
+
