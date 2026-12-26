@@ -199,7 +199,7 @@ func queryReplica(addr string, provider [32]byte, dial replicaDial, q *queuev1.H
 	} else if anyRemote([]replicaRef{{addr: addr}}) {
 		return nil, errors.New("refusing to ask a replica off loopback without TLS: no --chain-rpc, so no certificate check")
 	}
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds))
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds), nodeWords())
 	if err != nil {
 		return nil, err
 	}

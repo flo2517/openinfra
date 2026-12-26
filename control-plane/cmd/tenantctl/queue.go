@@ -448,7 +448,7 @@ func callQueue(f *queueFlags, method string, msg proto.Message, resp proto.Messa
 			return fmt.Errorf("replica %s: %w", f.agent, err)
 		}
 	}
-	conn, err := grpc.NewClient(f.agent, grpc.WithTransportCredentials(creds))
+	conn, err := grpc.NewClient(f.agent, grpc.WithTransportCredentials(creds), nodeWords())
 	if err != nil {
 		return err
 	}

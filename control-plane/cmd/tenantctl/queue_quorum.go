@@ -433,13 +433,13 @@ func receiveQuorum(out io.Writer, f *queueFlags, queueBytes []byte, req *queuev1
 	}
 }
 
-// notAListed is the node's refusal for a key that is not on the queue's consumer list (ADR-060 Amendment 2, E4 and
-// the reader list). A removed reader gets this text from the nodes, so it is named first, not as a missing message.
+// notAListed is the node's refusal for a key that is not on the queue's consumer list it holds.
 const notAListed = "caller is not a listed consumer of this queue"
 
-// listedRefusal gives the first line of a refusal when a quorum of the replicas said the key is not listed: the key
-// was removed from the list, and that is the reason, whatever else the replicas said. reasons are "replica: error"
-// lines, as the quorum read keeps them. It reports false when fewer than a quorum said so.
+// listedRefusal gives the first line of a refusal when a quorum of the replicas said that the key is not listed. It is
+// what the replicas say, not a proof: the owner took the key off the list, or added it and the replicas still hold
+// the list from before. reasons has one "replica: error" line per replica, so one replica counts once whatever its
+// text holds. It reports false when fewer than a quorum said so.
 func listedRefusal(reasons []string, quorum, total int) (string, bool) {
 	n := 0
 	for _, r := range reasons {
@@ -450,7 +450,7 @@ func listedRefusal(reasons []string, quorum, total int) (string, bool) {
 	if n == 0 || n < quorum {
 		return "", false
 	}
-	return fmt.Sprintf("refused: %s: %d of %d replicas refuse this key because it is no longer on the queue's list, so it was removed and cannot read this queue", notAListed, n, total), true
+	return fmt.Sprintf("refused: %s: %d of %d replicas say so. Its owner took this key off the reader list, or added it and the replicas do not hold the new list yet; ask the queue's owner", notAListed, n, total), true
 }
 
 // handleOpened deals with an entry the consumer opened and has not acknowledged
@@ -507,7 +507,7 @@ func handleOpened(out io.Writer, f *queueFlags, queueBytes []byte, producer [32]
 	return handoverRefusal(seq, pol.quorum, len(replicas), reasons)
 }
 
-// handoverRefusal is the refusal of a handover that no replica completed. A removed reader is named first; otherwise
+// handoverRefusal is the refusal of a handover that no replica completed. A key that is not listed is named first; otherwise
 // the refusal says the replicas do not hold the entry, with each replica's reason.
 func handoverRefusal(seq uint64, quorum, total int, reasons []string) error {
 	if first, ok := listedRefusal(reasons, quorum, total); ok {

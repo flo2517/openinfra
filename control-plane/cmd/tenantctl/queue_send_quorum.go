@@ -253,7 +253,7 @@ func openQuorumSend(ctx context.Context, bundle *queueregistry.Bundle, routes []
 		if err != nil {
 			return queuereplica.Certificate{}, err
 		}
-		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds))
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds), nodeWords())
 		if err != nil {
 			return queuereplica.Certificate{}, err
 		}
@@ -315,7 +315,7 @@ func openQuorumSend(ctx context.Context, bundle *queueregistry.Bundle, routes []
 			setup.close()
 			return nil, err
 		}
-		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds),
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds), nodeWords(),
 			grpc.WithUnaryInterceptor(callerAuthInterceptor(func(method string, body []byte) (map[string]string, error) {
 				return sign(r.Provider, leaseOf[r.Provider], method, body)
 			})))
