@@ -232,13 +232,22 @@ fn printout(allow: &[Cidr], resolv_conf: &str) -> (String, Option<String>) {
 }
 
 /// The printout when the loaded tables could not be read: the rules without the older VM rule, and the note
-/// that says so, with the reason.
+/// that says so, with the reason. The rules may be piped into `nft -f`, where the note is easily missed, so
+/// they start with a line that nft refuses when the shared table has an output chain, which only the older
+/// VM rule makes: nothing is loaded then, and the rule stays. The reason is not written into the rules.
 fn unchecked_printout(allow: &[Cidr], resolv_conf: &str, reason: &str) -> (String, Option<String>) {
-    let text =
+    let table = isolation::TABLE_NAME;
+    let rules =
         isolation::ruleset_with_legacy_vm_chain(allow, &isolation::resolvers(resolv_conf), None);
+    let text = format!(
+        "# The loaded tables could not be read. If nft refuses the \"create chain\" line below (File exists), the\n\
+         # loaded table holds an older VM rule: nothing was changed. Run `network-policy apply` as root instead.\n\
+         table inet {table}\ncreate chain inet {table} output\n{rules}"
+    );
     let note = format!(
-        "not checked ({reason}): this printout leaves out any older VM rule that the loaded shared table holds. \
-         `network-policy apply`, run as root on the Docker host, keeps that rule"
+        "not checked ({reason}): this printout leaves out any older VM rule that the loaded shared table holds, \
+         and nft refuses to load it over such a rule. `network-policy apply`, run as root on the Docker host, \
+         keeps that rule"
     );
     (text, Some(note))
 }
@@ -285,14 +294,24 @@ mod tests {
             "nameserver 10.0.0.53\n",
             "nft cannot list the tables: Operation not permitted (you must be root)",
         );
-        assert_eq!(
-            text,
-            isolation::ruleset_with_legacy_vm_chain(
-                &allow,
-                &isolation::resolvers("nameserver 10.0.0.53\n"),
-                None
-            ),
-            "the rules are the same as with the right, minus the older VM rule"
+        let rules = isolation::ruleset_with_legacy_vm_chain(
+            &allow,
+            &isolation::resolvers("nameserver 10.0.0.53\n"),
+            None,
+        );
+        let before = text
+            .strip_suffix(&rules)
+            .expect("the rules are the same as with the right, minus the older VM rule");
+        assert!(
+            before.ends_with(&format!(
+                "table inet {0}\ncreate chain inet {0} output\n",
+                isolation::TABLE_NAME
+            )),
+            "nft refuses these rules over an older VM rule: {before}"
+        );
+        assert!(
+            !text.contains("you must be root"),
+            "nft's own words stay out of the rules"
         );
         let note = note.expect("the note says what was not checked");
         assert!(note.contains("not checked"), "{note}");
@@ -512,7 +531,21 @@ mod tests {
             script(&[]).is_err(),
             "VH82: an unreadable table refuses the load"
         );
+        // The rules printed without the right to list do not load over the old rule, which stays; they load
+        // on a host without it, and again over themselves.
+        let (printed, note) = printout(&[], "");
+        assert!(note.is_some(), "the printout says it could not check");
         std::env::set_var("PATH", path);
+        assert!(!nft_load(&printed), "refused over the old rule");
+        assert!(
+            script(&[])
+                .expect("script")
+                .contains(&format!("meta skuid {first}-{last}")),
+            "the old rule is still loaded"
+        );
+        nft_delete("inet", isolation::TABLE_NAME);
+        assert!(nft_load(&printed), "loads where no old rule is");
+        assert!(nft_load(&printed), "loads again over itself");
 
         for name in [isolation::TABLE_NAME, other.as_str()] {
             nft_delete("inet", name);
