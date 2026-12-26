@@ -17,9 +17,8 @@ export E2E_REPO_ROOT="$repo_root"
 # --- preflight: everything the rows below need on this runner, checked before any stack or VM work.
 # Every missing piece is reported in one go, so one failed run shows them all.
 # The image's source on the public web, and its digest. The runner downloads it once and serves it
-# from its own HTTPS server (below): public hosts use RSA certificate chains, and the Agent refuses
-# them by the ED25519-only rule of ADR-048 section 2. This suite therefore does not cover public image
-# hosts; a run that does must come after that rule is decided.
+# from its own HTTPS server (below), with an Ed25519 chain. Public image hosts use RSA chains (ADR-048
+# Amendment 1): rows 2d (Ubuntu, a whole download) and 2f (Debian, a refused redirect) cover those.
 vm_source_url="https://cloud-images.ubuntu.com/minimal/releases/noble/release-20261211/ubuntu-24.04-minimal-cloudimg-amd64.img"
 vm_sha="998917f30f02a11770923b651ee0b8526b54096b375981b4b3d1fbf232e59b60"
 # The image's virtual size is 3.5 GiB (3758096384 bytes). The Agent refuses a VM whose image is larger than the ordered
@@ -400,6 +399,10 @@ vmm_age_seconds() {
   [[ -n "$pid" ]] || return 1
   ps -o etimes= -p "$pid" | tr -d ' '
 }
+# The low bound below allows 150 s of unbilled time: on a VM younger than that it is under zero and checks
+# nothing. So the VM runs for 240 s first, and at least 90 s of its 240 must then be billed.
+vmm_ran_240s() { [[ "$(vmm_age_seconds || echo 0)" -ge 240 ]]; }
+wait_until 300 5 "the VM has run for 240 s" vmm_ran_240s || fail "row 2c: the VM did not run for 240 s"
 cpu_at_check="$(vmm_cpu_seconds)" || fail "row 2c: the VMM process of lease $lease is not found, so the charge cannot be checked"
 age_at_check="$(vmm_age_seconds)" || fail "row 2c: the VMM's age cannot be read"
 charged_now="$("$E2E_BIN_DIR/killchain" escrow-charged -rpc "$chain_rpc" -lease "$lease" 2>/dev/null | awk '{print $2}')"
