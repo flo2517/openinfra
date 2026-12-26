@@ -52,24 +52,29 @@ func testPlan(t *testing.T, mailboxes []string) logGrantPlan {
 	if err != nil {
 		t.Fatal(err)
 	}
+	observation, _, err := hybridkem.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
 	consumer := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x33}, ed25519.SeedSize))
 	return logGrantPlan{
-		Genesis:    acct(9),
-		Lease:      7,
-		Provider:   acct(1),
-		LeaseEnd:   5_000,
-		Finalized:  1_000,
-		Now:        time.Unix(1_000_000, 0),
-		Records:    []storagerecord.Record{rec(2), rec(3)},
-		Want:       2,
-		DayBytes:   1 << 30,
-		TotalBytes: 1 << 33,
-		Key:        key,
-		Consumer:   consumer,
-		Recipient:  recipient,
-		Mailboxes:  mailboxes,
-		CopyPath:   filepath.Join(t.TempDir(), "grant.copy"),
-		RecordPath: filepath.Join(t.TempDir(), "logs-record-7.json"),
+		Genesis:     acct(9),
+		Lease:       7,
+		Provider:    acct(1),
+		LeaseEnd:    5_000,
+		Finalized:   1_000,
+		Now:         time.Unix(1_000_000, 0),
+		Records:     []storagerecord.Record{rec(2), rec(3)},
+		Want:        2,
+		DayBytes:    1 << 30,
+		TotalBytes:  1 << 33,
+		Key:         key,
+		Consumer:    consumer,
+		Recipient:   recipient,
+		Observation: observation,
+		Mailboxes:   mailboxes,
+		CopyPath:    filepath.Join(t.TempDir(), "grant.copy"),
+		RecordPath:  filepath.Join(t.TempDir(), "logs-record-7.json"),
 	}
 }
 
