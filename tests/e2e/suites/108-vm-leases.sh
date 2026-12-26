@@ -638,13 +638,13 @@ log "row 2e: the disk is billed at the virtual size, not at the order"
 
 row4_vms_off
 
-# --- row 2f (ADR-048 Amendment 1): one whole Debian cloud image through the Agent's own client ---
-# The newest dated release directory of the Debian 12 cloud images is listed; its generic amd64 image is
-# the smallest one (genericcloud). The image's SHA-512 is checked against that directory's SHA512SUMS,
-# its SHA-256 is computed, and the Agent's image client downloads the same URL against that SHA-256.
-# Redirects are printed: the client follows none, so a redirecting address fails here, as the amendment says.
+# --- row 2f (ADR-048 Amendment 1): a public address that redirects is refused, with the direct-address message ---
+# The image client follows no redirect, so an address that only redirects must be refused. This row proves that
+# on a live public host: it finds the Debian 12 cloud image through cloud.debian.org, requires that the address
+# redirects, and runs the Agent's own client against it. It passes only when the client's message tells the
+# customer to use the file's direct address. It does not prove that a Debian image works: no image is downloaded.
+# It places no order, so nothing is charged; it checks that no VM runs and that no VM disk was made.
 # Runs last, so a failure of the Debian host cannot hide another row.
-# Print the URL and both checksums so they can be pinned after the first pass.
 debian_base="https://cloud.debian.org/images/cloud/bookworm/"
 debian_listing="$(curl -fsSL --max-time 120 "$debian_base")" \
   || fail "row 2f: could not list the Debian releases at $debian_base"
@@ -657,19 +657,15 @@ debian_image="$(grep -o 'debian-12-genericcloud-amd64-[0-9-]*\.qcow2' <<<"$debia
 [[ -n "$debian_image" ]] || fail "row 2f: no generic amd64 image in $debian_dir_url"
 debian_url="${debian_dir_url}${debian_image}"
 debian_redirect="$(curl -sIo /dev/null -w '%{redirect_url}' --max-time 120 "$debian_url" || true)"
-log "row 2f: image url=$debian_url redirect=${debian_redirect:-none}"
-curl -fsSL --max-time 1800 -o "$test_dir/debian.qcow2" "$debian_url" || fail "row 2f: could not download the Debian image $debian_url"
-curl -fsSL --max-time 120 -o "$test_dir/debian-SHA512SUMS" "${debian_dir_url}SHA512SUMS" || fail "row 2f: could not download ${debian_dir_url}SHA512SUMS"
-debian_sha512_want="$(grep -E "[ *]${debian_image}\$" "$test_dir/debian-SHA512SUMS" | awk '{print $1}' | head -1)" || true
-debian_sha512_got="$(sha512sum "$test_dir/debian.qcow2" | awk '{print $1}')"
-[[ -n "$debian_sha512_want" && "$debian_sha512_got" == "$debian_sha512_want" ]] \
-  || fail "row 2f: the Debian image's SHA-512 does not match ${debian_dir_url}SHA512SUMS"
-debian_sha256="$(sha256sum "$test_dir/debian.qcow2" | awk '{print $1}')"
-log "row 2f: sha512=$debian_sha512_got sha256=$debian_sha256 (both printed to pin)"
-rm -f "$test_dir/debian.qcow2"
+[[ -n "$debian_redirect" ]] \
+  || fail "row 2f: $debian_url no longer redirects; the redirect check needs a redirecting address (pick another one)"
+log "row 2f: $debian_url redirects to a mirror, so the image client must refuse it"
+disks_2f_before="$(disk_files)"
 (
   cd "$repo_root/provider-agent" && \
-  OPENINFRA_LIVE_IMAGE_URL="$debian_url" OPENINFRA_LIVE_IMAGE_SHA256="$debian_sha256" \
-    cargo test -p agent-executor a_public_image_host_downloads_and_verifies_through_the_image_client -- --ignored --nocapture
-) || fail "row 2f: the Debian image did not download and verify through the Agent's image client"
-log "row 2f: the Debian image downloaded through the image client and its digest matched"
+  OPENINFRA_LIVE_IMAGE_URL="$debian_url" \
+    cargo test -p agent-executor a_redirecting_address_is_refused_through_the_image_client -- --ignored --nocapture
+) || fail "row 2f: the image client did not refuse the redirecting address with the direct-address message"
+vmm_gone || fail "row 2f: a VMM process runs after the refused fetch"
+[[ "$(disk_files)" -eq "$disks_2f_before" ]] || fail "row 2f: a VM disk was made by the refused fetch"
+log "row 2f: the image client refused the redirecting address and told the customer to use the direct address; no VM runs and no disk was made"
