@@ -412,11 +412,37 @@ fn store(tag: &str) -> SecretStore {
     SecretStore::new(base)
 }
 
+/// Removes a real row's volume when the row ends, also when it fails: the drop runs on a panic too.
+struct RowVolume(String);
+
+impl Drop for RowVolume {
+    fn drop(&mut self) {
+        let name = self.0.clone();
+        let _ = std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            runtime.block_on(async {
+                use agent_executor::ContainerEngine;
+                if let Ok(engine) = agent_executor::BollardEngine::connect() {
+                    let _ = engine.remove_volume_securely(&name).await;
+                }
+            });
+        })
+        .join();
+    }
+}
+
 fn spec() -> PgSpec {
+    let workload_id = Uuid::new_v4();
     PgSpec {
-        workload_id: Uuid::new_v4(),
+        workload_id,
         image: DIGEST.to_string(),
-        volume_name: "openinfra-pg-data".into(),
+        // one managed volume per spec, named from its own id: a row never reuses another row's data.
+        volume_name: crate::caller::database_volume_name(&format!("pgdb-{workload_id}")),
         memory_bytes: 512 * 1024 * 1024,
         nano_cpus: 1_000_000_000,
         pids_limit: 256,
@@ -1123,6 +1149,7 @@ async fn real_path_create_attach_remove() {
     let engine = BollardEngine::connect().unwrap();
     let tenant = TenantAccount::from_committed_lease([7u8; 32]);
     let mut s = spec();
+    let _row_volume = RowVolume(s.volume_name.clone());
     s.image = image;
     let placement = Placement {
         grant: grant_for(tenant, true).expect("grant"),
@@ -8036,4 +8063,223 @@ mod stop_matrix_tests {
         ));
         assert!(sim.cs.lock().unwrap().is_empty());
     }
+}
+
+/// Suite 93, rows a and b: a database is reached by its name from its own tenant's network, and not
+/// from another tenant's network. Ignored by default; the same host as the other real-daemon rows.
+#[tokio::test]
+#[ignore]
+async fn real_path_name_reaches_the_database_only_from_its_own_tenant() {
+    use agent_executor::{BollardEngine, ContainerEngine};
+    let image = std::env::var("OPENINFRA_PGDB_TEST_IMAGE").expect("set the test image");
+    let engine = BollardEngine::connect().unwrap();
+    let own = TenantAccount::from_committed_lease([11u8; 32]);
+    let other = TenantAccount::from_committed_lease([12u8; 32]);
+    let mut s = spec();
+    let _row_volume = RowVolume(s.volume_name.clone());
+    s.image = image.clone();
+    let placement = Placement {
+        grant: grant_for(own, true).expect("grant"),
+    };
+    let st = store("real-name");
+    let inst = provision_with_material(
+        &engine,
+        &st,
+        &s,
+        "pw-real-name",
+        &placement,
+        &real_tenant_files("pw-real-name"),
+    )
+    .await
+    .unwrap();
+    start_database_and_wait(&engine, &st, &inst).await;
+    // The product's own name for this database, the one its certificate and the customer's string carry.
+    let name = database_dns_name(s.name_id.unwrap());
+    let own_net = {
+        let out = std::process::Command::new("docker")
+            .args([
+                "inspect",
+                "--format",
+                "{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}",
+                &inst.container_id,
+            ])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .find(|n| n.starts_with("openinfra-tenant-"))
+            .expect("the database is on a tenant network")
+            .to_string()
+    };
+    let other_net = engine
+        .ensure_tenant_network(&grant_for(other, true).expect("grant"))
+        .await
+        .expect("the other tenant's network");
+    let probe = |network: &str| {
+        std::process::Command::new("docker")
+            .args([
+                "run",
+                "--rm",
+                "--network",
+                network,
+                "--entrypoint",
+                "bash",
+                &image,
+                "-c",
+                &format!("getent hosts {name} >/dev/null && echo resolved"),
+            ])
+            .output()
+            .unwrap()
+    };
+    let from_own = probe(&own_net);
+    assert!(
+        String::from_utf8_lossy(&from_own.stdout).contains("resolved"),
+        "the name does not resolve from the database's own tenant network"
+    );
+    let from_other = probe(other_net.name());
+    assert!(
+        !String::from_utf8_lossy(&from_other.stdout).contains("resolved"),
+        "the name resolves from another tenant's network"
+    );
+    engine.stop(&inst.container_id).await.unwrap();
+    engine.remove(&inst.container_id).await.unwrap();
+}
+
+/// DP21, real daemon (suite 93, row d): a database's volume is erased after its container was stopped
+/// and not removed. The stopped container goes with its database's volume; the volume and its data
+/// go; a running container that mounts the volume keeps both. Ignored by default; the same Docker
+/// host and image as `real_path_create_attach_remove`.
+#[tokio::test]
+#[ignore]
+async fn real_path_erase_with_a_leftover_stopped_container() {
+    use agent_executor::{BollardEngine, ContainerEngine};
+    let image = std::env::var("OPENINFRA_PGDB_TEST_IMAGE").expect("set the test image");
+    let engine = BollardEngine::connect().unwrap();
+    let tenant = TenantAccount::from_committed_lease([9u8; 32]);
+    let mut s = spec();
+    let _row_volume = RowVolume(s.volume_name.clone());
+    s.image = image;
+    let placement = Placement {
+        grant: grant_for(tenant, true).expect("grant"),
+    };
+    let inst = provision_with_material(
+        &engine,
+        &store("real-erase"),
+        &s,
+        "pw-real-erase",
+        &placement,
+        &real_tenant_files("pw-real-erase"),
+    )
+    .await
+    .unwrap();
+    engine.stop(&inst.container_id).await.unwrap();
+    engine
+        .remove_volume_securely(&inst.volume_name)
+        .await
+        .expect("a stopped database container does not keep its volume");
+    let container = std::process::Command::new("docker")
+        .args(["inspect", &inst.container_id])
+        .output()
+        .unwrap();
+    assert!(
+        !container.status.success(),
+        "the stopped container is still there"
+    );
+    let volume = std::process::Command::new("docker")
+        .args(["volume", "inspect", &inst.volume_name])
+        .output()
+        .unwrap();
+    assert!(!volume.status.success(), "the volume is still there");
+}
+
+/// Starts a database's serving container through the product's own start, then waits until the
+/// server answers. Setup leaves the container created: a created container is not attached by name,
+/// and an erase treats it as stopped. A row that needs a running database calls this first. On
+/// failure it prints the container's state and its last log lines.
+async fn start_database_and_wait(
+    engine: &agent_executor::BollardEngine,
+    st: &SecretStore,
+    inst: &PgInstance,
+) {
+    start(engine, st, &fence_writer(1), inst, 1)
+        .await
+        .expect("the product start brings the database up");
+    let report = |id: &str| {
+        let logs = std::process::Command::new("docker")
+            .args(["logs", "--tail", "50", id])
+            .output()
+            .unwrap();
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&logs.stdout),
+            String::from_utf8_lossy(&logs.stderr)
+        )
+    };
+    for _ in 0..60 {
+        let ready = std::process::Command::new("docker")
+            .args(["exec", &inst.container_id, "pg_isready", "-q"])
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if ready {
+            return;
+        }
+        let running = std::process::Command::new("docker")
+            .args(["inspect", "-f", "{{.State.Running}}", &inst.container_id])
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim() == "true")
+            .unwrap_or(false);
+        if !running {
+            panic!(
+                "the database stopped before it answered:\n{}",
+                report(&inst.container_id)
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    panic!(
+        "the database did not answer within 60 s:\n{}",
+        report(&inst.container_id)
+    );
+}
+
+/// DP21, real daemon: a running container that mounts a database's volume keeps the volume and its
+/// data, and the erase refuses. Suite 93, row d (the refusal half).
+#[tokio::test]
+#[ignore]
+async fn real_path_erase_refuses_while_a_container_runs_on_the_volume() {
+    use agent_executor::{BollardEngine, ContainerEngine};
+    let image = std::env::var("OPENINFRA_PGDB_TEST_IMAGE").expect("set the test image");
+    let engine = BollardEngine::connect().unwrap();
+    let tenant = TenantAccount::from_committed_lease([10u8; 32]);
+    let mut s = spec();
+    let _row_volume = RowVolume(s.volume_name.clone());
+    s.image = image;
+    let placement = Placement {
+        grant: grant_for(tenant, true).expect("grant"),
+    };
+    let st = store("real-erase-running");
+    let inst = provision_with_material(
+        &engine,
+        &st,
+        &s,
+        "pw-real-erase-running",
+        &placement,
+        &real_tenant_files("pw-real-erase-running"),
+    )
+    .await
+    .unwrap();
+    start_database_and_wait(&engine, &st, &inst).await;
+    let refused = engine.remove_volume_securely(&inst.volume_name).await;
+    assert!(refused.is_err(), "a running database's volume was erased");
+    let volume = std::process::Command::new("docker")
+        .args(["volume", "inspect", &inst.volume_name])
+        .output()
+        .unwrap();
+    assert!(
+        volume.status.success(),
+        "the volume of a running database is gone"
+    );
+    engine.stop(&inst.container_id).await.unwrap();
+    engine.remove(&inst.container_id).await.unwrap();
 }

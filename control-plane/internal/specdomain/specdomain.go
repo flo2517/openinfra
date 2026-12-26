@@ -24,7 +24,7 @@ const (
 )
 
 // MustUnderstandFields switch a spec to v3. Keep equal to MUST_UNDERSTAND_FIELDS in agent-chain.
-var MustUnderstandFields = []protowire.Number{17, 18, 19, 20}
+var MustUnderstandFields = []protowire.Number{14, 17, 18, 19, 20}
 
 // NeedsV3 reports whether any present top-level field is a must-understand field.
 func NeedsV3(presentFields []protowire.Number) bool {
