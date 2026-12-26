@@ -1777,10 +1777,12 @@ mod transport_tests {
             &self,
             lease_id: u64,
         ) -> Result<Option<agent_core::callerauth::Authority>, CallerAuthError> {
-            Ok((lease_id == 7).then_some(agent_core::callerauth::Authority {
-                lease: self.0,
-                key_in_force: self.0.consumer,
-            }))
+            Ok(
+                (lease_id == 7).then_some(agent_core::callerauth::Authority {
+                    lease: self.0,
+                    key_in_force: self.0.consumer,
+                }),
+            )
         }
     }
 

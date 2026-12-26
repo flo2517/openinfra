@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex};
 
 use std::time::{Duration, Instant};
 
-use agent_core::callerauth::{Authority, CallerAuthError, FinalizedLeases, LeaseView, LeaseViewState};
+use agent_core::callerauth::{
+    Authority, CallerAuthError, FinalizedLeases, LeaseView, LeaseViewState,
+};
 use agent_core::layer_liveness::{FinalizedLeaseWindows, LeaseRead};
 
 use crate::codec::{self, Lease, LeaseState};
@@ -82,7 +84,10 @@ pub async fn read_authority(
             continue;
         }
         return Ok(match (lease, key_in_force) {
-            (Some(lease), Some(key_in_force)) => Some(Authority { lease, key_in_force }),
+            (Some(lease), Some(key_in_force)) => Some(Authority {
+                lease,
+                key_in_force,
+            }),
             _ => None,
         });
     }
@@ -339,12 +344,14 @@ mod tests {
         let new_key = [0x99; 32];
         let lease = chain.lease([0x11; 32], LeaseState::Active);
         chain.with_lease(7, &lease);
-        chain
-            .storage
-            .lock()
+        chain.storage.lock().unwrap().insert(
+            codec::map_storage_key("Keys", "CurrentKey", &consumer),
+            new_key.to_vec(),
+        );
+        let authority = read_authority(&chain, 7)
+            .await
             .unwrap()
-            .insert(codec::map_storage_key("Keys", "CurrentKey", &consumer), new_key.to_vec());
-        let authority = read_authority(&chain, 7).await.unwrap().expect("lease is finalized");
+            .expect("lease is finalized");
         assert_eq!(authority.lease.consumer, consumer);
         assert_eq!(authority.key_in_force, new_key);
     }
@@ -354,7 +361,10 @@ mod tests {
         let chain = TestChain::new();
         let lease = chain.lease([0x11; 32], LeaseState::Active);
         chain.with_lease(7, &lease);
-        let authority = read_authority(&chain, 7).await.unwrap().expect("lease is finalized");
+        let authority = read_authority(&chain, 7)
+            .await
+            .unwrap()
+            .expect("lease is finalized");
         // The fixture's consumer is 0x22; with no entry, that account acts for itself.
         assert_eq!(authority.key_in_force, [0x22; 32]);
     }
@@ -365,7 +375,9 @@ mod tests {
         let cache = CachedLeases::new(chain);
         let start = Instant::now();
         cache.check_moving(5, start).unwrap();
-        cache.check_moving(5, start + Duration::from_secs(30)).unwrap();
+        cache
+            .check_moving(5, start + Duration::from_secs(30))
+            .unwrap();
         assert!(cache
             .check_moving(5, start + MAX_FINALITY_STALE + Duration::from_secs(1))
             .is_err());
