@@ -408,6 +408,8 @@ services:
       # config is written. Without the spec the Agent refuses to start.
       OPENINFRA_AGENT_CHAIN_MODE: "off"
       OPENINFRA_AGENT_CHAIN_SPEC_PATH: /run/openinfra-chain/chain-spec-agent.json
+      # ADR-058 switch: off by default, read by the Agent as 1 or true only.
+      OPENINFRA_AGENT_MANAGED_DATABASES: ${OPENINFRA_AGENT_MANAGED_DATABASES:-0}
       OPENINFRA_CONTROL_PLANE_ENDPOINT: https://control-plane:50051
       OPENINFRA_AGENT_MAX_WORKLOADS: ${PROVIDER_AGENT_MAX_WORKLOADS:-8}
       OPENINFRA_AGENT_MAX_CPU_CORES: ${PROVIDER_AGENT_MAX_CPU_CORES:-8.0}
