@@ -136,8 +136,8 @@ func runDatabaseRemoveRecord(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if reasonFound && tenantclient.CancelledUnstarted(reason) {
-		return fmt.Errorf("lease %d was cancelled before it started: its record is removed with this command only after the database's record was made, and no usage was billed", leaseID)
+	if err := removalEndCheck(leaseID, reason, reasonFound); err != nil {
+		return err
 	}
 	switch lease.State {
 	case tenantclient.LeaseStateCompleted, 3: // ended: completed or expired
@@ -211,5 +211,17 @@ func databaseBalanceCheck(ctx context.Context, client *tenantclient.Client, spec
 		return fmt.Errorf("the free balance is %d units, and this database needs %d (reservation, record deposit and fee allowance): nothing is paid", free, need)
 	}
 	fmt.Fprintf(stdout, "free balance %d units covers the %d units this database needs.\n", free, need)
+	return nil
+}
+
+// removalEndCheck decides from the lease's recorded end reason whether its record may be removed. It fails closed:
+// without a recorded reason the end is not proven, so nothing is removed.
+func removalEndCheck(leaseID uint64, reason byte, found bool) error {
+	if !found {
+		return fmt.Errorf("lease %d has no recorded end reason at the finalized head: nothing is removed (the lease may still be open, or the chain records no reason)", leaseID)
+	}
+	if tenantclient.CancelledUnstarted(reason) {
+		return fmt.Errorf("lease %d was cancelled before it started: its record is removed with this command only after the database's record was made, and no usage was billed", leaseID)
+	}
 	return nil
 }
