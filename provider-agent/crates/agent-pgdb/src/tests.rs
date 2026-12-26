@@ -2385,7 +2385,9 @@ mod caller_tests {
     /// field. The Go test compares its block with the same file, so a drift on either side fails in CI.
     #[test]
     fn an_order_built_by_the_go_client_is_accepted() {
-        let raw = include_str!("../../../../control-plane/pkg/tenantclient/testdata/database-order-v1.json");
+        let raw = include_str!(
+            "../../../../control-plane/pkg/tenantclient/testdata/database-order-v1.json"
+        );
         let v: serde_json::Value = serde_json::from_str(raw).expect("the shared order file");
         let text = |k: &str| v[k].as_str().expect(k).to_string();
         let bytes = |k: &str| -> Vec<u8> {
