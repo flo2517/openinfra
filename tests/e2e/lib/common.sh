@@ -761,6 +761,20 @@ start_provider_agent() {
       || { log "config.yaml: chain_mode was not set to ${E2E_AGENT_CHAIN_MODE}"; return 1; }
   fi
 
+  # The payment and statement settings, as start_chain_mode_agent applies them (ADR-029 Amendment 2):
+  # a suite that starts its Agent here gets the same terms. Only set when E2E_AGENT_PAYMENT is set,
+  # so every other suite starts exactly as before. Statements run every 20 s, with a minimum of 1.
+  if [[ -n "${E2E_AGENT_PAYMENT:-}" ]]; then
+    local funded_secs="${E2E_AGENT_MIN_FUNDED_SECS:-60}"
+    # The serde defaults are not written by `agent-cli init`, so the keys may be absent: remove any
+    # copy, then add the settings under the chain section, after chain_mode.
+    sed -i -e '/^  partial_statement_secs:/d' -e '/^  partial_statement_min_charge:/d' "$work_dir/config.yaml"
+    sed -i "s/^  chain_mode: ${E2E_AGENT_CHAIN_MODE:-off}\$/&\n  partial_statement_secs: 20\n  partial_statement_min_charge: 1\n  payment:\n    min_price_cpu_core_second: 1\n    min_funded_secs: ${funded_secs}/" "$work_dir/config.yaml"
+    grep -q "^  partial_statement_secs: 20\$" "$work_dir/config.yaml" \
+      && grep -q "^    min_funded_secs: ${funded_secs}\$" "$work_dir/config.yaml" \
+      || { log "config.yaml: the payment settings were not added"; return 1; }
+  fi
+
   # A suite whose daemon has to know the chain is a test network (suite 105: it
   # then dials validators on private addresses) gives its chain spec here.
   if [[ -n "${E2E_AGENT_CHAIN_SPEC:-}" ]]; then
