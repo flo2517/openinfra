@@ -31,7 +31,7 @@ type replicaRef struct {
 	providerHex string
 	provider    [32]byte
 	addr        string
-	// lease is the lease the tenant holds on this replica's provider, from --replicas-file. Zero means the
+	// lease is the lease the queue's owner holds on this replica's provider, from --replicas-file. Zero means the
 	// read or ack uses the one --lease-id.
 	lease uint64
 }

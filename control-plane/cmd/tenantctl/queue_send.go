@@ -297,7 +297,7 @@ func runQueueSend(args []string, out io.Writer) error {
 	genesisHex := fs.String("genesis-hex", "", "the chain's genesis hash, 32 bytes of hex")
 	acceptGenesis := fs.Bool("accept-genesis", false, "re-pin this wallet to --genesis-hex (only when you mean to use that network)")
 	providerHex := fs.String("provider-hex", "", "the provider's account, 32 bytes of hex")
-	leaseID := fs.Uint64("lease-id", 0, "the lease the caller holds")
+	leaseID := fs.Uint64("lease-id", 0, "live lease of the queue's owner on this provider")
 	queueIDHex := fs.String("queue-id-hex", "", "the queue id from `queue create`, hex")
 	consumerKeyFile := fs.String("consumer-key-file", "", "the consumer's published hybrid public key, hex")
 	payloadFile := fs.String("payload-file", "", "the plaintext to seal and send (not read when a send is already pending)")

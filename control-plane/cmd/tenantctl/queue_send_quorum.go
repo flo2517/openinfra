@@ -47,7 +47,7 @@ type replicasFile struct {
 type replicaFileEntry struct {
 	Provider    string          `json:"provider"`    // 64 hex characters: the provider's account
 	URL         string          `json:"url"`         // host:port of the replica's queue service
-	LeaseID     uint64          `json:"lease_id"`    // the lease the tenant holds on this replica's provider (QG64)
+	LeaseID     uint64          `json:"lease_id"`    // the lease the queue's owner holds on this replica's provider
 	Certificate json.RawMessage `json:"certificate"` // the replica certificate, as the Agent wrote it
 }
 

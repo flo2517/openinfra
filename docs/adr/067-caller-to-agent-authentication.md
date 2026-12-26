@@ -36,7 +36,8 @@ An invocation or request to an Agent passes two checks, in this order:
 
 1. **Transport: the Agent is who the chain says it is.** The caller connects to an address and key read from finalized chain state (ADR-045 §3 pattern). The Agent presents a self-signed TLS certificate whose public key is the one registered for that provider on chain. The caller pins that key. No CA is involved.
 2. **Request: the caller is who the lease says it is.** Each request carries a signature by the caller's key over the request body, the lease id, a nonce and an expiry. The Agent verifies the signature, then checks on finalized chain state that the key belongs to the lease's `consumer`. A request from any other key is refused before any container is created.
-For queues only, Amendment 3 (Proposed) changes which lease and which key count: see there.
+
+For queues only, Amendment 3 (Proposed) would replace the consumer check: see there.
 
 Transport authenticates the Agent to the caller. Request signing authenticates the caller to the Agent. Neither depends on the Control Plane.
 
@@ -185,19 +186,27 @@ These run without the Control Plane process, so they prove the independence clai
 - Documentation only. No build or test was run because no code changed.
 - Not verified: how `mtls.rs` pins raw keys in practice beyond the allowlist described in ADR-027.
 
-## Amendment 3: queues, reads and acks under the queue owner's lease (Proposed, 2026-12-26)
+## Amendment 3: a queue is used under its owner's lease (Proposed, 2026-12-26)
 
-Status: **Proposed**. Not decided. Florian decides the security posture; this text is for review only. Scope: queues (ADR-060) only.
+Status: **Proposed**. Not decided. The repository owner decides it; this text is for review only. Scope: queues (ADR-060) only.
 
-**What changes.** For a queue, a read, an ack, a dead-letter read and a dead-letter list are authenticated as follows, instead of the rule in §1.2:
+**Why.** §1.2 lets only the lease's consumer call. A queue has several users: its owner lists the producers that may send and the readers that may read. Under §1.2 a reader on the list who holds no lease is refused, so adding a reader to a queue has no effect.
 
-- The lease named in the request must be live on this provider and its `consumer` must be the queue's owner (the account in the queue's signed policy, which the on-chain commitment covers).
-- The request must be signed by a key that is on the queue's consumer list in the finalized current policy. The key does not have to be the lease's consumer.
-- The signature, nonce, expiry and replay checks are unchanged, and each is still checked in the order of §1.2 (lease, then key in force, then signature, then replay record). A caller that is not on the list is refused before the replay record is written.
+**What changes.** For a send, a read, an ack, a dead-letter read and a dead-letter list, two checks replace the consumer check of §1.2:
 
-**What gets weaker.** A listed reader can read and ack a queue without holding a lease of its own. Someone other than the lease's consumer can therefore use the owner's node for that queue, only while that key stays on the list, and only for that queue. Removing the key from the list ends it on the next check, as §1.2 already does for a revoked key.
+- **The lease pays, and it is the owner's.** The lease named must be live on this provider, and its `consumer` must be the queue's owner: the account in the installed policy, which the on-chain commitment covers.
+- **The list says who.** A send needs a producer on the policy's producer list, proven by the entry's own signature. The other calls need a caller on the consumer list, proven by the request's signature.
 
-**What does not change.** Appends (producer side) are not changed by this amendment. A key that is not listed is refused. The lease must be live here and belong to the owner, so a lease that has ended, or that belongs to a third party, is refused. The Agent and the node still hold no Control Plane authority, and no chain write is added. Other kinds of workload keep the §1.2 rule unchanged.
+**Order.** The lease, the key in force, the signature, the reader list, the replay record, then the operation, which checks the lease and the current policy again. Before the signature is verified, the node reads only the lease and the key, within its limits per source address. Every refusal before that point has the same text whether or not the account is on the list, because the list is not public.
 
-**Tests this amendment requires** (ADR-060 Amendment 2, E4, restated): a listed reader reads and acks under the owner's lease; a caller not on the list is refused before the replay record; a listed caller with a third party's lease is refused; a listed caller with an ended lease is refused; a reader removed from the list is refused on the next check.
+**What gets weaker.**
 
+- Someone other than the lease's consumer can use the owner's node, for that queue only, while the owner lists them.
+- Taking a reader off the list isn't immediate. A node sees the change at its next check of the policy: at most 100 finalized blocks, or 300 when the chain cannot be read (ADR-073). Until then the reader can still read and ack.
+- A listed reader has a say in the owner's space, as every listed reader already has: an entry is freed only when every reader on the list has acked or dead-lettered it. A reader who stops acking keeps the owner's queue full, and sends are refused once it reaches its size, until the owner takes that reader off the list.
+
+**What gets stricter.** A reader's own lease no longer opens the queue: the owner must hold a live lease on each replica's provider. When that lease ends, everyone's sends and reads stop on that replica, within seconds. A send needs the owner's lease too.
+
+**What does not change.** The signature, the audience, the method, the nonce, the expiry and the replay record. A reader's acks and dead letters stay their own and never mark an entry as read for another reader. Chain reads are counted per source address, so a reader does not use up the owner's unless both call from one address. The Agent and the node hold no Control Plane authority, and no chain write is added. Other kinds of workload keep §1.2.
+
+**Tests this amendment requires.** Under the owner's lease a listed reader reads and acks, and a listed producer sends. Refused: a caller not on the list, with no replay record and no registry read; a lease of someone else, for a read and for a send; an ended lease; a reader taken off the list. A caller with no valid signature causes no registry read and gets the same answer for a listed account as for another one.

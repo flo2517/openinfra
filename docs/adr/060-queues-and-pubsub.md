@@ -728,11 +728,10 @@ A replica that is full does not vote in a send: a send needs its write quorum W 
 fewer copies than W. A repair on a full replica neither deletes what it holds nor loops: the refused append waits for the
 repair backoff, and the stored entries stay. Space comes back as entries are acknowledged and retention removes them.
 
-## Amendment 10: E4 restated for reads under the owner's lease (Proposed, 2026-12-26)
+## Amendment 10: E4 restated, a queue is used under its owner's lease (Proposed, 2026-12-26)
 
-Status: **Proposed**. Not decided. It amends the test E4 of Amendment 2 and the rule it tests, through ADR-067 Amendment 3 (Proposed).
+Status: **Proposed**. Not decided. It goes with ADR-067 Amendment 3 (Proposed), which holds the rule and what it weakens, and restates the test E4 of Amendment 2.
 
-E4 now reads: a Receive, Ack, dead-letter read or dead-letter list from a key that is on the queue's consumer list is accepted when the lease is live on this provider and belongs to the queue's owner; the same request from a key that is not on the list is refused by the node before the replay record is written; and a listed key with a lease of a third party, or with an ended lease, is refused.
+E4 would read: the node accepts a Receive, an Ack, a DeadLetters or a DeadLetterRead only from a caller on the queue's consumer list, under a lease that is live on this provider and belongs to the queue's owner. It accepts an Append only under such a lease. It refuses a caller not on the list before the replay record is written.
 
-Before this text, E4 said a Receive from a caller who is not the lease consumer is refused. That is not the same rule: a listed reader who holds no lease of its own is refused by the old rule. The change is limited to queues. It does not change Append, the commitment, or the replica set.
-
+Today E4 refuses a Receive from a caller who is not the lease's consumer, so a listed reader with no lease is refused. The commitment, the lists and the replica set do not change.
