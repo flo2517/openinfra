@@ -201,6 +201,15 @@ impl ImageFetcher for HttpsImageFetcher {
             );
             ExecutorError::Engine("the VM image could not be fetched".to_string())
         })?;
+        // The client follows no redirect (ADR-048 Amendment 1): a redirecting address is refused, and the customer
+        // is told to use the file's direct address. The status stays in the provider's log.
+        if response.status().is_redirection() {
+            tracing::warn!(url = %log_text(url), status = %response.status(), "fetching a VM image failed: the address redirects");
+            return Err(ExecutorError::Engine(
+                "the VM image's address redirects, and the Agent does not follow redirects: use the file's direct address"
+                    .to_string(),
+            ));
+        }
         if !response.status().is_success() {
             tracing::warn!(url = %log_text(url), status = %response.status(), "fetching a VM image failed");
             return Err(ExecutorError::Engine(
@@ -830,7 +839,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            error.to_string().contains("could not be fetched"),
+            error.to_string().contains("redirects") && error.to_string().contains("direct address"),
             "got: {error}"
         );
         assert!(
@@ -1281,6 +1290,26 @@ mod tls_tests {
         assert!(fetch(port, &trusted, "localhost", dir.path())
             .await
             .is_err());
+    }
+
+    /// Live check for suite 108 only (row 2f): a public address that redirects is refused by the image client,
+    /// which tells the customer to use the file's direct address. Nothing is written for it. Needs the public
+    /// internet, so it is ignored in the unit runs.
+    #[tokio::test]
+    #[ignore = "live: run by suite 108 with OPENINFRA_LIVE_IMAGE_URL, an address that redirects"]
+    async fn a_redirecting_address_is_refused_through_the_image_client() {
+        let url = std::env::var("OPENINFRA_LIVE_IMAGE_URL").expect("OPENINFRA_LIVE_IMAGE_URL");
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("image.img");
+        let error = HttpsImageFetcher::new()
+            .fetch_to_file(&url, &dest)
+            .await
+            .expect_err("a redirecting address must be refused");
+        assert!(
+            error.to_string().contains("direct address"),
+            "the customer must be told to use the direct address: {error}"
+        );
+        assert!(!dest.exists(), "nothing is written for a refused fetch");
     }
 
     #[tokio::test]
