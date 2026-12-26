@@ -95,6 +95,7 @@ func skipUnopened(out io.Writer, f *queueFlags, queueBytes []byte, producer [32]
 	if err := requireRecordAfterRotation(f.wallet, recPath, f.firstRead, rotatedOnChainCheck(f)); err != nil {
 		return err
 	}
+	fresh := recordIsNew(recPath)
 	rec, err := loadConsumerRecord(recPath, queueBytes, producer)
 	if err != nil {
 		return err
@@ -107,13 +108,22 @@ func skipUnopened(out io.Writer, f *queueFlags, queueBytes []byte, producer [32]
 	if rec.Delivered != nil {
 		return errors.New("an entry is open for this consumer: acknowledge or dead-letter it first")
 	}
-	if rec.AckedSequence+1 != sequence {
+	// A reader with no record starts where the quorum agrees; its record says nothing before that.
+	if !fresh && rec.AckedSequence+1 != sequence {
 		return fmt.Errorf("sequence %d is not the next entry for this consumer (expected %d); only the next entry can be skipped", sequence, rec.AckedSequence+1)
 	}
 	if err := finishOwed(recPath, &rec, replicas, ack); err != nil {
 		return fmt.Errorf("refused: %w", err)
 	}
 	req := &queuev1.ReceiveRequest{QueueId: queueBytes, ProducerKey: producer[:], VisibilityBlocks: 0}
+	if fresh {
+		// The start is what the quorum agrees on, read at the first sequence, before any skip of a later one.
+		_, startResponses := quorumReceive(replicas, 1, pol.quorum, queueBytes, producer, src.timeout,
+			receiveFrom(*f, req))
+		if err := checkFreshStart(&rec, startResponses, pol.quorum, sequence); err != nil {
+			return err
+		}
+	}
 	d, responses := quorumReceive(replicas, sequence, pol.quorum, queueBytes, producer, src.timeout,
 		receiveFrom(*f, req))
 	if err := checkSkippable(d, responses, queueBytes, producer, sequence, entryHash, pinned, sk); err != nil {
@@ -129,6 +139,10 @@ func skipUnopened(out io.Writer, f *queueFlags, queueBytes []byte, producer [32]
 	if err := saveConsumerRecord(recPath, rec); err != nil {
 		return fmt.Errorf("record the skip; nothing was sent: %w", err)
 	}
+	if fresh && rec.StartedAt > 0 {
+		// The record names the start from now on, so no later read prints this notice: it is due here.
+		fmt.Fprint(readNoticeWriter, startNotice(recPath, producer, rec.StartedAt))
+	}
 	return settleSkip(out, recPath, &rec, replicas, pol.quorum, src, ack)
 }
 
@@ -141,5 +155,27 @@ func settleSkip(out io.Writer, recPath string, rec *consumerRecord, replicas []r
 		return err
 	}
 	fmt.Fprintf(out, "skipped sequence %d as unreadable with this key; it is now a dead letter for this consumer\n", sequence)
+	return nil
+}
+
+// checkFreshStart lets a reader with no record start at the sequence a quorum
+// agrees on, and nowhere else. The responses are the read at sequence 1.
+// Without a quorum-agreed start the reader starts at 1, as a first read does.
+// Otherwise the skipped sequence must be that start. Then the record starts
+// there, as a reader's first read does.
+func checkFreshStart(rec *consumerRecord, responses []*queuev1.ReceiveResponse, quorum int, sequence uint64) error {
+	expect := uint64(1)
+	if n, ok := startSequence(responses, quorum); ok {
+		expect = n
+	}
+	if sequence != expect {
+		return fmt.Errorf("sequence %d is not the next entry for this consumer (expected %d); only the next entry can be skipped", sequence, expect)
+	}
+	if sequence > 1 {
+		if err := rec.startAt(sequence); err != nil {
+			return fmt.Errorf("refused: %w", err)
+		}
+	}
+	rec.Quorum = true
 	return nil
 }
