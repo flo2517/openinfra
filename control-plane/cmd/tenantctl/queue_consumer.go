@@ -63,6 +63,9 @@ type owedAck struct {
 type consumerEntry struct {
 	Sequence  uint64 `json:"sequence"`
 	EntryHash string `json:"entry_hash"`
+	// Unopened marks an entry that does not open with this consumer's key and that the consumer asked to skip. It was
+	// never handed over, so it can only be settled as a dead letter, never acknowledged as processed.
+	Unopened bool `json:"unopened,omitempty"`
 }
 
 // holdsNothing reports a record that names only its queue and producer: nothing acknowledged, nothing delivered, nothing
