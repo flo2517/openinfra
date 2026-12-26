@@ -796,7 +796,7 @@ jobs:
           buildx-cache-dir: ${{ runner.temp }}/buildx-cache
           node-cache-dir: ${{ runner.temp }}/buildx-node-cache
           onchain-scheduling: ${{ steps.plan.outputs.onchain }}
-          managed-databases: ${{ contains(inputs.suites, '106') && '1' || '0' }}
+          managed-databases: ${{ contains(matrix.suites, '106') && '1' || '0' }}
           agent-chain-mode: ${{ steps.plan.outputs.chain_mode }}
           node-variant: ${{ steps.plan.outputs.fast_challenges == 'true' && 'fast-challenges' || 'default' }}
 

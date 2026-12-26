@@ -248,7 +248,7 @@ if "$tenantctl" database remove-record --dir "$db_dir" --wallet "$work/owner.key
   >"$work/remove-open.txt" 2>&1; then
   fail "remove-record succeeded while the lease was open"
 fi
-grep -q "removed only once the lease is over" "$work/remove-open.txt" \
+grep -q "is not over (state" "$work/remove-open.txt" \
   || fail "remove-record refused for another reason (see $work/remove-open.txt)"
 [[ ! -e "$db_dir/record-removed" ]] || fail "the removal mark was written for an open lease"
 
@@ -277,7 +277,7 @@ after_remove="$(balance_of)"
 (( after_remove > before_remove )) || fail "the deposit did not come back ($before_remove -> $after_remove)"
 
 log "9. a removed directory takes no new order"
-if "$tenantctl" database create --dir "$db_dir" --workload-id "$(workload_id)" --wallet "$work/owner.key" "${order_flags[@]}" \
+if "$tenantctl" submit --database-dir "$db_dir" --workload-id "$(workload_id)" --wallet "$work/owner.key" "${order_flags[@]}" \
   >"$work/reuse.txt" 2>&1; then
   fail "a new order was accepted for a directory whose record was removed"
 fi
