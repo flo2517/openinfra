@@ -2,12 +2,16 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"github.com/openinfra/network/internal/compositesig"
+	"github.com/openinfra/network/internal/queuequorum"
 	"github.com/openinfra/network/internal/queuereplica"
+	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
 	"os"
 	"path/filepath"
 	"strings"
@@ -102,7 +106,7 @@ func TestPendingFirstEntryWithoutPinFileIsNotRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hasEntries, allowNew := quorumPinState(st, false)
+	hasEntries, allowNew := quorumPinState(st, 1, false)
 	if hasEntries {
 		t.Fatal("a pending first entry must not require a pin file: it was never sent")
 	}
@@ -118,7 +122,7 @@ func TestPendingFirstEntryWithoutPinFileIsNotRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if hasEntries, _ := quorumPinState(st, false); !hasEntries {
+	if hasEntries, _ := quorumPinState(st, 1, false); !hasEntries {
 		t.Fatal("a queue with confirmed entries must require its pin file")
 	}
 }
@@ -187,5 +191,107 @@ func TestCheckReplicasChecksTheSignature(t *testing.T) {
 	other := hex.EncodeToString(bytes.Repeat([]byte{0x01}, 32))
 	if err := runQueueCheckReplicas([]string{"--replicas-file", good, "--genesis-hex", other}, &bytes.Buffer{}); err == nil {
 		t.Fatal("a certificate for another genesis must be refused")
+	}
+}
+
+// A producer that sent under version 1 has entries, but none at version 2 until it sends there. The first send at version 2
+// needs the explicit --first-send (its pins are taken then), and a pin file is required only once version 2 holds entries.
+func TestAPinFileIsNeededOnlyAtTheVersionWithEntries(t *testing.T) {
+	onOne := producerState{Sequence: 3, PrevEntryHash: strings.Repeat("cd", 32)}
+	if hasEntries, allowNew := quorumPinState(onOne, 2, false); hasEntries || allowNew {
+		t.Fatalf("version 2 has no entries and needs --first-send: hasEntries=%v allowNew=%v", hasEntries, allowNew)
+	}
+	if hasEntries, allowNew := quorumPinState(onOne, 2, true); hasEntries || !allowNew {
+		t.Fatalf("with --first-send version 2 may take its first pin: hasEntries=%v allowNew=%v", hasEntries, allowNew)
+	}
+	if hasEntries, _ := quorumPinState(onOne, 1, false); !hasEntries {
+		t.Fatal("version 1 holds the entries sent before: its pin file is required")
+	}
+	onTwo := onOne
+	onTwo.Version = 2
+	if hasEntries, _ := quorumPinState(onTwo, 2, false); !hasEntries {
+		t.Fatal("once version 2 holds entries its pin file is required, so a lost pin still refuses")
+	}
+	legacy := producerState{Sequence: 3}
+	if hasEntries, _ := quorumPinState(legacy, 1, false); !hasEntries {
+		t.Fatal("a state from before the version field is version 1")
+	}
+}
+
+// After a change of the queue's list the wallet has pins for the old version only. The refusal says what to do, and
+// --first-send is enough. When the old pins are lost too, --first-send is not: the pin file is what is missing.
+func TestAfterAListChangeOnlyALostPinFileIsRefusedWithFirstSend(t *testing.T) {
+	genesis, queue, provider, key := [32]byte{7}, []byte("q"), [32]byte{1}, [32]byte{2}
+	pinnedAt := func(version uint32) string {
+		dir := t.TempDir()
+		pins, err := queuequorum.OpenPins(dir, genesis, queue, version, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := pins.Pin(version, provider, key); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	for name, c := range map[string]struct {
+		dir       string
+		state     producerState
+		version   uint32
+		firstSend bool
+		want      string // empty: the send goes on
+	}{
+		"list changed":                               {pinnedAt(1), producerState{Sequence: 3, Version: 1}, 2, false, "with --first-send"},
+		"list changed, first send":                   {pinnedAt(1), producerState{Sequence: 3, Version: 1}, 2, true, ""},
+		"list changed, old state":                    {pinnedAt(1), producerState{Sequence: 3}, 2, true, ""},
+		"list changed, pins lost":                    {t.TempDir(), producerState{Sequence: 3, Version: 1}, 2, true, "restore the file"},
+		"list changed, pins of an older version":     {pinnedAt(1), producerState{Sequence: 3, Version: 2}, 3, true, "restore the file"},
+		"same version, pins lost":                    {t.TempDir(), producerState{Sequence: 3, Version: 2}, 2, true, "restore it from backup"},
+		"old state sent at version 2, pins lost":     {t.TempDir(), producerState{Sequence: 3}, 2, true, "restore the file"},
+		"old state sent at version 2, pins there":    {pinnedAt(2), producerState{Sequence: 3}, 2, false, ""},
+		"the chain endpoint is behind":               {pinnedAt(3), producerState{Sequence: 3, Version: 3}, 2, true, "up to date"},
+		"first entry, nothing sent":                  {t.TempDir(), producerState{}, 2, false, ""},
+		"first send at the new version was cut":      {pinnedAt(2), producerState{Sequence: 3, Version: 1}, 2, false, ""},
+		"same version, first send passed every time": {pinnedAt(2), producerState{Sequence: 3, Version: 2}, 2, true, ""},
+	} {
+		_, err := openSendPins(c.dir, genesis, queue, c.version, c.state, c.firstSend)
+		if (c.want == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), c.want)) {
+			t.Errorf("%s: got %v, want %q", name, err, c.want)
+		}
+	}
+}
+
+// The sequence and the version are one write: when it fails the entry stays pending, so a rerun sends the same entry.
+func TestAnAcceptedEntryAndItsVersionAreSavedTogether(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "w.state")
+	ck, err := compositesig.GenerateKey(compositesig.Composite65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue := []byte("q")
+	send := func(payload string) error {
+		_, _, err := sendEntryAt(context.Background(), 2, path, ck, queue, nil, 500, sealerFor(t, queue, payload),
+			func(context.Context, *queuev1.AppendRequest) (string, error) { return "stored", nil })
+		return err
+	}
+	saves := 0
+	stateSaveHook = func() error {
+		if saves++; saves == 2 {
+			return errors.New("disk full")
+		}
+		return nil
+	}
+	defer func() { stateSaveHook = nil }()
+	if err := send("a"); err == nil {
+		t.Fatal("a failed save must be reported")
+	}
+	st, err := loadProducerState(path)
+	if err != nil || st.Pending == nil || st.Sequence != 0 || st.Version != 0 {
+		t.Fatalf("the entry must stay pending: %+v, %v", st, err)
+	}
+	if err := send("a"); err != nil {
+		t.Fatal(err)
+	}
+	if st, err = loadProducerState(path); err != nil || st.Pending != nil || st.Sequence != 1 || st.Version != 2 || saves != 3 {
+		t.Fatalf("sequence and version must be saved in one write: %+v, %v, %d writes", st, err, saves)
 	}
 }

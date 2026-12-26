@@ -36,6 +36,8 @@ pub(crate) struct TestChain {
     pub paged_reads: AtomicUsize,
     /// When set, report a best head 99 blocks ahead of the finalized head.
     pub not_ready: AtomicBool,
+    /// How many seconds ago the finalized head last moved.
+    pub stale_secs: AtomicU64,
     pub spec_version: u32,
     expected_spec_version: u32,
 }
@@ -51,6 +53,7 @@ impl TestChain {
             reads: Mutex::new(Vec::new()),
             paged_reads: AtomicUsize::new(0),
             not_ready: AtomicBool::new(false),
+            stale_secs: AtomicU64::new(0),
             // The chain this mock models: the pair the signature-
             // reconstruction tests (submit.rs, abandon.rs) hard-code -- a
             // self-consistent mock pair (mock chain + mock expected move
@@ -182,7 +185,7 @@ impl ChainVerifier for TestChain {
         Ok(LagStatus {
             finalized,
             announced,
-            finalized_head_stale: None,
+            finalized_head_stale: Some(Duration::from_secs(self.stale_secs.load(Ordering::SeqCst))),
         })
     }
 

@@ -287,6 +287,16 @@ pub fn check_readiness(
             actual: version.transaction_version,
         });
     }
+    check_finality(lag, max_finality_lag, max_finality_stale)
+}
+
+/// The lag gate alone (ADR-044 §5): the finalized head is neither too many blocks behind the announced one nor
+/// too long without moving. For a check that reads the chain and does not depend on the runtime's version.
+pub fn check_finality(
+    lag: &LagStatus,
+    max_finality_lag: u64,
+    max_finality_stale: Duration,
+) -> Result<(), ReadinessRefusal> {
     if let Some(announced) = lag.announced {
         let lag_blocks = announced.number.saturating_sub(lag.finalized.number);
         if lag_blocks > max_finality_lag {
