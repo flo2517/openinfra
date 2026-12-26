@@ -21,11 +21,28 @@ Redis, IPFS), `deployments/testnet/.env.example`, `deployments/testnet/README.md
   seeds or `.openinfra-state`. Every key below is made for this network only. The keys the
   services use are generated on the VM; the governance and treasury keys are generated on the
   operator's own device and never copied to the VM.
-- Size: 2 CPU, 4 GB RAM, 80 GB disk under `/home`. Measured so far (idle, Docker 29,
-  this container): PostgreSQL 35 MiB, Redis 5 MiB, IPFS 19 MiB. Not yet measured: the
-  chain nodes (four processes) and the Control Plane. Measure both under light load before
-  the start, and leave out the optional parts (IPFS, the faucet) if the total leaves less
-  than about 1 GB free. Do not stop an authority to save memory: finality needs more than two
+- Size: 2 CPU, 4 GB RAM, 80 GB disk under `/home`. Measured at rest (one process or
+  container each, release builds, Docker 29, a cloud container):
+
+  | Process | Memory at rest |
+  |---|---|
+  | Chain node (one measured; the chain has four: boot node and three authorities) | 167 MB each, about 670 MB for four |
+  | Control Plane (no Agent connected) | 25 MB |
+  | Provider Agent (off, not joined) | 26 MB |
+  | PostgreSQL | 35 MB |
+  | Redis | 5 MB |
+  | IPFS (only with `--profile ipfs`) | 19 MB |
+
+  Total at rest about 0.8 GB, plus Docker itself and the faucet: far below 4 GB.
+  **Not measured**: the same stack under load (an order placed, blocks under a steady
+  transaction load, PostgreSQL growth). Measure that before the first start. Leave out the
+  optional parts (IPFS, the faucet) only if the loaded total leaves less than about 1 GB
+  free. Do not stop an authority to save memory: finality needs more than two thirds of
+  them, so with three, all three must run.
+  The risk is the builds, not the running stack: the chain's Rust build and the Control
+  Plane's Go build need several GB of RAM and tens of minutes on 2 CPU. Build the images on
+  another machine and load them on the VM, or `docker compose up --build` may run out of
+  memory on it. Do not stop an authority to save memory: finality needs more than two
   thirds of them, so with three, all three must run.
 
 ## 1. VM setup
