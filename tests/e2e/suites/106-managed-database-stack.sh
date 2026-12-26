@@ -35,9 +35,11 @@ fail() {
   echo "[106] FAIL: $*" >&2
   # Diagnostics for the job log: the host Agent's last lines (secret-like lines removed), and each lease's state,
   # escrow and the database's epoch record. Nothing here prints a secret.
+  echo "[106] last 200 lines of the host Agent's log (${agent_dir:-unset}/start.log):" >&2
   if [[ -n "${agent_dir:-}" && -f "$agent_dir/start.log" ]]; then
-    echo "[106] last 200 lines of the host Agent's log:" >&2
     tail -n 200 "$agent_dir/start.log" | grep -viE 'secret|password|seed|private|token|suri' >&2 || true
+  else
+    echo "[106] no Agent log at that path" >&2
   fi
   if [[ -n "${tenantctl:-}" && -n "${chain:-}" ]]; then
     local l
@@ -194,7 +196,7 @@ fund_escrow() {
   "$tenantctl" escrow fund --wallet "$2" --chain "$chain" --lease "$1" --provider "$provider" \
     --max-charge 400 --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 --schema 1 \
     --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --network-mb-per-second 0 --yes >"$3" 2>&1 \
-    || fail "the escrow of lease $1 could not be funded (see $3)"
+    || { cat "$3" >&2; fail "the escrow of lease $1 could not be funded"; }
 }
 fund_escrow "$db_lease" "$owner_key" "$work/escrow-db.txt"
 
