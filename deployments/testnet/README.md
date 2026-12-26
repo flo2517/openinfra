@@ -83,7 +83,7 @@ Nothing in this directory carries secrets. Keys and the raw chain spec go under
 
 ## Control plane and data tier
 
-`control-plane.yml` adds the Control Plane, PostgreSQL, Redis and IPFS. Run it with the
+`control-plane.yml` adds the Control Plane, PostgreSQL and Redis, and IPFS with `--profile ipfs`. Run it with the
 base file, and keep its secrets in `deployments/testnet/.env` and `material/control-plane/`
 (both git-ignored; `.env.example` lists the variables):
 
@@ -95,7 +95,21 @@ docker compose -f docker-compose.yml -f control-plane.yml up -d --build --wait
   is. It has no route out and nothing on it is published to the host. Only the Control
   Plane joins it (and `testnet`, to reach the boot node's RPC).
 - Published on loopback only: the Control Plane's gRPC (50051) and the faucet and RPC as above.
-  The dashboard (HTTP) stays on loopback inside its container, without a port: read it with
-  `docker compose exec control-plane ...` or an SSH tunnel to the VM, never a published port.
+  The dashboard (HTTP) stays on loopback inside its container, without a published port,
+  so a plain SSH tunnel does not reach it. To read it from your own browser, on the VM
+  (install `socat` first; `busybox` is pulled by Docker):
+
+  ```bash
+  # on the VM, in a terminal of its own (or with nohup), the forwarder:
+  socat TCP-LISTEN:18080,bind=127.0.0.1,fork,reuseaddr \
+    "EXEC:'docker run --rm -i --network container:openinfra-public-testnet-control-plane-1 busybox nc 127.0.0.1 8080'"
+  # on your laptop, the tunnel:
+  ssh -L 8080:127.0.0.1:18080 <operator>@<vm>
+  # then open http://127.0.0.1:8080/dashboard/ on the laptop
+  ```
+
+  The forwarder runs in the Control Plane container's network namespace, so the dashboard
+  stays on that container's loopback. Stop it with `pkill -f 'TCP-LISTEN:18080'`.
+  Never publish its port.
 - Redis requires a password; the Control Plane refuses an unauthenticated Redis off loopback.
 - The full plan (keys, backups, updates, removal) is `docs/testnet/install-plan.md`.

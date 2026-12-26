@@ -13,22 +13,29 @@ Redis, IPFS), `deployments/testnet/.env.example`, `deployments/testnet/README.md
 
 ## 0. Before the first start
 
-- The chain spec must carry its own genesis identity. A spec exported from a build
-  without that change would reuse another chain's genesis hash. Do not start the chain
-  before that change is on main and the node is built from it.
+- The chain spec must carry its own genesis identity: `deployments/testnet/mark-new-chain.py`
+  puts a random value in the exported spec (README step 2). Without it, a second network made
+  from the same files would have the same genesis hash as the first. It cannot be added to a
+  running chain, so do not start before that script is on main and the spec went through it.
 - Do not reuse anything from the dev stack: no `deployments/local/` keys, certificates,
-  seeds or `.openinfra-state`. Every key below is generated on the VM for this network.
+  seeds or `.openinfra-state`. Every key below is made for this network only. The keys the
+  services use are generated on the VM; the governance and treasury keys are generated on the
+  operator's own device and never copied to the VM.
 - Size: 2 CPU, 4 GB RAM, 80 GB disk under `/home`. Measured so far (idle, Docker 29,
   this container): PostgreSQL 35 MiB, Redis 5 MiB, IPFS 19 MiB. Not yet measured: the
   chain nodes (four processes) and the Control Plane. Measure both under light load before
-  the start, and drop the optional parts (IPFS, a second authority) if the total leaves
-  less than about 1 GB free.
+  the start, and leave out the optional parts (IPFS, the faucet) if the total leaves less
+  than about 1 GB free. Do not stop an authority to save memory: finality needs more than two
+  thirds of them, so with three, all three must run.
 
 ## 1. VM setup
 
 1. Create the VM and install Ubuntu LTS with Docker Engine only. No k3s and no other
    workload on it: a provider Agent runs as root on its machine, so whatever else sits
-   on the VM is exposed to anything the network runs.
+   on the VM is exposed to anything the network runs. The VM shares no folder with the
+   machine that hosts it, holds no credential of that machine or of anything else on it, and
+   cannot open connections to its management addresses. No provider Agent is part of these
+   files yet: adding one is a separate step.
 2. Create a system user `openinfra`. Add it to the `docker` group only if it is the one
    that runs Compose. Note: the `docker` group is root-equivalent. Use it for this
    network's operator only.
@@ -37,15 +44,23 @@ Redis, IPFS), `deployments/testnet/.env.example`, `deployments/testnet/README.md
    or the chain's logs fill the 80 GB.
 4. Firewall (ufw or nftables): default deny inbound; allow SSH (key login only, no
    password) from the operator's address only. Docker publishes ports through its own
-   rules and bypasses the host firewall, so the check is `ss -ltnp` after each start:
-   every listener must be on `127.0.0.1`, except SSH.
-5. Access: the operator reaches the dashboard, the chain RPC, the faucet and the
-   Control Plane's gRPC through an SSH tunnel (`ssh -L 8090:127.0.0.1:8090 ...`). Nothing
-   is opened to the Internet at this level.
+   rules and bypasses the host firewall, so the check after each start is `ss -ltnup` and
+   `docker ps --format '{{.Names}} {{.Ports}}'`: every listener must be on a loopback address,
+   except SSH (and the VM's own DHCP client), and every published port must start with `127.0.0.1:`.
+5. Access: the operator reaches the chain RPC, the faucet and the Control Plane's gRPC
+   through an SSH tunnel (`ssh -L 8090:127.0.0.1:8090 ...`), and the dashboard through the forwarder on the VM described in the README ("Control plane
+   and data tier"). Nothing is opened to the Internet at this level.
 
 ## 2. Keys and secrets
 
-Each row: who creates it, where it lives on the VM, who owns it and its mode. Mode 0400
+Create the material of this network with `deployments/testnet/scripts/make-material.sh`
+(it refuses a non-empty directory and never reads `deployments/local/`). It makes the
+network's CA, the Control Plane and Agent certificates, the bridge and faucet signing
+keys, and the node keys. The authorities' session keys (aura, grandpa) and the
+governance and treasury keys are made as the rows below say.
+
+`material/` itself is 0700 and owned by the operator's account. Each row: who creates it,
+where it lives on the VM, who owns it and its mode. Mode 0400
 for private keys; the owner is the UID the container runs as (65532 for the Control
 Plane and the faucet, the chain nodes' UID from the base file: 10001).
 
@@ -53,12 +68,12 @@ Plane and the faucet, the chain nodes' UID from the base file: 10001).
 |---|---|---|---|---|
 | Boot node key | `openssl` on the VM | `deployments/testnet/material/bootnode.key` | 10001 / 0400 | Fixes the boot node's peer id. |
 | Authority node keys (3) | same | `material/authority-N/node.key` | 10001 / 0400 | One per authority. |
-| Authority session keys (aura, grandpa) | `openinfra-node key insert` | `material/authority-N/keystore/` | 10001 / 0400 | Inserted from the authority's own seed; the seed is not kept in the repo. |
-| Governance members (6 accounts) | operator | listed in `material/governance-members.txt` | account list only, not secret | Each member's key must be backed up. On one VM all six are the same operator: state that in the release notes of this network. |
+| Authority session keys (aura, grandpa) | `openinfra-node key insert` | `material/authority-N/keystore/` | 10001 / 0400 | Inserted from the authority's own seed. Give `--suri` the path of a file or leave it out to be asked, never the seed itself: it would stay in the shell's history. Remove the seed from the VM afterwards. |
+| Governance members (6 accounts) | operator, off the VM | public keys only, in `material/governance-members.txt` | public | The private keys can change the chain's rules: they never reach the VM, and each has a backup. On one VM all six are the same operator: state that in the release notes of this network. |
 | Faucet signer | `openssl genpkey` (step 0 of the README) | `material/faucet/signer.pem` | 65532 / 0400 | Holds the faucet reserve. |
-| Treasury account | operator | public key only, in `material/allocation.txt` | public | Receives protocol fees. |
+| Treasury account | operator, off the VM | public key only, in `material/allocation.txt` | public | Receives protocol fees. |
 | Control Plane bridge signer | `openssl genpkey` | `material/control-plane/bridge-key.pem` | 65532 / 0400 | Funded in the allocation file. |
-| Control Plane CA key | a CA of this network only | `material/control-plane/tls/ca.key` | 65532 / 0400 | Signs the Agents' certificates. The dev script `deployments/scripts/generate-dev-certs.sh` must not be used here: it makes dev keys. **Open point**: no generator for a testnet CA exists yet. |
+| Control Plane CA key | a CA of this network only | `material/control-plane/tls/ca.key` | 65532 / 0400 | Signs the Agents' certificates. Made by `deployments/testnet/scripts/make-material.sh`, never by the dev script `deployments/scripts/generate-dev-certs.sh`, which makes dev keys. |
 | Control Plane server, client certificates | the same CA | `material/control-plane/tls/` | 65532 / 0400 | |
 | PostgreSQL and Redis passwords | `openssl rand -hex 32` | `deployments/testnet/.env` | operator / 0600 | Never in the compose file, never in a log. |
 
@@ -67,34 +82,40 @@ Rules:
 - No key is copied from another network, the dev stack, or a CI job.
 - `material/` and `.env` are git-ignored. Check with `git status --ignored` before any
   commit that touches this directory.
-- Keys are generated once. Rotating a key is a governance matter on the chain
-  (see the key-in-force rules in `docs/adr`); on this level, a rotation means a new network (see step 6).
+- Keys are generated once. On this level, the answer to a key that may have leaked is a new
+  network with new keys (section 6, then section 3), not a rotation on the running chain.
+- Before the network opens to anyone else, it is made again from the start: new genesis and
+  new keys, none kept from this level.
 
 ## 3. Build and start
 
 1. Build the chain from the same tree as the Control Plane (`cargo run -p openinfra-node
-   -- export-chain-spec --chain public-testnet --raw`, README step 2). The node and the
-   Control Plane must come from one commit.
+   -- export-chain-spec --chain public-testnet --raw`, with the variables and through
+   `mark-new-chain.py` as README step 2 says). The node and the Control Plane must come from
+   one commit.
 2. Write the chain spec to `material/chain-spec.json` and record its hash in the
    operator's notes.
-3. Start the boot node, read its peer id from its log, put
-   `OPENINFRA_TESTNET_BOOTNODE=/dns4/bootnode/tcp/30333/p2p/<peer id>` in `.env`, then start
-   the rest of the chain: `docker compose -f docker-compose.yml up -d --build --wait`.
-4. Create `.env` from `.env.example`, fill it, and start the Control Plane layer:
+3. Create `.env` from `.env.example` (mode 0600) and fill in the passwords. Start the boot
+   node alone (`docker compose -f docker-compose.yml up -d --build bootnode`), read its peer id
+   from its log, put `OPENINFRA_TESTNET_BOOTNODE=/dns4/bootnode/tcp/30333/p2p/<peer id>` in
+   `.env`, then start the rest of the chain:
+   `docker compose -f docker-compose.yml up -d --build --wait`.
+4. Start the Control Plane layer:
    `docker compose -f docker-compose.yml -f control-plane.yml up -d --build --wait`.
    PostgreSQL, Redis and IPFS are on the `data` network only, and the Control Plane is
    the only container that joins it.
-5. Check: `ss -ltnp` shows only `127.0.0.1` listeners; `docker network inspect` shows
+5. Check: the two commands of section 1, point 4; `docker network inspect` shows
    `data` as internal; the Control Plane's health probe passes.
 6. Fund and register the governance members as the README says.
 
 ## 4. Backup
 
-- Keys (`material/`, `.env`): an encrypted copy on a second device the operator controls,
+- Keys (`material/`, `.env`): an encrypted copy (for example `age`, with a passphrase) on a second device the operator controls,
   made once after step 2 and again after any change. Never in the repository, never in
   a project file.
-- PostgreSQL: a nightly dump from inside the container, encrypted, kept off the VM:
-  `docker compose exec -T postgres pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB" | gzip`.
+- PostgreSQL: a nightly dump from inside the container, encrypted, kept off the VM. The VM
+  holds only the public half of the backup key:
+  `docker compose -f docker-compose.yml -f control-plane.yml exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"' | gzip | age -r <backup public key> > dump.gz.age`.
   Test one restore into a scratch container before relying on it.
 - Chain data: the three authorities' volumes are the chain. With all of them on one VM,
   losing the VM means a new network, not a restore. State this to the operator; it is
@@ -106,7 +127,8 @@ Rules:
 - Code: check out the new commit, rebuild the affected services only, restart them one
   at a time, and check health after each: `docker compose ... up -d --build <service>`.
 - Chain runtime: a governed upgrade on the chain. It is not a restart. A new node binary
-  without a runtime change is a restart of one authority at a time.
+  without a runtime change is a restart of one authority at a time. Finality waits while one
+  of the three is down and resumes when it is back.
 - Genesis or keys: never changed on a running chain. A new genesis means a new network:
   stop, back up what must be kept, remove the chain volumes, generate new keys and a new
   spec, and start again.
@@ -116,8 +138,10 @@ Rules:
 - Pause: `docker compose -f docker-compose.yml -f control-plane.yml stop`. Volumes stay.
 - Remove the containers, keep the data: `... down`.
 - Remove everything of this network: `... down -v`, then delete `material/` and `.env`
-  with `shred -u` (and the encrypted backups only when the operator says so), then
+  (and the encrypted backups only when the operator says so), then
   `docker image rm openinfra-node:testnet openinfra-control-plane:testnet`.
+- Deleting a file does not erase it from the VM's virtual disk. The keys are gone only once
+  the disk itself is destroyed, so none of them is ever used again.
 - Removing the VM itself is the operator's decision and is not part of this repository.
 
 ## 7. Choices for the operator before the start
@@ -127,8 +151,7 @@ Rules:
    PostgreSQL, Redis. The faucet and IPFS are optional for this level.
 3. On-chain scheduling, metering and the event-log switches: off by default in
    `.env.example`. Turning one on is a separate decision with its own checks.
-4. The dashboard: stays inside the container, read through `docker compose exec` or the
-   tunnel. Publishing it needs its own authentication design first.
+4. The dashboard: stays inside the container; read it through the forwarder in the README. Publishing it needs its own authentication design first.
 5. Whether the test should include the mailbox list with two operators. On one VM it
    cannot be real; the level-(b) plan covers it.
 
@@ -136,7 +159,5 @@ Rules:
 
 - PostgreSQL connection is not encrypted, even on the internal network. Acceptable while
   only the Control Plane is on that network.
-- A testnet CA generator is missing; until it exists, the Control Plane certificates
-  cannot be created without a manual procedure.
 - The dashboard has no login; it is safe only because it stays on loopback.
 - Public boot node, peer port, gRPC port and faucet page exposure: level two.

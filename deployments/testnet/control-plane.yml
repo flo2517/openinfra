@@ -9,9 +9,10 @@
 # Network layout:
 #   testnet  (bridge, from docker-compose.yml): the chain and the faucet, and
 #            control-plane, which reads the chain over JSON-RPC.
-#   data     (internal: no route out, no route to the host): PostgreSQL, Redis
-#            and IPFS. Only control-plane joins it. Nothing on it is published
-#            to the host, so no other container and no host port reaches them.
+#   data     (internal: no route out): PostgreSQL, Redis and, on request, IPFS.
+#            Only control-plane joins it. Nothing on it is published, so no
+#            other container and no port of the host reaches them. A process
+#            on the VM itself still can, hence the passwords.
 #
 # Secrets stay in ./material/ (git-ignored) and in ./.env (git-ignored).
 # See docs/testnet/install-plan.md for the keys, backups and updates.
@@ -39,9 +40,9 @@ services:
   redis:
     image: redis:8.2.1-alpine3.22@sha256:987c376c727652f99625c7d205a1cba3cb2c53b92b0b62aade2bd48ee1593232
     restart: unless-stopped
-    # The password comes from the environment, not from the command line, so
-    # it does not show in `ps` inside the container. Persistence is off:
-    # Redis holds heartbeats and cache, which the Control Plane rebuilds.
+    # redis-server gets the password as an argument, so root on the VM can read
+    # it in `ps`; that account can read .env too. Persistence is off: Redis
+    # holds heartbeats and cache, which the Control Plane rebuilds.
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
     command:
@@ -60,7 +61,10 @@ services:
   # Kubo, the reference IPFS node, for the frontend release store (ADR-037).
   # It stays off the Internet: the data network has no route out, so the
   # node cannot join the public DHT, and nothing publishes its ports.
+  # The Control Plane does not use it, so it starts only on request:
+  # add `--profile ipfs`.
   ipfs:
+    profiles: [ipfs]
     image: ipfs/kubo:v0.35.0@sha256:6b59935acc23eed3181a0d4684e51e0d59597f028d593cdfe1cd1ed694d53fa6
     restart: unless-stopped
     volumes:
@@ -105,7 +109,8 @@ services:
       CONTROL_PLANE_GRPC_ADDR: 0.0.0.0:50051
       # The dashboard has tenant POST routes and no login. Without
       # OPENINFRA_DEV_DASHBOARD_INSECURE the Control Plane only binds it to
-      # loopback, so it is reachable inside the container only (docker exec).
+      # loopback, so it is reachable inside the container only (README.md says
+      # how to read it from the VM).
       # Do NOT set the dev flag on a public network.
       CONTROL_PLANE_HTTP_ADDR: 127.0.0.1:8080
       # Production refuses private Agent endpoints: do NOT set
