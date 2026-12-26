@@ -48,7 +48,8 @@ func CancelledUnstarted(reason byte) bool {
 // The balance a database order needs, in the runtime's units: the lease's scheduling deposit, the record's deposit
 // (ADR-076 Amendment 1) and an allowance for the fee of the signed record transaction. Measured on a local dev chain
 // (runtime 46): creating the record cost 3 units beyond its 10-unit deposit, and removing it cost 2 units, so the
-// allowance is 6, twice the create fee. Still not read from the chain: a fee query would replace it.
+// allowance is 6, twice the create fee. It does NOT yet cover the schedule request's own fee, which Submit pays and
+// which has not been measured on a chain with a provider; that fee must be added before the allowance is final.
 const (
 	recordDepositUnits uint64 = 10
 	FeeAllowance       uint64 = 6
