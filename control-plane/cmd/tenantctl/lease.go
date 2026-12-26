@@ -101,6 +101,7 @@ func runStop(args []string) error {
 	walletPath := flags.String("wallet", "", "the tenant's wallet seed file or keystore (the lease's consumer -- the signer)")
 	chainRPC := flags.String("chain", "", "the chain's JSON-RPC endpoint (loopback, or remote with --trust-rpc)")
 	leaseID := flags.Uint64("lease-id", 0, "the lease to stop")
+	databaseDir := flags.String("database-dir", "", "the database directory of the lease, if it is a managed database: its deposit is reported")
 	waitSecs := flags.Int("wait-secs", 120, "how long to wait for the finalized chain to show the stop")
 	trustRPC := flags.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint (ADR-062 §4 Stage A; prints a warning on every run)")
 	flags.Usage = func() {
@@ -146,6 +147,15 @@ func runStop(args []string) error {
 	outcome, err := client.Stop(ctx, *leaseID, time.Duration(*waitSecs)*time.Second)
 	if err != nil {
 		return err
+	}
+	if *databaseDir != "" {
+		held, err := databaseRecordHeld(ctx, client, *databaseDir)
+		if err != nil {
+			return err
+		}
+		if msg := databaseHoldNotice(held, *databaseDir, *walletPath, *chainRPC, *leaseID); msg != "" {
+			fmt.Println(msg)
+		}
 	}
 	if outcome == tenantclient.StopCancelled {
 		fmt.Printf("lease %d: cancelled before it started (finalized). Within %d blocks of scheduling, the base scheduling deposit is burned; later the whole deposit is returned.\n", *leaseID, tenantclient.CancelFeeWindowBlocks)

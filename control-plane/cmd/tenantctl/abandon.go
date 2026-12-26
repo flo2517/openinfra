@@ -37,6 +37,8 @@ type leaseAbandonRequest struct {
 	lease   uint64
 	yes     bool
 	genesis genesisOptions
+	// databaseDir, when set, names the managed database of the lease: its deposit is reported when still held.
+	databaseDir string
 }
 
 // runAbandon is `tenantctl abandon`.
@@ -55,6 +57,7 @@ func parseLeaseAbandon(args []string, stderr io.Writer) (leaseAbandonRequest, er
 	var lease string
 	fs.StringVar(&req.wallet, "wallet", "", "tenant wallet seed (the consumer)")
 	fs.StringVar(&req.chain, "chain", "", "chain RPC endpoint")
+	fs.StringVar(&req.databaseDir, "database-dir", "", "the database directory of the lease, if it is a managed database")
 	fs.StringVar(&lease, "lease", "", "lease id (u64)")
 	fs.BoolVar(&req.yes, "yes", false, "sign without asking for confirmation (scripts)")
 	genesisOpts := genesisFlags(fs)
@@ -179,6 +182,15 @@ func runLeaseAbandon(ctx context.Context, req leaseAbandonRequest, stdin io.Read
 		return fmt.Errorf("submit abandon_unstarted_lease: %w", err)
 	}
 	fmt.Fprintf(stdout, "abandon_unstarted_lease submitted (%s); run the command again to see it released\n", hash)
+	if req.databaseDir != "" {
+		held, err := databaseRecordHeld(ctx, client, req.databaseDir)
+		if err != nil {
+			return err
+		}
+		if msg := databaseHoldNotice(held, req.databaseDir, req.wallet, req.chain, req.lease); msg != "" {
+			fmt.Fprintln(stdout, msg)
+		}
+	}
 	return nil
 }
 
