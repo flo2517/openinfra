@@ -147,6 +147,17 @@ export OPENINFRA_AGENT_TENANT_NETWORK_DENIED_ACCOUNTS="$(printf '0%.0s' $(seq 1 
 agent_port=50106
 agent_dir="$work/agent"
 agent_pid_file="$agent_dir/agent.pid"
+# The Agent's database path reports itself at start: "running", or a refusal that would otherwise only
+# show at row 2 as a lease that never becomes active. Fails at once on a refusal.
+check_database_path_started() {
+  wait_until 120 2 "the managed database path to start or refuse" bash -c "grep -qE 'the managed database path is running|new databases are refused until it is back|the managed database path has not started' '$agent_dir/start.log'" \
+    || fail "the managed database path did not report a state (see $agent_dir/start.log)"
+  if grep -qE 'new databases are refused until it is back|the managed database path has not started' "$agent_dir/start.log"; then
+    grep -E 'new databases are refused until it is back|the managed database path has not started' "$agent_dir/start.log" | head -3 | sed -E 's/^/[106] agent: /' >&2
+    fail "the managed database path is not running at start"
+  fi
+}
+
 zone="e2e-106-$(unique_suffix)"
 ensure_chainverify_tool
 E2E_AGENT_ALLOW_NON_PUBLIC_LOCATORS=1 E2E_AGENT_ZONE="$zone" \
@@ -161,6 +172,7 @@ agent_account="$(cd "$agent_dir" && "$E2E_BIN_DIR/agent-cli" account | tr -d '[:
 wait_until 180 5 "the host Agent's on-chain offer" \
   "$E2E_BIN_DIR/chainverify" offer --rpc "$chain" --account "$agent_account" \
   || fail "the host Agent has no on-chain offer"
+check_database_path_started
 agent_pid() { cat "$agent_pid_file"; }
 restart_agent() {
   # $1 = the value of the switch for the restarted process
@@ -169,6 +181,8 @@ restart_agent() {
   kill "$old" 2>/dev/null || true
   for _ in $(seq 1 30); do kill -0 "$old" 2>/dev/null || break; sleep 1; done
   OPENINFRA_AGENT_MANAGED_DATABASES="$1" launch_agent "$agent_dir" "$agent_pid_file" || fail "the host Agent did not restart"
+  [[ "$1" == 1 ]] && check_database_path_started
+  return 0
 }
 
 workload_id() { uuidgen | tr 'A-Z' 'a-z'; }
