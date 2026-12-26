@@ -1,7 +1,7 @@
 //! The tenant metrics sampler (ADR-053 §5, #343): one sample per interval for a running container,
 //! written on the lease's metrics stream.
 //!
-//! The sampler reads the container's counters through the engine, the same reads the billing path
+//! The sampler reads the container's counters through the engine, with the same call the billing path
 //! makes, and never calls `usage_summary`: billing keeps its own meters and totals, and nothing a
 //! sample does changes them. A counter that cannot be read is logged and left out of the sample, never
 //! written as zero, and the others are still written. A sample with no counter at all is logged and
@@ -17,11 +17,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_core::tenant_metrics::MetricRecord;
-use agent_executor::{ContainerEngine, ContainerUsage, ExecutorError};
+use agent_executor::{ContainerCounters, ContainerEngine, ExecutorError};
 
 /// How long between two samples of a container. One minute is the interval the tenant reads at.
 pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(60);
-/// The most time one read of a sample may take. A read that takes longer is a failed read.
+/// The most time the read of a sample may take. A read that takes longer is a failed read.
 pub const SAMPLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What a sample reads from the engine. A counter the engine cannot give is `None`.
@@ -67,65 +67,55 @@ pub fn encode_samples(at_ms: u64, reading: &Reading) -> Vec<Vec<u8>> {
     out
 }
 
-/// The two counter reads a sample makes. The engine answers them; billing is not among them.
+/// The counter read a sample makes. The engine answers it; billing is not involved.
 #[async_trait::async_trait]
 pub trait CounterReads: Send + Sync {
-    /// CPU and memory of one container, or None when the engine cannot sample it.
-    async fn usage(&self, container: &str) -> Result<Option<ContainerUsage>, ExecutorError>;
-    /// The container's cumulative egress bytes.
-    async fn egress(&self, container: &str) -> Result<u64, ExecutorError>;
+    /// Every counter of one container, from one call to the engine.
+    async fn counters(&self, container: &str) -> Result<ContainerCounters, ExecutorError>;
 }
 
-/// The executor's own engine answers the reads, through the same methods the billing path uses
-/// for its counters. The sampler calls the methods directly: never `usage_summary`.
+/// The executor's own engine answers the read, through the same method the billing path uses
+/// for its counters. The sampler calls the method directly: never `usage_summary`.
 pub struct EngineReads(pub Arc<dyn ContainerEngine>);
 
 #[async_trait::async_trait]
 impl CounterReads for EngineReads {
-    async fn usage(&self, container: &str) -> Result<Option<ContainerUsage>, ExecutorError> {
-        self.0.usage_counters(container).await
-    }
-
-    async fn egress(&self, container: &str) -> Result<u64, ExecutorError> {
-        Ok(self.0.bandwidth(container).await?.egress_bytes_total)
+    async fn counters(&self, container: &str) -> Result<ContainerCounters, ExecutorError> {
+        self.0.counters(container).await
     }
 }
 
-/// One read, given up after `SAMPLE_TIMEOUT`.
-async fn bounded<T>(
-    read: impl std::future::Future<Output = Result<T, ExecutorError>>,
-) -> Result<T, ExecutorError> {
-    tokio::time::timeout(SAMPLE_TIMEOUT, read)
-        .await
-        .unwrap_or_else(|_| Err(ExecutorError::Engine("the read timed out".to_string())))
-}
-
-/// One read of the counters. A counter that cannot be read is `None` and logged; the read fails only
-/// when it gives no counter at all.
+/// One read of the counters, given up after `SAMPLE_TIMEOUT`. A counter that is not in the answer is
+/// `None` and logged; the read fails only when it gives no counter at all.
 pub async fn read_counters(
     reads: &dyn CounterReads,
     container: &str,
 ) -> Result<Reading, ExecutorError> {
-    let (usage, egress) = tokio::join!(
-        bounded(reads.usage(container)),
-        bounded(reads.egress(container))
-    );
-    let (usage, egress_bytes_total) = match (usage, egress) {
-        (Err(error), Err(_)) | (Ok(None), Err(error)) => return Err(error),
-        (Ok(usage), Ok(egress)) => (usage, Some(egress)),
-        (Ok(usage), Err(error)) => {
-            tracing::warn!(container_id = container, %error, "tenant metrics: egress could not be read; it is missing from this sample");
-            (usage, None)
+    let ContainerCounters { usage, network } =
+        tokio::time::timeout(SAMPLE_TIMEOUT, reads.counters(container))
+            .await
+            .unwrap_or_else(|_| Err(ExecutorError::Engine("the read timed out".to_string())))?;
+    match (&usage, &network) {
+        (None, None) => {
+            return Err(ExecutorError::Engine(
+                "the engine gave no counter".to_string(),
+            ))
         }
-        (Err(error), Ok(egress)) => {
-            tracing::warn!(container_id = container, %error, "tenant metrics: CPU and memory could not be read; they are missing from this sample");
-            (None, Some(egress))
+        (Some(_), None) => {
+            tracing::warn!(
+                container_id = container,
+                "tenant metrics: egress could not be read; it is missing from this sample"
+            );
         }
-    };
+        (None, Some(_)) => {
+            tracing::warn!(container_id = container, "tenant metrics: CPU and memory could not be read; they are missing from this sample");
+        }
+        (Some(_), Some(_)) => {}
+    }
     Ok(Reading {
-        cpu_total_ns: usage.as_ref().map(|usage| usage.cpu_total_ns),
-        memory_bytes: usage.as_ref().and_then(|usage| usage.memory_bytes),
-        egress_bytes_total,
+        cpu_total_ns: usage.map(|usage| usage.cpu_total_ns),
+        memory_bytes: usage.and_then(|usage| usage.memory_bytes),
+        egress_bytes_total: network.map(|network| network.egress_bytes_total),
     })
 }
 
@@ -189,35 +179,38 @@ pub fn run_sampler(
 mod tests {
     use super::*;
     use agent_core::tenant_metrics::MetricRecord;
+    use agent_executor::{ContainerUsage, NetworkCounters};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
+
+    fn egress(egress_bytes_total: u64) -> Option<NetworkCounters> {
+        Some(NetworkCounters {
+            ingress_bytes_total: 0,
+            egress_bytes_total,
+        })
+    }
 
     /// Reads that come from a script: a counter that moves on each read, and failures for the first
     /// `fail_first` reads.
     struct Script {
         reads: AtomicU64,
-        egress_reads: AtomicU64,
         fail_first: u64,
     }
 
     #[async_trait::async_trait]
     impl CounterReads for Script {
-        async fn usage(&self, _container: &str) -> Result<Option<ContainerUsage>, ExecutorError> {
+        async fn counters(&self, _container: &str) -> Result<ContainerCounters, ExecutorError> {
             let n = self.reads.fetch_add(1, Ordering::SeqCst);
             if n < self.fail_first {
                 return Err(ExecutorError::Engine("the script fails".to_string()));
             }
-            Ok(Some(ContainerUsage {
-                cpu_total_ns: 1_000 * (n + 1),
-                memory_bytes: Some(2_000),
-            }))
-        }
-
-        async fn egress(&self, _container: &str) -> Result<u64, ExecutorError> {
-            if self.egress_reads.fetch_add(1, Ordering::SeqCst) < self.fail_first {
-                return Err(ExecutorError::Engine("the script fails".to_string()));
-            }
-            Ok(300)
+            Ok(ContainerCounters {
+                usage: Some(ContainerUsage {
+                    cpu_total_ns: 1_000 * (n + 1),
+                    memory_bytes: Some(2_000),
+                }),
+                network: egress(300),
+            })
         }
     }
 
@@ -268,15 +261,14 @@ mod tests {
 
     #[async_trait::async_trait]
     impl CounterReads for SharedClient {
-        async fn usage(&self, _container: &str) -> Result<Option<ContainerUsage>, ExecutorError> {
+        async fn counters(&self, _container: &str) -> Result<ContainerCounters, ExecutorError> {
             let answer = self.docker.ping().await;
-            answer.map_err(|error| ExecutorError::Engine(error.to_string()))?;
-            Ok(None)
-        }
-
-        async fn egress(&self, _container: &str) -> Result<u64, ExecutorError> {
             let _ = self.read.send(());
-            Ok(300)
+            answer.map_err(|error| ExecutorError::Engine(error.to_string()))?;
+            Ok(ContainerCounters {
+                usage: None,
+                network: egress(300),
+            })
         }
     }
 
@@ -362,7 +354,6 @@ mod tests {
                 tests_runtime(),
                 Arc::new(Script {
                     reads: AtomicU64::new(0),
-                    egress_reads: AtomicU64::new(0),
                     fail_first: 0,
                 }),
                 "c1".to_string(),
@@ -444,7 +435,6 @@ mod tests {
     fn the_sampler_samples_each_interval_and_stops_when_told() {
         let reads: Arc<dyn CounterReads> = Arc::new(Script {
             reads: AtomicU64::new(0),
-            egress_reads: AtomicU64::new(0),
             fail_first: 0,
         });
         let sink = Arc::new(Recorder::default());
@@ -482,7 +472,6 @@ mod tests {
     fn a_failed_read_is_reported_once_and_the_recovery_balances_it() {
         let reads: Arc<dyn CounterReads> = Arc::new(Script {
             reads: AtomicU64::new(0),
-            egress_reads: AtomicU64::new(0),
             fail_first: 3,
         });
         let sink = Arc::new(Recorder::default());
@@ -518,34 +507,31 @@ mod tests {
         assert!(first_unreadable < first_readable);
     }
 
-    /// One counter's read fails or hangs; the other answers.
+    /// The engine's answer lacks one counter, or never comes.
     enum Broken {
         Egress,
         Usage,
-        EgressHangs,
+        Hangs,
     }
 
     #[async_trait::async_trait]
     impl CounterReads for Broken {
-        async fn usage(&self, _container: &str) -> Result<Option<ContainerUsage>, ExecutorError> {
-            if matches!(self, Broken::Usage) {
-                return Err(ExecutorError::Engine("no usage reading".to_string()));
-            }
-            Ok(Some(ContainerUsage {
+        async fn counters(&self, _container: &str) -> Result<ContainerCounters, ExecutorError> {
+            let usage = Some(ContainerUsage {
                 cpu_total_ns: 5_000,
                 memory_bytes: Some(6_000),
-            }))
-        }
-
-        async fn egress(&self, _container: &str) -> Result<u64, ExecutorError> {
-            match self {
-                // What an Agent that may not look into the container's /proc gets.
-                Broken::Egress => Err(ExecutorError::Engine(
-                    "read iflink: Permission denied (os error 13)".to_string(),
-                )),
-                Broken::EgressHangs => std::future::pending().await,
-                Broken::Usage => Ok(700),
-            }
+            });
+            Ok(match self {
+                Broken::Egress => ContainerCounters {
+                    usage,
+                    network: None,
+                },
+                Broken::Usage => ContainerCounters {
+                    usage: None,
+                    network: egress(700),
+                },
+                Broken::Hangs => std::future::pending().await,
+            })
         }
     }
 
@@ -578,8 +564,10 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_egress_read_that_hangs_does_not_lose_the_others() {
-        assert_eq!(sample_with(Broken::EgressHangs).await.len(), 2);
+    async fn a_read_that_hangs_is_given_up() {
+        read_counters(&Broken::Hangs, "c1")
+            .await
+            .expect_err("no answer in time");
     }
 
     /// A sample with a counter missing is still a sample: the metrics heads are not held.
