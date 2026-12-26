@@ -10,12 +10,15 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
+	"unicode"
 
 	"github.com/openinfra/network/internal/envelopesig"
 	"github.com/openinfra/network/internal/hybridkem"
 	"github.com/openinfra/network/internal/mailbox"
 	"github.com/openinfra/network/internal/storagerecord"
+	"github.com/openinfra/network/pkg/tenantobjects"
 )
 
 // The log-grant part (ADR-068 Amendment 2): the tenant's write grant for a lease's logs, sealed to the
@@ -29,12 +32,75 @@ const maxLogNodes = 3
 // never opens as this one.
 func logGrantSealInfo(genesis [32]byte, lease uint64) []byte {
 	var b bytes.Buffer
-	b.WriteString("openinfra-log-grant-seal-v1\x00")
+	b.WriteString("openinfra-log-grant-part-v1\x00")
 	b.Write(genesis[:])
 	var n [8]byte
 	binary.LittleEndian.PutUint64(n[:], lease)
 	b.Write(n[:])
 	return b.Bytes()
+}
+
+// The Agent's caps on a part (agent-chain log_grant_part.rs): a part over one of them is refused there.
+const (
+	logGrantPartVersion = 2
+	maxLogGrantField    = 4096
+	maxLogGrantAddress  = 128
+)
+
+// encodeLogGrantPart is the plaintext of the part as the Agent parses it: the frame's not_after, the signed grant,
+// the storage nodes with their addresses, and the tenant's observation public key, which the logs are sealed to.
+// Integers are little-endian and nothing follows the last field. sdk/vectors/log-grant-part.json holds the bytes
+// both sides check.
+func encodeLogGrantPart(notAfter uint64, grant tenantobjects.WriteGrant, nodes []storagerecord.Record, observation *hybridkem.PublicKey) ([]byte, error) {
+	if observation == nil {
+		return nil, errors.New("no observation public key: the Agent would have no key to seal the logs to")
+	}
+	if len(nodes) == 0 || len(nodes) > maxLogNodes {
+		return nil, fmt.Errorf("a log grant names 1 to %d storage nodes, not %d", maxLogNodes, len(nodes))
+	}
+	out := append([]byte("OILG"), logGrantPartVersion)
+	out = binary.LittleEndian.AppendUint64(out, notAfter)
+	field := func(name string, value []byte) error {
+		if len(value) == 0 || len(value) > maxLogGrantField {
+			return fmt.Errorf("the log grant's %s is %d bytes, want 1 to %d", name, len(value), maxLogGrantField)
+		}
+		out = binary.LittleEndian.AppendUint32(out, uint32(len(value)))
+		out = append(out, value...)
+		return nil
+	}
+	if err := errors.Join(field("body", grant.Body), field("public key", grant.PublicKey), field("signature", grant.Signature)); err != nil {
+		return nil, err
+	}
+	out = append(out, byte(len(nodes)))
+	for _, n := range nodes {
+		if n.Address == "" || len(n.Address) > maxLogGrantAddress || strings.ContainsFunc(n.Address, unicode.IsSpace) {
+			return nil, fmt.Errorf("the address of storage node %x is empty, too long or has whitespace", n.Account)
+		}
+		out = append(out, n.Account[:]...)
+		out = binary.LittleEndian.AppendUint16(out, uint16(len(n.Address)))
+		out = append(out, n.Address...)
+	}
+	if err := field("observation public key", observation.Bytes()); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// loadObservationPublicKey reads the tenant's observation public key: the hex `tenantctl keystore observation` prints.
+func loadObservationPublicKey(path string) (*hybridkem.PublicKey, error) {
+	blob, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read the observation public key: %w", err)
+	}
+	raw, err := hex.DecodeString(strings.TrimSpace(string(blob)))
+	if err != nil {
+		return nil, fmt.Errorf("%s does not hold an observation public key in hex", path)
+	}
+	key, err := hybridkem.NewPublicKey(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%s does not hold an observation public key: %w", path, err)
+	}
+	return key, nil
 }
 
 // sealLogGrant seals the grant bytes to the provider's published key.

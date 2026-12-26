@@ -50,7 +50,7 @@ func TestALogsRerunWithAChangedFlagIsRefusedBeforePaying(t *testing.T) {
 			"--allow-http-mailboxes", "--image", "r.example/a@sha256:" + strings.Repeat("a", 64),
 			"--workload-id", "11111111-1111-4111-8111-111111111111", "--salt-hex", strings.Repeat("07", 32),
 			"--cpu-millicores", cpu, "--ram-mb", "64", "--storage-gb", "1", "--duration-blocks", "100",
-			"--logs", "--log-key", logKey, "--log-day-bytes", "1000", "--log-total-bytes", "10000"}
+			"--logs", "--log-key", logKey, "--log-observation-key", observationKeyFile(t), "--log-day-bytes", "1000", "--log-total-bytes", "10000"}
 	}
 	_ = run(base("250"))
 	// The logs fingerprint catches a changed flag first; either refusal is before paying.

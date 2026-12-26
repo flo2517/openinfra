@@ -79,8 +79,10 @@ type logGrantPlan struct {
 	Key        *tenantobjects.GrantKey
 	Consumer   ed25519.PrivateKey
 	Recipient  *hybridkem.PublicKey
-	Mailboxes  []string
-	CopyPath   string
+	// Observation is the tenant's observation public key: the Agent seals the logs to it.
+	Observation *hybridkem.PublicKey
+	Mailboxes   []string
+	CopyPath    string
 	// RecordPath is the lease record. It is written, with the lease and the chosen nodes, before the grant is sent.
 	RecordPath string
 	// Resend is the copy of a grant that is still valid: it is sent again as the bytes it was sent as.
@@ -149,13 +151,9 @@ func issueLogGrant(ctx context.Context, p logGrantPlan) error {
 	if notAfter <= p.PrevNotAfter {
 		notAfter = p.PrevNotAfter + 1
 	}
-	plain, err := json.Marshal(map[string]string{
-		"body":       hex.EncodeToString(grant.Body),
-		"public_key": hex.EncodeToString(grant.PublicKey),
-		"signature":  hex.EncodeToString(grant.Signature),
-	})
+	plain, err := encodeLogGrantPart(notAfter, grant, nodes, p.Observation)
 	if err != nil {
-		return fmt.Errorf("encode the grant: %w", err)
+		return err
 	}
 	sealed, err := sealLogGrant(p.Recipient, p.Genesis, p.Lease, plain)
 	if err != nil {

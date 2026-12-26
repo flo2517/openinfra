@@ -72,7 +72,7 @@ func TestABadMailboxIsRefusedBeforePaying(t *testing.T) {
 		"--image", "r.example/a@sha256:" + strings.Repeat("a", 64),
 		"--workload-id", "11111111-1111-4111-8111-111111111111", "--salt-hex", strings.Repeat("07", 32),
 		"--cpu-millicores", "250", "--ram-mb", "64", "--storage-gb", "1", "--duration-blocks", "100",
-		"--logs", "--log-key", logKey, "--log-day-bytes", "1000", "--log-total-bytes", "10000"}
+		"--logs", "--log-key", logKey, "--log-observation-key", observationKeyFile(t), "--log-day-bytes", "1000", "--log-total-bytes", "10000"}
 	err := run(args)
 	if err == nil || !strings.Contains(err.Error(), "refused before paying") {
 		t.Fatalf("a bad mailbox: got %v, want a refusal before paying", err)
@@ -177,7 +177,7 @@ func TestTheLogGrantChecksRefuseBeforePaying(t *testing.T) {
 				"--image", "r.example/a@sha256:" + strings.Repeat("a", 64),
 				"--workload-id", "11111111-1111-4111-8111-111111111111", "--salt-hex", strings.Repeat("07", 32),
 				"--cpu-millicores", "250", "--ram-mb", "64", "--storage-gb", "1", "--duration-blocks", "100",
-				"--logs", "--log-key", logKey, "--log-day-bytes", "1000", "--log-total-bytes", "10000"}
+				"--logs", "--log-key", logKey, "--log-observation-key", observationKeyFile(t), "--log-day-bytes", "1000", "--log-total-bytes", "10000"}
 			args = append(args, clean...)
 			err := run(args)
 			if err == nil || !strings.Contains(err.Error(), "refused before paying") {
