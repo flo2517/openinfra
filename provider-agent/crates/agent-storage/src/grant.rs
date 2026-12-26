@@ -83,15 +83,48 @@ pub struct Granted {
     pub allowance: u64,
 }
 
-/// Checks that `grant` lets `reader` read `blob` now. `keys` holds, per tenant
-/// that may grant, the short id of its composite key; `now` is Unix seconds.
+/// A grant whose signature verified, before it is known whose it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Presented {
+    /// The Ed25519 half of the key that signed.
+    pub signer: [u8; 32],
+    /// The listed accounts whose grant key holds the grant's ML-DSA half.
+    pub accounts: Vec<TenantKey>,
+    /// The terms. `tenant` is nobody until [`Presented::of`] names it.
+    granted: Granted,
+}
+
+impl Presented {
+    pub fn genesis(&self) -> [u8; 32] {
+        self.granted.genesis
+    }
+
+    pub fn lease(&self) -> u64 {
+        self.granted.lease
+    }
+
+    /// The grant as one of `account`, if `account` is listed with a grant key
+    /// that the ML-DSA half of this grant's key is part of.
+    pub fn of(&self, account: &TenantKey) -> Option<Granted> {
+        let mut granted = self.granted;
+        granted.tenant = *account;
+        self.accounts.contains(account).then_some(granted)
+    }
+}
+
+/// Checks that `grant` lets `reader` read `blob` now. `keys` holds, per account
+/// that may grant, the short id of the composite of that account's Ed25519 key
+/// and its ML-DSA grant key; `now` is Unix seconds. After a change of key the
+/// grant is signed by the new Ed25519 key and the same ML-DSA key (ADR-068
+/// Amendment 5). That the signer signs for one of those accounts, and that the
+/// lease runs, are the caller's to check.
 pub fn check(
     grant: &ReadGrant,
     reader: &[u8; 32],
     blob: &Hash,
     keys: &HashMap<TenantKey, [u8; 32]>,
     now: u64,
-) -> Result<Granted, GrantError> {
+) -> Result<Presented, GrantError> {
     let parameters = ParamSet::Composite65;
     if grant.body.len() > MAX_BODY_BYTES
         || grant.public_key.len() != parameters.public_key_size()
@@ -117,8 +150,11 @@ pub fn check(
     if body.reader_key.as_slice() != reader {
         return Err(GrantError::OtherReader);
     }
-    let listed = keys.get(&tenant).ok_or(GrantError::UnknownKey)?;
-    if grant.public_key[..32] != tenant || composite::short_id(&grant.public_key) != *listed {
+    if grant.public_key[..32] != tenant {
+        return Err(GrantError::UnknownKey);
+    }
+    let accounts = crate::write::accounts_of_grant_key(&grant.public_key, keys);
+    if accounts.is_empty() {
         return Err(GrantError::UnknownKey);
     }
     if now >= body.not_after_unix {
@@ -136,13 +172,17 @@ pub fn check(
         .blobs
         .iter()
         .fold(0u64, |sum, granted| sum.saturating_add(granted.size_bytes));
-    Ok(Granted {
-        tenant,
-        digest: Sha256::digest(&grant.body).into(),
-        not_after: body.not_after_unix,
-        genesis,
-        lease: body.lease_id,
-        allowance: named.saturating_mul(ALLOWANCE_FACTOR),
+    Ok(Presented {
+        signer: tenant,
+        accounts,
+        granted: Granted {
+            tenant: [0; 32],
+            digest: Sha256::digest(&grant.body).into(),
+            not_after: body.not_after_unix,
+            genesis,
+            lease: body.lease_id,
+            allowance: named.saturating_mul(ALLOWANCE_FACTOR),
+        },
     })
 }
 
