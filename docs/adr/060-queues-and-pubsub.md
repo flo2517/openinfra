@@ -728,9 +728,9 @@ A replica that is full does not vote in a send: a send needs its write quorum W 
 fewer copies than W. A repair on a full replica neither deletes what it holds nor loops: the refused append waits for the
 repair backoff, and the stored entries stay. Space comes back as entries are acknowledged and retention removes them.
 
-## Amendment 10: E4 restated, a queue is used under its owner's lease (Proposed, 2026-12-26)
+## Amendment 10: E4 restated, a queue is used under its owner's lease (Accepted 2026-12-26 by the owner, Florian, through the coordinator)
 
-Status: **Proposed**. Not decided. It goes with ADR-067 Amendment 3 (Proposed), which holds the rule and what it weakens, and restates the test E4 of Amendment 2.
+Status: **Accepted** 2026-12-26 by the owner (Florian), through the coordinator. It goes with ADR-067 Amendment 3, which holds the rule and what it weakens, and restates the test E4 of Amendment 2.
 
 E4 would read: the node accepts a Receive, an Ack, a DeadLetters or a DeadLetterRead only from a caller on the queue's consumer list, under a lease that is live on this provider and belongs to the queue's owner. It accepts an Append only under such a lease. It refuses a caller not on the list before the replay record is written.
 

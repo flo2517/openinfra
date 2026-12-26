@@ -186,9 +186,9 @@ These run without the Control Plane process, so they prove the independence clai
 - Documentation only. No build or test was run because no code changed.
 - Not verified: how `mtls.rs` pins raw keys in practice beyond the allowlist described in ADR-027.
 
-## Amendment 3: a queue is used under its owner's lease (Proposed, 2026-12-26)
+## Amendment 3: a queue is used under its owner's lease (Accepted 2026-12-26 by the owner, Florian, through the coordinator)
 
-Status: **Proposed**. Not decided. The repository owner decides it; this text is for review only. Scope: queues (ADR-060) only.
+Status: **Accepted** 2026-12-26 by the owner (Florian), through the coordinator. Scope: queues (ADR-060) only.
 
 **Why.** §1.2 lets only the lease's consumer call. A queue has several users: its owner lists the producers that may send and the readers that may read. Under §1.2 a reader on the list who holds no lease is refused, so adding a reader to a queue has no effect.
 
