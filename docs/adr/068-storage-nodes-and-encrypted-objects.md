@@ -499,3 +499,20 @@ When a provider holds a tenant's volume, only the Agent has the data, so the Age
 - A provider's Agent can write a tenant's snapshot objects without holding the tenant's key, and only for one order.
 - A node that does not list the grant's key refuses the write, as it does for logs.
 - Until the owner decides, a volume on a provider cannot be snapshotted; the Agent refuses the order.
+
+## Amendment 5: a storage node follows a customer's key (Proposed, 2026-12-26)
+
+Status: **Proposed**. Merged with the code that uses it, once the repository owner accepts it.
+
+**Why.** An operator lists a customer by a key (`public_key` and `grant_key_id`). After a change of key (ADR-045 Amendment 12), the customer signs with another key. Without this amendment, the customer's logs would stop, and could not be read back, until every operator had changed its list by hand.
+
+**Rule.** For a node that reads the chain, the listed `public_key` names an account, and the key in force for that account acts for it.
+
+1. **Log grants (Amendment 2, point 2).** The account is the `consumer` of the lease that the grant names, read on the finalized chain, never an account taken from the grant. The node must list that account with a `grant_key_id`. The Ed25519 half of the grant's key must be the account's key in force at the same finalized head as the lease. The ML-DSA half must be the one the operator listed: the short id of the listed `public_key` joined to that half equals `grant_key_id`. So the operator changes nothing, and a customer who changes the key keeps the same ML-DSA key for grants.
+2. **The customer's own calls** (put, read, list, delete). The key of the connection must be the key in force for a listed account. A replaced key is refused, also when it is the listed one.
+3. **The replaced key's grants.** A log grant signed by the replaced key is still taken until 28,800 finalized blocks after the change, as the chain records it (`KeyHistory`), so that the logs do not stop while the customer signs a new one. It gives nothing else, and only the Agent it names can use it.
+4. **One customer.** Names, quota and limits stay those of the listed account. A change of key gives no second allowance and hides no object.
+5. **Failed reads.** The lease and the key are read at one finalized head. A read that fails, or an entry that does not decode, is a refusal that the writer retries. It never means "never changed".
+6. **A node that does not read the chain** takes no log grant (Amendment 2) and keeps to the listed keys: its operator changes the list by hand.
+
+**Tests required.** New key accepted and replaced key refused for each call of point 2, from the first finalized head that holds the change. A grant by the new key with the listed ML-DSA half is accepted; with another ML-DSA half, refused. The replaced key's grant is taken before 28,800 blocks and refused after, also after a restart and a second change. A failed read is refused. The quota is the same before and after the change. Logs written before the change are read with the new key.

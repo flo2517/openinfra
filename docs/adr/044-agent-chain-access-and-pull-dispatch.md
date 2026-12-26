@@ -755,23 +755,24 @@ Status: Accepted by the repository owner, 2026-12-25, after the security review.
 
 Status: Proposed. Not accepted. No code uses this read before the repository owner accepts it. This text is merged with the code that uses it.
 
-**Why.** ADR-045 Amendment 12 says that a customer's deliveries (an image layers part, a public address declaration, a log grant) are signed by the key in force for the customer's account, not by the account's first key. To check such a delivery, the Agent must read the key in force, as Amendment 9 already lets it do for function calls.
+**Why.** ADR-045 Amendment 12 says that a customer's deliveries (an image layers part, a public address declaration, a log grant, and the customer's composite key in a new spec or declaration) are signed by the key in force for the customer's account, not by the account's first key. To check such a delivery, the Agent must read the key in force, as Amendment 9 already lets it do for function calls.
 
 **Change to §2 (reads).** Add one row, with Amendment 9's row:
 
 | Storage | Used for |
 |---|---|
 | `pallet-keys::CurrentKey[account]` | the key in force for the `consumer` of a lease this Agent runs, to check a customer's signed delivery (ADR-045 Amendment 12) |
+| `pallet-keys::CurrentKey[account]`, `Rotations[account]` and `KeyHistory[account, n]`, in the storage node role | the key in force for a customer that the node lists, and until when a replaced key's log grant is still taken (ADR-068 Amendment 5) |
 
 **Rule.**
-- **Use.** Only to check a signature on a delivery that the lease's customer makes for a lease this Agent runs: an image layers part, a public address declaration, or a log grant. Any other use needs its own amendment.
-- **Whose key.** The account is the `consumer` of the finalized lease the delivery names, never an account taken from the delivery. The key is read only when the lease is `Active` and names this Agent.
+- **Use.** Only to check a signature on a delivery that the lease's customer makes for a lease this Agent runs: an image layers part, a public address declaration, a log grant, or the Ed25519 half of the customer's composite key in a new spec or declaration. The storage node role follows ADR-068 Amendment 5 instead of the next point. Any other use needs its own amendment.
+- **Whose key.** The account is the `consumer` of the finalized lease the delivery names, never an account taken from the delivery. The key is read only when the lease names this Agent and is `Created` or `Active`: the spec and the layers part are checked before the lease starts.
 - **No entry.** An entry that is absent means that the account never changed its key: the key in force is the account itself. A read that fails, or an entry that does not decode, is not "no entry".
 - **Head.** Finalized state only. The lease and the key are read at the same finalized head.
 - **Maximum age.** Refused when §5's bounds are passed, as in Amendment 9.
 - **Cache.** At most one finalized block: when the finalized head changes, the key is read again.
 - **When the chain cannot be read.** The delivery is refused. The Agent never falls back to a key it has seen before.
-- **What the Agent already applied.** A delivery the Agent applied before the key changed stays in use for at most 24 hours after the Agent first reads the change, and then ends. The period survives a restart of the Agent and a second change, and a clock set back does not extend it.
+- **What the Agent already applied.** A delivery the Agent applied before the key changed, and only those same bytes, stays in use after the Agent first reads the change for at most 24 hours or 28,800 finalized blocks, whichever ends first. A failed read does not end it sooner. The period survives a restart of the Agent and a second change, and a clock set back does not extend it.
 
 **What does not change.** No new write. No new request field. The accepted signature schemes stay those of ADR-067 and ADR-045.
 
@@ -781,5 +782,6 @@ Status: Proposed. Not accepted. No code uses this read before the repository own
 - A key in force for another account is refused.
 - A head older than the bound refuses the delivery.
 - An applied delivery is used for at most 24 hours after the first read of the change, also across a restart; a clock set back does not extend it.
+- A layers part and a spec are accepted while the lease is `Created`; no delivery is accepted for a lease that is over or names another Agent.
 
 **Effect on the rest of this ADR (on acceptance).** Amendment 9's rule for function calls is unchanged. This amendment adds the deliveries of ADR-045 Amendment 12 to §2.
