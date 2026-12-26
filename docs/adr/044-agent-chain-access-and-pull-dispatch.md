@@ -750,3 +750,36 @@ Status: Accepted by the repository owner, 2026-12-25, after the security review.
 - A key that is in force for another account is refused.
 - A head older than the bound refuses the call, with the old and with the new key.
 - After a rotation, the function handler receives the lease's `consumer` as the account.
+
+## Amendment 10 — reading a customer's current key for deliveries (Proposed, 2026-12-26)
+
+Status: Proposed. Not accepted. No code uses this read before the repository owner accepts it. This text is merged with the code that uses it.
+
+**Why.** ADR-045 Amendment 12 says that a customer's deliveries (an image layers part, a public address declaration, a log grant) are signed by the key in force for the customer's account, not by the account's first key. To check such a delivery, the Agent must read the key in force, as Amendment 9 already lets it do for function calls.
+
+**Change to §2 (reads).** Add one row, with Amendment 9's row:
+
+| Storage | Used for |
+|---|---|
+| `pallet-keys::CurrentKey[account]` | the key in force for the `consumer` of a lease this Agent runs, to check a customer's signed delivery (ADR-045 Amendment 12) |
+
+**Rule.**
+- **Use.** Only to check a signature on a delivery that the lease's customer makes for a lease this Agent runs: an image layers part, a public address declaration, or a log grant. Any other use needs its own amendment.
+- **Whose key.** The account is the `consumer` of the finalized lease the delivery names, never an account taken from the delivery. The key is read only when the lease is `Active` and names this Agent.
+- **No entry.** An entry that is absent means that the account never changed its key: the key in force is the account itself. A read that fails, or an entry that does not decode, is not "no entry".
+- **Head.** Finalized state only. The lease and the key are read at the same finalized head.
+- **Maximum age.** Refused when §5's bounds are passed, as in Amendment 9.
+- **Cache.** At most one finalized block: when the finalized head changes, the key is read again.
+- **When the chain cannot be read.** The delivery is refused. The Agent never falls back to a key it has seen before.
+- **What the Agent already applied.** A delivery the Agent applied before the key changed stays in use for at most 24 hours after the Agent first reads the change, and then ends. The period survives a restart of the Agent and a second change, and a clock set back does not extend it.
+
+**What does not change.** No new write. No new request field. The accepted signature schemes stay those of ADR-067 and ADR-045.
+
+**Tests required.**
+- A delivery signed by the new key is accepted, and by the replaced key refused, from the first finalized head that holds the change; before it, the reverse.
+- A customer who never changed its key is accepted, and a failed or undecodable read is refused, never taken as "never changed".
+- A key in force for another account is refused.
+- A head older than the bound refuses the delivery.
+- An applied delivery is used for at most 24 hours after the first read of the change, also across a restart; a clock set back does not extend it.
+
+**Effect on the rest of this ADR (on acceptance).** Amendment 9's rule for function calls is unchanged. This amendment adds the deliveries of ADR-045 Amendment 12 to §2.
