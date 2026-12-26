@@ -75,10 +75,17 @@ for repository in public.ecr.aws/docker/library/busybox mirror.gcr.io/library/bu
 done
 [[ -n "$busybox_source" ]] || fail "no registry gave busybox (not a product fault)"
 docker tag "$busybox_source" "127.0.0.1:${registry_port}/suite116/busybox:shared" || fail "could not tag busybox"
-push_out="$(docker push "127.0.0.1:${registry_port}/suite116/busybox:shared" 2>&1)" || { printf '%s\n' "$push_out" >&2; fail "could not push busybox"; }
+# busybox's own command exits at once, so the workload gets a derived image whose command keeps it running:
+# the row can then check that the signed container is RUNNING, not only that it was started.
+sleeper_ref="127.0.0.1:${registry_port}/suite116/sleeper:shared"
+docker build -q -t "$sleeper_ref" - >/dev/null <<EOF_DOCKERFILE || fail "could not build the sleeping workload image"
+FROM ${busybox_source}
+CMD ["sleep", "3600"]
+EOF_DOCKERFILE
+push_out="$(docker push "$sleeper_ref" 2>&1)" || { printf '%s\n' "$push_out" >&2; fail "could not push the sleeping workload image"; }
 digest="$(printf '%s\n' "$push_out" | sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\).*/\1/p' | head -1)"
 [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { printf '%s\n' "$push_out" >&2; fail "no digest from the push"; }
-image="127.0.0.1:${registry_port}/suite116/busybox@${digest}"
+image="127.0.0.1:${registry_port}/suite116/sleeper@${digest}"
 log "the workload image is $image"
 
 # --- the tenant's image key; its signer key id is the BLAKE2b-256 of the composite public key ----
