@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/envelopesig"
 	"github.com/openinfra/network/internal/hybridkem"
 )
@@ -158,7 +159,13 @@ func Submit(ctx context.Context, c *Client, opts SubmitOptions) (SubmitResult, e
 	if err != nil {
 		return result, err
 	}
-	if _, err := c.SignAndSubmit(ctx, call, nonce, version, genesis); err != nil {
+	// The finalized head before the submit: the extrinsic can only land after it.
+	startBlock, err := blockchainbridge.FinalizedEraAnchor(ctx, c.rpc)
+	if err != nil {
+		return result, fmt.Errorf("read the finalized head before the submit: %w", err)
+	}
+	submitted, err := c.SignAndSubmit(ctx, call, nonce, version, genesis)
+	if err != nil {
 		return result, fmt.Errorf("submit schedule_workload: %w", err)
 	}
 
@@ -173,6 +180,19 @@ func Submit(ctx context.Context, c *Client, opts SubmitOptions) (SubmitResult, e
 		poll = time.Second
 	}
 	leaseID, consumer, err := c.WaitForScheduledWorkload(ctx, result.SpecHash, timeout, poll)
+	if errors.Is(err, ErrTimedOut) {
+		if reason := c.refusalReason(ctx, submitted, startBlock.Number); reason != "" {
+			// Read the order once more: an order that is placed is never called refused, or the customer would
+			// order and pay twice.
+			placedLease, placedFor, placed, readErr := c.ScheduledWorkload(ctx, result.SpecHash)
+			if readErr == nil && !placed {
+				return result, errors.New(RefusalMessage(reason))
+			}
+			if readErr == nil {
+				leaseID, consumer, err = placedLease, placedFor, nil
+			}
+		}
+	}
 	if err != nil {
 		return result, fmt.Errorf("wait for the scheduling decision: %w (the request was submitted; re-running with the SAME spec bytes is the same request -- ADR-038 §2's idempotency returns the same decision)", err)
 	}
