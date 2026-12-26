@@ -283,21 +283,28 @@ row3_storage_node_down() {
 row4_agent_restart() {
   # Needs row 2. The stack's Agent restarts while its container writes; the read afterwards shows no false loss.
   stop_log_agent || { log "row 4: the log Agent did not stop"; return 1; }
+  # The "before" read is taken right after the stop, so it holds every line confirmed before the kill.
+  read_until_lines "$test_dir/row4-before.out" 3 || { log "row 4: the read right after the stop is short"; return 1; }
   launch_log_agent || { log "row 4: could not restart the log Agent"; return 1; }
   # A first read after the restart, then one that must hold more: those lines were sent by the restarted Agent.
   read_until_lines "$test_dir/row4-first.out" 3 || return 1
   read_until_lines "$test_dir/row4.out" "$(( $(line_numbers "$test_dir/row4-first.out" | wc -l) + 10 ))" || return 1
   # The Agent has no clean stop, so it declares the numbers it had reserved as a gap of unknown size (ADR-053 Amendment 5).
-  # That one gap may stand here, and no counted one; check_sequence then shows that no line is in fact missing.
-  # The reader must print that gap: a kill always leaves one, so a read without it is wrong too.
+  # The reader must print exactly one such gap, and it must sit at the stop: every line read before the stop comes
+  # before it, and no line read after the restart comes before it.
   if (( $(grep -c "^declared gap" "$test_dir/row4.out") != 1 )) \
     || grep "^declared gap" "$test_dir/row4.out" | grep -qv "an unknown number of lines may be missing"; then
     cat "$test_dir/row4.out" >&2
     log "row 4: the read after the restart does not report exactly one declared gap"
     return 1
   fi
+  local gap_at
+  gap_at="$(grep -n "^declared gap" "$test_dir/row4.out" | cut -d: -f1)"
+  head -n "$((gap_at - 1))" "$test_dir/row4.out" >"$test_dir/row4-before-gap.out"
+  diff <(line_numbers "$test_dir/row4-before.out") <(line_numbers "$test_dir/row4-before-gap.out") >/dev/null \
+    || { cat "$test_dir/row4.out" >&2; log "row 4: the declared gap is not at the stop: the lines before it differ from the read right after the stop"; return 1; }
   check_sequence "$test_dir/row4.out" 3 || { log "row 4: the lines read after the restart are not complete"; return 1; }
-  check_prefix "$test_dir/row2.out" "$test_dir/row4.out" || { log "row 4: the read lost or repeated lines read before the restart"; return 1; }
+  check_prefix "$test_dir/row4-before.out" "$test_dir/row4.out" || { log "row 4: the read lost or repeated lines read before the stop"; return 1; }
 }
 
 row5_key_rotation() {
