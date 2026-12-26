@@ -745,3 +745,12 @@ The skip is a dead-letter settle (Amendment 5): it needs a write quorum, it conc
 until retention ends, and the record keeps its hash so the next entry still continues the chain. It is not a gap: a quorum holds the
 entry, and the consumer has checked that the producer signed it. It cannot be undone, so the command's text says first to check the
 key file: the tool cannot tell a message for another reader from a key file that is the wrong one.
+
+## Amendment 10: E4 restated for reads under the owner's lease (Proposed, 2026-12-26)
+
+Status: **Proposed**. Not decided. It amends the test E4 of Amendment 2 and the rule it tests, through ADR-067 Amendment 3 (Proposed).
+
+E4 now reads: a Receive, Ack, dead-letter read or dead-letter list from a key that is on the queue's consumer list is accepted when the lease is live on this provider and belongs to the queue's owner; the same request from a key that is not on the list is refused by the node before the replay record is written; and a listed key with a lease of a third party, or with an ended lease, is refused.
+
+Before this text, E4 said a Receive from a caller who is not the lease consumer is refused. That is not the same rule: a listed reader who holds no lease of its own is refused by the old rule. The change is limited to queues. It does not change Append, the commitment, or the replica set.
+

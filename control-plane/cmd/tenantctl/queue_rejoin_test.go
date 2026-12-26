@@ -46,7 +46,7 @@ func openLiveNode(t *testing.T, dir string, consumer, genesis, provider [32]byte
 		Admissions: testAdmissions{admitted: &queueregistry.Admitted{
 			QueueID: []byte("orders"), AdmittedAt: 100,
 			Policy: tenantclient.QueuePolicy{ReplicationFactor: 3, WriteQuorum: 2, RetentionDays: 14, MaxReceives: 3, MaxBytes: 2 << 20,
-				Owner: [32]byte{1}, Producers: [][]byte{producer.PublicKey()}, Consumers: [][32]byte{consumer}},
+				Owner: consumer, Producers: [][]byte{producer.PublicKey()}, Consumers: [][32]byte{consumer}},
 		}},
 		Registry: testHead{height: 100},
 	}
