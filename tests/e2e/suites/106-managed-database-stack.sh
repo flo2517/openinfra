@@ -94,6 +94,7 @@ export_dev_chain_spec "$chain_spec_path" "/ip4/127.0.0.1/tcp/$(e2e_port BLOCKCHA
   || fail "chain spec export failed"
 
 # The XFS quota disk and its own Docker daemon (suite 93's helper). Everything below uses that daemon.
+env -u DOCKER_HOST docker network rm openinfra-isolated >/dev/null 2>&1 || true
 mdb_quota_docker_start || fail "the quota disk cannot be prepared on this runner (see above)"
 register_cleanup "mdb_quota_docker_stop"
 docker pull -q "$MDB_PG18_IMAGE" >/dev/null || fail "the pinned PostgreSQL 18 image cannot be pulled"
@@ -157,16 +158,20 @@ order_flags=(--chain "$chain" --mailboxes "$mailbox_url" --image "$MDB_PG18_IMAG
 log "1. the order prints the provider notice before anything is paid"
 "$tenantctl" database create --dir "$db_dir" --workload-id "$db_wid" --wallet "$work/owner.key" "${order_flags[@]}" \
   >"$work/order.txt" 2>&1 || true
-grep -q "a provider takes a managed database only when its database switch is on" "$work/order.txt" \
-  || fail "the notice was not printed before the order"
+notice_line="$(grep -n "a provider takes a managed database only when its database switch is on" "$work/order.txt" | head -1 | cut -d: -f1 || true)"
+[[ -n "$notice_line" ]] || fail "the notice was not printed by the order"
 db_lease="$(grep -oE 'lease[ =:]+[0-9]+' "$work/order.txt" | grep -oE '[0-9]+' | head -1 || true)"
 [[ -n "$db_lease" ]] || fail "the order does not name its lease (see $work/order.txt)"
+lease_line="$(grep -nE 'lease[ =:]+[0-9]+' "$work/order.txt" | head -1 | cut -d: -f1 || true)"
+(( notice_line < lease_line )) || fail "the notice is not printed before the lease is named"
 
 log "2. the lease is active; a customer container of the same tenant logs in by name, certificate checked"
 wait_until 300 5 "the database lease reads as active" bash -c "$tenantctl status --chain $chain --lease-id $db_lease | grep -qE 'state: +Active$'" \
   || fail "the database lease did not become active"
 db_container="$(docker ps -q --filter "label=openinfra.database-name=$db_wid" | head -1)"
 [[ -n "$db_container" ]] || fail "the database container of this lease is not running"
+sysid_before="$(docker exec "$db_container" pg_controldata /var/lib/postgresql/18/docker | sed -n 's/^Database system identifier: *//p')"
+[[ -n "$sysid_before" ]] || fail "the database's system identifier could not be read"
 db_ip="$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{if ne $k "bridge"}}{{$v.IPAddress}} {{end}}{{end}}' "$db_container" | awk '{print $1}')"
 [[ "$db_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "the database has no address on its tenant network"
 "$tenantctl" database connect --dir "$db_dir" --address "$db_ip" >"$work/connect.txt" 2>&1 \
@@ -220,15 +225,22 @@ pid_env_switch="$(sudo cat /proc/"$(agent_pid)"/environ | tr '\0' '\n' | grep -x
 wait_until 180 5 "the database serves its row with the switch off" read_row "$customer" \
   || fail "the database does not serve the row with the switch off"
 third_wid="$(workload_id)"
+volumes_before="$(docker volume ls -q | sort)"
 "$tenantctl" database create --dir "$work/db-new" --workload-id "$third_wid" --wallet "$work/owner.key" "${order_flags[@]}" \
   >"$work/off-create.txt" 2>&1 || true
 third_lease="$(grep -oE 'lease[ =:]+[0-9]+' "$work/off-create.txt" | grep -oE '[0-9]+' | head -1 || true)"
+[[ -n "$third_lease" ]] || fail "the new database's order names no lease (see $work/off-create.txt)"
 sleep 120
+third_status="$("$tenantctl" status --chain "$chain" --lease-id "$third_lease" 2>&1)" \
+  || fail "the new database's lease cannot be read: $third_status"
+if grep -qE 'state: +Active$' <<<"$third_status"; then
+  fail "the new database's lease became active with the switch off"
+fi
 if docker ps -aq --filter "label=openinfra.database-name=$third_wid" | grep -q .; then
   fail "a container was made for the new database with the switch off"
 fi
-if [[ -n "$third_lease" ]] && "$tenantctl" status --chain "$chain" --lease-id "$third_lease" 2>/dev/null | grep -qE 'state: +Active$'; then
-  fail "the new database's lease became active with the switch off"
+if [[ "$(docker volume ls -q | sort)" != "$volumes_before" ]]; then
+  fail "a volume was made for the new database with the switch off"
 fi
 
 log "6. the lease ends: the database container stops, and its volume is kept"
@@ -241,7 +253,9 @@ wait_until 180 5 "the database container has stopped" bash -c "! docker ps -q --
 docker volume inspect "$volume" >/dev/null 2>&1 || fail "the kept volume is gone before its 7 days"
 
 log "7. the kept volume still holds the data"
-docker run --rm -v "$volume:/data:ro" --entrypoint sh "$MDB_PG18_IMAGE" -c 'test -f /data/18/docker/PG_VERSION' \
-  || fail "the kept volume has no data"
+sysid_after="$(docker run --rm -v "$volume:/data:ro" --entrypoint sh "$MDB_PG18_IMAGE" -c 'pg_controldata /data/18/docker' \
+  | sed -n 's/^Database system identifier: *//p')"
+[[ -n "$sysid_after" && "$sysid_after" == "$sysid_before" ]] \
+  || fail "the kept volume is not the data of the database that ran (identifier $sysid_after, expected $sysid_before)"
 
 log "PASS"
