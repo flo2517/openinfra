@@ -82,7 +82,7 @@ type replicaNode struct {
 
 // startFiveNodes writes each replica's key and certificate to disk and starts it through
 // openNode, the same start-up the queuenode program uses.
-func startFiveNodes(t *testing.T, genesis [32]byte, reg fakeRegistry, consumer [32]byte,
+func startFiveNodes(t *testing.T, genesis [32]byte, reg fakeRegistry, owner [32]byte,
 	bundle *queueregistry.Bundle, providers []ed25519.PrivateKey) []*replicaNode {
 	t.Helper()
 	now := time.Now()
@@ -116,8 +116,8 @@ func startFiveNodes(t *testing.T, genesis [32]byte, reg fakeRegistry, consumer [
 		if _, err := admissions.Install(reg, bundle); err != nil {
 			t.Fatal(err)
 		}
-		// Each node gets its own lease, for its own provider (QG64).
-		leases := fakeLeases{consumer: consumer, provider: provider, holders: holders}
+		// Each node gets its own lease of the queue's owner, for its own provider.
+		leases := fakeLeases{consumer: owner, provider: provider, holders: holders}
 		node, store, err := openNode(nodeSetup{MaxQueueBytes: 1 << 30, MaxTotalBytes: 8 << 30,
 			PresentKey: func(_ context.Context, account [32]byte) ([32]byte, error) { return account, nil },
 			ListenAddr: "127.0.0.1:0", StoreDir: filepath.Join(dir, "store"), StateDir: stateDir,
@@ -272,7 +272,7 @@ func newFive(t *testing.T, producerVersion uint32, far int) *fiveEnv {
 	}
 	rec := queueregistry.Record{Found: true, Commitment: commitment, Version: 1}
 	reg := fakeRegistry{rec: rec, height: 100}
-	nodes := startFiveNodes(t, genesis, reg, consumer, bundle, provKeys)
+	nodes := startFiveNodes(t, genesis, reg, owner, bundle, provKeys)
 
 	keys := map[[32]byte][32]byte{}
 	entries := make([]queuequorum.ReplicaEntry, 0, len(nodes))

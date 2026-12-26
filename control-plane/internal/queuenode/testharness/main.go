@@ -131,7 +131,7 @@ func main() {
 		Admissions: admissions{&queueregistry.Admitted{
 			QueueID: queueID, AdmittedAt: 100,
 			Policy: tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 14, MaxReceives: 3, MaxBytes: 2 << 20,
-				Owner: [32]byte{1}, Producers: [][]byte{producer.PublicKey()}, Consumers: [][32]byte{consumer}},
+				Owner: consumer, Producers: [][]byte{producer.PublicKey()}, Consumers: [][32]byte{consumer}},
 		}},
 		Registry: head{height: 100},
 	})

@@ -47,7 +47,7 @@ type replicasFile struct {
 type replicaFileEntry struct {
 	Provider    string          `json:"provider"`    // 64 hex characters: the provider's account
 	URL         string          `json:"url"`         // host:port of the replica's queue service
-	LeaseID     uint64          `json:"lease_id"`    // the lease the tenant holds on this replica's provider (QG64)
+	LeaseID     uint64          `json:"lease_id"`    // the lease the queue's owner holds on this replica's provider
 	Certificate json.RawMessage `json:"certificate"` // the replica certificate, as the Agent wrote it
 }
 
@@ -253,7 +253,7 @@ func openQuorumSend(ctx context.Context, bundle *queueregistry.Bundle, routes []
 		if err != nil {
 			return queuereplica.Certificate{}, err
 		}
-		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds))
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds), nodeWords())
 		if err != nil {
 			return queuereplica.Certificate{}, err
 		}
@@ -315,7 +315,7 @@ func openQuorumSend(ctx context.Context, bundle *queueregistry.Bundle, routes []
 			setup.close()
 			return nil, err
 		}
-		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds),
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds), nodeWords(),
 			grpc.WithUnaryInterceptor(callerAuthInterceptor(func(method string, body []byte) (map[string]string, error) {
 				return sign(r.Provider, leaseOf[r.Provider], method, body)
 			})))

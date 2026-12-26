@@ -52,7 +52,7 @@ func startReplica(t *testing.T, consumer, genesis, provider [32]byte, producers 
 		Admissions: testAdmissions{admitted: &queueregistry.Admitted{
 			AdmittedAt: 1 << 62,
 			Policy: tenantclient.QueuePolicy{ReplicationFactor: 3, WriteQuorum: 2, RetentionDays: 14, MaxReceives: 3, MaxBytes: 2 << 20,
-				Owner: [32]byte{1}, Producers: producers, Consumers: [][32]byte{consumer}},
+				Owner: consumer, Producers: producers, Consumers: [][32]byte{consumer}},
 		}},
 		Registry: heightHead{h: h},
 	})

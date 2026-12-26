@@ -143,7 +143,7 @@ func TestQueueSendOverTLSAcrossRealProcesses(t *testing.T) {
 	for i := range accounts {
 		l := make([]byte, 105)
 		copy(l, accounts[i][:])
-		copy(l[32:], tenant)
+		copy(l[32:], pol.Owner[:]) // the lease belongs to the queue owner
 		binary.LittleEndian.PutUint32(l[100:], 100000)
 		l[104] = 1
 		chain.kv[strings.ToLower(blockchainbridge.LeaseStorageKey(uint64(i+1)))] = "0x" + h(l)
