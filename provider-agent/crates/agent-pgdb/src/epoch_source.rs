@@ -639,6 +639,33 @@ impl PgDatabaseAdmission {
 
 #[async_trait::async_trait]
 impl agent_api::specdelivery::DatabaseAdmission for PgDatabaseAdmission {
+    fn serves_held(
+        &self,
+        block: &agent_api::proto::DatabaseBlock,
+        lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+    ) -> bool {
+        // The group's record names one holder. It serves this lease only when that record is for this
+        // lease, has its container, and is not withdrawn. An unfinished setup is not served here: it
+        // goes to the placement's recovery, which is not run with the switch off.
+        let Ok(group) = agent_chain::epoch_reader::check_group_id(&block.group_id) else {
+            return false;
+        };
+        let Ok(Some(holder)) = self
+            .state
+            .database_group_holder(&lease.tenant.account(), &group)
+        else {
+            return false;
+        };
+        match self.state.workload(&holder) {
+            Ok(record) => {
+                record.lease_id == lease.lease_id
+                    && record.phase != agent_core::local_state::WorkloadPhase::Stopped
+                    && record.container_id.is_some()
+            }
+            Err(_) => false,
+        }
+    }
+
     async fn admit(
         &self,
         block: &agent_api::proto::DatabaseBlock,
@@ -1036,6 +1063,71 @@ impl agent_api::specdelivery::DatabaseAdmission for DeferredAdmission {
 
     fn accepting_new(&self) -> bool {
         self.current().is_some_and(|inner| inner.accepting_new())
+    }
+
+    fn serves_held(
+        &self,
+        block: &agent_api::proto::DatabaseBlock,
+        lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+    ) -> bool {
+        self.current()
+            .is_some_and(|inner| inner.serves_held(block, lease))
+    }
+
+    fn closed_reason(&self) -> String {
+        match self.current() {
+            Some(inner) => inner.closed_reason(),
+            None => "the managed database path has not started yet: nothing was created".into(),
+        }
+    }
+}
+
+/// The refusal of a new database while the switch is off (ADR-058).
+pub const SWITCH_OFF_REFUSAL: &str =
+    "managed databases are off on this Agent (ADR-058): no new database is admitted, so nothing was created";
+
+/// ADR-058, switch off: the admission stays attached while a database is held, so that the held
+/// lease's delivery is served from its record. It takes no new database: the check is made here too,
+/// before anything is placed, so a new one is refused even if a caller skips the decision.
+pub struct SwitchOffAdmission {
+    pub inner: std::sync::Arc<dyn agent_api::specdelivery::DatabaseAdmission>,
+}
+
+#[async_trait::async_trait]
+impl agent_api::specdelivery::DatabaseAdmission for SwitchOffAdmission {
+    async fn admit(
+        &self,
+        block: &agent_api::proto::DatabaseBlock,
+        lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+        secrets: &[agent_api::proto::SecretFile],
+    ) -> Result<agent_api::specdelivery::AdmittedDatabase, String> {
+        if !self.inner.serves_held(block, lease) {
+            return Err(SWITCH_OFF_REFUSAL.into());
+        }
+        self.inner.admit(block, lease, secrets).await
+    }
+
+    async fn withdraw(
+        &self,
+        lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+    ) -> Result<(), String> {
+        self.inner.withdraw(lease).await
+    }
+
+    fn accepting_new(&self) -> bool {
+        false
+    }
+
+    fn serves_held(
+        &self,
+        block: &agent_api::proto::DatabaseBlock,
+        lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+    ) -> bool {
+        self.inner.serves_held(block, lease)
+    }
+
+    fn closed_reason(&self) -> String {
+        SWITCH_OFF_REFUSAL.into()
     }
 }
 

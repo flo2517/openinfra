@@ -3034,8 +3034,14 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                                  host reboot in this build, because its encrypted copy is not in it yet"
                             );
                         } else {
+                            // ADR-058: off means no new one. The held ones are served from their records, so the
+                            // admission stays attached for them; SwitchOffAdmission refuses every other lease.
+                            let inner: Arc<dyn agent_api::specdelivery::DatabaseAdmission> = deferred;
+                            handler = handler.with_database_admission(Arc::new(
+                                agent_pgdb::epoch_source::SwitchOffAdmission { inner },
+                            ));
                             info!(
-                                "managed databases are off: no new one is admitted; the held ones keep their maintenance"
+                                "managed databases are off: no new one is admitted; the held ones are served and kept"
                             );
                         }
                     }

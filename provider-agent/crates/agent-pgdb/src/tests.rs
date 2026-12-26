@@ -6117,6 +6117,79 @@ mod start_pass_tests {
             .count()
     }
 
+    /// ADR-058, switch off: a held lease is served from its record (its container, nothing created); a
+    /// lease that holds nothing, or whose record is for another lease, is refused and creates nothing.
+    #[tokio::test]
+    async fn switch_off_serves_only_the_held_lease_from_its_record() {
+        let h = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+            hang: false,
+        });
+        let block = agent_api::proto::DatabaseBlock {
+            engine: "postgresql".into(),
+            version: 18,
+            image: DIGEST.into(),
+            members: 1,
+            storage_bytes: 1 << 30,
+            memory_bytes: 512 << 20,
+            nano_cpus: 1_000_000_000,
+            pids_limit: 256,
+            username: "tenant".into(),
+            database: "app".into(),
+            server_key: vec![9u8; 32],
+            reuse_lease_id: String::new(),
+            group_id: vec![7u8; 32],
+        };
+        let group = agent_chain::epoch_reader::check_group_id(&block.group_id).expect("group");
+        let tenant = TenantAccount::from_committed_lease([7u8; 32]);
+        assert!(h
+            .state
+            .claim_database_group(&tenant.account(), &group, DATABASE_ID)
+            .expect("claim"));
+        let held = agent_api::specdelivery::VerifiedDatabaseLease {
+            lease_id: "7".to_string(),
+            workload_id: "switch-off-held".to_string(),
+            tenant,
+            lease_end_unix: 1_700_000_000,
+            lease_active: true,
+            resource_hash: [0x33; 32],
+        };
+        let other = agent_api::specdelivery::VerifiedDatabaseLease {
+            lease_id: "8".to_string(),
+            ..held.clone()
+        };
+        let closed = crate::epoch_source::SwitchOffAdmission {
+            inner: Arc::new(h.admission),
+        };
+        use agent_api::specdelivery::DatabaseAdmission as _;
+        assert!(closed.serves_held(&block, &held), "the held lease is served");
+        assert!(!closed.serves_held(&block, &other), "another lease is not");
+        assert!(!closed.accepting_new());
+        let served = closed
+            .admit(&block, &held, &[])
+            .await
+            .expect("a held database is served with the switch off");
+        assert_eq!(served.container_id, "c-1");
+        assert!(!served.created_here);
+        let refused = closed
+            .admit(&block, &other, &[])
+            .await
+            .expect_err("a new database is refused with the switch off");
+        assert_eq!(refused, crate::epoch_source::SWITCH_OFF_REFUSAL);
+        let created: Vec<String> = h
+            .engine
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.starts_with("create"))
+            .cloned()
+            .collect();
+        assert!(created.is_empty(), "{created:?}");
+    }
+
     /// DP50 / A: the start pass starts nothing while the fence's own record holds the database stopped, and
     /// starts it again once the fence has cleared the record.
     #[tokio::test]
