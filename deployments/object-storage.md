@@ -137,6 +137,19 @@ tenantctl object grant $base --root root.seed \
 - Keep `storage.key.mldsa` with `storage.key`. It is not encrypted, even when the key is a password-protected keystore. It signs nothing without the storage key. If you lose it, run `grant-key` again and give operators the new id.
 - The genesis hash in the grant is read from `--chain`; `--genesis` makes the command refuse any other.
 
+## After you change your key
+
+A storage node that reads the chain follows `tenantctl keys rotate` by itself ([ADR-068 Amendment 5](../docs/adr/068-storage-nodes-and-encrypted-objects.md)): when your storage key is your account's key, use the new key with `--key` once the change is finalized. The operators keep listing your account, and your objects and quota stay. The replaced key makes no more calls; grants it signed are still taken for 28,800 blocks, about two days.
+
+To keep signing grants, copy the ML-DSA half next to the new key, so that the id the operators list still matches:
+
+```sh
+cp old.key.mldsa new.key.mldsa
+tenantctl object grant-key --key new.key --account <your account>   # prints the same id as before
+```
+
+A storage key of its own, made with `keystore new`, is not your account's key and does not change with it. Ask the operator of a node that reads no chain to list your new key.
+
 ## Upgrading
 
 The object index is now authenticated as a whole, not only entry by entry. For an index made by an earlier `tenantctl`:
