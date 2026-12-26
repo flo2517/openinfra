@@ -1,7 +1,6 @@
 package blockchainbridge
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 )
@@ -34,21 +33,17 @@ func ActingAccount(ctx context.Context, rpc *RPCClient, key [32]byte) ([32]byte,
 		if len(current) != 32 {
 			return account, fmt.Errorf("Keys.CurrentKey is %d bytes, want 32", len(current))
 		}
-		present = [32]byte{}
 		copy(present[:], current)
 	}
-	if !bytes.Equal(present[:], key[:]) {
+	if present != key {
 		return account, ErrNotPresentKey
 	}
 	return account, nil
 }
 
-// ActAsCall wraps call so that the key which signs it acts for account: Keys.act_as(account, call). A balance transfer
-// is not wrapped, as on the Registrar (signedCall).
+// ActAsCall wraps call so that the key which signs it acts for account: Keys.act_as(account, call). Every call is
+// wrapped, a transfer too: unwrapped, it would move the key's own balance instead of the account's.
 func ActAsCall(account [32]byte, call []byte) []byte {
-	if len(call) > 0 && call[0] == balancesPalletIndex {
-		return call
-	}
 	wrapped := []byte{keysPalletIndex, keysActAsCallIndex}
 	wrapped = append(wrapped, account[:]...)
 	return append(wrapped, call...)

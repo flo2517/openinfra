@@ -149,7 +149,11 @@ type Client struct {
 	rpc        *blockchainbridge.RPCClient
 	httpClient *http.Client
 	privateKey ed25519.PrivateKey
-	account    [32]byte
+	// signer is the seed's public key: it signs, and its own nonce and balance pay the fee.
+	signer [32]byte
+	// account is the account the calls are for: the signer's own, or, after ActForItsAccount, the account whose key
+	// it now is (ADR-049 Amendment 6).
+	account [32]byte
 	// pinned, when set, is the one chain genesis this client signs for (see PinGenesis).
 	pinned *[32]byte
 	// extrinsicOutcome, when set, replaces blockchainbridge.ExtrinsicOutcome
@@ -173,7 +177,7 @@ func NewClient(endpoint string, seed []byte, httpClient *http.Client) (*Client, 
 		return nil, fmt.Errorf("chain RPC client: %w", err)
 	}
 	privateKey := ed25519.NewKeyFromSeed(seed)
-	return &Client{rpc: rpc, httpClient: httpClient, privateKey: privateKey, account: account}, nil
+	return &Client{rpc: rpc, httpClient: httpClient, privateKey: privateKey, signer: account, account: account}, nil
 }
 
 // HTTPClient exposes the client's HTTP transport (the mailbox PUTs ride it:
@@ -202,7 +206,45 @@ func AccountFromSeed(seed []byte) ([32]byte, error) {
 	return account, nil
 }
 
-// Account is the tenant's on-chain account (the seed's public key).
+// ErrActsForAnotherAccount refuses to sign with a key that a rotation put in force for another account, in a command
+// that would treat the key as the account.
+var ErrActsForAnotherAccount = errors.New("tenantclient: this key is the key in force of another account since `keys rotate`, and this command can't act for that account yet; nothing was signed")
+
+// ActForItsAccount makes the client act for the account its key was rotated in for, if any: Account then is that
+// account, and every call is sent through Keys.act_as. A key that is no longer in force is refused. Call it before
+// Account is read. Only for a command whose every step works for a rotated account: a workload's delivery and a
+// queue's setup are still signed by the account's first key, so those commands must not call it.
+func (c *Client) ActForItsAccount(ctx context.Context) error {
+	account, err := c.actingAccount(ctx)
+	if err != nil {
+		return err
+	}
+	c.account = account
+	return nil
+}
+
+func (c *Client) actingAccount(ctx context.Context) ([32]byte, error) {
+	account, err := blockchainbridge.ActingAccount(ctx, c.rpc, c.signer)
+	if err != nil {
+		return account, fmt.Errorf("tenantclient: which account this key acts for: %w; nothing was signed", err)
+	}
+	return account, nil
+}
+
+// refuseRotatedDelivery stops an order before it is paid when the key was rotated in for another account: a mailbox
+// takes a lease's envelope only under the first key of the lease's account, so the order could not be delivered.
+func (c *Client) refuseRotatedDelivery(ctx context.Context) error {
+	account, err := c.actingAccount(ctx)
+	if err != nil {
+		return err
+	}
+	if account != c.signer {
+		return ErrActsForAnotherAccount
+	}
+	return nil
+}
+
+// Account is the account the calls are for: the seed's public key, or the account it acts for (ActForItsAccount).
 func (c *Client) Account() [32]byte {
 	return c.account
 }
@@ -260,7 +302,7 @@ func (c *Client) EnsureVersion(ctx context.Context) error {
 // nonce would reuse the nonce of a pending transaction, and the pool would refuse
 // it as outdated. An absent account has nonce 0, which the node reports itself.
 func (c *Client) AccountNonce(ctx context.Context) (uint64, error) {
-	return c.rpc.AccountNextIndex(ctx, SS58Address(c.account))
+	return c.rpc.AccountNextIndex(ctx, SS58Address(c.signer))
 }
 
 // ScheduleParams is schedule_workload's argument set (the tenant's request).
@@ -409,18 +451,21 @@ func (c *Client) SignAndSubmit(
 	if err != nil {
 		return "", fmt.Errorf("mortal era anchor: %w", err)
 	}
-	// The key signs for the account it acts for: a key rotated in for a customer's account wraps the call in
-	// act_as, and a rotated-out key is refused before anything is signed (ADR-049 Amendment 6).
-	acting, err := blockchainbridge.ActingAccount(ctx, c.rpc, c.account)
+	// Read again for every call: the caller's checks were made for c.account, so a key that acts for another one is
+	// refused here rather than charged to it.
+	acting, err := c.actingAccount(ctx)
 	if err != nil {
-		return "", fmt.Errorf("the account this key acts for cannot be read as the present key; not sending: %w", err)
+		return "", err
 	}
 	if acting != c.account {
+		return "", ErrActsForAnotherAccount
+	}
+	if acting != c.signer {
 		call = blockchainbridge.ActAsCall(acting, call)
 	}
 	payload := signingPayload(call, nonce, version, genesis, anchor)
 	signature := ed25519.Sign(c.privateKey, payload)
-	extrinsic := BuildSignedExtrinsic(c.account, call, nonce, signature, anchor)
+	extrinsic := BuildSignedExtrinsic(c.signer, call, nonce, signature, anchor)
 	hash, err := c.rpc.SubmitExtrinsic(ctx, "0x"+hex.EncodeToString(extrinsic))
 	var rpcError *blockchainbridge.RPCError
 	if errors.As(err, &rpcError) && rpcError.Code == poolAlreadyImportedCode {

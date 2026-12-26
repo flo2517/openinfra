@@ -264,11 +264,14 @@ func runEscrowFund(ctx context.Context, req escrowFundRequest, stdin io.Reader, 
 	if err != nil {
 		return err
 	}
-	signer := client.Account()
 	genesis, err := resolveSigningGenesis(ctx, client, req.wallet, req.genesis, os.Stderr)
 	if err != nil {
 		return err
 	}
+	if err := client.ActForItsAccount(ctx); err != nil {
+		return err
+	}
+	signer := client.Account()
 	lease, leaseFound, err := client.Lease(ctx, req.lease)
 	if err != nil {
 		return fmt.Errorf("read lease %d: %w", req.lease, err)

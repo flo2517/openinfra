@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -33,6 +34,16 @@ func TestRotatedKeySubmitsForItsAccount(t *testing.T) {
 	}
 
 	call := EncodeRequestCompletionCall(7)
+	// Without ActForItsAccount the command's checks are made for the key itself: refused before signing.
+	if _, err := client.SubmitCall(context.Background(), call); !errors.Is(err, ErrActsForAnotherAccount) || len(chain.submitted) != 0 {
+		t.Fatalf("a rotated key was used as its own account: %v, %d submitted", err, len(chain.submitted))
+	}
+	if err := client.ActForItsAccount(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if client.Account() != oldAccount {
+		t.Fatalf("the client acts for %x, want the customer's account %x", client.Account(), oldAccount)
+	}
 	if _, err := client.SubmitCall(context.Background(), call); err != nil {
 		t.Fatalf("the rotated key's call was refused: %v", err)
 	}
@@ -96,6 +107,9 @@ func TestRotatedKeyStopsALeaseOpenedBeforeTheRotation(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if err := client.ActForItsAccount(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	got, err := client.Stop(context.Background(), leaseID, 10*time.Second)
 	if err != nil {
 		t.Fatalf("the rotated key could not stop the customer's lease: %v", err)
@@ -107,5 +121,41 @@ func TestRotatedKeyStopsALeaseOpenedBeforeTheRotation(t *testing.T) {
 	wrapped = append(wrapped, EncodeRequestCompletionCall(leaseID)...)
 	if len(chain.submitted) != 1 || !strings.Contains(chain.submitted[0], hex.EncodeToString(wrapped)) {
 		t.Fatalf("the stop was not sent for the customer's account (%d submitted)", len(chain.submitted))
+	}
+}
+
+// A workload's envelope is still accepted only under the account's first key, so an order from a rotated key would be
+// paid and never delivered. It is refused before anything is signed, whether or not the client acts for the account.
+func TestARotatedKeyPaysForNoOrderItCannotDeliver(t *testing.T) {
+	newSeed := bytes.Repeat([]byte{2}, 32)
+	oldAccount, _ := AccountFromSeed(bytes.Repeat([]byte{1}, 32))
+	newAccount, _ := AccountFromSeed(newSeed)
+	for _, acts := range []bool{false, true} {
+		chain := newFakeChain()
+		chain.storage[blockchainbridge.MapStorageKey("Keys", "IdentityOfKey", newAccount[:])] = oldAccount[:]
+		chain.storage[blockchainbridge.MapStorageKey("Keys", "CurrentKey", oldAccount[:])] = newAccount[:]
+		server := httptest.NewServer(chain.handler())
+		client, err := NewClient(server.URL, newSeed, &http.Client{Timeout: 5 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if acts {
+			if err := client.ActForItsAccount(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, err = Submit(context.Background(), client, SubmitOptions{})
+		if !errors.Is(err, ErrActsForAnotherAccount) || len(chain.submitted) != 0 {
+			t.Errorf("Submit (acts for its account: %v): %v, %d submitted", acts, err, len(chain.submitted))
+		}
+		_, err = SubmitGroup(context.Background(), client, GroupSubmitOptions{
+			Replicas: []SpecInputs{groupSpec("11111111-2222-4333-8444-555555555555")},
+			Salts:    [][]byte{bytes.Repeat([]byte{3}, SaltLen)},
+			Params:   groupParams("http://127.0.0.1:1"),
+		})
+		if !errors.Is(err, ErrActsForAnotherAccount) || len(chain.submitted) != 0 {
+			t.Errorf("SubmitGroup (acts for its account: %v): %v, %d submitted", acts, err, len(chain.submitted))
+		}
+		server.Close()
 	}
 }

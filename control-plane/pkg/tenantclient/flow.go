@@ -111,6 +111,10 @@ func Submit(ctx context.Context, c *Client, opts SubmitOptions) (SubmitResult, e
 		return result, err
 	}
 
+	if err := c.refuseRotatedDelivery(ctx); err != nil {
+		return result, err
+	}
+
 	// -- Step 0: the spec's limits are checked once, before anything is signed.
 	if err := ValidateSpecLimits(opts.Spec); err != nil {
 		return result, err
