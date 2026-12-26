@@ -205,9 +205,11 @@ if grep -q "did not answer" "$test_dir/submit-A.out"; then fail "row A: a mailbo
 fund_lease "$lease_a" "$agent_account" A
 # The order is accepted; the row passes only when the signed image really runs (RUNNING means a container id is set).
 if [[ -n "$workload_a" ]]; then
-  wait_until 300 5 "row A: the signed workload to be RUNNING" \
-    container_runs "$workload_a" \
-    || fail "row A: the signed workload did not reach RUNNING (see $agent_dir/start.log)"
+  if ! wait_until 300 5 "row A: the signed workload to be RUNNING" container_runs "$workload_a"; then
+    echo "row A: the Agent's delivery, refusal and deploy lines:" >&2
+    grep -iE "pull watcher|delivery|refus|deploy|signature|signer|lease|ERROR|WARN" "$agent_dir/start.log" | tail -n 60 >&2 || true
+    fail "row A: the signed workload did not reach RUNNING"
+  fi
 else
   fail "row A: could not read the workload id from the submit output"
 fi
