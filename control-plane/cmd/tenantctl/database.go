@@ -25,6 +25,9 @@ func runDatabase(args []string, stdout, stderr io.Writer) error {
 	if len(args) > 0 && args[0] == "remove-record" {
 		return runDatabaseRemoveRecord(args[1:], stdout, stderr)
 	}
+	if len(args) > 0 && args[0] == "record-held" {
+		return runDatabaseRecordHeld(args[1:], stdout, stderr)
+	}
 	if len(args) == 0 || args[0] != "create" {
 		fmt.Fprintln(stderr, databaseUsage)
 		return errors.New("a `database` subcommand is required (`create`, `connect` or `remove-record`)")
