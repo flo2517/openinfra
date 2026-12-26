@@ -495,7 +495,7 @@ jobs:
             # blocks, about 30 minutes) before its reward row; suite 84 waits for block 540;
             # suites 88 and 89 (K6) wait for validator rounds to close.
             suite_limit=1800
-            case " $name " in *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 00-"*|*" 76-"*|*" 80-"*|*" 84-"*|*" 85-"*|*" 86-"*|*" 87-"*|*" 88-"*|*" 91-"*|*" 92-"*|*" 95-"*|*" 97-"*|*" 99-"*|*" 10-"*|*" 20-"*|*" 50-"*|*" 96-"*|*" 98-"*|*" 103-"*|*" 105-"*|*" 113-"*) suite_limit=3600 ;; esac
+            case " $name " in *" 108-"*) suite_limit=3600 ;; *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 00-"*|*" 76-"*|*" 80-"*|*" 84-"*|*" 85-"*|*" 86-"*|*" 87-"*|*" 88-"*|*" 91-"*|*" 92-"*|*" 95-"*|*" 97-"*|*" 99-"*|*" 10-"*|*" 20-"*|*" 50-"*|*" 96-"*|*" 98-"*|*" 103-"*|*" 105-"*|*" 113-"*) suite_limit=3600 ;; esac
             out="$RUNNER_TEMP/suite-output-$name.txt"
             E2E_FUNCTIONS="$fn" E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" \
               E2E_SUITE_TIMEOUT_SECONDS="$suite_limit" tests/e2e/run.sh "$name" 2>&1 | tee "$out" || rc=$?
@@ -881,7 +881,7 @@ jobs:
             case " $name " in *" 98-"*) fn=1 ;; esac
             rc=0
             suite_limit=1800
-            case " $name " in *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 00-"*|*" 76-"*|*" 80-"*|*" 84-"*|*" 85-"*|*" 86-"*|*" 87-"*|*" 88-"*|*" 91-"*|*" 92-"*|*" 95-"*|*" 97-"*|*" 99-"*|*" 10-"*|*" 20-"*|*" 50-"*|*" 96-"*|*" 98-"*|*" 105-"*|*" 113-"*) suite_limit=3600 ;; esac
+            case " $name " in *" 108-"*) suite_limit=3600 ;; *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 00-"*|*" 76-"*|*" 80-"*|*" 84-"*|*" 85-"*|*" 86-"*|*" 87-"*|*" 88-"*|*" 91-"*|*" 92-"*|*" 95-"*|*" 97-"*|*" 99-"*|*" 10-"*|*" 20-"*|*" 50-"*|*" 96-"*|*" 98-"*|*" 105-"*|*" 113-"*) suite_limit=3600 ;; esac
             out="$RUNNER_TEMP/suite-output-$name.txt"
             E2E_FUNCTIONS="$fn" E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" \
               E2E_SUITE_TIMEOUT_SECONDS="$suite_limit" tests/e2e/run.sh "$name" 2>&1 | tee "$out" || rc=$?

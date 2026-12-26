@@ -345,6 +345,7 @@ func runOffer(args []string) error {
 	accountFlag := fs.String("account", "", "the provider's 64-hex chain account whose Offers entry to read")
 	rpc := fs.String("rpc", defaultRPCURL(), "the chain node's JSON-RPC endpoint (loopback; test-side reference read)")
 	timeout := fs.Duration("timeout", 30*time.Second, "per-RPC deadline")
+	requireVM := fs.Bool("require-vm", false, "exit absent (4) until the offer declares virtualization_capable")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -389,12 +390,18 @@ func runOffer(args []string) error {
 		fmt.Printf("OFFER_MALFORMED storage value is not hex: %v\n", err)
 		os.Exit(exitMalformed)
 	}
-	cpu, ram, storageGB, err := decodeResourceOfferShape(decodedValue)
+	cpu, ram, storageGB, virtualization, err := decodeResourceOffer(decodedValue)
 	if err != nil {
 		fmt.Printf("OFFER_MALFORMED %v\n", err)
 		os.Exit(exitMalformed)
 	}
-	fmt.Printf("OFFER_PRESENT cpu=%d ram=%d storage=%d\n", cpu, ram, storageGB)
+	if *requireVM && !virtualization {
+		// The Announce step creates the offer before DeclareAttributes sets virtualization_capable,
+		// and the chain refuses a VM order until it is set. Absent (retry) until it is.
+		fmt.Printf("OFFER_NO_VM cpu=%d ram=%d storage=%d virtualization=false\n", cpu, ram, storageGB)
+		os.Exit(exitAbsent)
+	}
+	fmt.Printf("OFFER_PRESENT cpu=%d ram=%d storage=%d virtualization=%t\n", cpu, ram, storageGB, virtualization)
 	return nil
 }
 
@@ -407,9 +414,9 @@ func runOffer(args []string) error {
 // announce_offer's call arguments do not. Any deviation from this shape is a
 // malformed value (the runtime's layout drifted), never a guessed decode; the
 // test reads the bytes the runtime itself wrote.
-func decodeResourceOfferShape(data []byte) (cpu uint32, ram uint64, storageGB uint64, err error) {
+func decodeResourceOffer(data []byte) (cpu uint32, ram uint64, storageGB uint64, virtualization bool, err error) {
 	if len(data) < 20 {
-		return 0, 0, 0, fmt.Errorf("ResourceOffer is %d bytes, shorter than its 20-byte fixed prefix", len(data))
+		return 0, 0, 0, false, fmt.Errorf("ResourceOffer is %d bytes, shorter than its 20-byte fixed prefix", len(data))
 	}
 	cpu = binary.LittleEndian.Uint32(data[0:4])
 	ram = binary.LittleEndian.Uint64(data[4:12])
@@ -428,23 +435,30 @@ func decodeResourceOfferShape(data []byte) (cpu uint32, ram uint64, storageGB ui
 	}
 	for _, field := range [2]string{"capabilities", "zone"} {
 		if err := skipBytes(field); err != nil {
-			return 0, 0, 0, err
+			return 0, 0, 0, false, err
 		}
 	}
 	if len(data)-pos < 2 {
-		return 0, 0, 0, fmt.Errorf("ResourceOffer has %d bytes past zone, too few for virtualization_capable and gpu_count", len(data)-pos)
+		return 0, 0, 0, false, fmt.Errorf("ResourceOffer has %d bytes past zone, too few for virtualization_capable and gpu_count", len(data)-pos)
 	}
 	if data[pos] > 1 {
-		return 0, 0, 0, fmt.Errorf("ResourceOffer virtualization_capable is 0x%02x, not a SCALE bool", data[pos])
+		return 0, 0, 0, false, fmt.Errorf("ResourceOffer virtualization_capable is 0x%02x, not a SCALE bool", data[pos])
 	}
+	virtualization = data[pos] == 1
 	pos += 2
 	if err := skipBytes("gpu_class"); err != nil {
-		return 0, 0, 0, err
+		return 0, 0, 0, false, err
 	}
 	if pos != len(data) {
-		return 0, 0, 0, fmt.Errorf("ResourceOffer has %d bytes past gpu_class", len(data)-pos)
+		return 0, 0, 0, false, fmt.Errorf("ResourceOffer has %d bytes past gpu_class", len(data)-pos)
 	}
-	return cpu, ram, storageGB, nil
+	return cpu, ram, storageGB, virtualization, nil
+}
+
+// decodeResourceOfferShape is decodeResourceOffer without the virtualization flag.
+func decodeResourceOfferShape(data []byte) (cpu uint32, ram uint64, storageGB uint64, err error) {
+	cpu, ram, storageGB, _, err = decodeResourceOffer(data)
+	return cpu, ram, storageGB, err
 }
 
 // decodeCompactBounded decodes a SCALE compact-unsigned length for a bounded
