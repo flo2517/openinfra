@@ -41,7 +41,7 @@ pub struct HttpsImageFetcher {
     /// production; only the loopback tests turn it on.
     allow_internal: bool,
     /// Extra trust roots the operator named (`vm_image_trust_root`); empty by default.
-    extra_roots: Vec<reqwest::Certificate>,
+    extra_roots: Vec<rustls::pki_types::CertificateDer<'static>>,
 }
 
 impl HttpsImageFetcher {
@@ -139,16 +139,15 @@ impl HttpsImageFetcher {
         host: &str,
         addresses: &[std::net::SocketAddr],
     ) -> Result<reqwest::Client, ExecutorError> {
-        let mut builder = reqwest::Client::builder()
+        let config = image_tls_config(&self.extra_roots)?;
+        let builder = reqwest::Client::builder()
+            .use_preconfigured_tls(config)
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(std::time::Duration::from_secs(30))
             .timeout(IMAGE_FETCH_TIMEOUT)
             // A proxy from the environment would resolve the name again, outside this check.
             .no_proxy()
             .resolve_to_addrs(host, addresses);
-        for root in &self.extra_roots {
-            builder = builder.add_root_certificate(root.clone());
-        }
         builder
             .build()
             .map_err(|error| ExecutorError::Engine(format!("building the image client: {error}")))
@@ -318,6 +317,29 @@ fn error_chain(error: &dyn std::error::Error) -> String {
     text
 }
 
+/// The TLS configuration of the image client: TLS 1.3 only, the ADR-048 groups and cipher suites, the
+/// Amendment 1 signatures (see `agent_tls::image_client_crypto_provider`), the built-in public roots
+/// and the operator's own roots. No client certificate. It is built here and given to this client
+/// alone; the process default provider is not touched.
+fn image_tls_config(
+    extra_roots: &[rustls::pki_types::CertificateDer<'static>],
+) -> Result<rustls::ClientConfig, ExecutorError> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for root in extra_roots {
+        roots
+            .add(root.clone())
+            .map_err(|error| ExecutorError::Engine(format!("the image trust root: {error}")))?;
+    }
+    let provider = std::sync::Arc::new(agent_tls::image_client_crypto_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|error| ExecutorError::Engine(format!("the image TLS versions: {error}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(config)
+}
+
 /// The largest trust root file the Agent reads: a bundle of a few certificates is far below it.
 const MAX_TRUST_ROOT_BYTES: u64 = 1024 * 1024;
 
@@ -328,7 +350,7 @@ fn load_trust_root_below(
     path: &Path,
     from: &Path,
     folder_owner: u32,
-) -> Result<Vec<reqwest::Certificate>, ExecutorError> {
+) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, ExecutorError> {
     use std::os::unix::fs::MetadataExt;
     let refused = |reason: String| {
         ExecutorError::InvalidRequest(format!("the VM image trust root is refused: {reason}"))
@@ -367,22 +389,20 @@ fn load_trust_root_below(
     {
         return Err(refused("the file holds a private key".to_string()));
     }
-    let roots = reqwest::Certificate::from_pem_bundle(&bytes).map_err(|error| {
-        refused(format!(
-            "{} is not PEM certificates: {error}",
-            path.display()
-        ))
-    })?;
+    use rustls::pki_types::pem::PemObject;
+    let roots = rustls::pki_types::CertificateDer::pem_slice_iter(&bytes)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| {
+            refused(format!(
+                "{} is not PEM certificates: {error}",
+                path.display()
+            ))
+        })?;
     if roots.is_empty() {
         return Err(refused(format!("{} holds no certificate", path.display())));
     }
-    // The PEM reader does not look inside a block: only building a client does. A bad file is refused at the
-    // start, not at every customer's download.
-    let mut builder = reqwest::Client::builder().no_proxy();
-    for root in &roots {
-        builder = builder.add_root_certificate(root.clone());
-    }
-    builder.build().map_err(|_| {
+    // A bad root is refused at the start, not at every customer's download.
+    image_tls_config(&roots).map_err(|_| {
         refused(format!(
             "{} holds something that is not a certificate",
             path.display()
@@ -687,7 +707,7 @@ mod tests {
     fn trust_root_in(
         directory: &Path,
         path: &Path,
-    ) -> Result<Vec<reqwest::Certificate>, ExecutorError> {
+    ) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, ExecutorError> {
         load_trust_root_below(path, directory, crate::vm::unsafe_effective_uid())
     }
 
@@ -891,5 +911,398 @@ mod tests {
     fn free_space_is_reported_for_an_existing_folder() {
         let directory = tempfile::tempdir().expect("dir");
         assert!(free_bytes(directory.path()).expect("statvfs") > 0);
+    }
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::*;
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// One leaf for the local server: its certificate, its key, and the CA that signed it.
+    struct Leaf {
+        cert: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+        ca: CertificateDer<'static>,
+    }
+
+    fn openssl(args: &[&str]) {
+        let status = Command::new("openssl")
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("openssl must be installed for the TLS tests");
+        assert!(status.success(), "openssl {args:?} failed");
+    }
+
+    /// The two curves ADR-048 prohibits and the image hosts' certificates use, by the names `openssl
+    /// genpkey` knows: these tests prove that they are refused.
+    const NIST_CURVES: [(&str, &str); 2] = [("P-256", "sha256"), ("P-384", "sha384")];
+
+    fn ec_key(curve: &str, out: &str) {
+        let option = format!("ec_paramgen_curve:{curve}");
+        openssl(&[
+            "genpkey",
+            "-algorithm",
+            "EC",
+            "-pkeyopt",
+            &option,
+            "-out",
+            out,
+        ]);
+    }
+
+    /// Builds a CA and a leaf for `san`. `key` is the leaf's key type (`rsa:2048`, or a name of `NIST_CURVES`), `digest`
+    /// is what the CA signs with, and `ca_is_other` makes the leaf's issuer a CA no client trusts.
+    fn make_leaf(dir: &Path, key: &str, digest: &str, san: &str, ca_is_other: bool) -> Leaf {
+        let d = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        let prefix = if ca_is_other { "other" } else { "ca" };
+        let ca_key = d(&format!("{prefix}.key"));
+        let ca_pem = d(&format!("{prefix}.pem"));
+        if !Path::new(&ca_pem).exists() {
+            openssl(&[
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                &ca_key,
+                "-out",
+                &ca_pem,
+                "-subj",
+                "/CN=openinfra-test-ca",
+                "-days",
+                "2",
+                "-sha256",
+                "-addext",
+                "basicConstraints=critical,CA:TRUE",
+                "-addext",
+                "keyUsage=critical,keyCertSign",
+            ]);
+        }
+        let leaf_key = d("leaf.key");
+        if !key.starts_with("rsa:") {
+            ec_key(key, &leaf_key);
+        } else {
+            let bits = key.trim_start_matches("rsa:");
+            openssl(&["genrsa", "-out", &leaf_key, bits]);
+        }
+        let csr = d("leaf.csr");
+        openssl(&[
+            "req",
+            "-new",
+            "-key",
+            &leaf_key,
+            "-subj",
+            &format!("/CN={san}"),
+            "-out",
+            &csr,
+        ]);
+        let ext = d("leaf.ext");
+        std::fs::write(
+            &ext,
+            format!("subjectAltName=DNS:{san}\nbasicConstraints=CA:FALSE\n"),
+        )
+        .unwrap();
+        let leaf_pem = d("leaf.pem");
+        openssl(&[
+            "x509",
+            "-req",
+            "-in",
+            &csr,
+            "-CA",
+            &ca_pem,
+            "-CAkey",
+            &ca_key,
+            "-set_serial",
+            "1",
+            "-out",
+            &leaf_pem,
+            "-days",
+            "2",
+            &format!("-{digest}"),
+            "-extfile",
+            &ext,
+        ]);
+        let cert = CertificateDer::from_pem_file(&leaf_pem).unwrap();
+        let key = PrivateKeyDer::from_pem_file(&leaf_key).unwrap();
+        let ca = CertificateDer::from_pem_file(&ca_pem).unwrap();
+        Leaf { cert, key, ca }
+    }
+
+    fn server_config(
+        leaf: &Leaf,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> rustls::ServerConfig {
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(versions)
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![leaf.cert.clone()], leaf.key.clone_key())
+        .unwrap()
+    }
+
+    /// A TLS server on a local port that answers one request with a small body, then closes.
+    async fn serve(config: rustls::ServerConfig) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener.accept().await {
+                if let Ok(mut tls) = acceptor.accept(tcp).await {
+                    let mut request = [0u8; 2048];
+                    let _ = tls.read(&mut request).await;
+                    let _ = tls
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+                        .await;
+                    let _ = tls.shutdown().await;
+                }
+            }
+        });
+        port
+    }
+
+    /// Fetches from the local server through the image client, trusting `ca` as an operator root.
+    async fn fetch(
+        port: u16,
+        ca: &CertificateDer<'static>,
+        name: &str,
+        dir: &Path,
+    ) -> Result<String, ExecutorError> {
+        let mut fetcher = HttpsImageFetcher::with_test_limits(1 << 20);
+        fetcher.extra_roots = vec![ca.clone()];
+        let url = format!("https://{name}:{port}/image.img");
+        fetcher.fetch_to_file(&url, &dir.join("image.img")).await
+    }
+
+    const TLS13: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+
+    #[tokio::test]
+    async fn an_rsa_2048_pss_chain_is_accepted_by_the_image_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let leaf = make_leaf(dir.path(), "rsa:2048", "sha256", "localhost", false);
+        let port = serve(server_config(&leaf, TLS13)).await;
+        let result = fetch(port, &leaf.ca, "localhost", dir.path()).await;
+        assert!(
+            result.is_ok(),
+            "an RSA 2048 chain must be accepted: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_rsa_1024_issuer_key_is_refused_by_the_image_client() {
+        // A server cannot sign with a 1024-bit key (aws-lc refuses it), so the 1024-bit key sits in
+        // the chain: a 1024-bit intermediate issues the server's 2048-bit leaf. The leaf's signature is
+        // checked with the intermediate's key, which must be refused.
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_leaf(dir.path(), "rsa:2048", "sha256", "localhost", false);
+        let d = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (inter_key, inter_csr, inter_pem) = (d("inter.key"), d("inter.csr"), d("inter.pem"));
+        let (ext_ca, leaf_key, leaf_csr, leaf_pem) = (
+            d("ext_ca.cnf"),
+            d("leaf2.key"),
+            d("leaf2.csr"),
+            d("leaf2.pem"),
+        );
+        openssl(&["genrsa", "-out", &inter_key, "1024"]);
+        openssl(&[
+            "req",
+            "-new",
+            "-key",
+            &inter_key,
+            "-subj",
+            "/CN=weak-intermediate",
+            "-out",
+            &inter_csr,
+        ]);
+        std::fs::write(
+            &ext_ca,
+            "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n",
+        )
+        .unwrap();
+        openssl(&[
+            "x509",
+            "-req",
+            "-in",
+            &inter_csr,
+            "-CA",
+            &d("ca.pem"),
+            "-CAkey",
+            &d("ca.key"),
+            "-set_serial",
+            "2",
+            "-out",
+            &inter_pem,
+            "-days",
+            "2",
+            "-sha256",
+            "-extfile",
+            &ext_ca,
+        ]);
+        openssl(&["genrsa", "-out", &leaf_key, "2048"]);
+        openssl(&[
+            "req",
+            "-new",
+            "-key",
+            &leaf_key,
+            "-subj",
+            "/CN=localhost",
+            "-out",
+            &leaf_csr,
+        ]);
+        std::fs::write(
+            d("leaf2.ext"),
+            "subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\n",
+        )
+        .unwrap();
+        openssl(&[
+            "x509",
+            "-req",
+            "-in",
+            &leaf_csr,
+            "-CA",
+            &inter_pem,
+            "-CAkey",
+            &inter_key,
+            "-set_serial",
+            "3",
+            "-out",
+            &leaf_pem,
+            "-days",
+            "2",
+            "-sha256",
+            "-extfile",
+            &d("leaf2.ext"),
+        ]);
+        let chain = vec![
+            CertificateDer::from_pem_file(&leaf_pem).unwrap(),
+            CertificateDer::from_pem_file(&inter_pem).unwrap(),
+        ];
+        let key = PrivateKeyDer::from_pem_file(&leaf_key).unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(TLS13)
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .unwrap();
+        let port = serve(config).await;
+        assert!(fetch(port, &root.ca, "localhost", dir.path())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn a_chain_signed_with_sha1_is_refused_by_the_image_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let leaf = make_leaf(dir.path(), "rsa:2048", "sha1", "localhost", false);
+        let port = serve(server_config(&leaf, TLS13)).await;
+        assert!(fetch(port, &leaf.ca, "localhost", dir.path())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn a_tls_12_only_server_is_refused_by_the_image_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let leaf = make_leaf(dir.path(), "rsa:2048", "sha256", "localhost", false);
+        let port = serve(server_config(&leaf, &[&rustls::version::TLS12])).await;
+        assert!(fetch(port, &leaf.ca, "localhost", dir.path())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn a_nist_curve_as_the_sites_key_is_refused_by_the_image_client() {
+        for (curve, digest) in NIST_CURVES {
+            let dir = tempfile::tempdir().unwrap();
+            let leaf = make_leaf(dir.path(), curve, digest, "localhost", false);
+            let port = serve(server_config(&leaf, TLS13)).await;
+            let result = fetch(port, &leaf.ca, "localhost", dir.path()).await;
+            assert!(result.is_err(), "{curve} was accepted");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_nist_curve_as_the_issuers_key_is_refused_by_the_image_client() {
+        for (curve, digest) in NIST_CURVES {
+            let dir = tempfile::tempdir().unwrap();
+            let d = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+            // `make_leaf` uses the CA it finds: this one has a NIST key, and the site's key is RSA.
+            ec_key(curve, &d("ca.key"));
+            openssl(&[
+                "req",
+                "-x509",
+                "-key",
+                &d("ca.key"),
+                "-out",
+                &d("ca.pem"),
+                "-subj",
+                "/CN=openinfra-test-ca",
+                "-days",
+                "2",
+                "-sha256",
+                "-addext",
+                "basicConstraints=critical,CA:TRUE",
+            ]);
+            let leaf = make_leaf(dir.path(), "rsa:2048", digest, "localhost", false);
+            let port = serve(server_config(&leaf, TLS13)).await;
+            let result = fetch(port, &leaf.ca, "localhost", dir.path()).await;
+            assert!(result.is_err(), "an issuer on {curve} was accepted");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_certificate_for_another_name_is_refused_by_the_image_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let leaf = make_leaf(dir.path(), "rsa:2048", "sha256", "other.invalid", false);
+        let port = serve(server_config(&leaf, TLS13)).await;
+        assert!(fetch(port, &leaf.ca, "localhost", dir.path())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn a_chain_from_an_unknown_issuer_is_refused_by_the_image_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let leaf = make_leaf(dir.path(), "rsa:2048", "sha256", "localhost", true);
+        let port = serve(server_config(&leaf, TLS13)).await;
+        // The client trusts the first CA only: the leaf's issuer is the second one.
+        let trusted = make_leaf(dir.path(), "rsa:2048", "sha256", "localhost", false).ca;
+        assert!(fetch(port, &trusted, "localhost", dir.path())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn an_rsa_certificate_is_still_refused_by_another_agent_client() {
+        // A client of the Agent other than the image client keeps the ED25519-only provider.
+        let dir = tempfile::tempdir().unwrap();
+        let leaf = make_leaf(dir.path(), "rsa:2048", "sha256", "localhost", false);
+        let port = serve(server_config(&leaf, TLS13)).await;
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(leaf.ca.clone()).unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            agent_tls::openinfra_crypto_provider(),
+        ))
+        .with_protocol_versions(TLS13)
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let name = ServerName::try_from("localhost").unwrap();
+        assert!(connector.connect(name, tcp).await.is_err());
     }
 }
