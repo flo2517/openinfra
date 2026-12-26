@@ -222,7 +222,7 @@ func run(args []string) error {
 	logDayBytes := flags.Uint64("log-day-bytes", 0, "with --logs: the most bytes the logs may write per day (required, above zero; writing stops at the limit, the workload goes on)")
 	logTotalBytes := flags.Uint64("log-total-bytes", 0, "with --logs: the most bytes the logs may write in total (required, above zero)")
 	logKey := flags.String("log-key", "", "with --logs: the storage client key seed file (its grant key comes from `tenantctl object grant-key`)")
-	logObservationKey := flags.String("log-observation-key", "", "with --logs: a file with the observation public key in hex, as `tenantctl keystore observation` prints it (the logs are sealed to it)")
+	logObservationKey := flags.String("log-observation-key", "", "with --logs: your observation public key file, which the logs are sealed to; "+observationKeyHelp)
 	logCopy := flags.String("log-copy", "", "with --logs: where the grant copy is saved (default logs-grant-<lease>.json)")
 	logStreams := flags.String("log-streams", "stdout,stderr", "with --logs: the streams the grant covers, stdout, stderr and/or metrics (metrics only when you want the Agent's samples read)")
 	tsiSeedPath := flags.String("tsi-seed", "", "the tenant's 64-byte composite TSI seed file (ADR-050 §1); its public key is sealed into the spec so the Agent can verify SecretUpdates for this workload")
@@ -277,7 +277,7 @@ func run(args []string) error {
 			return errors.New("--logs needs --log-key (the storage client key seed file)")
 		}
 		if *logObservationKey == "" {
-			return errors.New("--logs needs --log-observation-key (the public key `tenantctl keystore observation` prints, in a file)")
+			return errors.New("--logs needs --log-observation-key (your observation public key file); " + observationKeyHelp)
 		}
 		if _, err := loadObservationPublicKey(*logObservationKey); err != nil {
 			return fmt.Errorf("--log-observation-key: %w (refused before paying)", err)

@@ -186,8 +186,8 @@ func TestAnObservationKeyFileThatIsNotOneIsRefused(t *testing.T) {
 		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := loadObservationPublicKey(path); err == nil {
-			t.Fatalf("%q passed as an observation public key", content)
+		if _, err := loadObservationPublicKey(path); err == nil || !strings.Contains(err.Error(), observationKeyHelp) {
+			t.Fatalf("%q as an observation public key: got %v, want a refusal that says where the key comes from", content, err)
 		}
 	}
 }

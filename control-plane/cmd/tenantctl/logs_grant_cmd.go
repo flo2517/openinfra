@@ -33,7 +33,8 @@ const logsGrantUsage = `usage: tenantctl logs-grant --wallet <seed> --key <stora
   --log-day-bytes and --log-total-bytes are required and above zero. When a limit is reached, writing stops; the workload goes on.
   --renew signs a new grant when the copy holds one that is still valid.
   The grant key is the one from "tenantctl object grant-key --key <key>".
-  --observation-key is a file with the hex public key that "tenantctl keystore observation" prints: the logs are sealed to it.`
+  --observation-key is your observation public key file: the logs are sealed to it, and only its keystore reads them.
+  Create it once with "tenantctl keystore observation --out <keystore>", which writes <keystore>.pub: give that .pub file.`
 
 // logsGrantOptions are the inputs of one grant, from `logs-grant` or from `submit --logs`.
 type logsGrantOptions struct {
@@ -97,7 +98,7 @@ func runLogsGrant(args []string, stdout, stderr io.Writer) error {
 	flags.SetOutput(stderr)
 	flags.StringVar(&o.wallet, "wallet", "", "the tenant's 32-byte Ed25519 seed file (the lease's consumer, the signer)")
 	flags.StringVar(&o.key, "key", "", "the storage client key seed file (its grant key comes from `tenantctl object grant-key`)")
-	flags.StringVar(&o.observationKey, "observation-key", "", "a file with the observation public key in hex, as `tenantctl keystore observation` prints it: the logs are sealed to it")
+	flags.StringVar(&o.observationKey, "observation-key", "", "your observation public key file, which the logs are sealed to; "+observationKeyHelp)
 	flags.StringVar(&o.chain, "chain", "", "the chain's JSON-RPC endpoint")
 	flags.BoolVar(&o.trustRPC, "trust-rpc", false, "accept a non-loopback --chain endpoint (prints a warning)")
 	flags.Uint64Var(&o.lease, "lease", 0, "the lease id")
@@ -125,6 +126,9 @@ func runLogsGrant(args []string, stdout, stderr io.Writer) error {
 	for name, value := range required {
 		if value == "" {
 			fmt.Fprintln(stderr, logsGrantUsage)
+			if name == "observation-key" {
+				return fmt.Errorf("missing required flag: --observation-key (your observation public key file); %s", observationKeyHelp)
+			}
 			return fmt.Errorf("missing required flag: --%s", name)
 		}
 	}
