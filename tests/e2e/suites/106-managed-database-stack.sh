@@ -264,13 +264,12 @@ sysid_before="$(docker exec "$db_container" pg_controldata /var/lib/postgresql/1
 [[ -n "$sysid_before" ]] || fail "the database's system identifier could not be read"
 wait_until 120 3 "the database has an address on its tenant network" bash -c "docker inspect -f '{{range \$k,\$v := .NetworkSettings.Networks}}{{if ne \$k \"bridge\"}}{{\$v.IPAddress}} {{end}}{{end}}' '$db_container' | grep -qE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+'" \
   || fail "the database has no address on its tenant network (see the Agent log below)"
-db_ip="$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{if ne $k "bridge"}}{{$v.IPAddress}} {{end}}{{end}}' "$db_container" | awk '{print $1}')"
-[[ "$db_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "the database has no address on its tenant network"
-"$tenantctl" database connect --dir "$db_dir" --address "$db_ip" >"$work/connect.txt" 2>&1 \
+# The string names the database only: no address is printed or passed (the name follows the container).
+"$tenantctl" database connect --dir "$db_dir" >"$work/connect.txt" 2>&1 \
   || fail "the connection string is not readable (see $work/connect.txt)"
 customer_wid="$(workload_id)"
 "$tenantctl" submit --wallet "$work/owner.key" "${order_flags[@]//$MDB_PG18_IMAGE/$customer_image}" \
-  --workload-id "$customer_wid" --database-connect-dir "$db_dir" --database-connect-address "$db_ip" \
+  --workload-id "$customer_wid" --database-connect-dir "$db_dir" \
   >"$work/customer.txt" 2>&1 || fail "the customer container was refused (see $work/customer.txt)"
 wait_until 300 5 "the customer container is running" bash -c "docker ps -q --filter label=openinfra.workload_id=$customer_wid | grep -q ." \
   || fail "the customer container is not running"
@@ -283,11 +282,12 @@ login='PGPASSWORD="$(cat /run/openinfra/secrets/db-password)" psql "$(cat /run/o
 read_row() { docker exec "$1" sh -c "$login -Atc 'select v from t'" | grep -qx 42; }
 # Layer by layer, from the customer's container, each with its own message: the name, the TCP port at the address
 # the connection string carries, then the login. The address and the name are printed so a mismatch shows.
-echo "[106] connection address written for the customer: $db_ip (database container $db_container)" >&2
+db_name="$db_wid.pgdb.openinfra.internal"
+echo "[106] the customer's string names the database only: $db_name (database container $db_container)" >&2
 wait_until 120 3 "the customer's container resolves the database's name" bash -c "docker exec '$customer' getent hosts '$db_wid.pgdb.openinfra.internal' >/dev/null" \
   || fail "layer name: the customer's container does not resolve $db_wid.pgdb.openinfra.internal (see the Agent log below)"
-wait_until 120 3 "TCP to the database address" bash -c "docker exec '$customer' bash -c 'exec 3<>/dev/tcp/$db_ip/5432' >/dev/null 2>&1" \
-  || fail "layer tcp: the customer's container cannot open TCP to $db_ip:5432 (see the Agent log below)"
+wait_until 120 3 "TCP to the database's name" bash -c "docker exec '$customer' bash -c 'exec 3<>/dev/tcp/$db_name/5432' >/dev/null 2>&1" \
+  || fail "layer tcp: the customer's container cannot open TCP to $db_name:5432 (see the Agent log below)"
 login_works() { docker exec "$1" sh -c "$login -Atc 'select 1'" 2>/dev/null | grep -qx 1; }
 wait_until 120 3 "the database accepts the customer's login by name" login_works "$customer" \
   || { echo "[106] layer login: psql output from the customer's container:" >&2; docker exec "$customer" sh -c "$login -Atc 'select 1'" 2>&1 | tail -n 5 | sed -E 's/password[^ ]*/password=[redacted]/Ig' >&2 || true
@@ -304,6 +304,22 @@ wait_until 180 5 "the database answers after its restart" read_row "$customer" \
 restart_agent 1
 wait_until 180 5 "the row is read back after the Agent restart" read_row "$customer" \
   || fail "the row is not read back after the Agent restart"
+
+log "3b. after a stop during which another container took the database's address, the same string still connects"
+# Test setup only, not a connection path: the address the database holds now, which a probe container takes.
+db_ip_before="$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{if ne $k "bridge"}}{{$v.IPAddress}} {{end}}{{end}}' "$db_container" | awk '{print $1}')"
+tenant_net="$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{if ne $k "bridge"}}{{$k}} {{end}}{{end}}' "$db_container" | awk '{print $1}')"
+[[ "$db_ip_before" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ && -n "$tenant_net" ]] || fail "the database's address or network is not readable for the move check"
+docker stop "$db_container" >/dev/null || fail "could not stop the database container for the move check"
+probe="e2e-106-probe-$(unique_suffix)"
+docker run -d --name "$probe" --network "$tenant_net" --ip "$db_ip_before" --entrypoint sleep "$customer_image" 900 >/dev/null \
+  || fail "another container could not take the database's address during the stop (the start loop may have restarted it first)"
+docker start "$db_container" >/dev/null || fail "the database container did not start again while the address was taken"
+docker rm -f "$probe" >/dev/null 2>&1 || true
+db_ip_after="$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{if ne $k "bridge"}}{{$v.IPAddress}} {{end}}{{end}}' "$db_container" | awk '{print $1}')"
+echo "[106] the database's address moved from $db_ip_before to $db_ip_after; the customer's string is unchanged" >&2
+wait_until 180 5 "the same string reads the row after the move" read_row "$customer" \
+  || fail "the customer's string does not reach the database after it moved to another address"
 
 log "4. another tenant cannot reach the database: its lease is refused, and its name does not resolve"
 other_wid="$(workload_id)"
@@ -342,7 +358,7 @@ volumes_before="$(docker volume ls -q | { grep -vE '^[0-9a-f]{64}$' || true; } |
 third_lease="$(grep -oE 'lease[ =:]+[0-9]+' "$work/off-create.txt" | grep -oE '[0-9]+' | head -1 || true)"
 [[ -n "$third_lease" ]] || fail "the new database's order names no lease (see $work/off-create.txt)"
 sleep 120
-third_status="$("$tenantctl" status --chain "$chain" --lease-id "$third_lease" 2>&1)" \
+third_status="$("$tenantctl" status --chain "$chain" --lease-id "$third_lease" 2>/dev/null)" \
   || fail "the new database's lease cannot be read: $third_status"
 if grep -qE 'state: +Active$' <<<"$third_status"; then
   fail "the new database's lease became active with the switch off"
