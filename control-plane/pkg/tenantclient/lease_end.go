@@ -46,13 +46,14 @@ func CancelledUnstarted(reason byte) bool {
 }
 
 // The balance a database order needs, in the runtime's units: the lease's scheduling deposit, the record's deposit
-// (ADR-076 Amendment 1) and an allowance for the fees of the record's calls. Measured on a local dev chain (runtime
-// 46): creating the record cost 3 units beyond its deposit, and removing it cost 2 units. The allowance is 6, twice
-// the create fee. It does NOT yet cover the schedule request's own fee, which Submit pays and which has not been
-// measured on a chain with a provider; that fee must be added before the allowance is final.
+// (ADR-076 Amendment 1) and the fees paid at the order. The fees are measured on a local dev chain (runtime 46):
+// the largest schedule call (two 128-byte locators) cost 5 units when its dispatch was refused (no provider, so the
+// reservation was rolled back and only the fee was charged), and creating the record cost 3 units. FeeAllowance is
+// 16, twice their sum of 8. Removing the record costs 2 units later and is not part of the order. The chain offers no
+// fee query on this runtime, so these figures come from submitted calls, not from payment_queryInfo.
 const (
 	recordDepositUnits uint64 = 10
-	FeeAllowance       uint64 = 6
+	FeeAllowance       uint64 = 16
 )
 
 // RequiredDatabaseBalance is what the customer must hold free before a database order is paid. The scheduling deposit
