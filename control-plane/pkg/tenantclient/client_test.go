@@ -22,6 +22,8 @@ import (
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/envelopesig"
 	"github.com/openinfra/network/internal/hybridkem"
+
+	"golang.org/x/crypto/blake2b"
 )
 
 // --- the signing construction, pinned to the SAME committed vectors the
@@ -349,7 +351,14 @@ type fakeChain struct {
 	genesis     [32]byte
 	// onSubmit, when set, applies a submitted extrinsic's effect to storage.
 	onSubmit func(*fakeChain)
+	// blockEvents, when set, is the System.Events of block 100, which then holds every submitted extrinsic.
+	blockEvents []byte
+	// onBlockRead, when set, applies what the chain finalized just before the block is read.
+	onBlockRead func(*fakeChain)
 }
+
+// systemEventsKey is System.Events' storage key.
+const systemEventsKey = "0x26aa394eea5630e07c48ae0c9558cef780d41e5e16056765bc8461851072c9d7"
 
 func newFakeChain() *fakeChain {
 	return &fakeChain{
@@ -420,6 +429,9 @@ func (f *fakeChain) handler() http.HandlerFunc {
 			_ = json.Unmarshal(request.Params[0], &key)
 			f.mu.Lock()
 			value, ok := f.storage[key]
+			if key == systemEventsKey && f.blockEvents != nil {
+				value, ok = f.blockEvents, true
+			}
 			f.mu.Unlock()
 			if !ok {
 				result = nil
@@ -434,8 +446,28 @@ func (f *fakeChain) handler() http.HandlerFunc {
 			if f.onSubmit != nil {
 				f.onSubmit(f)
 			}
+			inBlock := f.blockEvents != nil
 			f.mu.Unlock()
 			result = "0x" + strings.Repeat("11", 32)
+			if inBlock {
+				raw, _ := hex.DecodeString(strings.TrimPrefix(extrinsic, "0x"))
+				hash := blake2b.Sum256(raw)
+				result = "0x" + hex.EncodeToString(hash[:])
+			}
+		case "chain_getBlock":
+			f.mu.Lock()
+			extrinsics := append([]string{}, f.submitted...)
+			inBlock := f.blockEvents != nil
+			if f.onBlockRead != nil {
+				f.onBlockRead(f)
+			}
+			f.mu.Unlock()
+			if !inBlock {
+				http.Error(w, "unsupported method "+request.Method, http.StatusBadRequest)
+				return
+			}
+			result = map[string]any{"block": map[string]any{
+				"header": map[string]any{"number": "0x64"}, "extrinsics": extrinsics}}
 		default:
 			http.Error(w, "unsupported method "+request.Method, http.StatusBadRequest)
 			return

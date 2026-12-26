@@ -148,26 +148,38 @@ func (c *Client) Stop(ctx context.Context, leaseID uint64, wait time.Duration) (
 
 // submitTenantCall signs and submits one encoded call with the tenant's key.
 func (c *Client) submitTenantCall(ctx context.Context, call []byte) error {
+	_, _, err := c.submitTenantCallTracked(ctx, call)
+	return err
+}
+
+// submitTenantCallTracked is submitTenantCall that also returns the extrinsic's hash and the finalized
+// block number before the submit, so a wait can read the chain's outcome of the extrinsic.
+func (c *Client) submitTenantCallTracked(ctx context.Context, call []byte) (string, uint64, error) {
 	version, err := c.RuntimeVersion(ctx)
 	if err != nil {
-		return err
+		return "", 0, err
 	}
 	genesis, err := c.signingGenesis(ctx)
 	if err != nil {
-		return err
+		return "", 0, err
 	}
 	nonce, err := c.AccountNonce(ctx)
 	if err != nil {
-		return err
+		return "", 0, err
 	}
-	_, err = c.SignAndSubmit(ctx, call, nonce, version, genesis)
-	return err
+	startBlock, err := blockchainbridge.FinalizedEraAnchor(ctx, c.rpc)
+	if err != nil {
+		return "", 0, err
+	}
+	hash, err := c.SignAndSubmit(ctx, call, nonce, version, genesis)
+	return hash, startBlock.Number, err
 }
 
 // cancelUnstarted cancels a Created lease. started is true when the lease became
 // Active first, so the caller completes it instead.
 func (c *Client) cancelUnstarted(ctx context.Context, leaseID uint64, wait time.Duration) (started bool, err error) {
-	if err := c.submitTenantCall(ctx, EncodeCancelUnstartedLeaseCall(leaseID)); err != nil {
+	submitted, startBlock, err := c.submitTenantCallTracked(ctx, EncodeCancelUnstartedLeaseCall(leaseID))
+	if err != nil {
 		return false, fmt.Errorf("submit cancel_unstarted_lease: %w", err)
 	}
 	deadline := time.Now().Add(wait)
@@ -187,6 +199,18 @@ func (c *Client) cancelUnstarted(ctx context.Context, leaseID uint64, wait time.
 			return false, nil
 		}
 		if time.Now().After(deadline) {
+			if reason := c.refusalReason(ctx, submitted, startBlock); reason != "" {
+				// Read the lease once more: it may have started or ended since the last read.
+				if lease, found, err := c.Lease(ctx, leaseID); err != nil {
+					return false, err
+				} else if found && lease.State == LeaseStateActive {
+					return true, nil
+				}
+				if cancelled, err := c.CancelledUnstarted(ctx, leaseID); err != nil || cancelled {
+					return false, err
+				}
+				return false, errors.New(CancelRefusalMessage(leaseID, reason))
+			}
 			return false, fmt.Errorf("lease %d was not cancelled on the finalized head in time: the chain refuses the cancel if this key is not the lease's consumer or the provider has already confirmed the deployment, in which case stop again once the lease is Active", leaseID)
 		}
 		select {
