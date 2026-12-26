@@ -762,10 +762,10 @@ Status: Proposed. Not accepted. No code uses this read before the repository own
 | Storage | Used for |
 |---|---|
 | `pallet-keys::CurrentKey[account]` | the key in force for the `consumer` of a lease this Agent runs, to check a customer's signed delivery (ADR-045 Amendment 12) |
-| `pallet-keys::CurrentKey[account]`, `Rotations[account]` and `KeyHistory[account, n]`, in the storage node role | the key in force for a customer that the node lists, and until when a replaced key's log grant is still taken (ADR-068 Amendment 5) |
+| `pallet-keys::CurrentKey[account]`, `IdentityOfKey[key]`, `RetiredKeys[key]`, `Rotations[account]` and `KeyHistory[account, n]`, in the storage node role | the key in force for a customer that the node lists, and until when a replaced key's grants are still taken (ADR-068 Amendment 5) |
 
 **Rule.**
-- **Use.** Only to check a signature on a delivery that the lease's customer makes for a lease this Agent runs: an image layers part, a public address declaration, a log grant, or the Ed25519 half of the customer's composite key in a new spec or declaration. The storage node role follows ADR-068 Amendment 5 instead of the next point. Any other use needs its own amendment.
+- **Use.** Only to check a signature on a delivery that the lease's customer makes for a lease this Agent runs: an image layers part, a public address declaration, a log grant, or the Ed25519 half of the customer's composite key in a new spec or declaration. The storage node role follows ADR-068 Amendment 5 instead of the next point and of the point on the cache. Any other use needs its own amendment.
 - **Whose key.** The account is the `consumer` of the finalized lease the delivery names, never an account taken from the delivery. The key is read only when the lease names this Agent and is `Created` or `Active`: the spec and the layers part are checked before the lease starts.
 - **No entry.** An entry that is absent means that the account never changed its key: the key in force is the account itself. A read that fails, or an entry that does not decode, is not "no entry".
 - **Head.** Finalized state only. The lease and the key are read at the same finalized head.
