@@ -35,7 +35,7 @@ pub struct PeriodUsage {
 /// MB for network egress is 1024*1024 bytes, the same MB as RAM.
 pub const BYTES_PER_MB: u128 = 1024 * 1024;
 
-/// Running state for one workload's egress, from the veth's cumulative byte counter.
+/// Running state for one workload's egress, from its interface's cumulative byte counter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetworkMeter {
     /// The last cumulative egress reading, to difference against the next one.
