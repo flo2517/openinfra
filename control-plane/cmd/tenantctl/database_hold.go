@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -89,40 +90,52 @@ func removeRecordCommand(dir, wallet, chain string, leaseID uint64) string {
 	return command
 }
 
-// runDatabaseRecordHeld is `tenantctl database record-held --dir D --wallet W --chain C`: a read-only check that prints
-// "record held: true" or "record held: false" at the finalized head. Nothing is sent.
+// runDatabaseRecordHeld prints "record held: true" or "record held: false" at the finalized head, for the account the
+// wallet acts for. Nothing is sent.
 func runDatabaseRecordHeld(args []string, stdout, stderr io.Writer) error {
-	dir, rest, err := takeValue(args, "--dir")
-	if err != nil {
+	flags := flag.NewFlagSet("tenantctl database record-held", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	genesisOpts := genesisFlags(flags)
+	dir := flags.String("dir", "", "the database's directory")
+	walletPath := flags.String("wallet", "", "the tenant's wallet seed file or keystore (the lease's consumer)")
+	chain := flags.String("chain", "", "the chain's JSON-RPC endpoint (loopback, or remote with --trust-rpc)")
+	trustRPC := flags.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint (ADR-062 §4 Stage A; prints a warning on every run)")
+	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	walletPath, rest, err := takeValue(rest, "--wallet")
-	if err != nil {
-		return err
+	if flags.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q", flags.Arg(0))
 	}
-	chain, _, err := takeValue(rest, "--chain")
-	if err != nil {
-		return err
-	}
-	if dir == "" || walletPath == "" || chain == "" {
+	if *dir == "" || *walletPath == "" || *chain == "" {
 		fmt.Fprintln(stderr, databaseUsage)
 		return errors.New("--dir, --wallet and --chain are required")
 	}
-	seed, err := loadWalletSeed(walletPath)
+	endpoints, err := tenantclient.ParseEndpoints(*chain)
+	if err != nil {
+		return fmt.Errorf("--chain: %w", err)
+	}
+	if err := checkChainTrust(endpoints, *trustRPC, stderr); err != nil {
+		return err
+	}
+	seed, err := loadWalletSeed(*walletPath)
 	if err != nil {
 		return fmt.Errorf("load wallet: %w", err)
 	}
 	defer zeroBytes(seed)
-	client, err := tenantclient.NewClient(chain, seed, &http.Client{Timeout: 30 * time.Second})
+	client, err := tenantclient.NewFailoverClient(endpoints, seed, &http.Client{Timeout: 30 * time.Second})
 	if err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	if _, err := resolveSigningGenesis(ctx, client, walletPath, genesisOptions{}, stderr); err != nil {
+	if _, err := resolveSigningGenesis(ctx, client, *walletPath, *genesisOpts, stderr); err != nil {
 		return err
 	}
-	held, err := databaseRecordHeld(ctx, client, dir)
+	// The record is the account's: after a key rotation, the wallet's key is not the account.
+	if err := client.ActForItsAccount(ctx); err != nil {
+		return err
+	}
+	held, err := databaseRecordHeld(ctx, client, *dir)
 	if err != nil {
 		return err
 	}

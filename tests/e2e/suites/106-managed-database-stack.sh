@@ -11,11 +11,14 @@
 #   2. the lease becomes active, and the customer container logs in by name (verify-full), writes a row
 #      and reads it back;
 #   3. the row survives a restart of the database container and of the Agent;
-#   4. another tenant's lease is refused, and its container cannot resolve the database's name;
+#   3b. the same string still connects after the database came back at another address;
+#   4. another tenant's container cannot resolve the database's name, nor open its port by address;
 #   5. the switch is turned off on the Agent: the database keeps serving, and a new database is refused
-#      (its lease stays not active, and no container or volume is made for it);
+#      for that reason (its lease stays not active, and no container or volume is made for it);
+#   5b. the database's record cannot be removed while its lease is open;
 #   6. the lease ends: the database container stops, and its volume is kept with its data;
-#   7. the kept volume still holds the data.
+#   7. the kept volume still holds the data;
+#   8. the record is removed and its deposit comes back; 9. a removed directory takes no new order.
 #
 # Needs: the dev stack (make dev-up) for the chain and the Control Plane, sudo for the XFS quota disk,
 # MDB_PG18_IMAGE (the pinned PostgreSQL 18 image by digest; it also carries psql), and the registry on
@@ -156,9 +159,10 @@ customer_image="$(docker image inspect "$customer_repo:local" --format '{{index 
 
 # The host Agent: the switch on, tenant networks on, with a denied-account list that names no real account.
 # The Agent's secrets directory must exist; it is removed at the end.
+# A directory that was there before the suite is never removed: it may hold another Agent's secrets.
+[[ -e /run/openinfra ]] || register_cleanup "sudo rm -rf /run/openinfra"
 sudo install -d -m 0755 /run/openinfra || fail "cannot create /run/openinfra"
 sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /run/openinfra/secrets || fail "cannot create the secrets directory"
-register_cleanup "sudo rm -rf /run/openinfra"
 export OPENINFRA_AGENT_MANAGED_DATABASES=1
 export OPENINFRA_AGENT_TENANT_NETWORKS=true
 export OPENINFRA_AGENT_TENANT_NETWORK_DENIED_ACCOUNTS="$(printf '0%.0s' $(seq 1 64))"
@@ -219,8 +223,8 @@ db_lease="$(grep -oE 'lease[ =:]+[0-9]+' "$work/order.txt" | grep -oE '[0-9]+' |
 lease_line="$(grep -nE 'lease[ =:]+[0-9]+' "$work/order.txt" | head -1 | cut -d: -f1 || true)"
 (( notice_line < lease_line )) || fail "the notice is not printed before the lease is named"
 
-# fund_escrow <lease> <wallet> <out-file>: the tenant funds the lease's escrow (as suite 107 does). Without it the Agent
-# starts no container: "its escrow is refused: the lease has no escrow".
+# fund_escrow <lease> <wallet> <out-file> <cpu> <ram> [max-charge]: the tenant funds the lease's escrow, as a customer
+# does. This suite's Agent sets no payment terms, so it would start a lease without one too.
 owner_key="$work/owner.key"
 fund_escrow() {
   local lease="$1" wallet="$2" out="$3" cpu="$4" ram="$5" max_charge="${6:-$LEASE_MAX_CHARGE}" provider state rc start end before after
@@ -278,6 +282,8 @@ customer_lease="$(grep -oE 'lease[ =:]+[0-9]+' "$work/customer.txt" | grep -oE '
 fund_escrow "$customer_lease" "$owner_key" "$work/escrow-customer.txt" 500 128
 customer="$(docker ps -q --filter "label=openinfra.workload_id=$customer_wid" | head -1)"
 login='PGPASSWORD="$(cat /run/openinfra/secrets/db-password)" psql "$(cat /run/openinfra/secrets/db-connection)"'
+docker exec "$customer" sh -c 'grep -q "sslmode=verify-full" /run/openinfra/secrets/db-connection && ! grep -q hostaddr /run/openinfra/secrets/db-connection' \
+  || fail "the customer's string does not ask for the full certificate check, or it holds an address"
 # The row as the customer reads it: 42 when the login by name works. Runs in the container's shell only.
 read_row() { docker exec "$1" sh -c "$login -Atc 'select v from t'" | grep -qx 42; }
 # Layer by layer, from the customer's container, each with its own message: the name, the TCP port at the address
@@ -331,11 +337,12 @@ docker start "$db_container" >/dev/null || fail "the database container did not 
 docker rm -f "$probe" >/dev/null 2>&1 || true
 restart_agent 1
 db_ip_after="$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{if ne $k "bridge"}}{{$v.IPAddress}} {{end}}{{end}}' "$db_container" | awk '{print $1}')"
+[[ -n "$db_ip_after" && "$db_ip_after" != "$db_ip_before" ]] || fail "the database's address did not change ($db_ip_before, then ${db_ip_after:-none}): the move is not tested"
 echo "[106] the database's address moved from $db_ip_before to $db_ip_after; the customer's string is unchanged" >&2
 wait_until 180 5 "the same string reads the row after the move" read_row "$customer" \
   || fail "the customer's string does not reach the database after it moved to another address"
 
-log "4. another tenant cannot reach the database: its lease is refused, and its name does not resolve"
+log "4. another tenant cannot reach the database: neither by its name nor by its address"
 other_wid="$(workload_id)"
 "$tenantctl" submit --wallet "$work/other.key" --chain "$chain" --mailboxes "$mailbox_url" --image "$customer_image" \
   --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --duration-blocks 20000 --zone "$zone" --workload-id "$other_wid" \
@@ -358,6 +365,13 @@ set -e
 if [[ "$lookup_rc" != "2" ]]; then
   fail "another tenant's container resolves the database's name"
 fi
+# By address: the owner's container opens the port (positive control, the same image and command), the other cannot.
+open_port="timeout 10 bash -c 'exec 3<>/dev/tcp/$db_ip_after/5432'"
+docker exec "$customer" sh -c "$open_port" >/dev/null 2>&1 \
+  || fail "the owner's container cannot open the database's port by address (positive control)"
+if docker exec "$other_container" sh -c "$open_port" >/dev/null 2>&1; then
+  fail "another tenant's container opens the database's port by address"
+fi
 
 log "5. the switch is turned off on the Agent: the database keeps serving, and a new one is refused"
 restart_agent 0
@@ -371,7 +385,10 @@ volumes_before="$(docker volume ls -q | { grep -vE '^[0-9a-f]{64}$' || true; } |
   >"$work/off-create.txt" 2>&1 || true
 third_lease="$(grep -oE 'lease[ =:]+[0-9]+' "$work/off-create.txt" | grep -oE '[0-9]+' | head -1 || true)"
 [[ -n "$third_lease" ]] || fail "the new database's order names no lease (see $work/off-create.txt)"
-sleep 120
+# The Agent received this order and refused it because of the switch, not for another reason.
+wait_until 180 3 "the Agent refuses the new database because of the switch" bash -c "grep -F 'the database path is not enabled on this Agent' '$agent_dir/start.log' | grep -q 'lease_id=$third_lease'" \
+  || fail "the Agent did not refuse the new database for the switch (lease $third_lease)"
+sleep 60
 third_status="$("$tenantctl" status --chain "$chain" --lease-id "$third_lease" 2>/dev/null)" \
   || fail "the new database's lease cannot be read: $third_status"
 if grep -qE 'state: +Active$' <<<"$third_status"; then
