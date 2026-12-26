@@ -51,52 +51,63 @@ func logsMailboxCheck(mailboxes string, allowHTTP bool) error {
 
 // logsGrantPreflight runs every check of the log grant that needs no chain answer and no payment: the chain's
 // trust, the mailboxes (with their certificates for https), the storage key and its grant key, and a place to
-// save the copy. A failure here refuses the submit before it pays.
+// save the copy. A failure here refuses the submit before it pays. It returns the log key's public key, which the
+// caller compares with the wallet's (checkLogKeyIsTheWallet).
 func logsGrantPreflight(chain string, trustRPC bool, mailboxes, mailboxCA string, allowHTTP bool,
-	key, copyPath string, warn io.Writer) error {
+	key, copyPath string, warn io.Writer) (ed25519.PublicKey, error) {
 	endpoints, err := tenantclient.ParseEndpoints(chain)
 	if err != nil {
-		return fmt.Errorf("--chain: %w (refused before paying)", err)
+		return nil, fmt.Errorf("--chain: %w (refused before paying)", err)
 	}
 	if err := checkChainTrust(endpoints, trustRPC, warn); err != nil {
-		return fmt.Errorf("%w (refused before paying)", err)
+		return nil, fmt.Errorf("%w (refused before paying)", err)
 	}
 	boxes, err := tenantMailboxes(objectFlags{mailboxes: mailboxes, mailboxCA: mailboxCA, allowHTTP: allowHTTP})
 	if err != nil {
-		return fmt.Errorf("%w (refused before paying)", err)
+		return nil, fmt.Errorf("%w (refused before paying)", err)
 	}
 	// A mailbox without the log-grant route would take the envelope and refuse the grant after payment.
 	for _, box := range boxes {
 		if err := probeLogGrantRoute(box); err != nil {
-			return fmt.Errorf("%w (refused before paying)", err)
+			return nil, fmt.Errorf("%w (refused before paying)", err)
 		}
 	}
 	storageSeed, err := loadWalletSeed(key)
 	if err != nil {
-		return fmt.Errorf("--log-key: %w (refused before paying)", err)
+		return nil, fmt.Errorf("--log-key: %w (refused before paying)", err)
 	}
 	defer zeroBytes(storageSeed)
 	mldsaSeed, err := compositesig.ReadSeedFile(grantSeedPath(key))
 	if err != nil {
-		return fmt.Errorf("%s: run `tenantctl object grant-key --key %s` first (refused before paying): %w", grantSeedPath(key), key, err)
+		return nil, fmt.Errorf("%s: run `tenantctl object grant-key --key %s` first (refused before paying): %w", grantSeedPath(key), key, err)
 	}
-	if _, err := tenantobjects.NewGrantKey(ed25519.NewKeyFromSeed(storageSeed), mldsaSeed); err != nil {
-		return fmt.Errorf("--log-key: the grant key is not valid (refused before paying): %w", err)
+	storageKey := ed25519.NewKeyFromSeed(storageSeed)
+	if _, err := tenantobjects.NewGrantKey(storageKey, mldsaSeed); err != nil {
+		return nil, fmt.Errorf("--log-key: the grant key is not valid (refused before paying): %w", err)
 	}
 	if _, statErr := os.Stat(copyPath); statErr == nil {
 		// A copy that parses belongs to an earlier lease, and this submit would overwrite it: refuse it now.
 		if _, _, err := readGrantCopy(copyPath); err != nil {
-			return fmt.Errorf("the grant copy %s is damaged (refused before paying): %w", copyPath, err)
+			return nil, fmt.Errorf("the grant copy %s is damaged (refused before paying): %w", copyPath, err)
 		}
-		return fmt.Errorf("the grant copy %s already exists and would be overwritten (refused before paying): choose another --log-copy path", copyPath)
+		return nil, fmt.Errorf("the grant copy %s already exists and would be overwritten (refused before paying): choose another --log-copy path", copyPath)
 	}
 	dir := filepath.Dir(copyPath)
 	probe, err := os.CreateTemp(dir, ".preflight-*")
 	if err != nil {
-		return fmt.Errorf("the grant copy cannot be saved in %s (refused before paying): %w", dir, err)
+		return nil, fmt.Errorf("the grant copy cannot be saved in %s (refused before paying): %w", dir, err)
 	}
 	_ = probe.Close()
 	_ = os.Remove(probe.Name())
+	return storageKey.Public().(ed25519.PublicKey), nil
+}
+
+// checkLogKeyIsTheWallet refuses a log key that is not the wallet's own. The Agent writes logs only under a grant
+// signed by the lease's consumer: with another key the lease would be paid and its logs never written.
+func checkLogKeyIsTheWallet(logKey, wallet ed25519.PublicKey) error {
+	if !wallet.Equal(logKey) {
+		return errors.New("the log key is not the wallet's key: the Agent takes a log grant only from the account that holds the lease, so give the wallet's own seed file (and run `tenantctl object grant-key --key <wallet seed file>` once)")
+	}
 	return nil
 }
 

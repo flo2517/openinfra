@@ -51,6 +51,8 @@ type logGrantCopy struct {
 	Body      string         `json:"body"`
 	PublicKey string         `json:"public_key"`
 	Signature string         `json:"signature"`
+	// Observation is the observation public key inside the sealed grant, hex: the frame itself does not show it.
+	Observation string `json:"observation_key,omitempty"`
 	// Frame and FrameSignature are the frame as it was sent, hex, and NotAfter its not_after. A grant that is still
 	// valid is sent again as these bytes, not signed again.
 	Frame          string `json:"frame,omitempty"`
@@ -166,6 +168,7 @@ func issueLogGrant(ctx context.Context, p logGrantPlan) error {
 		Frame:          hex.EncodeToString(frame),
 		FrameSignature: hex.EncodeToString(signature),
 		NotAfter:       notAfter,
+		Observation:    hex.EncodeToString(p.Observation.Bytes()),
 		Lease:          p.Lease,
 		Genesis:        hex.EncodeToString(p.Genesis[:]),
 		Expiry:         expiry,

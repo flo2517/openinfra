@@ -25,7 +25,7 @@ import (
 	"github.com/openinfra/network/pkg/tenantobjects"
 )
 
-const logsGrantUsage = `usage: tenantctl logs-grant --wallet <seed> --key <storage key seed> --observation-key <public key file> --chain <json-rpc> --lease <n> --mailboxes <urls> --log-day-bytes <n> --log-total-bytes <n> [--copy <file>] [--renew] [--streams stdout,stderr[,metrics]]
+const logsGrantUsage = `usage: tenantctl logs-grant --wallet <seed> --key <the same seed> --observation-key <public key file> --chain <json-rpc> --lease <n> --mailboxes <urls> --log-day-bytes <n> --log-total-bytes <n> [--copy <file>] [--renew] [--streams stdout,stderr[,metrics]]
   --streams names the streams the grant covers. metrics is added only when the customer asks for the Agent's samples.
   A renewal repeats the --streams of the grant it replaces: a renewal without it covers stdout and stderr only.
   Issues the write grant for a lease's logs. It names two or three storage nodes run by different operators,
@@ -97,7 +97,7 @@ func runLogsGrant(args []string, stdout, stderr io.Writer) error {
 	flags := flag.NewFlagSet("tenantctl logs-grant", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	flags.StringVar(&o.wallet, "wallet", "", "the tenant's 32-byte Ed25519 seed file (the lease's consumer, the signer)")
-	flags.StringVar(&o.key, "key", "", "the storage client key seed file (its grant key comes from `tenantctl object grant-key`)")
+	flags.StringVar(&o.key, "key", "", "the wallet's own seed file, which signs the log grant (its grant key comes from `tenantctl object grant-key`)")
 	flags.StringVar(&o.observationKey, "observation-key", "", "your observation public key file, which the logs are sealed to; "+observationKeyHelp)
 	flags.StringVar(&o.chain, "chain", "", "the chain's JSON-RPC endpoint")
 	flags.BoolVar(&o.trustRPC, "trust-rpc", false, "accept a non-loopback --chain endpoint (prints a warning)")
@@ -176,6 +176,9 @@ func issueLeaseLogGrant(ctx context.Context, o logsGrantOptions, pin genesisOpti
 	}
 	storageKey := ed25519.NewKeyFromSeed(storageSeed)
 	zeroBytes(storageSeed)
+	if err := checkLogKeyIsTheWallet(storageKey.Public().(ed25519.PublicKey), consumerKey.Public().(ed25519.PublicKey)); err != nil {
+		return fmt.Errorf("--key: %w", err)
+	}
 	mldsaSeed, err := compositesig.ReadSeedFile(grantSeedPath(o.key))
 	if err != nil {
 		return fmt.Errorf("%s: run `tenantctl object grant-key --key %s` first: %w", grantSeedPath(o.key), o.key, err)
@@ -226,6 +229,9 @@ func issueLeaseLogGrant(ctx context.Context, o logsGrantOptions, pin genesisOpti
 		return err
 	}
 	if err := checkCopyStreams(o.copyPath, resend != nil, grantStreams(o.streams), stderr); err != nil {
+		return err
+	}
+	if err := checkCopyObservation(o.copyPath, resend != nil, observation, stderr); err != nil {
 		return err
 	}
 
@@ -371,6 +377,22 @@ func checkCopyStreams(copyPath string, resend bool, asked uint8, w io.Writer) er
 		return fmt.Errorf("%s holds a valid grant for %s, not for %s: pass --renew to sign a new one", copyPath, streamNames(held), streamNames(asked))
 	}
 	fmt.Fprintf(w, "note: the grant in %s covers %s; the new one covers %s\n", copyPath, streamNames(held), streamNames(asked))
+	return nil
+}
+
+// checkCopyObservation compares the observation key asked for with the one the copy's grant was made with. A grant sent
+// again keeps its own key, so another key needs --renew. A copy that names no key was made before grants carried one.
+func checkCopyObservation(copyPath string, resend bool, asked *hybridkem.PublicKey, w io.Writer) error {
+	prev, found, err := readGrantCopy(copyPath)
+	if err != nil || !found || prev.Observation == hex.EncodeToString(asked.Bytes()) {
+		return err
+	}
+	if resend {
+		return fmt.Errorf("the grant in %s was made with another observation key, or with none: pass --renew to sign a new one", copyPath)
+	}
+	if prev.Observation != "" {
+		fmt.Fprintf(w, "note: the grant in %s used another observation key; what was written under it opens only with that key's keystore, so keep it\n", copyPath)
+	}
 	return nil
 }
 
