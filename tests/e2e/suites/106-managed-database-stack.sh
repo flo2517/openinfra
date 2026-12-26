@@ -316,13 +316,17 @@ old_agent="$(agent_pid)"
 kill "$old_agent" 2>/dev/null || true
 for _ in $(seq 1 30); do kill -0 "$old_agent" 2>/dev/null || break; sleep 1; done
 docker stop "$db_container" >/dev/null || fail "could not stop the database container for the move check"
-probe="e2e-106-probe-$(unique_suffix)"
-# The network has no user-configured subnet, so a static address is refused: the probe takes the lowest free
-# address, which is the one the stopped database released. The check below fails if it did not.
-docker run -d --name "$probe" --network "$tenant_net" --entrypoint sleep "$customer_image" 900 >/dev/null \
-  || fail "another container could not join the tenant network during the stop"
-probe_ip="$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{if eq $k "'"$tenant_net"'"}}{{$v.IPAddress}}{{end}}{{end}}' "$probe")"
-[[ "$probe_ip" == "$db_ip_before" ]] || fail "the probe took $probe_ip, not the database's address $db_ip_before: the move is not tested"
+probe_base="e2e-106-probe-$(unique_suffix)"
+probe_ip=""
+for try in $(seq 1 10); do
+  probe="$probe_base-$try"
+  docker run -d --name "$probe" --network "$tenant_net" --entrypoint sleep "$customer_image" 900 >/dev/null \
+    || fail "another container could not join the tenant network during the stop"
+  probe_ip="$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{if eq $k "'"$tenant_net"'"}}{{$v.IPAddress}}{{end}}{{end}}' "$probe")"
+  [[ "$probe_ip" == "$db_ip_before" ]] && break
+  docker rm -f "$probe" >/dev/null 2>&1 || true
+done
+[[ "$probe_ip" == "$db_ip_before" ]] || fail "no probe took the database's address $db_ip_before in 10 tries (last $probe_ip): the move is not tested"
 docker start "$db_container" >/dev/null || fail "the database container did not start again while the address was taken"
 docker rm -f "$probe" >/dev/null 2>&1 || true
 restart_agent 1
