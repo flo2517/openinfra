@@ -289,10 +289,11 @@ row4_agent_restart() {
   read_until_lines "$test_dir/row4.out" "$(( $(line_numbers "$test_dir/row4-first.out" | wc -l) + 10 ))" || return 1
   # The Agent has no clean stop, so it declares the numbers it had reserved as a gap of unknown size (ADR-053 Amendment 5).
   # That one gap may stand here, and no counted one; check_sequence then shows that no line is in fact missing.
-  if (( $(grep -c "^declared gap" "$test_dir/row4.out") > 1 )) \
+  # The reader must print that gap: a kill always leaves one, so a read without it is wrong too.
+  if (( $(grep -c "^declared gap" "$test_dir/row4.out") != 1 )) \
     || grep "^declared gap" "$test_dir/row4.out" | grep -qv "an unknown number of lines may be missing"; then
     cat "$test_dir/row4.out" >&2
-    log "row 4: the read after the restart reports a loss"
+    log "row 4: the read after the restart does not report exactly one declared gap"
     return 1
   fi
   check_sequence "$test_dir/row4.out" 3 || { log "row 4: the lines read after the restart are not complete"; return 1; }
