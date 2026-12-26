@@ -37,6 +37,8 @@ type SNIConfig struct {
 	MaxHellos, MaxHellosPerSource int
 	// MaxConns bounds live connections in total and per source. Zero means 256 and 16.
 	MaxConns, MaxConnsPerSource int
+	// MaxConnsPerName bounds live connections to one name. Zero means 64.
+	MaxConnsPerName int
 }
 
 // Lifetime, idle and dial policy come from each route's Gateway configuration, so
@@ -130,6 +132,9 @@ func NewSNIListener(cfg SNIConfig) (*SNIListener, error) {
 	}
 	if cfg.MaxConnsPerSource == 0 {
 		cfg.MaxConnsPerSource = 16
+	}
+	if cfg.MaxConnsPerName == 0 {
+		cfg.MaxConnsPerName = 64
 	}
 	host, _, err := net.SplitHostPort(cfg.ListenAddr)
 	if err != nil {
@@ -408,6 +413,10 @@ func (l *SNIListener) admitRoute(name, src string, client net.Conn) (*sniConn, *
 		l.routes[name] = rt
 	}
 	if l.live >= l.cfg.MaxConns || l.liveBySrc[src] >= l.cfg.MaxConnsPerSource {
+		return nil, nil, false
+	}
+	// One name cannot take every connection of the listener: its live connections are capped too.
+	if len(rt.conns) >= l.cfg.MaxConnsPerName {
 		return nil, nil, false
 	}
 	sc := &sniConn{src: src, rt: rt, client: client}
