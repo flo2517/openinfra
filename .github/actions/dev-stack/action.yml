@@ -40,6 +40,15 @@ inputs:
 runs:
   using: composite
   steps:
+    # The suites listen on fixed ports (40001 and 50000-51999) that are inside
+    # Linux's range for outgoing connections. Any such connection can hold one
+    # while an Agent restarts, and the Agent then stops with "Address already in
+    # use" (run 51988971450, suite 95). Reserved ports are never given to a
+    # connection, and can still be listened on.
+    - name: Keep the suites' ports away from outgoing connections
+      shell: bash
+      run: sudo sysctl -w net.ipv4.ip_local_reserved_ports=40001,50000-51999
+
     - name: Prepare environment file
       shell: bash
       env:
