@@ -6,8 +6,8 @@ edition = "2021"
 [dependencies]
 tonic = { version = "0.12", features = ["tls"] }
 serde_json = "1.0"
-prost = "0.13"
-prost-types = "0.13"
+prost = "0.14"
+prost-types = "0.14"
 tokio = { version = "1.0", features = ["full"] }
 agent-core = { path = "../agent-core" }
 # Issue #228 Phase A slice 2 (design §3.5's dependency direction:
@@ -21,8 +21,8 @@ anyhow = "1.0"
 tracing = "0.1"
 async-trait = "0.1"
 tokio-stream = "0.1"
-sha2 = "0.10"
-rand = "0.8"
+sha2 = "0.11"
+rand = "0.10"
 hex = "0.4"
 # Extracts a MeasureBandwidth caller's raw Ed25519 SubjectPublicKeyInfo
 # from its mTLS leaf certificate (tonic::Request::peer_certs()) for the
@@ -30,10 +30,10 @@ hex = "0.4"
 # mirroring agent-cli/src/mtls.rs's identical extraction (duplicated, not
 # shared, since agent-api cannot depend on agent-cli -- the dependency
 # direction runs the other way).
-x509-parser = "0.16"
+x509-parser = "0.18"
 
 [dev-dependencies]
-ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+ed25519-dalek = { version = "3.0", features = ["rand_core"] }
 tempfile = "3"
 serde_json = "1.0"
 tracing-subscriber = "0.3"
@@ -41,8 +41,8 @@ tracing-subscriber = "0.3"
 # Builds a real self-signed Ed25519 certificate to exercise the
 # raw-public-key extraction helper against actual DER, the same fixture
 # style agent-cli/src/mtls.rs's tests already use.
-rcgen = "0.13"
+rcgen = "0.14"
 
 [build-dependencies]
-tonic-build = "0.12"
+tonic-build = "0.14"
 protoc-bin-vendored = "3"

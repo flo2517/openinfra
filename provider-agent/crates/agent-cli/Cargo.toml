@@ -9,8 +9,8 @@ fast-challenges = ["agent-chain/fast-challenges"]
 test-short-retention = ["agent-core/test-short-retention"]
 
 [dependencies]
-ed25519-dalek = { version = "2.1" }
-sha2 = "0.10"
+ed25519-dalek = { version = "3.0" }
+sha2 = "0.11"
 agent-core = { path = "../agent-core" }
 agent-api = { path = "../agent-api" }
 agent-chain = { path = "../agent-chain" }
@@ -20,7 +20,7 @@ agent-snapshot = { path = "../agent-snapshot" }
 agent-inventory = { path = "../agent-inventory" }
 agent-mesh = { path = "../agent-mesh" }
 agent-storage = { path = "../agent-storage" }
-bollard = "0.15"
+bollard = "0.22"
 clap = { version = "4.0", features = ["derive"] }
 anyhow = "1.0"
 tracing = "0.1"
@@ -32,8 +32,8 @@ tower = "0.5"
 uuid = { version = "1", features = ["v4"] }
 hex = "0.4"
 http-body-util = "0.1"
-prost = "0.13"
-prost-types = "0.13"
+prost = "0.14"
+prost-types = "0.14"
 # ADR-013 §3: the Agent's mTLS server accepts a second client class (an
 # allowlisted Network Validator key) alongside the Control Plane CA chain.
 # tonic's ServerTlsConfig has no hook for a custom rustls ClientCertVerifier
@@ -62,7 +62,7 @@ tokio-rustls = "0.26"
 hyper-util = { version = "0.1", features = ["tokio"] }
 tower-service = "0.3"
 tokio-stream = "0.1"
-socket2 = "0.5"
+socket2 = "0.6"
 # authz.rs: ends a response stream when its caller loses access. The version
 # tonic 0.12 already uses.
 http-body = "1"
@@ -73,7 +73,7 @@ http-body = "1"
 # decimal serial number of a Control-Plane-issued leaf certificate
 # (pki::leaf_certificate_serial), the exact string RenewCertificateRequest
 # .current_certificate_serial must echo.
-x509-parser = "0.16"
+x509-parser = "0.18"
 # The network's mailbox list in the chain spec (ADR-013 Amendment 2).
 serde_json = "1"
 # ADR-027 §2/§3: generates the Agent's fresh mTLS leaf keypairs (the
@@ -82,14 +82,14 @@ serde_json = "1"
 # from dev-dependencies (where ADR-013 §3's test fixtures already used it)
 # since keypair generation is now a real production code path, not just a
 # test fixture.
-rcgen = "0.13"
+rcgen = "0.14"
 # ADR-027 §3: current_certificate_serial and a freshly issued
 # certificate's serial are both decimal strings of an arbitrary-precision
 # integer (Go's big.Int.String() on the Control Plane side) -- BigUint's
 # from_bytes_be/to_string on the same raw DER serial bytes x509-parser
 # already extracts reproduces that exact decimal string without hand-
 # rolling base-256-to-base-10 conversion.
-num-bigint = "0.4"
+num-bigint = "0.5"
 # ADR-043 K5: the terminal-lease sweep stop (agent-chain TerminalStop trait).
 async-trait = "0.1"
 
@@ -97,7 +97,7 @@ async-trait = "0.1"
 # Test-only: a paused clock, for the ingress watch's timing.
 tokio = { version = "1.0", features = ["full", "test-util"] }
 # Test-only: the Docker client the pull type takes; never connected in the tests.
-bollard = "0.15"
+bollard = "0.22"
 # Test-only: a fixed-seed identity key file for the ADR-025 §2
 # cross-language heartbeat wire-bytes fixture.
 tempfile = "3"

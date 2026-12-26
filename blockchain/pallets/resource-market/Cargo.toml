@@ -20,7 +20,7 @@ scale-info = { version = "2.11.6", default-features = false, features = ["derive
 # (via the runtime's polkadot-sdk umbrella pull), matching
 # pallet-provider-registry's own Cargo.toml (ADR-036: this mock now needs
 # a Currency to satisfy pallet-provider-registry::Config).
-pallet-balances = { version = "=50.0.0" }
+pallet-balances = { version = "=50.0.1" }
 sp-io = "48.0.0"
 sp-runtime = "48.0.0"
 
