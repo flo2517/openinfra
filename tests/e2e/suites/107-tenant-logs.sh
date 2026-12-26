@@ -2,7 +2,8 @@
 # Suite 107: a tenant's logs on the running stack (ADR-053 Amendment 4, ADR-068 Amendment 2, #343).
 #
 # Setup: three storage nodes (joined Agents with their storage node on, as in suite 95) and a mailbox of the
-# suite's own. A tenant with a storage client key and a wallet, funded as in suite 104.
+# suite's own. A tenant with one key, its wallet, funded as in suite 104. That key is its storage client key too: the
+# Agent takes a log grant only when the lease's own consumer signed it.
 #
 # Every row runs and prints its own result. A failed row does not stop the rows that do not depend on it;
 # a row that needs another row's output reports that it has none.
@@ -19,7 +20,8 @@
 #          (#1631). A second workload is submitted with metrics in its grant, the Agent restarts with the metrics
 #          switch on, and `logs --stream metrics` reads its samples before and after the Control Plane stops.
 #
-# The development switch OPENINFRA_TENANT_LOGS_ENABLED=true is set for row 1's submit command only.
+# The development switch OPENINFRA_TENANT_LOGS_ENABLED=true is set for the submits with --logs, and for every start of
+# the log Agent (launch_log_agent): an Agent restarted without it writes no logs.
 #
 # Precondition: the full Compose stack is up (`make dev-up`), with the Agent in pull mode. Not in CI.
 set -euo pipefail
@@ -43,16 +45,23 @@ go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/mailbox" ./cmd/mailbox
 tenantctl="$E2E_BIN_DIR/tenantctl"
 
 # --- the tenant's keys --------------------------------------------------------
-# A storage client key (also the log key of the grant) and a wallet that pays.
-(umask 077 && head -c 32 /dev/urandom >"$test_dir/storage.key")
-tenant_key="$("$tenantctl" object key --key "$test_dir/storage.key" 2>/dev/null)"
-[[ "$tenant_key" =~ ^[0-9a-f]{64}$ ]] || fail "no storage public key"
-grant_key_id="$("$tenantctl" object grant-key --key "$test_dir/storage.key")"
-[[ "$grant_key_id" =~ ^[0-9a-f]{64}$ ]] || fail "no grant key id"
-"$tenantctl" secrets init --root "$test_dir/root.seed" >/dev/null
+# The wallet that pays is also the storage client key and the log key: the nodes list it, the grant is signed with it,
+# and the reader reads with it.
 (umask 077 && head -c 32 /dev/urandom >"$test_dir/wallet.key")
 tenant="$("$tenantctl" account --wallet "$test_dir/wallet.key" 2>/dev/null)"
 [[ "$tenant" =~ ^[0-9a-f]{64}$ ]] || fail "no wallet account"
+tenant_key="$("$tenantctl" object key --key "$test_dir/wallet.key" 2>/dev/null)"
+[[ "$tenant_key" =~ ^[0-9a-f]{64}$ ]] || fail "no storage public key"
+grant_key_id="$("$tenantctl" object grant-key --key "$test_dir/wallet.key")"
+[[ "$grant_key_id" =~ ^[0-9a-f]{64}$ ]] || fail "no grant key id"
+"$tenantctl" secrets init --root "$test_dir/root.seed" >/dev/null
+# The observation key: the Agent seals the logs to its public half, which goes into the grant at submit, and the reader
+# opens them with the keystore. So it is made once, before the first submit.
+printf '%s\n%s\n' suite-107-passphrase suite-107-passphrase \
+  | "$tenantctl" keystore observation -out "$test_dir/observation.key" >"$test_dir/observation.out" \
+  || fail "no observation keystore"
+sed -n 's/^observation public key.*: *\([0-9a-f]*\)$/\1/p' "$test_dir/observation.out" >"$test_dir/observation.pub"
+[[ -s "$test_dir/observation.pub" ]] || fail "no observation public key"
 SUBSTRATE_RPC_URL="$chain" "$repo_root/deployments/scripts/fund-dev-providers.sh" "$tenant:suite107-tenant" \
   >"$test_dir/fund.log" 2>&1 || fail "funding the tenant: $(cat "$test_dir/fund.log")"
 
@@ -116,7 +125,8 @@ register_cleanup "docker compose --env-file '$repo_root/.env' -f '$repo_root/dep
 log_dir="$test_dir/log-agent"
 log_pid_file="$test_dir/log-agent.pid"
 register_cleanup "kill \$(cat '$log_pid_file' 2>/dev/null) >/dev/null 2>&1 || true"
-log_provider="$(OPENINFRA_TENANT_LOGS_ENABLED=true AGENT_ALLOW_HTTP_MAILBOXES=true E2E_AGENT_PAYMENT=1 E2E_AGENT_MIN_FUNDED_SECS=1 \
+# The storage nodes and the mailbox are on this runner's loopback: the Agent dials them only with the dev opt-in.
+log_provider="$(OPENINFRA_TENANT_LOGS_ENABLED=true AGENT_ALLOW_HTTP_MAILBOXES=true E2E_AGENT_ALLOW_LOOPBACK_LOCATORS=1 E2E_AGENT_PAYMENT=1 E2E_AGENT_MIN_FUNDED_SECS=1 \
   E2E_AGENT_ENROLL=1 start_chain_mode_agent "$log_dir" 50190 "$chain_spec_path" "$log_pid_file" "pull" "$mailbox")" \
   || fail "the log Agent did not join and start (see $log_dir/start.log)"
 log "log Agent joined as $log_provider"
@@ -166,6 +176,20 @@ stop_log_agent() {
   wait_until 60 1 "the log Agent to exit" bash -c "! kill -0 $pid 2>/dev/null" || return 1
 }
 
+# launch_log_agent: restarts the log Agent with the log switch on, as its first start has it.
+launch_log_agent() {
+  OPENINFRA_TENANT_LOGS_ENABLED=true launch_agent "$log_dir" "$log_pid_file"
+}
+
+# fund_lease <lease> <provider> <out-file>: the tenant funds the lease's escrow. The log Agent has payment terms, so it
+# starts no container before this.
+fund_lease() {
+  "$tenantctl" escrow fund --wallet "$test_dir/wallet.key" --chain "$chain" --lease "$1" --provider "$2" \
+    --max-charge 400 --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 --schema 1 \
+    --cpu-millicores 100 --ram-mb 32 --storage-gb 1 --network-mb-per-second 0 --yes >"$3" 2>&1 \
+    || { cat "$3" >&2; log "the escrow of lease $1 could not be funded"; return 1; }
+}
+
 row1_submit_with_logs() {
   # `tenantctl submit --logs` with the switch on for this command only. Its lease number is saved for row 2.
   local dir="$test_dir/row1" workload_id salt out lease copy
@@ -179,7 +203,7 @@ row1_submit_with_logs() {
     OPENINFRA_TENANT_LOGS_ENABLED=true "$tenantctl" submit --wallet "$test_dir/wallet.key" --chain "$chain" \
       --mailboxes "$mailbox" --image "$image" --workload-id "$workload_id" --salt-hex "$salt" \
       --cpu-millicores 100 --ram-mb 32 --storage-gb 1 --duration-blocks 300 --wait-secs 120 \
-      --logs --log-key "$test_dir/storage.key" --log-day-bytes 1000000 --log-total-bytes 10000000 \
+      --logs --log-key "$test_dir/wallet.key" --log-observation-key "$test_dir/observation.pub" --log-day-bytes 1000000 --log-total-bytes 10000000 \
       --log-copy "$copy" --allow-http-mailboxes >"$out" 2>&1
   ) || { cat "$out" >&2; log "row 1: submit --logs exited non-zero"; return 1; }
   lease="$(sed -n 's/^lease: *//p' "$out" | head -n 1)"
@@ -190,8 +214,9 @@ row1_submit_with_logs() {
   [[ "$provider" == "$expected" ]] || { cat "$out" >&2; log "row 1: the lease went to $provider, not to the log Agent $expected"; return 1; }
   [[ -s "$copy" ]] || { log "row 1: the grant copy was not saved at $copy"; return 1; }
   compgen -G "$test_dir/logs-lease-*-$lease.json" >/dev/null || { log "row 1: the lease record was not saved"; return 1; }
+  fund_lease "$lease" "$provider" "$dir/escrow.out" || return 1
   echo "$lease" >"$test_dir/row1.lease"
-  log "row 1: lease $lease placed, grant copy and lease record saved"
+  log "row 1: lease $lease placed, grant copy and lease record saved, escrow funded"
 }
 
 # read_logs <out-file> [flags...]: the reader on row 1's lease. Prints nothing; its exit code is the result.
@@ -203,37 +228,38 @@ read_logs() {
   record="$(compgen -G "$test_dir/logs-lease-*-$lease.json" | head -n 1)"
   printf '%s\n' suite-107-passphrase | "$tenantctl" logs --lease "$lease" --record "$record" --chain "$chain" \
     --index "$test_dir/index.json" --root "$test_dir/root.seed" --key "$test_dir/wallet.key" \
-    --statement "$test_dir/statement" --pin "$test_dir/pin" --observation-keystore "$test_dir/observation.key" \
+    --statement "$(cat "$test_dir/statement.path")" --pin "$test_dir/pin" --observation-keystore "$test_dir/observation.key" \
     "$@" >"$out" 2>&1
 }
 
-# read_until_lines <out-file> <count>: reads until the output holds that many lines of the writer, for two minutes at
-# most: the grant must reach the nodes and the Agent must have sent its first batches.
+# read_until_lines <out-file> <count> [flags...]: reads until the output holds that many lines of the writer, for five
+# minutes at most. The Agent sends a batch at 256 records or after a second without one, and the writer never pauses that
+# long: so its lines arrive 256 at a time, about every 130 seconds.
 read_until_lines() {
   local out="$1" want="$2" waited=0
+  shift 2
   while true; do
-    if read_logs "$out" && (( $(line_numbers "$out" | wc -l) >= want )); then return 0; fi
-    (( waited < 120 )) || { cat "$out" >&2; log "no $want lines read within 120s"; return 1; }
+    if read_logs "$out" "$@" && (( $(line_numbers "$out" | wc -l) >= want )); then return 0; fi
+    (( waited < 300 )) || { cat "$out" >&2; log "no $want lines read within 300s"; return 1; }
     sleep 5
     waited=$((waited + 5))
   done
 }
 
-# The statement of the log Agent's key, and the observation keystore the reader checks the logs with.
-prepare_read_inputs() {
-  local genesis
+# write_statement <row>: the statement of the log Agent's key in force, in a file of that row's own, since
+# provider-key-statement never overwrites one. The reads use the last one written (statement.path).
+write_statement() {
+  local genesis file="$test_dir/statement-$1"
   genesis="$(curl -fsS -H 'content-type: application/json' \
     --data '{"jsonrpc":"2.0","id":1,"method":"chain_getBlockHash","params":[0]}' "$chain" \
     | python3 -c 'import sys,json; print(json.load(sys.stdin)["result"][2:])')" || return 1
-  (cd "$log_dir" && "$E2E_BIN_DIR/agent-cli" provider-key-statement --genesis-hex "$genesis" --out "$test_dir/statement") \
-    >/dev/null || return 1
-  printf '%s\n%s\n' suite-107-passphrase suite-107-passphrase \
-    | "$tenantctl" keystore observation -out "$test_dir/observation.key" >/dev/null || return 1
+  (cd "$log_dir" && "$E2E_BIN_DIR/agent-cli" provider-key-statement --genesis-hex "$genesis" --out "$file") >/dev/null || return 1
+  echo "$file" >"$test_dir/statement.path"
 }
 
 row2_read_logs() {
   # Needs row 1's lease. A read that is complete reads the container's stdout and exits 0.
-  prepare_read_inputs || { log "row 2: could not prepare the statement and the observation keystore"; return 1; }
+  write_statement row2 || { log "row 2: could not write the key statement"; return 1; }
   read_until_lines "$test_dir/row2.out" 3 || return 1
   grep -q "stdout" "$test_dir/row2.out" || return 1
   check_sequence "$test_dir/row2.out" 3 || { log "row 2: the lines read are not complete"; return 1; }
@@ -249,18 +275,22 @@ row3_storage_node_down() {
   wait "$pid" 2>/dev/null || true
   read_logs "$out" --strict || rc=$?
   [[ "$rc" == 6 ]] || { cat "$out" >&2; log "row 3: the strict read exited $rc, want 6"; return 1; }
-  grep -q "${nodes[2]%%@*}" "$out" || { cat "$out" >&2; log "row 3: the stopped node is not named"; return 1; }
+  # The reader names a node by its address, as the lease record holds it.
+  grep -qF "node did not answer: ${nodes[2]##*@} " "$out" || { cat "$out" >&2; log "row 3: the stopped node is not named"; return 1; }
   log "row 3: stopped node named, strict read exits 6"
 }
 
 row4_agent_restart() {
   # Needs row 2. The stack's Agent restarts while its container writes; the read afterwards shows no false loss.
   stop_log_agent || { log "row 4: the log Agent did not stop"; return 1; }
-  launch_agent "$log_dir" "$log_pid_file" || { log "row 4: could not restart the log Agent"; return 1; }
+  launch_log_agent || { log "row 4: could not restart the log Agent"; return 1; }
   # A first read after the restart, then one that must hold more: those lines were sent by the restarted Agent.
   read_until_lines "$test_dir/row4-first.out" 3 || return 1
   read_until_lines "$test_dir/row4.out" "$(( $(line_numbers "$test_dir/row4-first.out" | wc -l) + 10 ))" || return 1
-  if grep -qi "gap\|lost" "$test_dir/row4.out"; then
+  # The Agent has no clean stop, so it declares the numbers it had reserved as a gap of unknown size (ADR-053 Amendment 5).
+  # That one gap may stand here, and no counted one; check_sequence then shows that no line is in fact missing.
+  if (( $(grep -c "declared gap" "$test_dir/row4.out") > 1 )) \
+    || grep "declared gap" "$test_dir/row4.out" | grep -qv "an unknown number of lines may be missing"; then
     cat "$test_dir/row4.out" >&2
     log "row 4: the read after the restart reports a loss"
     return 1
@@ -272,15 +302,13 @@ row4_agent_restart() {
 row5_key_rotation() {
   # Needs row 2. The log Agent rotates its key with the Control Plane up (as suite 112 does). The read afterwards
   # accepts the changed key only with the statement kept from before the rotation.
-  local rotate_out before_last during
+  local rotate_out before_last during old_statement
   # The shared dev client identity is exported for every suite process. An Agent that presents it never uses the leaf its
   # join stores, so it could not join again after the rotation (run 51835934382). The log Agent runs without it from here,
   # as a provider's Agent does; nothing else in this suite depends on it.
   unset TLS_CERT_FILE TLS_KEY_FILE
   before_last="$(line_numbers "$test_dir/row4.out" | tail -n 1)"
-  cp "$test_dir/statement" "$test_dir/statement-old" || return 1
-  # provider-key-statement refuses to overwrite: row 2 wrote this file, and the new statement replaces it below.
-  rm -f "$test_dir/statement" || return 1
+  old_statement="$(cat "$test_dir/statement.path")" || { log "row 5: no statement from before the rotation"; return 1; }
   stop_log_agent || { log "row 5: the log Agent did not stop before the rotation"; return 1; }
   # The rotation is signed by the provider account, so the account needs fees (as suite 112 does).
   local log_account
@@ -291,21 +319,19 @@ row5_key_rotation() {
     || { echo "$rotate_out" >&2; log "row 5: rotate-key failed"; return 1; }
   grep -q "^Rotated: the provider account" <<<"$rotate_out" \
     || { echo "$rotate_out" >&2; log "row 5: rotate-key did not report a new key"; return 1; }
-  (cd "$log_dir" && "$E2E_BIN_DIR/agent-cli" provider-key-statement \
-    --genesis-hex "$(curl -fsS -H 'content-type: application/json' \
-      --data '{"jsonrpc":"2.0","id":1,"method":"chain_getBlockHash","params":[0]}' "$chain" \
-      | python3 -c 'import sys,json; print(json.load(sys.stdin)["result"][2:])')" \
-    --out "$test_dir/statement") >/dev/null || { log "row 5: no new statement"; return 1; }
+  write_statement row5 || { log "row 5: no new statement"; return 1; }
   # Without the shared dev identity, as suite 112 does: with TLS_CERT_FILE set a join stores no new certificate, and the
   # rotated Agent would present its old one for ever. This row runs in its own subshell.
   unset TLS_CERT_FILE TLS_KEY_FILE
-  launch_agent "$log_dir" "$log_pid_file" || { log "row 5: the rotated log Agent did not start"; return 1; }
+  launch_log_agent || { log "row 5: the rotated log Agent did not start"; return 1; }
   wait_until 300 3 "the rotated log Agent to join again and have its heartbeat accepted" \
     bash -c "grep -q 'joining again' '$log_dir/start.log' && grep -q 'heartbeat accepted' '$log_dir/start.log'" \
     || { tail -n 120 "$log_dir/start.log" >&2 || true; log "row 5: the rotated log Agent did not join again (see $log_dir/start.log)"; return 1; }
-  # The rotated Agent must have sent lines before the read, or the read would prove nothing about the new key.
-  sleep 40
-  read_logs "$test_dir/row5.out" --accept-changed-key --old-statement "$test_dir/statement-old" \
+  # The rotated Agent must have sent lines before the read, or the read would prove nothing about the new key. Every read
+  # from here on needs the old statement too: the batches from before the rotation are signed under the old key.
+  echo "$old_statement" >"$test_dir/old-statement.path"
+  read_until_lines "$test_dir/row5.out" "$(( $(line_numbers "$test_dir/row4.out" | wc -l) + 10 ))" \
+    --accept-changed-key --old-statement "$old_statement" \
     || { cat "$test_dir/row5.out" >&2; log "row 5: the read after the rotation failed"; return 1; }
   grep -q "stdout" "$test_dir/row5.out" || { cat "$test_dir/row5.out" >&2; log "row 5: no stdout after the rotation"; return 1; }
   # The lines written while the rotation and the rejoin were going on: each must be read, and none may be missing.
@@ -330,7 +356,7 @@ row6_read_with_control_plane_stopped() {
   [[ -n "$cp_id" ]] || { log "row 6: no Control Plane container to stop"; return 1; }
   register_cleanup "docker start '$cp_id' >/dev/null 2>&1 || true"
   docker stop "$cp_id" >/dev/null || { log "row 6: could not stop the Control Plane"; return 1; }
-  read_until_lines "$test_dir/row6.out" 3 || read_rc=1
+  read_until_lines "$test_dir/row6.out" 3 --old-statement "$(cat "$test_dir/old-statement.path" 2>/dev/null)" || read_rc=1
   docker start "$cp_id" >/dev/null || { log "row 6: could not start the Control Plane again"; return 1; }
   wait_service_healthy control-plane 120 || { log "row 6: the Control Plane did not come back"; return 1; }
   (( read_rc == 0 )) || { cat "$test_dir/row6.out" >&2; log "row 6: the read with the Control Plane stopped failed"; return 1; }
@@ -345,7 +371,7 @@ read_metrics() {
   record="$(compgen -G "$test_dir/logs-lease-*-$lease.json" | head -n 1)"
   printf '%s\n' suite-107-passphrase | "$tenantctl" logs --lease "$lease" --stream metrics --record "$record" --chain "$chain" \
     --index "$test_dir/index.json" --root "$test_dir/root.seed" --key "$test_dir/wallet.key" \
-    --statement "$test_dir/statement" --pin "$test_dir/pin" --observation-keystore "$test_dir/observation.key" \
+    --statement "$(cat "$test_dir/statement.path")" --pin "$test_dir/pin" --observation-keystore "$test_dir/observation.key" \
     >"$out" 2>&1
 }
 
@@ -360,9 +386,9 @@ row7_metrics_with_control_plane_stopped() {
   # and 40 MB in total (rows 1 to 6 carry no metrics and keep 1 MB a day and 10 MB in total). A second workload gets metrics in its
   # grant, the log Agent restarts with the metrics switch on, and the read with the Control Plane stopped must print
   # samples whose sequences only go up, and must not refuse or report a silent stream.
-  local dir="$test_dir/row7" workload_id salt out lease cp_id read_rc=0
+  local dir="$test_dir/row7" workload_id salt out lease provider cp_id read_rc=0
   mkdir -p "$dir"
-  prepare_read_inputs || { log "row 7: could not prepare the statement and the observation keystore"; return 1; }
+  write_statement row7 || { log "row 7: could not write the key statement"; return 1; }
   workload_id="$(cat /proc/sys/kernel/random/uuid)"
   salt="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
   out="$dir/submit.out"
@@ -371,16 +397,22 @@ row7_metrics_with_control_plane_stopped() {
     OPENINFRA_TENANT_LOGS_ENABLED=true "$tenantctl" submit --wallet "$test_dir/wallet.key" --chain "$chain" \
       --mailboxes "$mailbox" --image "$image" --workload-id "$workload_id" --salt-hex "$salt" \
       --cpu-millicores 100 --ram-mb 32 --storage-gb 1 --duration-blocks 300 --wait-secs 120 \
-      --logs --log-key "$test_dir/storage.key" --log-day-bytes 20000000 --log-total-bytes 40000000 \
+      --logs --log-key "$test_dir/wallet.key" --log-observation-key "$test_dir/observation.pub" --log-day-bytes 20000000 --log-total-bytes 40000000 \
       --log-streams stdout,stderr,metrics --log-copy "$dir/logs-grant.json" --allow-http-mailboxes >"$out" 2>&1
   ) || { cat "$out" >&2; log "row 7: submit with metrics exited non-zero"; return 1; }
   lease="$(sed -n 's/^lease: *//p' "$out" | head -n 1)"
   [[ "$lease" =~ ^[0-9]+$ ]] || { cat "$out" >&2; log "row 7: no lease in the output"; return 1; }
   compgen -G "$test_dir/logs-lease-*-$lease.json" >/dev/null || { log "row 7: the lease record was not saved"; return 1; }
 
+  # The first submit and its escrow used most of the tenant's first funding.
+  provider="$(sed -n 's/^provider: *//p' "$out" | head -n 1)"
+  SUBSTRATE_RPC_URL="$chain" "$repo_root/deployments/scripts/fund-dev-providers.sh" "$tenant:suite107-row7" \
+    >"$dir/fund.log" 2>&1 || { cat "$dir/fund.log" >&2; log "row 7: could not fund the tenant again"; return 1; }
+  fund_lease "$lease" "$provider" "$dir/escrow.out" || return 1
+
   # The log Agent restarts with the metrics switch on; the sampler reads once a minute.
   stop_log_agent || { log "row 7: the log Agent did not stop"; return 1; }
-  OPENINFRA_TENANT_METRICS_ENABLED=true launch_agent "$log_dir" "$log_pid_file" \
+  OPENINFRA_TENANT_METRICS_ENABLED=true launch_log_agent \
     || { log "row 7: the log Agent did not restart with metrics"; return 1; }
   wait_until 300 3 "the metrics Agent to have its heartbeat accepted" \
     bash -c "grep -q 'heartbeat accepted' '$log_dir/start.log'" \
@@ -413,7 +445,7 @@ row7_metrics_with_control_plane_stopped() {
   grep -qE '^[0-9]+	cpu_ns_total=' "$dir/down.out" && grep -qE '^[0-9]+	egress_bytes_total=' "$dir/down.out" \
     || { cat "$dir/down.out" >&2; log "row 7: no cpu or egress sample with the Control Plane stopped"; return 1; }
   # The sequences of the metric lines only go up: none repeated, none out of order.
-  awk -F'\t' '/^[0-9]+\t/ { if ($1+0 <= last) bad=1; last=$1+0 } END { exit bad }' "$dir/down.out" \
+  awk -F'\t' 'BEGIN { last = -1 } /^[0-9]+\t/ { if ($1+0 <= last) bad=1; last=$1+0 } END { exit bad }' "$dir/down.out" \
     || { cat "$dir/down.out" >&2; log "row 7: the metric sequences do not go up"; return 1; }
   # Every sample read before the stop is still there after it.
   awk -F'\t' 'NR==FNR && /^[0-9]+\t/ { seen[$1]=1; next } /^[0-9]+\t/ && !($1 in seen) { exit 1 }' "$dir/up.out" "$dir/down.out" \
