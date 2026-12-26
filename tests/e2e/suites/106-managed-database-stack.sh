@@ -400,7 +400,8 @@ after_remove="$(settle_balance)" || fail "the balance does not settle after the 
 moved=$(( after_remove - before_remove ))
 # The deposit is 10 units and the removal's fee is 2 (measured on the local chain): the net is +8.
 [[ "$moved" -eq 8 ]] || fail "the removal moved $moved units, expected +8 (the deposit of 10 minus the fee of 2)"
-held="$("$tenantctl" database record-held --dir "$db_dir" --wallet "$work/owner.key" --chain "$chain" 2>&1)" \
+# The answer is on stdout; the plaintext-seed warning is on stderr and is not part of the answer.
+held="$("$tenantctl" database record-held --dir "$db_dir" --wallet "$work/owner.key" --chain "$chain" 2>/dev/null)" \
   || fail "the record cannot be read after the removal: $held"
 [[ "$held" == "record held: false" ]] || fail "the record is still on chain after the removal: $held"
 
