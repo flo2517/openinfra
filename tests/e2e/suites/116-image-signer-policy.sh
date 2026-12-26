@@ -184,7 +184,12 @@ for _ in $(seq 1 40); do
   if lease_a="$(submit_policy A "$tenant_key_id" "$agent_account" "$mailbox_csv")"; then break; fi
   sleep 6
 done
-[[ "$lease_a" =~ ^[0-9]+$ ]] || fail "row A: the signed policy lease was never accepted (see $test_dir/submit-A.out)"
+if ! [[ "$lease_a" =~ ^[0-9]+$ ]]; then
+  echo "row A: the last refusal from the tool:" >&2; tail -n 20 "$test_dir/submit-A.out" >&2 || true
+  for f in "$test_dir"/mailbox-*.log; do echo "row A: $f:" >&2; grep -iE "statement|signer|admit|refus|warn|error" "$f" | tail -n 15 >&2 || true; done
+  grep -iE "signer|statement" "$agent_dir/start.log" | tail -n 10 >&2 || true
+  fail "row A: the signed policy lease was never accepted"
+fi
 workload_a="$(sed -n 's/^workload_id: *//p' "$test_dir/submit-A.out" | head -1 | tr -d '[:space:]')"
 if grep -q "did not answer" "$test_dir/submit-A.out"; then fail "row A: a mailbox was named as not answering with all three up"; fi
 fund_lease "$lease_a" "$agent_account" A
