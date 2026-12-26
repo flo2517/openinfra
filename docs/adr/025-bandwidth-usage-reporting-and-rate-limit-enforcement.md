@@ -157,14 +157,3 @@ extension precedent this ADR's §2 mirrors on the request side).
 Refs #73. Related: ADR-015 (extended, not replaced), ADR-010 (WireGuard overlay), ADR-013 §3
 (heartbeat extension precedent), #19/#21 (metering/settlement, where usage summaries eventually
 feed billing).
-
-## Correction (2026-12-26)
-
-- **§2, source of the counters.** A container's counters come from the container engine's stats
-  answer, `networks.eth0` alone (`tx_bytes` is the workload's egress, `rx_bytes` its ingress). The
-  veth lookup went through the container's `/proc`, which an Agent that is not root may not read. The
-  bytes are the same: both ends of a veth pair count the same traffic. An answer without `eth0` is no
-  reading, never zero. A VM's counters still come from its tap device.
-- **§3, direction of the limit.** The egress limit is **not enforced** until this is fixed. `tbf` on
-  the root of the host-side interface shapes what the host transmits, which is what the workload
-  receives. What the workload sends is not limited.
