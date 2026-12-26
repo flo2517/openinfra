@@ -144,13 +144,17 @@ policy_args() {
   # $1: the signer key id; $2: the provider account; $3: the mailbox list
   printf '%s\n' --signer-mode any --signer-key-ids "$1" --provider-account "$2" --signer-statement-mailboxes "$3"
 }
+# --mailboxes (the delivery of the spec, ADR-045 §4) takes one or two locators. The signer statement is read
+# from all three mailboxes, so delivery names two of them: the first two while all three are up (row A), then
+# the two that are still up once the first is stopped (row B onward).
+delivery_csv="http://127.0.0.1:${mailbox_ports[0]},http://127.0.0.1:${mailbox_ports[1]}"
 submit_policy() {
   # $1: label, $2: signer key id, $3: provider account, $4: mailbox list; prints the lease id on success
   local label="$1" out status lease
   out="$test_dir/submit-$label.out"
   set +e
   mapfile -t policy < <(policy_args "$2" "$3" "$4")
-  "${submit_tool:-$tenantctl}" submit --wallet "$tenant_seed" --chain "$chain_rpc" --mailboxes "$mailbox_csv" \
+  "${submit_tool:-$tenantctl}" submit --wallet "$tenant_seed" --chain "$chain_rpc" --mailboxes "$delivery_csv" \
     --image "$image" --image-key "$image_key" "${policy[@]}" \
     --workload-id "$(uuidgen)" --cpu-millicores 500 --ram-mb 128 --storage-gb 1 \
     --zone "$zone_116" --duration-blocks 20000 >"$out" 2>&1
@@ -182,6 +186,12 @@ container_runs() { [[ -n "$1" && -n "$(docker ps --filter "label=openinfra.workl
 lease_a=""
 for _ in $(seq 1 40); do
   if lease_a="$(submit_policy A "$tenant_key_id" "$agent_account" "$mailbox_csv")"; then break; fi
+  # Retry only while a statement is not yet visible at the mailboxes; any other refusal is a finding.
+  if ! grep -qE 'not a statement|no mailbox returned a valid statement|did not answer' "$test_dir/submit-A.out"; then
+    echo "row A: refused for a reason other than a statement not yet visible:" >&2
+    tail -n 20 "$test_dir/submit-A.out" >&2
+    fail "row A: the tool refused the signed order"
+  fi
   sleep 6
 done
 if ! [[ "$lease_a" =~ ^[0-9]+$ ]]; then
@@ -207,6 +217,7 @@ log "1. row A: the signed policy lease $lease_a was accepted with all three mail
 kill "$mailbox_pid_a" >/dev/null 2>&1 || true
 wait "$mailbox_pid_a" 2>/dev/null || true
 stopped_url="http://127.0.0.1:${mailbox_ports[0]}"
+delivery_csv="http://127.0.0.1:${mailbox_ports[1]},http://127.0.0.1:${mailbox_ports[2]}"
 lease_b="$(submit_policy B "$tenant_key_id" "$agent_account" "$mailbox_csv")" \
   || fail "row B: the policy was refused with one mailbox stopped, but two of three answer ($test_dir/submit-B.out)"
 grep -q "$stopped_url" "$test_dir/submit-B.out" || fail "row B: the stopped mailbox $stopped_url was not named"
