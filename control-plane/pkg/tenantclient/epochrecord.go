@@ -29,7 +29,7 @@ const (
 	// DatabaseEngine and DatabaseEngineVersion are the managed database's engine, in the group hash.
 	DatabaseEngine        = "postgresql"
 	DatabaseEngineVersion = 18
-	// DatabaseGroupDomain is the domain string of the group hash (ADR-075 Amendment 2, security's file).
+	// DatabaseGroupDomain is the domain string of the group hash.
 	DatabaseGroupDomain = "openinfra/managed-database/group/v1"
 	// epochRecordLen is the stored layout: epoch u32, writer 32 bytes, group hash 32 bytes, deposit u64.
 	epochRecordLen = 4 + 32 + 32 + 8
@@ -54,7 +54,7 @@ type EpochRecord struct {
 	Deposit   uint64
 }
 
-// DatabaseGroupHash is the group definition hash (ADR-075 Amendment 2): blake2b-256 over the domain, the chain's
+// DatabaseGroupHash is the group definition hash that the epoch record names (ADR-075 Amendment 2 defines the group id): blake2b-256 over the domain, the chain's
 // genesis hash, the group id, the engine (u32 length, bytes), the engine version (u32), the server key pin
 // (32 bytes), and the members (u32 count, then each account, the writer first). A managed database today has one
 // member: its writer. Image, sizes and limits stay out, so they can change without a new writer.
@@ -136,7 +136,7 @@ func checkEpochRecord(rec EpochRecord, writer, groupHash [32]byte) error {
 }
 
 // EnsureEpochRecord makes the record of this database exist, with the writer and group hash of this order, before
-// its spec is delivered. Rules (security's change 3): read the finalized record first; present and identical:
+// its spec is delivered. Rules: read the finalized record first; present and identical:
 // continue without signing; present and different: refuse without changing it; absent: submit `create`, then
 // poll the FINALIZED record. A refused or timed-out submission is followed by one more read, and the same rules
 // apply. The record, not the transaction, is the end condition.

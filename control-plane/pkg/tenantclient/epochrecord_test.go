@@ -216,3 +216,52 @@ func TestRemoveNotFinalIsPending(t *testing.T) {
 		t.Fatalf("want pending, got %v", err)
 	}
 }
+
+// TestDatabaseOrderFixture ties the order the customer sends to the file the Agent's test reads. Every field of the
+// database block is compared, so a field that drifts (such as the engine name) fails here before a run.
+func TestDatabaseOrderFixture(t *testing.T) {
+	raw, err := os.ReadFile("testdata/database-order-v1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct {
+		Engine       string `json:"engine"`
+		Version      uint32 `json:"version"`
+		Image        string `json:"image"`
+		Members      uint32 `json:"members"`
+		StorageBytes uint64 `json:"storage_bytes"`
+		MemoryBytes  int64  `json:"memory_bytes"`
+		NanoCpus     int64  `json:"nano_cpus"`
+		PidsLimit    int64  `json:"pids_limit"`
+		Username     string `json:"username"`
+		Database     string `json:"database"`
+		ServerKeyHex string `json:"server_key_hex"`
+		GroupIDHex   string `json:"group_id_hex"`
+		ReuseLeaseID string `json:"reuse_lease_id"`
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatal(err)
+	}
+	serverKey, _ := hex.DecodeString(v.ServerKeyHex)
+	groupID, _ := hex.DecodeString(v.GroupIDHex)
+	block := DatabaseBlock(DatabaseInputs{
+		Image:        v.Image,
+		StorageBytes: v.StorageBytes,
+		MemoryBytes:  v.MemoryBytes,
+		NanoCPUs:     v.NanoCpus,
+		PidsLimit:    v.PidsLimit,
+		ServerKey:    serverKey,
+		GroupID:      groupID,
+	})
+	if block.GetEngine() != v.Engine || block.GetVersion() != v.Version || block.GetImage() != v.Image ||
+		block.GetMembers() != v.Members || block.GetStorageBytes() != v.StorageBytes ||
+		block.GetMemoryBytes() != v.MemoryBytes || block.GetNanoCpus() != v.NanoCpus ||
+		block.GetPidsLimit() != v.PidsLimit || block.GetUsername() != v.Username ||
+		block.GetDatabase() != v.Database || block.GetReuseLeaseId() != v.ReuseLeaseID ||
+		!bytes.Equal(block.GetServerKey(), serverKey) || !bytes.Equal(block.GetGroupId(), groupID) {
+		t.Fatalf("the database block differs from the shared order fixture: %+v", block)
+	}
+	if v.Engine != DatabaseEngine || v.Version != DatabaseEngineVersion {
+		t.Fatalf("the fixture's engine %q/%d is not the hash's %q/%d", v.Engine, v.Version, DatabaseEngine, DatabaseEngineVersion)
+	}
+}

@@ -2381,6 +2381,42 @@ mod caller_tests {
         assert!(engine.calls.lock().unwrap().is_empty());
     }
 
+    /// An order built by the Go client (control-plane/pkg/tenantclient, database-order-v1.json) is accepted, field by
+    /// field. The Go test compares its block with the same file, so a drift on either side fails in CI.
+    #[test]
+    fn an_order_built_by_the_go_client_is_accepted() {
+        let raw = include_str!("../../../../control-plane/pkg/tenantclient/testdata/database-order-v1.json");
+        let v: serde_json::Value = serde_json::from_str(raw).expect("the shared order file");
+        let text = |k: &str| v[k].as_str().expect(k).to_string();
+        let bytes = |k: &str| -> Vec<u8> {
+            let h = text(k);
+            (0..h.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&h[i..i + 2], 16).expect("hex"))
+                .collect()
+        };
+        let block = DatabaseBlock {
+            engine: text("engine"),
+            version: v["version"].as_u64().expect("version") as u32,
+            image: text("image"),
+            members: v["members"].as_u64().expect("members") as u32,
+            storage_bytes: v["storage_bytes"].as_u64().expect("storage"),
+            memory_bytes: v["memory_bytes"].as_i64().expect("memory"),
+            nano_cpus: v["nano_cpus"].as_i64().expect("cpus"),
+            pids_limit: v["pids_limit"].as_i64().expect("pids"),
+            username: text("username"),
+            database: text("database"),
+            server_key: bytes("server_key_hex"),
+            reuse_lease_id: text("reuse_lease_id"),
+            group_id: bytes("group_id_hex"),
+        };
+        let workload = Uuid::parse_str(&text("workload_id")).expect("workload id");
+        assert!(
+            spec_from_block(&block, workload, 1 << 30).is_ok(),
+            "the Agent refuses an order the Go client builds"
+        );
+    }
+
     #[test]
     fn the_block_must_be_stage_one() {
         let w = Uuid::new_v4();

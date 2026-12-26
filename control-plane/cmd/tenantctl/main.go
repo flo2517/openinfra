@@ -690,11 +690,13 @@ func run(args []string) error {
 		ImageSignatures:   imageSignatures,
 	}
 	// Every submit records its spec before it pays so a rerun with a changed option is refused.
+	specLen := 0
 	{
 		specBytes, err := tenantclient.BuildSpecBytes(spec, salt)
 		if err != nil {
 			return err
 		}
+		specLen = len(specBytes)
 		specHash, err := tenantclient.SpecHash(specBytes)
 		if err != nil {
 			return err
@@ -732,6 +734,11 @@ func run(args []string) error {
 	if dbFiles != nil {
 		beforeDelivery = databaseEpochStep(client, dbFiles.GroupID, [32]byte(dbFiles.Pin), os.Stdout)
 	}
+	if dbFiles != nil {
+		if err := databaseBalanceCheck(ctx, client, specLen, os.Stdout); err != nil {
+			return err
+		}
+	}
 	result, err := tenantclient.Submit(ctx, client, tenantclient.SubmitOptions{
 		BeforeDelivery: beforeDelivery,
 		Spec:           spec,
@@ -754,6 +761,12 @@ func run(args []string) error {
 		LocatorClients: locatorClients,
 		CheckProvider:  checkProvider,
 	})
+
+	if *databaseDir != "" && result.LeaseID != 0 {
+		if werr := writeDatabaseLease(*databaseDir, result.LeaseID, result.SpecHash); werr != nil {
+			return fmt.Errorf("the order is placed (lease %d) but its lease file is not written: %w", result.LeaseID, werr)
+		}
+	}
 
 	// Report what landed, whatever the outcome (a scheduling decision that
 	// exists but a delivery that failed is reported as such -- never a
