@@ -699,6 +699,10 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             )
         })?;
 
+        // ADR-052 amendment 2, stage 2: a spec with a signer policy is checked here, before any pull
+        // and before the payment. Without a policy this changes nothing.
+        enforce_signer_policy(&request, image_signature_enforce_enabled())?;
+
         // ADR-052 amendment 2, stage 1 (report-only): the carried signatures are checked and logged.
         // Off unless OPENINFRA_AGENT_IMAGE_SIGNATURE_REPORT is "true". It never refuses or delays.
         if image_signature_report_enabled() {
@@ -3289,6 +3293,363 @@ fn report_carried_signatures(lease_id: u64, request: &DeployRequest) {
         outcomes = outcomes.join("; "),
         "image signatures (report only, ADR-052 amendment 2): this refuses nothing; \"valid\" means the signature matches the key attached to it, it is not a check of who signed"
     );
+}
+
+/// ADR-052 amendment 2, stage 2: enforcement is off unless the provider sets it to "true". Off, a
+/// spec with a signer policy is refused before any pull, and report-only changes nothing about it.
+fn image_signature_enforce_enabled() -> bool {
+    std::env::var("OPENINFRA_AGENT_IMAGE_SIGNATURE_ENFORCE")
+        .map(|value| value.trim() == "true")
+        .unwrap_or(false)
+}
+
+/// The refusal of a policy where amendment 2 does not cover the image: databases, VMs and the push path.
+pub(crate) const SIGNATURE_REASON_KIND: &str =
+    "image signatures are not checked for this kind of workload";
+
+/// The three refusal reasons of amendment 2, in the order an enforcing Agent tells them apart.
+const SIGNATURE_REASON_NONE: &str = "the spec requires an image signature and carries none";
+const SIGNATURE_REASON_NOT_NAMED: &str = "no signature is by a signer the spec names";
+const SIGNATURE_REASON_NOT_VALID: &str =
+    "the signature of a named signer is missing or does not verify for this digest";
+
+/// ADR-052 amendment 2, stage 2: checks a spec's signer policy before any pull and before the
+/// payment. A policy is never report-only: a provider that does not enforce refuses it. Without a
+/// policy the spec runs as today.
+fn enforce_signer_policy(request: &DeployRequest, enforcing: bool) -> Result<(), DeployRefusal> {
+    use crate::proto::image_signer_policy::Mode;
+    let refuse = |reason: &str| Err(DeployRefusal::from(reason.to_string()));
+    let Some(policy) = request.image_signer_policy.as_ref() else {
+        return Ok(());
+    };
+    // A VM boots its disk image, and `image` is ignored for it: a signature over `image` would say
+    // nothing about what runs.
+    if request.database.is_some()
+        || request.vm.is_some()
+        || request.runtime == crate::proto::Runtime::Vm as i32
+    {
+        return refuse(SIGNATURE_REASON_KIND);
+    }
+    if !enforcing {
+        return refuse("this provider does not check image signatures");
+    }
+    let is_any = policy.mode == Mode::Any as i32;
+    let is_all = policy.mode == Mode::All as i32;
+    if !is_any && !is_all {
+        return refuse("the signer policy's mode is not any or all");
+    }
+    let ids = &policy.signer_key_ids;
+    if ids.is_empty() || ids.len() > MAX_REPORTED_SIGNATURES {
+        return refuse("the signer policy must name one to four signers");
+    }
+    for (index, id) in ids.iter().enumerate() {
+        if id.len() != 32 {
+            return refuse("a signer key id in the policy is not 32 bytes");
+        }
+        if ids[..index].contains(id) {
+            return refuse("the signer policy names a signer twice");
+        }
+    }
+    if request.image_signatures.len() > MAX_REPORTED_SIGNATURES {
+        return refuse("with a signer policy, a spec carries at most four signatures");
+    }
+    // The image that will run: a function runs its block's image, never `image`.
+    let image = match request.function.as_ref() {
+        Some(function) => &function.image_digest,
+        None => &request.image,
+    };
+    let Some(digest) = report_digest(image) else {
+        return refuse(
+            "the image is not pinned by one digest, so its signatures cannot be checked",
+        );
+    };
+    if request.image_signatures.is_empty() {
+        return refuse(SIGNATURE_REASON_NONE);
+    }
+    // A signature by a key the policy does not name is ignored, in both modes.
+    let named: Vec<(Vec<u8>, &[u8], &[u8])> = request
+        .image_signatures
+        .iter()
+        .map(|sig| {
+            let key_id = agent_core::composite::short_id_of_bytes(&sig.publisher_public_key);
+            (
+                key_id.to_vec(),
+                sig.publisher_public_key.as_slice(),
+                sig.signature.as_slice(),
+            )
+        })
+        .filter(|(key_id, _, _)| ids.iter().any(|id| id.as_slice() == key_id.as_slice()))
+        .collect();
+    if named.is_empty() {
+        return refuse(SIGNATURE_REASON_NOT_NAMED);
+    }
+    let verified_for = |id: &Vec<u8>| {
+        named.iter().any(|(key_id, key, signature)| {
+            key_id.as_slice() == id.as_slice()
+                && agent_core::image_signature::verify_image_signature(key, digest, signature)
+                    .is_ok()
+        })
+    };
+    let satisfied = if is_any {
+        ids.iter().any(verified_for)
+    } else {
+        ids.iter().all(verified_for)
+    };
+    if satisfied {
+        Ok(())
+    } else {
+        refuse(SIGNATURE_REASON_NOT_VALID)
+    }
+}
+
+#[cfg(test)]
+mod signer_policy_tests {
+    use super::*;
+    use crate::proto::image_signer_policy::Mode;
+    use crate::proto::{ImageSignature, ImageSignerPolicy};
+    use agent_core::composite::{CompositeKeyPair, ParamSet};
+    use agent_core::image_signature::sign_image_digest;
+
+    const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const OTHER_DIGEST: &str =
+        "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+    fn key() -> CompositeKeyPair {
+        CompositeKeyPair::generate(ParamSet::Composite65).expect("generate key")
+    }
+
+    fn signed_by(key: &CompositeKeyPair, digest: &str) -> ImageSignature {
+        ImageSignature {
+            publisher_public_key: key.public_key(),
+            signature: sign_image_digest(key, digest).expect("sign"),
+        }
+    }
+
+    fn key_id(key: &CompositeKeyPair) -> Vec<u8> {
+        agent_core::composite::short_id_of_bytes(&key.public_key()).to_vec()
+    }
+
+    fn policy(mode: Mode, ids: Vec<Vec<u8>>) -> ImageSignerPolicy {
+        ImageSignerPolicy {
+            mode: mode as i32,
+            signer_key_ids: ids,
+        }
+    }
+
+    fn request(
+        policy: Option<ImageSignerPolicy>,
+        signatures: Vec<ImageSignature>,
+    ) -> DeployRequest {
+        DeployRequest {
+            image: format!("registry.example/app@{DIGEST}"),
+            image_signatures: signatures,
+            image_signer_policy: policy,
+            ..Default::default()
+        }
+    }
+
+    fn refusal(request: &DeployRequest, enforcing: bool) -> Option<String> {
+        enforce_signer_policy(request, enforcing)
+            .err()
+            .map(|refusal| refusal.to_string())
+    }
+
+    #[test]
+    fn a_spec_without_a_policy_is_never_refused() {
+        assert_eq!(refusal(&request(None, vec![]), true), None);
+        assert_eq!(refusal(&request(None, vec![]), false), None);
+    }
+
+    #[test]
+    fn a_provider_that_does_not_enforce_refuses_any_policy() {
+        let signer = key();
+        let req = request(
+            Some(policy(Mode::Any, vec![key_id(&signer)])),
+            vec![signed_by(&signer, DIGEST)],
+        );
+        assert!(refusal(&req, false)
+            .expect("refused")
+            .contains("this provider does not check image signatures"));
+    }
+
+    #[test]
+    fn a_valid_signature_by_a_named_signer_passes_in_both_modes() {
+        let (a, b) = (key(), key());
+        let ids = vec![key_id(&a), key_id(&b)];
+        let any = request(
+            Some(policy(Mode::Any, ids.clone())),
+            vec![signed_by(&a, DIGEST)],
+        );
+        assert_eq!(refusal(&any, true), None);
+        let all = request(
+            Some(policy(Mode::All, ids)),
+            vec![signed_by(&a, DIGEST), signed_by(&b, DIGEST)],
+        );
+        assert_eq!(refusal(&all, true), None);
+    }
+
+    #[test]
+    fn no_signature_is_the_first_reason() {
+        let signer = key();
+        let req = request(Some(policy(Mode::Any, vec![key_id(&signer)])), vec![]);
+        assert_eq!(refusal(&req, true).as_deref(), Some(SIGNATURE_REASON_NONE));
+    }
+
+    #[test]
+    fn only_another_key_is_the_second_reason() {
+        let (named, other) = (key(), key());
+        let req = request(
+            Some(policy(Mode::Any, vec![key_id(&named)])),
+            vec![signed_by(&other, DIGEST)],
+        );
+        assert_eq!(
+            refusal(&req, true).as_deref(),
+            Some(SIGNATURE_REASON_NOT_NAMED)
+        );
+    }
+
+    #[test]
+    fn a_signature_for_another_digest_is_the_third_reason_and_the_right_key_passes() {
+        let signer = key();
+        let bad = request(
+            Some(policy(Mode::Any, vec![key_id(&signer)])),
+            vec![signed_by(&signer, OTHER_DIGEST)],
+        );
+        assert_eq!(
+            refusal(&bad, true).as_deref(),
+            Some(SIGNATURE_REASON_NOT_VALID)
+        );
+        let good = request(
+            Some(policy(Mode::Any, vec![key_id(&signer)])),
+            vec![signed_by(&signer, DIGEST)],
+        );
+        assert_eq!(refusal(&good, true), None);
+    }
+
+    #[test]
+    fn all_needs_every_named_signer() {
+        let (a, b) = (key(), key());
+        let req = request(
+            Some(policy(Mode::All, vec![key_id(&a), key_id(&b)])),
+            vec![signed_by(&a, DIGEST)],
+        );
+        assert_eq!(
+            refusal(&req, true).as_deref(),
+            Some(SIGNATURE_REASON_NOT_VALID)
+        );
+    }
+
+    #[test]
+    fn a_bad_signature_does_not_hide_a_good_one() {
+        let (a, other) = (key(), key());
+        let req = request(
+            Some(policy(Mode::Any, vec![key_id(&a)])),
+            vec![signed_by(&other, DIGEST), signed_by(&a, DIGEST)],
+        );
+        assert_eq!(refusal(&req, true), None);
+    }
+
+    #[test]
+    fn malformed_policies_and_too_many_signatures_are_refused() {
+        let signer = key();
+        let unknown_mode = request(
+            Some(ImageSignerPolicy {
+                mode: 0,
+                signer_key_ids: vec![key_id(&signer)],
+            }),
+            vec![signed_by(&signer, DIGEST)],
+        );
+        assert!(refusal(&unknown_mode, true)
+            .expect("refused")
+            .contains("not any or all"));
+        let short_id = request(
+            Some(policy(Mode::Any, vec![vec![1, 2, 3]])),
+            vec![signed_by(&signer, DIGEST)],
+        );
+        assert!(refusal(&short_id, true)
+            .expect("refused")
+            .contains("not 32 bytes"));
+        let empty = request(
+            Some(policy(Mode::Any, vec![])),
+            vec![signed_by(&signer, DIGEST)],
+        );
+        assert!(refusal(&empty, true)
+            .expect("refused")
+            .contains("one to four"));
+        let five: Vec<ImageSignature> = (0..5).map(|_| signed_by(&signer, DIGEST)).collect();
+        let many = request(Some(policy(Mode::Any, vec![key_id(&signer)])), five);
+        assert!(refusal(&many, true)
+            .expect("refused")
+            .contains("at most four"));
+    }
+
+    #[test]
+    fn a_database_spec_with_a_policy_is_refused_as_an_unchecked_kind() {
+        let signer = key();
+        let mut req = request(
+            Some(policy(Mode::Any, vec![key_id(&signer)])),
+            vec![signed_by(&signer, DIGEST)],
+        );
+        req.database = Some(Default::default());
+        assert!(refusal(&req, true)
+            .expect("refused")
+            .contains("not checked for this kind of workload"));
+    }
+
+    #[test]
+    fn a_vm_spec_with_a_policy_is_refused_even_when_its_ignored_image_is_signed() {
+        let signer = key();
+        let signed = request(
+            Some(policy(Mode::Any, vec![key_id(&signer)])),
+            vec![signed_by(&signer, DIGEST)],
+        );
+        let mut by_runtime = signed.clone();
+        by_runtime.runtime = crate::proto::Runtime::Vm as i32;
+        let mut by_block = signed;
+        by_block.vm = Some(Default::default());
+        for req in [by_runtime, by_block] {
+            assert_eq!(refusal(&req, true).as_deref(), Some(SIGNATURE_REASON_KIND));
+        }
+    }
+
+    #[test]
+    fn a_function_is_checked_on_the_image_it_runs() {
+        let signer = key();
+        let mut req = request(
+            Some(policy(Mode::Any, vec![key_id(&signer)])),
+            vec![signed_by(&signer, DIGEST)],
+        );
+        req.function = Some(crate::proto::FunctionSpec {
+            image_digest: format!("registry.example/fn@{OTHER_DIGEST}"),
+            ..Default::default()
+        });
+        assert_eq!(
+            refusal(&req, true).as_deref(),
+            Some(SIGNATURE_REASON_NOT_VALID),
+            "a signature over `image` says nothing about the function's image"
+        );
+        req.image_signatures = vec![signed_by(&signer, OTHER_DIGEST)];
+        assert_eq!(refusal(&req, true), None);
+    }
+
+    #[test]
+    fn a_spec_with_a_policy_passes_the_field_check_and_reaches_the_policy() {
+        use prost::Message;
+        let signer = key();
+        let req = request(
+            Some(policy(Mode::Any, vec![key_id(&signer)])),
+            vec![signed_by(&signer, DIGEST)],
+        );
+        let mut spec = vec![0u8; SPEC_SALT_LEN];
+        spec.extend_from_slice(&req.encode_to_vec());
+        assert_eq!(
+            agent_chain::codec::admit_spec_fields(
+                &spec,
+                agent_chain::delivery::SUPPORTED_DEPLOY_FIELDS
+            ),
+            Ok(())
+        );
+    }
 }
 
 #[cfg(test)]

@@ -35,12 +35,15 @@ func (p *Pins) Binds(genesis [32]byte, queueID []byte, version uint32) bool {
 }
 
 // HasVersion reports whether the file already holds a pin for the bound version.
-func (p *Pins) HasVersion() bool {
+func (p *Pins) HasVersion() bool { return p.HoldsPinsAt(p.version) }
+
+// HoldsPinsAt reports whether the file holds a pin for version, or for any version when version is 0 (not known).
+func (p *Pins) HoldsPinsAt(version uint32) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	prefix := strconv.FormatUint(uint64(p.version), 10) + "/"
+	prefix := strconv.FormatUint(uint64(version), 10) + "/"
 	for k := range p.m {
-		if strings.HasPrefix(k, prefix) {
+		if version == 0 || strings.HasPrefix(k, prefix) {
 			return true
 		}
 	}
