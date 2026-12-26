@@ -95,6 +95,7 @@ func takeValue(args []string, flag string) (string, []string, error) {
 // it, and a refused lease stays pending. It names the way back, as the image-layer advice does.
 func databaseProviderNotice() string {
 	return "notice: a provider takes a managed database only when its database switch is on and every prerequisite is present, " +
-		"so it may refuse this one. A refused lease stays pending and does not start. " +
+		"so it may refuse this one. For now the application and its database must be on the same provider (choosing the provider is issue #1577). " +
+		"A refused lease stays pending and does not start. " +
 		"To get the deposit and the escrow back, run `tenantctl stop` from the block it names, or `tenantctl abandon` later."
 }

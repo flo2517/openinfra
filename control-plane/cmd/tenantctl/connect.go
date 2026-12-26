@@ -58,7 +58,7 @@ func runConnect(args []string, stdout, stderr io.Writer) error {
 	chainRPC := flags.String("chain", "", "the chain's JSON-RPC endpoint (with --lease)")
 	accountHex := flags.String("account", "", "the tenant's account in hex (with --lease): the lease must be this account's")
 	trustRPC := flags.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint (as for mesh status)")
-	address := flags.String("address", "", "the database's private address, instead of the chain's (an override)")
+	address := flags.String("address", "", "an address for the connection, optional: without it the string names the database only")
 	showPassword := flags.Bool("show-password", false, "also print the password (never printed otherwise)")
 	updated := flags.Uint64("updated", 0, "confirm that a lease's container now holds the current string (after its secret-update)")
 	if err := flags.Parse(args); err != nil {
@@ -72,7 +72,6 @@ func runConnect(args []string, stdout, stderr io.Writer) error {
 		return confirmUpdate(*dir, *updated, stdout)
 	}
 	var report movedReport
-	chainAddress := ""
 	if *lease != 0 {
 		if *chainRPC == "" || *accountHex == "" {
 			return errors.New("--lease needs --chain and --account")
@@ -87,11 +86,12 @@ func runConnect(args []string, stdout, stderr io.Writer) error {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
-		derived, head, err := addressOfLease(ctx, client, *lease, account)
+		// The lease's overlay address is not reachable from a tenant's machine yet (DP113), so --lease only
+		// checks that the lease is the tenant's own and gives the name.
+		_, head, err := addressOfLease(ctx, client, *lease, account)
 		if err != nil {
 			return err
 		}
-		chainAddress = derived
 		report.chainURL = *chainRPC
 		report.notAfter = head + secretUpdateMaxWindowBlocks
 		report.over = func(leaseID uint64) bool {
@@ -102,14 +102,7 @@ func runConnect(args []string, stdout, stderr io.Writer) error {
 	}
 	chosen := *address
 	if chosen == "" {
-		chosen = chainAddress
-	}
-	if chosen == "" {
-		fmt.Fprintln(stderr, connectUsage)
-		return errors.New("give --lease (with --chain and --account) or --address")
-	}
-	if chainAddress != "" && *address != "" && *address != chainAddress {
-		fmt.Fprintf(stderr, "warning: --address %s overrides the chain's %s\n", *address, chainAddress)
+		chosen = nameOnly
 	}
 	line, password, err := connectionLine(*dir, chosen)
 	if err != nil {
@@ -275,7 +268,8 @@ func connectionLine(dir, address string) (string, string, error) {
 
 // connectionLineFor builds the string from the directory: the name the server certificate carries, the
 // address, and the root certificate at rootPath. It returns the password separately.
-func connectionLineFor(dir, address, rootPath string) (string, string, error) {
+func connectionLineFor(dir, token, rootPath string) (string, string, error) {
+	address := wireAddress(token)
 	serverCert, err := os.ReadFile(filepath.Join(dir, "server.crt"))
 	if err != nil {
 		return "", "", fmt.Errorf("the server certificate: %w", err)
@@ -342,9 +336,21 @@ func addressOfConnectionFile(dir string, lease uint64) (string, error) {
 	}
 	address := u.Query().Get("hostaddr")
 	if address == "" {
-		return "", fmt.Errorf("lease %d: the string names no address", lease)
+		return nameOnly, nil
 	}
 	return address, nil
+}
+
+// nameOnly is the address token of a string that names the database and no address. It is written to the
+// records in place of an address, so a string without one is tracked like any other.
+const nameOnly = "name"
+
+// wireAddress is the address the string is built with: none for the name-only token.
+func wireAddress(token string) string {
+	if token == nameOnly {
+		return ""
+	}
+	return token
 }
 
 // currentAddressFile holds the address the last database connect printed (0600).
