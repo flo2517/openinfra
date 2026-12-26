@@ -728,7 +728,7 @@ A replica that is full does not vote in a send: a send needs its write quorum W 
 fewer copies than W. A repair on a full replica neither deletes what it holds nor loops: the refused append waits for the
 repair backoff, and the stored entries stay. Space comes back as entries are acknowledged and retention removes them.
 
-## Amendment 9: a consumer may give up one message that its key does not open (Proposed, 2026-12-25)
+## Amendment 9: a consumer may give up one message that its key does not open (Accepted 2026-12-26 by the owner (Florian), through the coordinator, 2026-12-26)
 
 A message sealed to another reader's key stopped this consumer's chain at that message until a new producer key was published.
 This amendment adds a third exit to the two of Amendment 5, and one exception to Amendment 3's "never acknowledges on an error".
