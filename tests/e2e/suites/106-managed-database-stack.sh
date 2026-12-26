@@ -237,8 +237,11 @@ fund_escrow "$db_lease" "$owner_key" "$work/escrow-db.txt" 501 129
 log "2. the lease is active; a customer container of the same tenant logs in by name, certificate checked"
 wait_until 300 5 "the database lease reads as active" bash -c "$tenantctl status --chain $chain --lease-id $db_lease | grep -qE 'state: +Active$'" \
   || fail "the database lease did not become active"
+# The Agent's start loop retries every 5 s and starts the database only once the lease reads Active on the
+# finalized chain, so the container may appear a few seconds after the lease does.
+wait_until 120 3 "the database container of this lease is running" bash -c "docker ps -q --filter label=openinfra.database-name=$db_wid | grep -q ." \
+  || fail "the database container of this lease is not running (see the Agent log below)"
 db_container="$(docker ps -q --filter "label=openinfra.database-name=$db_wid" | head -1)"
-[[ -n "$db_container" ]] || fail "the database container of this lease is not running"
 sysid_before="$(docker exec "$db_container" pg_controldata /var/lib/postgresql/18/docker | sed -n 's/^Database system identifier: *//p')"
 [[ -n "$sysid_before" ]] || fail "the database's system identifier could not be read"
 db_ip="$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{if ne $k "bridge"}}{{$v.IPAddress}} {{end}}{{end}}' "$db_container" | awk '{print $1}')"
