@@ -180,12 +180,20 @@ func Submit(ctx context.Context, c *Client, opts SubmitOptions) (SubmitResult, e
 		poll = time.Second
 	}
 	leaseID, consumer, err := c.WaitForScheduledWorkload(ctx, result.SpecHash, timeout, poll)
-	if err != nil {
-		if errors.Is(err, ErrTimedOut) {
-			if refusal := c.scheduleRefusal(ctx, submitted, startBlock.Number); refusal != nil {
-				return result, refusal
+	if errors.Is(err, ErrTimedOut) {
+		if reason := c.refusalReason(ctx, submitted, startBlock.Number); reason != "" {
+			// Read the order once more: an order that is placed is never called refused, or the customer would
+			// order and pay twice.
+			placedLease, placedFor, placed, readErr := c.ScheduledWorkload(ctx, result.SpecHash)
+			if readErr == nil && !placed {
+				return result, errors.New(RefusalMessage(reason))
+			}
+			if readErr == nil {
+				leaseID, consumer, err = placedLease, placedFor, nil
 			}
 		}
+	}
+	if err != nil {
 		return result, fmt.Errorf("wait for the scheduling decision: %w (the request was submitted; re-running with the SAME spec bytes is the same request -- ADR-038 §2's idempotency returns the same decision)", err)
 	}
 	if consumer != c.Account() {

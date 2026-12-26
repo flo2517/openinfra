@@ -3,28 +3,25 @@ package tenantclient
 import (
 	"context"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/openinfra/network/internal/blockchainbridge"
 )
 
-// scheduleRefusal reads the finalized blocks since fromBlock for the submitted schedule_workload. When the
-// chain included the order and refused it, it returns the reason in plain words. It returns nil when the
-// order is not yet included, dispatched, or cannot be read, and the caller keeps its own message.
-func (c *Client) scheduleRefusal(ctx context.Context, submitted string, fromBlock uint64) error {
+// refusalReason reads the finalized blocks since fromBlock for the submitted extrinsic. When the chain
+// included it and refused it, it returns the chain's name for the reason. It returns "" when the extrinsic is
+// not yet included, dispatched, or cannot be read, and the caller keeps its own message.
+func (c *Client) refusalReason(ctx context.Context, submitted string, fromBlock uint64) string {
 	raw, err := hex.DecodeString(strings.TrimPrefix(submitted, "0x"))
 	if err != nil || len(raw) != 32 {
-		return nil
+		return ""
 	}
-	var hash [32]byte
-	copy(hash[:], raw)
-	outcome, err := blockchainbridge.FinalizedInclusion(ctx, c.rpc, hash, fromBlock)
-	if err != nil || !outcome.Included || outcome.FailureReason == "" {
-		return nil
+	outcome, err := blockchainbridge.FinalizedInclusion(ctx, c.rpc, [32]byte(raw), fromBlock)
+	if err != nil || !outcome.Included {
+		return ""
 	}
-	return errors.New(RefusalMessage(outcome.FailureReason))
+	return outcome.FailureReason
 }
 
 // RefusalMessage says, for a chain refusal of an order, what the chain refused and what the customer can do.
@@ -39,9 +36,9 @@ func RefusalMessage(reason string) string {
 	case "Scheduling.OnChainSchedulingDisabled":
 		return "the chain refused the order: on-chain scheduling is switched off on this network, so no provider " +
 			"can be chosen yet. " + feeOnly
-	case "Scheduling.WorkloadIdTaken":
-		return "the chain refused the order: this workload id already belongs to another order. Submit again " +
-			"with a new --workload-id. Only the transaction fee was charged."
+	case "Scheduling.InsufficientDepositFunds":
+		return "the chain refused the order: your account's free balance does not cover the order's deposit. Add " +
+			"funds, then submit again. " + feeOnly
 	case "Scheduling.TooManyPendingLeases":
 		return "the chain refused the order: your account already has too many orders waiting for a provider. " +
 			"Wait for some to be placed, then try again. Only the transaction fee was charged."
@@ -49,5 +46,24 @@ func RefusalMessage(reason string) string {
 		return fmt.Sprintf("the chain refused the order: one of its settings is out of range (%s). Fix it and "+
 			"submit again. Only the transaction fee was charged.", reason)
 	}
-	return fmt.Sprintf("the chain refused the request (%s). %s", reason, feeOnly)
+	return fmt.Sprintf("the chain refused the order (%s). %s", reason, feeOnly)
+}
+
+// CancelRefusalMessage says why the chain refused to cancel an unstarted lease. The lease is still there after
+// such a refusal, so the message never says that nothing exists.
+func CancelRefusalMessage(leaseID uint64, reason string) string {
+	const unchanged = "This request did not change the lease or its deposit, and only the transaction fee was charged."
+	switch reason {
+	case "Scheduling.AlreadyDeployConfirmed", "Scheduling.LeaseNotCancellable":
+		return fmt.Sprintf("the chain refused to cancel lease %d: it is no longer waiting to start. It may be running "+
+			"and billed: stop it again. %s", leaseID, unchanged)
+	case "Scheduling.NotTheLeaseConsumer":
+		return fmt.Sprintf("the chain refused to cancel lease %d: this key is not its customer's. Stop it with the "+
+			"key that ordered it. %s", leaseID, unchanged)
+	case "Scheduling.UnknownLease":
+		return fmt.Sprintf("the chain refused to cancel lease %d: it is not waiting for a provider, so it may already "+
+			"be cancelled. Check it with tenantctl status. %s", leaseID, unchanged)
+	}
+	return fmt.Sprintf("the chain refused to cancel lease %d (%s). It may still start: stop it again. %s",
+		leaseID, reason, unchanged)
 }

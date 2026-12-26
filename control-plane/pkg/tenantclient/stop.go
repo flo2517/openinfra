@@ -199,8 +199,17 @@ func (c *Client) cancelUnstarted(ctx context.Context, leaseID uint64, wait time.
 			return false, nil
 		}
 		if time.Now().After(deadline) {
-			if refusal := c.scheduleRefusal(ctx, submitted, startBlock); refusal != nil {
-				return false, refusal
+			if reason := c.refusalReason(ctx, submitted, startBlock); reason != "" {
+				// Read the lease once more: it may have started or ended since the last read.
+				if lease, found, err := c.Lease(ctx, leaseID); err != nil {
+					return false, err
+				} else if found && lease.State == LeaseStateActive {
+					return true, nil
+				}
+				if cancelled, err := c.CancelledUnstarted(ctx, leaseID); err != nil || cancelled {
+					return false, err
+				}
+				return false, errors.New(CancelRefusalMessage(leaseID, reason))
 			}
 			return false, fmt.Errorf("lease %d was not cancelled on the finalized head in time: the chain refuses the cancel if this key is not the lease's consumer or the provider has already confirmed the deployment, in which case stop again once the lease is Active", leaseID)
 		}
