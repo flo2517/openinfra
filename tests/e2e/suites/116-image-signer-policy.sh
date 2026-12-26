@@ -18,6 +18,16 @@ export E2E_REPO_ROOT="$repo_root"
 # shellcheck source=tests/e2e/lib/common.sh
 . "$repo_root/tests/e2e/lib/common.sh"
 
+# Any failing row prints the Agent's WARN and ERROR lines and its delivery and deploy lines first.
+eval "orig_$(declare -f fail)"
+fail() {
+  if [[ -n "${agent_dir:-}" && -f "$agent_dir/start.log" ]]; then
+    echo "agent lines (WARN, ERROR, delivery, deploy) from $agent_dir/start.log:" >&2
+    grep -iE 'WARN|ERROR|pull watcher|delivery|refus|deploy' "$agent_dir/start.log" | tail -n 120 >&2 || true
+  fi
+  orig_fail "$@"
+}
+
 MAX_CHARGE=300
 ensure_shared_binaries
 require_stack_up postgres redis blockchain-node control-plane
