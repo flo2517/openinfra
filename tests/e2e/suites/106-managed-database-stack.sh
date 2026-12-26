@@ -41,6 +41,18 @@ fail() {
   else
     echo "[106] no Agent log at that path" >&2
   fi
+  if [[ -n "${agent_dir:-}" && -f "$agent_dir/start.log" ]]; then
+    echo "[106] every database line of the host Agent's log (whole file):" >&2
+    grep -iE 'database|pgdb|spec delivery refusal|refus' "$agent_dir/start.log" \
+      | grep -viE 'secret|password|seed|private|token|suri|allow_non_public|scan cycle complete' | tail -n 150 >&2 || true
+  fi
+  echo "[106] docker ps -a (database and customer containers):" >&2
+  docker ps -a --filter "label=openinfra.database-name" --filter "label=openinfra.workload_id" 2>/dev/null | tail -n 20 >&2 || true
+  if [[ -n "${db_wid:-}" ]]; then
+    local dbc
+    dbc="$(docker ps -aq --filter "label=openinfra.database-name=$db_wid" 2>/dev/null | head -1)"
+    [[ -n "$dbc" ]] && { echo "[106] last lines of the database container $dbc:" >&2; docker logs --tail 40 "$dbc" 2>&1 | grep -viE 'secret|password|seed|token|suri' >&2 || true; }
+  fi
   if [[ -n "${tenantctl:-}" && -n "${chain:-}" ]]; then
     local l
     for l in ${db_lease:-} ${customer_lease:-} ${other_lease:-}; do
@@ -244,6 +256,8 @@ wait_until 120 3 "the database container of this lease is running" bash -c "dock
 db_container="$(docker ps -q --filter "label=openinfra.database-name=$db_wid" | head -1)"
 sysid_before="$(docker exec "$db_container" pg_controldata /var/lib/postgresql/18/docker | sed -n 's/^Database system identifier: *//p')"
 [[ -n "$sysid_before" ]] || fail "the database's system identifier could not be read"
+wait_until 120 3 "the database has an address on its tenant network" bash -c "docker inspect -f '{{range \$k,\$v := .NetworkSettings.Networks}}{{if ne \$k \"bridge\"}}{{\$v.IPAddress}} {{end}}{{end}}' '$db_container' | grep -qE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+'" \
+  || fail "the database has no address on its tenant network (see the Agent log below)"
 db_ip="$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{if ne $k "bridge"}}{{$v.IPAddress}} {{end}}{{end}}' "$db_container" | awk '{print $1}')"
 [[ "$db_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "the database has no address on its tenant network"
 "$tenantctl" database connect --dir "$db_dir" --address "$db_ip" >"$work/connect.txt" 2>&1 \
@@ -261,6 +275,8 @@ customer="$(docker ps -q --filter "label=openinfra.workload_id=$customer_wid" | 
 login='PGPASSWORD="$(cat /run/openinfra/secrets/db-password)" psql "$(cat /run/openinfra/secrets/db-connection)"'
 # The row as the customer reads it: 42 when the login by name works. Runs in the container's shell only.
 read_row() { docker exec "$1" sh -c "$login -Atc 'select v from t'" | grep -qx 42; }
+wait_until 120 3 "the database accepts the customer's login by name" bash -c "docker exec '$customer' sh -c \"$login -Atc 'select 1'\" >/dev/null 2>&1" \
+  || fail "the database does not accept the customer's login by name (see the Agent log below)"
 docker exec "$customer" sh -c "$login -qc 'create table t(v int); insert into t values (42)'" >/dev/null 2>&1 \
   || fail "the customer container could not write the row by name with the certificate checked"
 docker exec "$customer" sh -c "$login -Atc 'select v from t'" | grep -qx 42 \
@@ -285,9 +301,11 @@ fund_escrow "$other_lease" "$work/other.key" "$work/escrow-other.txt" 500 128
 wait_until 300 5 "the other tenant container is running" bash -c "docker ps -q --filter label=openinfra.workload_id=$other_wid | grep -q ." \
   || fail "the other tenant's container is not running"
 other_container="$(docker ps -q --filter "label=openinfra.workload_id=$other_wid" | head -1)"
-docker exec "$customer" getent hosts "$db_wid.pgdb.openinfra.internal" >/dev/null \
+wait_until 120 3 "the owner's container resolves the database's name" bash -c "docker exec '$customer' getent hosts '$db_wid.pgdb.openinfra.internal' >/dev/null" \
   || fail "the owner's container does not resolve the database's name (positive control)"
 docker exec "$other_container" getent hosts localhost >/dev/null || fail "the other tenant container cannot run its lookup"
+# A must-not-happen check: the other tenant's lookup is read after a fixed observation time, not once at once.
+sleep 15
 set +e
 docker exec "$other_container" getent hosts "$db_wid.pgdb.openinfra.internal" >/dev/null 2>&1
 lookup_rc=$?
