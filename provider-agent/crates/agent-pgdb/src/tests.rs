@@ -5736,6 +5736,92 @@ mod caller_tests {
         assert!(matches!(second, Err(PgError::AlreadyPlaced)));
         assert!(creates(&engine).is_empty(), "{:?}", creates(&engine));
     }
+
+    /// ADR-058, switch off: a held database is served only while the fence allows its writer. A fence
+    /// that names another writer refuses the held lease too, before anything is served or created.
+    #[tokio::test]
+    async fn a_held_database_is_not_served_while_the_fence_names_another_writer() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let st = store("held-fenced");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([8u8; 32]);
+        place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-held-fence",
+            LEASE_END,
+            [0x34u8; 32],
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed")
+        .expect("a database");
+        engine.calls.lock().unwrap().clear();
+        let other_writer = Epoch(Ok(Observation {
+            epoch: 4,
+            writer: "agent-b".into(),
+            finalized_height: 11,
+        }));
+        let fenced = place(
+            &engine,
+            &st,
+            &path_on(&state, &other_writer, &a),
+            Some(&block()),
+            "lease-held-fence",
+            LEASE_END,
+            [0x34u8; 32],
+            tenant,
+            2,
+        )
+        .await;
+        assert!(matches!(fenced, Err(PgError::Fenced(_))), "{fenced:?}");
+        assert!(creates(&engine).is_empty(), "{:?}", creates(&engine));
+    }
+
+    /// ADR-058, switch off: a held database whose container is not running is served from its record
+    /// and placed again by nothing here: no container is created for it. (The fake engine cannot yet
+    /// report a missing container, so this asserts the record path only.)
+    #[tokio::test]
+    async fn a_held_database_is_served_from_its_record_and_nothing_is_created() {
+        let state = real_state();
+        let engine = FakeEngine::default();
+        let st = store("held-served");
+        let (e, a) = (live_epoch(), policy_on());
+        let tenant = TenantAccount::from_committed_lease([9u8; 32]);
+        place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-held-served",
+            LEASE_END,
+            [0x35u8; 32],
+            tenant,
+            1,
+        )
+        .await
+        .expect("placed")
+        .expect("a database");
+        engine.calls.lock().unwrap().clear();
+        let again = place(
+            &engine,
+            &st,
+            &path_on(&state, &e, &a),
+            Some(&block()),
+            "lease-held-served",
+            LEASE_END,
+            [0x35u8; 32],
+            tenant,
+            2,
+        )
+        .await;
+        assert!(matches!(again, Err(PgError::AlreadyPlaced)), "{again:?}");
+        assert!(creates(&engine).is_empty(), "{:?}", creates(&engine));
+    }
 }
 
 /// The placement tests place a database with the tenant's three files, as a sealed spec does.
