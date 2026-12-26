@@ -282,7 +282,8 @@ wait_until 120 3 "the customer's container resolves the database's name" bash -c
   || fail "layer name: the customer's container does not resolve $db_wid.pgdb.openinfra.internal (see the Agent log below)"
 wait_until 120 3 "TCP to the database address" bash -c "docker exec '$customer' bash -c 'exec 3<>/dev/tcp/$db_ip/5432' >/dev/null 2>&1" \
   || fail "layer tcp: the customer's container cannot open TCP to $db_ip:5432 (see the Agent log below)"
-wait_until 120 3 "the database accepts the customer's login by name" bash -c "docker exec '$customer' sh -c \"$login -Atc 'select 1'\" >/dev/null 2>&1" \
+login_works() { docker exec "$1" sh -c "$login -Atc 'select 1'" 2>/dev/null | grep -qx 1; }
+wait_until 120 3 "the database accepts the customer's login by name" login_works "$customer" \
   || { echo "[106] layer login: psql output from the customer's container:" >&2; docker exec "$customer" sh -c "$login -Atc 'select 1'" 2>&1 | tail -n 5 | sed -E 's/password[^ ]*/password=[redacted]/Ig' >&2 || true
        fail "layer login: the database does not accept the customer's login by name (see the Agent log below)"; }
 docker exec "$customer" sh -c "$login -qc 'create table t(v int); insert into t values (42)'" >/dev/null 2>&1 \
