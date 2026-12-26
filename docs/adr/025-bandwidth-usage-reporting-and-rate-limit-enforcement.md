@@ -170,3 +170,62 @@ Accepted by the repository owner on 2026-12-26 (the owner's yes to this correcti
 - **§3, direction of the limit.** The egress limit is **not enforced** until this is fixed. `tbf` on
   the root of the host-side interface shapes what the host transmits, which is what the workload
   receives. What the workload sends is not limited.
+
+## Amendment (2026-12-26): the egress limit is enforced by ingress policing
+
+**Proposed.** Not accepted yet: the repository owner decides. The code that implements it is not
+merged before that. The Status section above is unchanged.
+
+This amends §3.
+
+**What a workload sends: the egress limit.** What the workload sends arrives on the *ingress* of the
+host-side interface (a container's veth, a VM's tap). The Agent puts a policer there, which drops
+what goes over the workload's `egress_mbps`:
+
+```
+tc qdisc replace dev <veth> handle ffff: ingress
+tc filter replace dev <veth> parent ffff: protocol all pref 1 handle 800::1 \
+   u32 match u32 0 0 police rate <egress_mbps>mbit burst <bytes> mtu 65535 drop flowid :1
+```
+
+`replace`, with a fixed `pref` and `handle`, lets the Agent repeat the commands without adding a
+second policer. `mtu 65535` is needed because `tc` otherwise assumes 2 KiB, and some kernels then drop
+every segmentation-offload packet.
+
+**What a workload receives: a separate limit.** The `tbf` queue on the root of the same interface
+stays. It holds what the workload receives to the same figure. It is not the egress limit.
+
+**Burst: 250 ms at the rate, at least 128 KiB.** At 50 Mbit/s that is 1,562,500 bytes. A policer drops
+instead of queueing, and a TCP sender that loses the end of a window waits at least 200 ms before it
+sends again. A smaller bucket fills during that wait, and the rest of the time is lost. Measured with
+one TCP connection between two network namespaces (Linux 6.8, emulated machine, payload over 5 s after
+a 2 s warm-up, one run per cell):
+
+| Burst | 10 Mbit/s | 50 Mbit/s | 200 Mbit/s |
+|---|---|---|---|
+| 100 ms | 5.2 | 27.5 | 108.4 |
+| 200 ms | 9.6 | 48.2 | 194.4 |
+| **250 ms** | 10.0 | 49.8 | 204.7 |
+| 500 ms | 10.0 | 49.8 | 201.1 |
+
+With 40 ms of added delay, 250 ms gave 9.8, 48.5 and 171.3 Mbit/s. The floor is there because a bucket
+smaller than one 64 KiB packet never lets it through. The cost of the burst is that a workload that was
+idle can send up to 250 ms of traffic at once above the rate.
+
+**Tolerance.** One TCP connection must deliver within 10% of the configured rate over 5 s, after a 2 s
+warm-up that spends the burst. A test on real network namespaces checks it at 50 Mbit/s. A long path at
+a high rate can stay further below the limit (171 of 200 Mbit/s above); the tolerance is not promised
+there.
+
+**Privilege: unchanged.** The policer needs `CAP_NET_ADMIN`, which §3 already gives the Agent. It also
+needs the ingress qdisc, the `u32` filter and the `police` action in the host's kernel. As for `tbf`,
+if a rule cannot be put the Agent logs it, tries again at the next deploy or restart, and the workload
+runs without the limit. That is the case in the local Compose stack, whose Agent is not root and whose
+image does not install `tc`.
+
+**Teardown: unchanged.** Both rules belong to the interface and go away with it.
+
+**Why not `ifb`.** Redirecting to an `ifb` device would queue instead of dropping, which is gentler on
+TCP. But it needs one more host device per workload. That device does not go away with the veth, so the
+Agent would have to create it, name it, remove it and clean up after a crash, and the kernel needs the
+`ifb` driver. A policer needs none of that, and with the burst above TCP reaches the rate.
