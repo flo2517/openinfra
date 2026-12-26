@@ -101,10 +101,11 @@ func runStop(args []string) error {
 	walletPath := flags.String("wallet", "", "the tenant's wallet seed file or keystore (the lease's consumer -- the signer)")
 	chainRPC := flags.String("chain", "", "the chain's JSON-RPC endpoint (loopback, or remote with --trust-rpc)")
 	leaseID := flags.Uint64("lease-id", 0, "the lease to stop")
+	databaseDir := flags.String("database-dir", "", "the database directory of the lease, if it is a managed database: its deposit is reported")
 	waitSecs := flags.Int("wait-secs", 120, "how long to wait for the finalized chain to show the stop")
 	trustRPC := flags.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint (ADR-062 §4 Stage A; prints a warning on every run)")
 	flags.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: tenantctl stop --wallet <seed-file> --chain <json-rpc> --lease-id <n> [--trust-rpc]")
+		fmt.Fprintln(os.Stderr, "usage: tenantctl stop --wallet <seed-file> --chain <json-rpc> --lease-id <n> [--database-dir <database-directory>] [--trust-rpc]")
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(args); err != nil {
@@ -112,6 +113,9 @@ func runStop(args []string) error {
 	}
 	if *walletPath == "" || *chainRPC == "" || *leaseID == 0 {
 		return errors.New("missing required flags: --wallet, --chain and --lease-id")
+	}
+	if err := checkDatabaseDirOfLease(*databaseDir, *leaseID); err != nil {
+		return err
 	}
 	seed, err := loadWalletSeed(*walletPath)
 	if err != nil {
@@ -135,6 +139,9 @@ func runStop(args []string) error {
 	if _, err := resolveSigningGenesis(ctx, client, *walletPath, *genesisOpts, os.Stderr); err != nil {
 		return err
 	}
+	if err := client.ActForItsAccount(ctx); err != nil {
+		return err
+	}
 	// Said before anything is signed: Stop first waits for the lease to
 	// start, so there is time to interrupt.
 	if lease, found, err := client.Lease(ctx, *leaseID); err == nil && found && lease.State == tenantclient.LeaseStateCreated {
@@ -147,6 +154,10 @@ func runStop(args []string) error {
 	if err != nil {
 		return err
 	}
+	// Said last and never as a failure: the lease is already stopped.
+	defer func() {
+		fmt.Println(databaseDeposit(ctx, client, *databaseDir, *walletPath, *chainRPC, *leaseID))
+	}()
 	if outcome == tenantclient.StopCancelled {
 		fmt.Printf("lease %d: cancelled before it started (finalized). Within %d blocks of scheduling, the base scheduling deposit is burned; later the whole deposit is returned.\n", *leaseID, tenantclient.CancelFeeWindowBlocks)
 		return nil

@@ -484,3 +484,20 @@ func writeEndpointError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 	}
 }
+
+// AdmitKey reports the account a key belongs to and whether it is in force now, from the provider list
+// the store holds. It serves the signer statement route (ADR-052 amendment 2), which admits the same
+// keys as the endpoint route.
+func (s *EndpointRecordStore) AdmitKey(key [32]byte) ([32]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	account, _, err := s.admitLocked(key)
+	return account, err
+}
+
+// ListUsable reports whether the provider list the store holds may be trusted now.
+func (s *EndpointRecordStore) ListUsable() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.listUsableLocked()
+}

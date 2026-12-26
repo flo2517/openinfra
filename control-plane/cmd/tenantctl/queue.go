@@ -62,7 +62,7 @@ func registerQueueFlags(fs *flag.FlagSet, f *queueFlags) {
 	fs.StringVar(&f.agent, "agent", "", "Agent queue endpoint, loopback host:port (required)")
 	fs.StringVar(&f.genesisHex, "genesis-hex", "", "chain genesis hash, 32 bytes hex (required)")
 	fs.StringVar(&f.providerHex, "provider-hex", "", "receiving Agent's provider account, 32 bytes hex (required)")
-	fs.Uint64Var(&f.leaseID, "lease-id", 0, "lease the consumer holds (required)")
+	fs.Uint64Var(&f.leaseID, "lease-id", 0, "live lease of the queue's owner on this provider (required)")
 	fs.StringVar(&f.queueID, "queue-id", "", "queue name (required)")
 	fs.StringVar(&f.producerHex, "producer-hex", "", "producer short id, 32 bytes hex (required)")
 	fs.DurationVar(&f.ttl, "ttl", 5*time.Minute, "how long the signed request stays valid")
@@ -133,6 +133,8 @@ func runQueue(args []string, out io.Writer) error {
 		return runQueueCreate(args[1:], out)
 	case "setup":
 		return runQueueSetup(args[1:], out)
+	case "readers":
+		return runQueueReaders(args[1:], out)
 	case "recover":
 		return runQueueRecover(args[1:], out)
 	case "dead-letters":
@@ -231,14 +233,14 @@ func runQueueReceive(args []string, out io.Writer) error {
 		})
 	}
 	producer := [32]byte(req.ProducerKey)
-	return recordAndOpen(out, consumerRecordPath(f.wallet, queueBytes), queueBytes, producer, &resp, pinned, sk)
+	return recordAndOpen(out, consumerRecordPath(f.wallet, queueBytes), queueBytes, producer, &resp, pinned, sk, 0)
 }
 
 // recordAndOpen opens a received entry, checks that it continues the consumer's
 // record, records the delivery and prints the plaintext. The delivery is
 // recorded before anything is printed, so an ack can only follow it.
 func recordAndOpen(out io.Writer, recPath string, queueBytes []byte, producer [32]byte,
-	resp *queuev1.ReceiveResponse, pinned []byte, sk *hybridkem.PrivateKey) error {
+	resp *queuev1.ReceiveResponse, pinned []byte, sk *hybridkem.PrivateKey, start uint64) error {
 	plaintext, err := openReceived(resp, queueBytes, producer, pinned, sk)
 	if err != nil {
 		// Nothing is printed, and nothing is acknowledged.
@@ -254,11 +256,20 @@ func recordAndOpen(out io.Writer, recPath string, queueBytes []byte, producer [3
 	if err != nil {
 		return fmt.Errorf("refused: %w", err)
 	}
+	if start > 0 {
+		if err := rec.startAt(start); err != nil {
+			return fmt.Errorf("refused: %w", err)
+		}
+	}
 	if err := rec.acceptDelivery(resp.Sequence, eh, [32]byte(resp.PrevEntryHash)); err != nil {
 		return fmt.Errorf("refused: %w", err)
 	}
 	if err := saveConsumerRecord(recPath, rec); err != nil {
 		return fmt.Errorf("record the delivery; nothing printed: %w", err)
+	}
+	if start > 0 {
+		// Once per reader: the record now names the start, so no later read prints it again.
+		fmt.Fprint(readNoticeWriter, startNotice(recPath, producer, start))
 	}
 	return writeOpened(out, resp.Sequence, plaintext)
 }
@@ -285,6 +296,10 @@ func runQueueAck(args []string, out io.Writer) error {
 	registerQueueFlags(fs, &f)
 	fs.BoolVar(&f.firstRead, "first-read", false, "this queue has never been read by this account, with any earlier key: start a new read record (a keystore a rotation made needs its record moved first)")
 	sequence := fs.Uint64("sequence", 0, "sequence to acknowledge (required)")
+	skipFlag := fs.Bool("skip-unopened", false, "settle the next sequence as unreadable with this key, as a dead letter, when a quorum agrees on its sequence and --entry-hash and it does not open; needs --bundle, --chain-rpc, --consumer-private-file and --producer-pub-file")
+	entryHashHex := fs.String("entry-hash", "", "the agreed entry hash of the sequence to skip, as hex (with --skip-unopened)")
+	consumerPrivate := fs.String("consumer-private-file", "", "the consumer's hybrid private key (hex, mode 600), to prove the entry does not open (with --skip-unopened)")
+	producerPub := fs.String("producer-pub-file", "", "the producer's composite public key, pinned by the consumer (hex; with --skip-unopened)")
 	deadLetter := fs.Bool("dead-letter", false, "settle the opened sequence as a dead letter instead of acknowledging it (ADR-060 Amendment 7); single-node only")
 	queueIDHex := fs.String("queue-id-hex", "", "the queue id as hex (use this for queues made by `queue create` and `queue send`)")
 	src := quorumSource{timeout: defaultReplicaTimeout}
@@ -325,6 +340,27 @@ func runQueueAck(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if *skipFlag {
+		if src.bundlePath == "" || src.chainURL == "" {
+			return errors.New("--skip-unopened needs --bundle and --chain-rpc: the skip is a quorum settle")
+		}
+		if *entryHashHex == "" || *consumerPrivate == "" || *producerPub == "" {
+			return errors.New("--skip-unopened needs --entry-hash, --consumer-private-file and --producer-pub-file")
+		}
+		hashBytes, err := hexBytes32(*entryHashHex, "--entry-hash")
+		if err != nil {
+			return err
+		}
+		sk, err := readConsumerPrivateKey(*consumerPrivate)
+		if err != nil {
+			return err
+		}
+		pinned, err := readPinnedProducerKey(*producerPub)
+		if err != nil {
+			return err
+		}
+		return skipUnopened(out, &f, queueBytes, producer, *sequence, [32]byte(hashBytes), sk, pinned, src)
+	}
 	if src.bundlePath != "" {
 		return ackQuorum(out, &f, queueBytes, producer, *sequence, src)
 	}
@@ -345,6 +381,9 @@ func runQueueAck(args []string, out io.Writer) error {
 	}
 	if rec.Delivered == nil || rec.Delivered.Sequence != *sequence {
 		return fmt.Errorf("sequence %d was not opened by this consumer; open it with --consumer-private-file and --producer-pub-file first", *sequence)
+	}
+	if rec.Delivered.Unopened {
+		return errSkipNotFinished(*sequence)
 	}
 	// QA3b: the ack carries the hash the consumer delivered; the node checks it.
 	eh, err := hex.DecodeString(rec.Delivered.EntryHash)
@@ -448,7 +487,7 @@ func callQueue(f *queueFlags, method string, msg proto.Message, resp proto.Messa
 			return fmt.Errorf("replica %s: %w", f.agent, err)
 		}
 	}
-	conn, err := grpc.NewClient(f.agent, grpc.WithTransportCredentials(creds))
+	conn, err := grpc.NewClient(f.agent, grpc.WithTransportCredentials(creds), nodeWords())
 	if err != nil {
 		return err
 	}

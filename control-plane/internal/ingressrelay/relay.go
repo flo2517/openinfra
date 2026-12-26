@@ -7,7 +7,9 @@ import (
 	"errors"
 	"github.com/openinfra/network/internal/challengeframe"
 	"io"
+	"log"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -37,8 +39,8 @@ type Limits struct {
 	PerLease        int           // connections for one lease, all gateways
 	PerGatewayLease int           // connections one gateway may hold in one lease
 	PerAgent        int           // connections in total
-	Pending         int           // openings not yet verified, in total
-	PendingPrefix   int           // openings not yet verified, per address prefix (IPv6 /64, IPv4 address)
+	Pending         int           // openings not yet verified, per published port
+	PendingPrefix   int           // openings not yet verified, per published port and address prefix (IPv6 /64, IPv4 address)
 	OpeningTimeout  time.Duration // an opening must finish in this long
 	Idle            time.Duration
 	MaxAge          time.Duration
@@ -91,11 +93,18 @@ type Relay struct {
 	lost   bool
 	lostCh chan struct{} // closed when the Agent's link ends (LH34)
 
-	mu       sync.Mutex
-	entries  map[lineKey]*entry
-	total    int
-	pending  int
-	prefixes map[string]int
+	mu      sync.Mutex
+	entries map[lineKey]*entry
+	total   int
+	// Openings not yet verified are counted per published port: one lease's callers take no place of another's.
+	pending  map[int]int
+	prefixes map[portPrefix]int
+}
+
+// portPrefix is one address prefix on one published port.
+type portPrefix struct {
+	port   int
+	prefix string
 }
 
 // lineKey names a line: one per lease and gateway (LH31). A lease may have up to four lines.
@@ -137,7 +146,7 @@ func New(lim Limits, checker Checker) *Relay {
 	statementLim.ChallengePerSource, statementLim.ChallengePerGateway, statementLim.ChallengeTotal =
 		lim.StatementPerSource, lim.StatementPerGateway, lim.StatementTotal
 	return &Relay{lim: lim, checker: checker, challenges: newChallengeLimiter(lim), statements: newChallengeLimiter(statementLim),
-		entries: map[lineKey]*entry{}, prefixes: map[string]int{}, lostCh: make(chan struct{})}
+		entries: map[lineKey]*entry{}, pending: map[int]int{}, prefixes: map[portPrefix]int{}, lostCh: make(chan struct{})}
 }
 
 // SetLine adds or replaces a lease's line. A changed line closes the lease's open connections.
@@ -264,12 +273,75 @@ func prefixOf(addr net.Addr) string {
 	return strings.ToLower(ip.Mask(net.CIDRMask(64, 128)).String())
 }
 
+// hostPortNumber is the port of a published host:port, or -1 when it is not one.
+func hostPortNumber(hostPort string) int {
+	_, text, err := net.SplitHostPort(hostPort)
+	if err != nil {
+		return -1
+	}
+	n, err := strconv.Atoi(text)
+	if err != nil || n < 1 || n > 65535 {
+		return -1
+	}
+	return n
+}
+
+// localTCPPort is the port a connection arrived on, or -1 when it did not arrive on TCP.
+func localTCPPort(c net.Conn) int {
+	addr, ok := c.LocalAddr().(*net.TCPAddr)
+	if !ok {
+		return -1
+	}
+	return addr.Port
+}
+
+// routeLog keeps one refusal line per port per minute, so a scanner cannot fill the log.
+var routeLog = struct {
+	sync.Mutex
+	at map[int]time.Time
+}{at: map[int]time.Time{}}
+
+func logRoute(port int, why string) {
+	routeLog.Lock()
+	defer routeLog.Unlock()
+	now := time.Now()
+	if last, ok := routeLog.at[port]; ok && now.Sub(last) < time.Minute {
+		return
+	}
+	routeLog.at[port] = now
+	log.Printf("ingressrelay: port %d: %s; the connection is closed before any byte reaches a container", port, why)
+}
+
+// published reports whether a line publishes the port.
+func (r *Relay) published(port int) bool {
+	if port < 1 {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, e := range r.entries {
+		if hostPortNumber(e.line.HostPort) == port {
+			return true
+		}
+	}
+	return false
+}
+
 // Handle runs one connection: the opening, the proof of the signature, the container check, and
 // the forwarding. Every refusal closes the connection, and no byte reaches the container before
-// the checks have passed.
+// the checks have passed. A connection is served only on a port that a line publishes, and only for
+// a line published on that same port: an opening, a challenge or a statement request that names a
+// lease of another port is refused on the port it came to.
 func (r *Relay) Handle(c net.Conn) {
+	localPort := localTCPPort(c)
+	if !r.published(localPort) {
+		// Closed before a byte is read, so it takes no place.
+		logRoute(localPort, "no line publishes this port")
+		c.Close()
+		return
+	}
 	prefix := prefixOf(c.RemoteAddr())
-	if !r.takePending(prefix) {
+	if !r.takePending(localPort, prefix) {
 		c.Close()
 		return
 	}
@@ -277,7 +349,7 @@ func (r *Relay) Handle(c net.Conn) {
 	releasePending := func() {
 		if pendingHeld {
 			pendingHeld = false
-			r.releasePending(prefix)
+			r.releasePending(localPort, prefix)
 		}
 	}
 	defer releasePending()
@@ -291,11 +363,11 @@ func (r *Relay) Handle(c net.Conn) {
 	switch kind[0] {
 	case challengeframe.Kind:
 		// A challenge is answered here, and no byte of it reaches the container.
-		r.answerChallenge(c, prefix)
+		r.answerChallenge(c, prefix, localPort)
 		return
 	case challengeframe.StatementKind:
 		// A key statement is served here too, to a verified gateway only; no byte reaches the container.
-		r.answerStatement(c, prefix)
+		r.answerStatement(c, prefix, localPort)
 		return
 	case OpeningKind:
 	default:
@@ -321,6 +393,11 @@ func (r *Relay) Handle(c net.Conn) {
 		line = e.line
 	}
 	r.mu.Unlock()
+	if ok && hostPortNumber(line.HostPort) != localPort {
+		logRoute(localPort, "the opening names a lease published on another port")
+		c.Close()
+		return
+	}
 	if !ok || line.Digest != op.Digest || line.Gateway != op.Gateway {
 		c.Close()
 		return
@@ -383,25 +460,28 @@ func (r *Relay) Handle(c net.Conn) {
 	r.forward(cn)
 }
 
-// takePending reserves an opening slot for an address prefix.
-func (r *Relay) takePending(prefix string) bool {
+// takePending reserves an opening slot of a published port for an address prefix.
+func (r *Relay) takePending(port int, prefix string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.pending >= r.lim.Pending || r.prefixes[prefix] >= r.lim.PendingPrefix {
+	key := portPrefix{port: port, prefix: prefix}
+	if r.pending[port] >= r.lim.Pending || r.prefixes[key] >= r.lim.PendingPrefix {
 		return false
 	}
-	r.pending++
-	r.prefixes[prefix]++
+	r.pending[port]++
+	r.prefixes[key]++
 	return true
 }
 
-func (r *Relay) releasePending(prefix string) {
+func (r *Relay) releasePending(port int, prefix string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.pending--
-	r.prefixes[prefix]--
-	if r.prefixes[prefix] == 0 {
-		delete(r.prefixes, prefix)
+	key := portPrefix{port: port, prefix: prefix}
+	if r.pending[port]--; r.pending[port] == 0 {
+		delete(r.pending, port)
+	}
+	if r.prefixes[key]--; r.prefixes[key] == 0 {
+		delete(r.prefixes, key)
 	}
 }
 

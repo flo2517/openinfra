@@ -43,7 +43,18 @@ type SubmitOptions struct {
 	HTTPClient *http.Client
 	// LocatorClients gives a locator its own client (an https mailbox verified against its certificate).
 	LocatorClients map[string]*http.Client
+	// CheckProvider, when set, is asked about the provider the chain chose, before the spec is sealed for it.
+	// The chain chooses, so it can differ from the provider the caller checked before the request. An error
+	// stops the flow with ErrProviderRefused: the lease exists and nothing is delivered.
+	CheckProvider func(ctx context.Context, provider [32]byte) error
+	// BeforeDelivery, when set, runs after CheckProvider and before the provider's encryption key is read and the
+	// spec is sealed. A managed database uses it to make its epoch record final first (ADR-076), so the Agent never
+	// meets a database without a record. An error stops the flow: the lease exists and nothing is delivered.
+	BeforeDelivery func(ctx context.Context, leaseID uint64, lease FinalizedLease) error
 }
+
+// ErrProviderRefused is returned when CheckProvider refuses the provider the chain chose.
+var ErrProviderRefused = errors.New("tenantclient: the provider the chain chose is refused, so nothing is delivered to it")
 
 // LocatorResult is one delivery locator's outcome.
 type LocatorResult struct {
@@ -101,6 +112,10 @@ func Submit(ctx context.Context, c *Client, opts SubmitOptions) (SubmitResult, e
 	// -- The runtime pin: the call vocabulary + storage layouts this client
 	// encodes/reads against are valid for exactly one runtime (package doc).
 	if err := c.EnsureVersion(ctx); err != nil {
+		return result, err
+	}
+
+	if err := c.refuseRotatedDelivery(ctx); err != nil {
 		return result, err
 	}
 
@@ -186,6 +201,17 @@ func Submit(ctx context.Context, c *Client, opts SubmitOptions) (SubmitResult, e
 		return result, err
 	}
 	result.Provider = lease.Provider
+	if opts.CheckProvider != nil {
+		if err := opts.CheckProvider(ctx, lease.Provider); err != nil {
+			return result, fmt.Errorf("%w: provider %x (lease %d): %w", ErrProviderRefused, lease.Provider, leaseID, err)
+		}
+	}
+
+	if opts.BeforeDelivery != nil {
+		if err := opts.BeforeDelivery(ctx, leaseID, lease); err != nil {
+			return result, err
+		}
+	}
 
 	// -- Step 3: the provider's published encryption key (absence = not
 	// eligible for v2 -- ADR-045 §3; a loud failure, never a fallback).

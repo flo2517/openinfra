@@ -14,7 +14,7 @@ func TestALineThatExpiresClosesItsConnectionsAndRefusesNewOnes(t *testing.T) {
 	if err := h.relay.SetLine(l); err != nil {
 		t.Fatal(err)
 	}
-	open, err := h.dialAndHandshake(t, 1, "192.0.2.10:40001", 8080)
+	open, err := h.dialAndHandshake(t, 1, h.hostPort(), 8080)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,7 +36,7 @@ func TestALineThatExpiresClosesItsConnectionsAndRefusesNewOnes(t *testing.T) {
 	}
 
 	// A new connection after the expiry gets no nonce, so it is refused.
-	if fresh, err := h.dialAndHandshake(t, 1, "192.0.2.10:40001", 8080); err == nil {
+	if fresh, err := h.dialAndHandshake(t, 1, h.hostPort(), 8080); err == nil {
 		fresh.Close()
 		t.Fatal("a new connection on an expired line was admitted")
 	}

@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sort"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc/credentials"
@@ -277,6 +279,7 @@ func finishAck(recPath string, rec *consumerRecord, replicas []replicaRef, quoru
 		copy(deliveredHash[:], b)
 	}
 	accepted := map[string]bool{}
+	var reasons []string
 	type res struct {
 		name string
 		err  error
@@ -291,6 +294,8 @@ func finishAck(recPath string, rec *consumerRecord, replicas []replicaRef, quoru
 		case g := <-ch:
 			if g.err == nil {
 				accepted[g.name] = true
+			} else {
+				reasons = append(reasons, g.name+": "+g.err.Error())
 			}
 		case <-deadline:
 			n = len(replicas)
@@ -300,8 +305,11 @@ func finishAck(recPath string, rec *consumerRecord, replicas []replicaRef, quoru
 		if err := saveConsumerRecord(recPath, *rec); err != nil {
 			return err
 		}
-		return fmt.Errorf("sequence %d is opened and acknowledged by %d of %d replicas; below the write quorum of %d; it stays opened, and the next run finishes it",
-			seq, len(accepted), len(replicas), quorum)
+		if first, ok := listedRefusal(reasons, quorum, len(replicas)); ok {
+			return fmt.Errorf("%s; sequence %d stays opened; replicas said: %s", first, seq, strings.Join(reasons, "; "))
+		}
+		return fmt.Errorf("sequence %d is opened and acknowledged by %d of %d replicas; below the write quorum of %d; it stays opened, and the next run finishes it; replicas said: %s",
+			seq, len(accepted), len(replicas), quorum, strings.Join(reasons, "; "))
 	}
 	var moved error
 	if dead {
@@ -353,6 +361,10 @@ func firstOpenable(responses []*queuev1.ReceiveResponse, idx []int, open func(*q
 	return -1
 }
 
+// readNoticeWriter is the command's error output: the reader-start notice goes
+// there, so it cannot be read as a message.
+var readNoticeWriter io.Writer = os.Stderr
+
 // receiveQuorum runs the quorum read for the consumer. It delivers only on a
 // write quorum, records nothing and acks nothing otherwise.
 func receiveQuorum(out io.Writer, f *queueFlags, queueBytes []byte, req *queuev1.ReceiveRequest, src quorumSource,
@@ -373,6 +385,7 @@ func receiveQuorum(out io.Writer, f *queueFlags, queueBytes []byte, req *queuev1
 	if err := requireRecordAfterRotation(f.wallet, recPath, f.firstRead, rotatedOnChainCheck(f)); err != nil {
 		return err
 	}
+	fresh := recordIsNew(recPath)
 	rec, err := loadConsumerRecord(recPath, queueBytes, producer)
 	if err != nil {
 		return fmt.Errorf("refused: %w", err)
@@ -394,6 +407,17 @@ func receiveQuorum(out io.Writer, f *queueFlags, queueBytes []byte, req *queuev1
 	req.VisibilityBlocks = 0
 	d, responses := quorumReceive(replicas, expected, pol.quorum, queueBytes, producer, src.timeout,
 		receiveFrom(*f, req))
+	// A reader with no record starts at the quorum's sequence when the replicas
+	// have freed the entries before it (ADR-084 Amendment 5). A reader with a
+	// record that finds a gap is not started: it is refused below, as before.
+	var start uint64
+	if fresh && d.Verdict == queueconsume.Refuse {
+		if n, ok := startSequence(responses, pol.quorum); ok && n > expected {
+			start = n
+			d, responses = quorumReceive(replicas, n, pol.quorum, queueBytes, producer, src.timeout,
+				receiveFrom(*f, req))
+		}
+	}
 	switch d.Verdict {
 	case queueconsume.Deliver:
 		// QA2: open from the first agreeing replica whose body and signature
@@ -404,17 +428,52 @@ func receiveQuorum(out io.Writer, f *queueFlags, queueBytes []byte, req *queuev1
 			return err
 		})
 		if i < 0 {
-			return errors.New("refused: no agreeing replica returns an entry that opens")
+			if start > 0 {
+				// The refusal names the skip of the entry this reader starts at. Nothing is saved here.
+				if err := rec.startAt(start); err != nil {
+					return fmt.Errorf("refused: %w", err)
+				}
+			}
+			return refuseUnopened(rec, d, responses, queueBytes, producer, pinned, sk)
 		}
-		if err := recordAndOpen(out, recPath, queueBytes, producer, responses[i], pinned, sk); err != nil {
+		if err := recordAndOpen(out, recPath, queueBytes, producer, responses[i], pinned, sk, start); err != nil {
 			return err
 		}
 		return markQuorum(recPath, queueBytes, producer)
 	case queueconsume.NotDelivered:
+		if first, ok := listedRefusal(d.Refused, pol.quorum, len(replicas)); ok {
+			return fmt.Errorf("%s; %s", first, d.Detail)
+		}
 		return fmt.Errorf("not delivered: %s; replicas that disagree: %v; nothing is recorded or acknowledged", d.Detail, d.Disagree)
 	default:
+		if first, ok := listedRefusal(d.Refused, pol.quorum, len(replicas)); ok {
+			return fmt.Errorf("%s; %s", first, d.Detail)
+		}
+		if len(d.Refused) > 0 {
+			return fmt.Errorf("refused: %s; replicas said: %s", d.Detail, strings.Join(d.Refused, "; "))
+		}
 		return fmt.Errorf("refused: %s", d.Detail)
 	}
+}
+
+// notAListed is the node's refusal for a key that is not on the queue's consumer list it holds.
+const notAListed = "caller is not a listed consumer of this queue"
+
+// listedRefusal gives the first line of a refusal when a quorum of the replicas said that the key is not listed. It is
+// what the replicas say, not a proof: the owner took the key off the list, or added it and the replicas still hold
+// the list from before. reasons has one "replica: error" line per replica, so one replica counts once whatever its
+// text holds. It reports false when fewer than a quorum said so.
+func listedRefusal(reasons []string, quorum, total int) (string, bool) {
+	n := 0
+	for _, r := range reasons {
+		if strings.Contains(r, notAListed) {
+			n++
+		}
+	}
+	if n == 0 || n < quorum {
+		return "", false
+	}
+	return fmt.Sprintf("refused: %s: %d of %d replicas say so. Its owner took this key off the reader list, or added it and the replicas do not hold the new list yet; ask the queue's owner", notAListed, n, total), true
 }
 
 // handleOpened deals with an entry the consumer opened and has not acknowledged
@@ -429,6 +488,13 @@ func handleOpened(out io.Writer, f *queueFlags, queueBytes []byte, producer [32]
 		limit = defaultMaxReceives
 	}
 	seq := rec.Delivered.Sequence
+	if rec.Delivered.Unopened {
+		// The consumer already asked to skip this entry, and the settle did not reach a quorum: finish it.
+		if err := settleSkip(out, recPath, rec, replicas, pol.quorum, src, ackFrom(*f, queueBytes, producer)); err != nil {
+			return fmt.Errorf("refused: %w", err)
+		}
+		return nil
+	}
 	if rec.Attempts >= uint32(limit) {
 		if err := finishAck(recPath, rec, replicas, pol.quorum, src.timeout, ackFrom(*f, queueBytes, producer), true); err != nil {
 			return fmt.Errorf("refused: %w", err)
@@ -442,16 +508,24 @@ func handleOpened(out io.Writer, f *queueFlags, queueBytes []byte, producer [32]
 	}
 	req := &queuev1.ReceiveRequest{QueueId: queueBytes, ProducerKey: producer[:], VisibilityBlocks: 0}
 	read := receiveFrom(*f, req)
+	var reasons []string
 	for _, r := range replicas {
 		resp, err := read(r)
-		if err != nil || resp == nil || resp.Sequence != seq {
+		if err != nil {
+			reasons = append(reasons, r.providerHex+": "+err.Error())
+			continue
+		}
+		if resp == nil || resp.Sequence != seq {
+			reasons = append(reasons, fmt.Sprintf("%s: does not hold sequence %d", r.providerHex, seq))
 			continue
 		}
 		if h, err := receivedEntryHash(resp, queueBytes, producer); err != nil || h != want {
+			reasons = append(reasons, fmt.Sprintf("%s: returns a different entry for sequence %d", r.providerHex, seq))
 			continue
 		}
 		plaintext, err := openReceived(resp, queueBytes, producer, pinned, sk)
 		if err != nil {
+			reasons = append(reasons, r.providerHex+": the entry does not open: "+err.Error())
 			continue
 		}
 		rec.Attempts++
@@ -460,7 +534,17 @@ func handleOpened(out io.Writer, f *queueFlags, queueBytes []byte, producer [32]
 		}
 		return writeOpened(out, seq, plaintext)
 	}
-	return fmt.Errorf("refused: sequence %d is opened and no replica returns it; it stays opened", seq)
+	return handoverRefusal(seq, pol.quorum, len(replicas), reasons)
+}
+
+// handoverRefusal is the refusal of a handover that no replica completed. A key that is not listed is named first; otherwise
+// the refusal says the replicas do not hold the entry, with each replica's reason.
+func handoverRefusal(seq uint64, quorum, total int, reasons []string) error {
+	if first, ok := listedRefusal(reasons, quorum, total); ok {
+		return fmt.Errorf("%s; sequence %d stays opened; replicas said: %s", first, seq, strings.Join(reasons, "; "))
+	}
+	return fmt.Errorf("refused: sequence %d is opened and no replica returns it; it stays opened; replicas said: %s",
+		seq, strings.Join(reasons, "; "))
 }
 
 // ackQuorum is the quorum form of queue ack: it acknowledges the opened sequence
@@ -484,6 +568,9 @@ func ackQuorum(out io.Writer, f *queueFlags, queueBytes []byte, producer [32]byt
 	}
 	if rec.Delivered == nil || rec.Delivered.Sequence != sequence {
 		return fmt.Errorf("sequence %d was not opened by this consumer; open it with --consumer-private-file and --producer-pub-file first", sequence)
+	}
+	if rec.Delivered.Unopened {
+		return errSkipNotFinished(sequence)
 	}
 	if err := finishAck(recPath, &rec, replicas, pol.quorum, src.timeout, ackFrom(*f, queueBytes, producer), false); err != nil {
 		return err
@@ -574,4 +661,42 @@ func setReplicaDial(f *queueFlags, src quorumSource, replicaSet [][32]byte) erro
 	f.dial = dial
 	f.signChainURL = src.chainURL
 	return nil
+}
+
+// startNotice is what a reader with no record is told when it starts above
+// sequence 1. A replica answers its first entry that this account has not
+// settled, so the entries before start may be freed, or may be entries this
+// account acknowledged itself before its record was lost. The reader cannot tell
+// the two apart, so the notice names both and the record's path.
+func startNotice(recPath string, producer [32]byte, start uint64) string {
+	return fmt.Sprintf("notice: there was no read record for this queue at %s, so this reader starts at sequence %d of producer %x. "+
+		"The replicas no longer offer it the entries before that one, and they are not delivered to it. "+
+		"For a reader added to the queue later, those entries were freed. "+
+		"If this account has read this queue before, its read record is LOST: the entries it acknowledged are not delivered again, "+
+		"and one it opened without acknowledging is delivered a second time\n", recPath, start, producer)
+}
+
+// startSequence is where a reader with no record starts when the replicas have
+// freed the entries before it: the write quorum-th highest sequence any replica
+// answered. Fewer answers than a quorum give none. One replica that answers
+// higher than the rest cannot move it, because the start needs a quorum of
+// answers at or above it.
+func startSequence(responses []*queuev1.ReceiveResponse, quorum int) (uint64, bool) {
+	var seqs []uint64
+	for _, r := range responses {
+		if r != nil {
+			seqs = append(seqs, r.Sequence)
+		}
+	}
+	if quorum < 1 || len(seqs) < quorum {
+		return 0, false
+	}
+	sort.Slice(seqs, func(i, j int) bool { return seqs[i] > seqs[j] })
+	return seqs[quorum-1], true
+}
+
+// recordIsNew reports whether the reader has no consumer record yet.
+func recordIsNew(recPath string) bool {
+	_, err := os.Stat(recPath)
+	return os.IsNotExist(err)
 }

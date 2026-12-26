@@ -215,12 +215,16 @@ message DeployRequest {
   // default) changes nothing: an unsigned spec encodes to the same bytes it
   // did before this field existed, so its spec_hash is unchanged.
   repeated ImageSignature image_signatures = 13;
+  // ADR-052 amendment 2: the signer policy. Present means the spec requires an image signature
+  // and this Agent must enforce it; a policy is never report-only. MUST-UNDERSTAND: a spec that
+  // carries it commits under the v3 domain, and an Agent that does not know the field refuses
+  // the spec. Empty means no requirement and changes nothing.
+  ImageSignerPolicy image_signer_policy = 14;
   // ADR-051 §3 / §4: the tenant's secrets identity (TSI) public key, a
   // composite Ed25519 + ML-DSA-65 key (ADR-050 §1), as the sealed spec commits
   // it. The Agent verifies every SecretUpdate for this workload against it and
   // never skips that check. Empty means the workload cannot rotate: the Agent
-  // refuses its updates with a clear error. Fields 14-15 are reserved for
-  // images (ADR-052), so this is 16.
+  // refuses its updates with a clear error. Field 15 is reserved; this is 16.
   bytes tsi_public_key = 16;
   // ADR-077: the image's layers as tenant-owned objects. Must-understand (ADR-058
   // amendment): a spec that carries it commits under the v3 domain, and an Agent
@@ -290,6 +294,20 @@ message FunctionSpec {
 }
 
 // ADR-052 §4: one publisher's signature over a container image digest.
+// ADR-052 amendment 2: which signatures a spec requires. Mode ANY passes when one named signer
+// has a signature that verifies for the digest; ALL passes when every named signer has one.
+// A key id is the BLAKE2b-256 of the signer's composite public key (ADR-050 §1). The list holds
+// one to four distinct 32-byte ids. Any other shape is refused by the Agent.
+message ImageSignerPolicy {
+  enum Mode {
+    MODE_UNSPECIFIED = 0;
+    MODE_ANY = 1;
+    MODE_ALL = 2;
+  }
+  Mode mode = 1;
+  repeated bytes signer_key_ids = 2;
+}
+
 message ImageSignature {
   // Composite Ed25519 + ML-DSA-65 public key of the publisher (ADR-050 §1).
   bytes publisher_public_key = 1;

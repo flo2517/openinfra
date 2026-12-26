@@ -47,7 +47,7 @@ type replicasFile struct {
 type replicaFileEntry struct {
 	Provider    string          `json:"provider"`    // 64 hex characters: the provider's account
 	URL         string          `json:"url"`         // host:port of the replica's queue service
-	LeaseID     uint64          `json:"lease_id"`    // the lease the tenant holds on this replica's provider (QG64)
+	LeaseID     uint64          `json:"lease_id"`    // the lease the queue's owner holds on this replica's provider
 	Certificate json.RawMessage `json:"certificate"` // the replica certificate, as the Agent wrote it
 }
 
@@ -173,7 +173,7 @@ func (q *quorumSendSetup) close() {
 // clock, opens the pins and dials every replica. It sends nothing. Five replicas must be
 // listed, each entry is checked, and fewer than W usable replicas refuses here.
 func openQuorumSend(ctx context.Context, bundle *queueregistry.Bundle, routes []replicaRoute,
-	chainURL string, trust bool, pinsDir string, hasEntries, firstSend bool,
+	chainURL string, trust bool, pinsDir string, st producerState, firstSend bool,
 	walletPath string, acceptGenesis bool, edSeed []byte, genesis [32]byte, ttl time.Duration, now func() time.Time) (*quorumSendSetup, error) {
 	if err := checkStoredGenesis(walletPath, genesis, acceptGenesis); err != nil {
 		return nil, err
@@ -253,7 +253,7 @@ func openQuorumSend(ctx context.Context, bundle *queueregistry.Bundle, routes []
 		if err != nil {
 			return queuereplica.Certificate{}, err
 		}
-		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds))
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds), nodeWords())
 		if err != nil {
 			return queuereplica.Certificate{}, err
 		}
@@ -278,18 +278,22 @@ func openQuorumSend(ctx context.Context, bundle *queueregistry.Bundle, routes []
 		return nil, err
 	}
 	if bundle.Version != resolved.Snapshot.Record.Version {
-		return nil, fmt.Errorf("the bundle is version %d, the chain's record is version %d: refusing (QG67)", bundle.Version, resolved.Snapshot.Record.Version)
+		return nil, fmt.Errorf("the bundle is version %d, the chain's record is version %d: refusing; use the bundle and the replicas file the queue's owner made for the chain's version", bundle.Version, resolved.Snapshot.Record.Version)
 	}
 	if d := now().Sub(resolved.Snapshot.BlockTime); d > maxClockSkew || d < -maxClockSkew {
 		return nil, fmt.Errorf("the producer's clock is %s away from the finalized block's time: refusing to run", d)
 	}
 
-	pins, err := queuequorum.OpenPins(pinsDir, genesis, bundle.QueueID, bundle.Version, hasEntries)
+	pins, err := openSendPins(pinsDir, genesis, bundle.QueueID, bundle.Version, st, firstSend)
 	if err != nil {
 		return nil, err
 	}
-	if firstSend {
-		pins.AllowNewVersion()
+	if st.Sequence > 0 && !pins.HasVersion() {
+		for _, r := range resolved.Replicas {
+			if old, ok := pins.Lookup(st.queueVersion(), r.Provider); ok && r.Unavailable == nil && old != r.Key {
+				fmt.Fprintf(os.Stderr, "warning: provider %x stays in the queue's list, but its node has another key than at version %d: it was set up again, and may have lost what it held\n", r.Provider, st.queueVersion())
+			}
+		}
 	}
 
 	setup := &quorumSendSetup{}
@@ -311,7 +315,7 @@ func openQuorumSend(ctx context.Context, bundle *queueregistry.Bundle, routes []
 			setup.close()
 			return nil, err
 		}
-		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds),
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds), nodeWords(),
 			grpc.WithUnaryInterceptor(callerAuthInterceptor(func(method string, body []byte) (map[string]string, error) {
 				return sign(r.Provider, leaseOf[r.Provider], method, body)
 			})))
