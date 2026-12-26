@@ -160,6 +160,8 @@ feed billing).
 
 ## Correction (2026-12-26)
 
+Accepted by the repository owner on 2026-12-26 (the owner's yes to this correction, relayed in-session). It records the source and the direction above as they now are.
+
 - **§2, source of the counters.** A container's counters come from the container engine's stats
   answer, `networks.eth0` alone (`tx_bytes` is the workload's egress, `rx_bytes` its ingress). The
   veth lookup went through the container's `/proc`, which an Agent that is not root may not read. The
