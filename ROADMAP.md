@@ -96,7 +96,9 @@ Full P2P WireGuard mesh with peer discovery through mailbox records (ADR-065), a
 
 Issues #53 (P2P mesh), #54 (gateway nodes), #55 (names the network provides, later version than v4.0) — all gated by ADR-020.
 
-**K8 passed (2026-12-23); v4.0 as a whole is not done** (gateway nodes and names remain). Proof: CI run [51451725613](https://github.com/flo2517/openinfra/actions/runs/51451725613), suite `tests/e2e/suites/99-mesh.sh` alone, head `06c3abbb` (first proof). Re-proven on main: CI run [51621686390](https://github.com/flo2517/openinfra/actions/runs/51621686390), group 99 (suite `99-mesh`), head `4f3f20c6`, 12 of 12 rows PASS, with kernel WireGuard. That head was on a branch; `main` holds the same content except one `sed` line of the script. All 12 rows passed:
+**Status: done (2026-12-26), with the limits below.** The criteria of v4.0 are met on one tested tree: the mesh between providers, the private network per tenant (K8), the entry through gateways, and a customer's own domain, plus the basic path. Proof: run [51988971450](https://github.com/flo2517/openinfra/actions/runs/51988971450) on head `2ec65c5c` (suites 00, 70, 82, 97 and 109: all green; suite 70's K9 row is SKIPPED by design, as K9 is v3.0's proof). Run [51997337866](https://github.com/flo2517/openinfra/actions/runs/51997337866) on head `229a1588` (suites 99 and 102: green). Suite 99 passed all 12 rows with the kernel WireGuard module loaded. Suite 109 passed all 8 rows; its row 5 does not run the silent-lease check, which is still to come. Suite 82 passed its checks 1 to 6, 8 and 9; check 7 is not written. Suite 102 passed its steps 1 to 9. Both heads include #1666 and #1674, which must be on main before this is final. Its tree must equal the tested tree.
+
+K8 passed (2026-12-23) with the first proof of the mesh. Its detail: Proof: CI run [51451725613](https://github.com/flo2517/openinfra/actions/runs/51451725613), suite `tests/e2e/suites/99-mesh.sh` alone, head `06c3abbb` (first proof). Re-proven on main: CI run [51621686390](https://github.com/flo2517/openinfra/actions/runs/51621686390), group 99 (suite `99-mesh`), head `4f3f20c6`, 12 of 12 rows PASS, with kernel WireGuard. That head was on a branch; `main` holds the same content except one `sed` line of the script. All 12 rows passed:
 
 1. A workload in no network has no mesh interface.
 2. K8: two workloads of one tenant network, on two providers, reach each other by content in both directions, never in clear, with no Control Plane.
@@ -121,6 +123,8 @@ Limits of this proof and of what is built:
 - The mailbox of the run is plain http on loopback.
 - ADR-065 Amendment 1's 15 s between reconciliations is not guaranteed while the chain source is slow.
 - A peer learns the other provider's address.
+- Two providers on one host, joined by an isolated link. No run on two physical hosts over the Internet, and no NAT traversal.
+- The gateway is not open to the public: the tests use a loopback listener. The checks of #1681 (budgets, address, challenge, mailbox outage, chain-read 503) are needed before it listens publicly.
 - The Control Plane's `internal/wireguard` overlay stays for one release.
 
 ### Volume snapshots: what a customer can restore today (2026-12-25)
