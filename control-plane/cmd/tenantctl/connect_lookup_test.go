@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -25,14 +26,6 @@ func connectChain(t *testing.T, storage map[string][]byte) *tenantclient.Client 
 	return client
 }
 
-func membershipRecord(consumer [32]byte, slot byte) []byte {
-	value := make([]byte, 0, 74)
-	value = append(value, consumer[:]...)
-	value = append(value, make([]byte, 32)...) // network tag
-	value = append(value, slot, 0)             // slot, no published key
-	return append(value, make([]byte, 8)...)   // deposit
-}
-
 func leaseRecord(consumer [32]byte, state byte, end uint32) []byte {
 	value := make([]byte, 105)
 	copy(value[32:64], consumer[:])
@@ -41,50 +34,48 @@ func leaseRecord(consumer [32]byte, state byte, end uint32) []byte {
 	return value
 }
 
-// The chain's head in these fakes is block 100 (0x64).
-func TestConnectTakesTheAddressFromTheLeasesSlot(t *testing.T) {
-	var account [32]byte
-	account[0] = 1
-	client := connectChain(t, map[string][]byte{
-		blockchainbridge.MeshMembershipStorageKey(7): membershipRecord(account, 2),
-	})
-	address, head, err := addressOfLease(context.Background(), client, 7, account)
-	if err != nil {
+// The chain's head in these fakes is block 100 (0x64). Lease 7 is in no network: that is the ordinary case.
+func TestConnectChecksTheLeaseAndGivesTheName(t *testing.T) {
+	var account, other [32]byte
+	account[0], other[0] = 1, 2
+	chain := &groupChain{storage: map[string][]byte{
+		blockchainbridge.LeaseStorageKey(7): leaseRecord(account, leaseStateActive, 500),
+		blockchainbridge.LeaseStorageKey(8): leaseRecord(account, leaseStateActive, 90),
+		blockchainbridge.LeaseStorageKey(9): leaseRecord(other, leaseStateActive, 500),
+	}}
+	server := httptest.NewServer(chain.handler(t))
+	t.Cleanup(server.Close)
+	dir, _ := databaseDirForTest(t)
+	// A container given an address by hand before, and one that already holds the name.
+	if err := recordConnectedLease(dir, 7, "172.18.0.2"); err != nil {
 		t.Fatal(err)
 	}
-	if address != overlayAddress(2) || head != 100 {
-		t.Fatalf("address %q at head %d", address, head)
+	connect := func(lease string) (string, error) {
+		var out, errOut bytes.Buffer
+		err := runConnect([]string{"--dir", dir, "--lease", lease, "--chain", server.URL, "--account", hex.EncodeToString(account[:])}, &out, &errOut)
+		return out.String(), err
 	}
-}
-
-func TestConnectRefusesAnotherAccountsLease(t *testing.T) {
-	var owner, other [32]byte
-	owner[0], other[0] = 1, 2
-	client := connectChain(t, map[string][]byte{
-		blockchainbridge.MeshMembershipStorageKey(7): membershipRecord(owner, 2),
-	})
-	if _, _, err := addressOfLease(context.Background(), client, 7, other); err == nil || !strings.Contains(err.Error(), "not this account's") {
-		t.Fatalf("another account's lease was accepted: %v", err)
+	text, err := connect("7")
+	if err != nil {
+		t.Fatalf("a running lease in no network: %v", err)
 	}
-}
-
-func TestConnectRefusesALeaseWithNoValidSlot(t *testing.T) {
-	var account [32]byte
-	account[0] = 1
-	client := connectChain(t, map[string][]byte{
-		blockchainbridge.MeshMembershipStorageKey(7): membershipRecord(account, 16),
-	})
-	if _, _, err := addressOfLease(context.Background(), client, 7, account); err == nil || !strings.Contains(err.Error(), "no valid slot") {
-		t.Fatalf("a lease with slot 16 was accepted: %v", err)
+	if !strings.Contains(text, ".pgdb.openinfra.internal:5432/app") || strings.Contains(text, "hostaddr") {
+		t.Fatalf("the string is not the name alone: %s", text)
 	}
-}
-
-func TestConnectRefusesALeaseOutsideTheNetwork(t *testing.T) {
-	var account [32]byte
-	account[0] = 1
-	client := connectChain(t, map[string][]byte{})
-	if _, _, err := addressOfLease(context.Background(), client, 7, account); err == nil || !strings.Contains(err.Error(), "not in any network") {
-		t.Fatalf("a lease outside the network was accepted: %v", err)
+	if !strings.Contains(text, "moved: lease 7 ") {
+		t.Fatalf("the container that holds an address is not listed: %s", text)
+	}
+	var confirmed bytes.Buffer
+	if err := runConnect([]string{"--dir", dir, "--updated", "7"}, &confirmed, &confirmed); err != nil {
+		t.Fatalf("confirm a string without an address: %v", err)
+	}
+	if text, err = connect("7"); err != nil || strings.Contains(text, "moved:") {
+		t.Fatalf("an updated container is still listed: %v %s", err, text)
+	}
+	for lease, want := range map[string]string{"8": "is over", "9": "not this account's", "10": "not in finalized state"} {
+		if _, err := connect(lease); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("lease %s: %v, want %q", lease, err, want)
+		}
 	}
 }
 

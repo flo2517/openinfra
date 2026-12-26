@@ -158,15 +158,18 @@ func ScramVerifier(password string) (string, error) {
 
 // ConnectionString is the string the tenant uses (section 7): verify-full with the database's own root
 // certificate, and channel_binding=disable, which an Ed25519 certificate needs. It never skips verification.
-// The name is the one the server certificate carries: the check is made against it. The address is given
-// separately, as hostaddr, so the name is never replaced by an address and the check cannot be weakened to
-// pass one. rootCertPath is where the tenant stores the root certificate.
+// The name is the one the server certificate carries, and the check is made against it. On the tenant's network
+// it is an alias of the database's container, so it still leads there when a restart changes the address. An
+// address is optional and goes separately, as hostaddr: it never replaces the name, so the check cannot be
+// weakened to pass one. rootCertPath is where the tenant stores the root certificate.
 func ConnectionString(role, name, address, database, rootCertPath string) string {
 	q := url.Values{}
 	q.Set("sslmode", "verify-full")
 	q.Set("sslrootcert", rootCertPath)
 	q.Set("channel_binding", "disable")
-	q.Set("hostaddr", address)
+	if address != "" {
+		q.Set("hostaddr", address)
+	}
 	u := url.URL{
 		Scheme:   "postgresql",
 		User:     url.User(role),
