@@ -19,6 +19,12 @@ inputs:
     description: Value for OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED in .env (true or false)
     required: false
     default: "false"
+  managed-databases:
+    description: >-
+      Value of OPENINFRA_AGENT_MANAGED_DATABASES for the Compose Provider Agent (0 or 1).
+      1 only on the throwaway runner for suite 106 (ADR-058); 0 everywhere else.
+    required: false
+    default: "0"
   agent-chain-mode:
     description: >-
       Chain mode of the Compose Provider Agent (off, verify or pull), passed to
@@ -34,13 +40,24 @@ inputs:
 runs:
   using: composite
   steps:
+    # The suites listen on fixed ports (40001 and 50000-51999) that are inside
+    # Linux's range for outgoing connections. Any such connection can hold one
+    # while an Agent restarts, and the Agent then stops with "Address already in
+    # use" (run 51988971450, suite 95). Reserved ports are never given to a
+    # connection, and can still be listened on.
+    - name: Keep the suites' ports away from outgoing connections
+      shell: bash
+      run: sudo sysctl -w net.ipv4.ip_local_reserved_ports=40001,50000-51999
+
     - name: Prepare environment file
       shell: bash
       env:
         ONCHAIN: ${{ inputs.onchain-scheduling }}
+        MANAGED: ${{ inputs.managed-databases }}
       run: |
         set -euo pipefail
         case "$ONCHAIN" in true|false) ;; *) echo "dev-stack: onchain-scheduling must be true or false" >&2; exit 1 ;; esac
+        case "$MANAGED" in 0|1) ;; *) echo "dev-stack: managed-databases must be 0 or 1" >&2; exit 1 ;; esac
         local_uid="$(id -u)"
         local_gid="$(id -g)"
         echo "LOCAL_UID=$local_uid" >> "$GITHUB_ENV"
@@ -51,6 +68,7 @@ runs:
           -e "s/^LOCAL_GID=.*/LOCAL_GID=$local_gid/" \
           -e "s/^OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED=.*/OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED=$ONCHAIN/" \
           .env.example > .env
+        echo "OPENINFRA_AGENT_MANAGED_DATABASES=$MANAGED" >> .env
 
     # Image builds compile the Substrate node, the Control Plane and the Agent
     # from source. A docker-container builder is needed to export a BuildKit

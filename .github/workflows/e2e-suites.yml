@@ -26,7 +26,7 @@ on:
       suites:
         description: >-
           Single mode: suite numbers to run, in order, separated by spaces.
-          Allowed: 40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 93 94 95 96 97 98 99 105 107 110 111 112 113.
+          Allowed: 40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 93 94 95 96 97 98 99 105 106 107 110 111 112 113.
           Suites 60, 70, 86, 90, 91 and 99 need the on-chain scheduling flag, which
           this workflow sets for the whole run. Suite 90 also puts the Compose
           Agent in pull mode. Suite 105 needs a chain of its own: give it alone,
@@ -123,7 +123,7 @@ jobs:
           DEFAULT_MODE: ${{ inputs.agent_chain_mode }}
         run: |
           set -euo pipefail
-          allowed="00 10 20 40 50 60 70 71 75 76 80 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 101 102 103 104 105 107 108 109 110 111 112 113 114 115 116"
+          allowed="00 10 20 40 50 60 70 71 75 76 80 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116"
           lines=()
           IFS=',' read -r -a groups <<< "$GROUPS"
           [[ ${#groups[@]} -gt 0 ]] || { echo "e2e-suites: no groups given" >&2; exit 1; }
@@ -225,7 +225,7 @@ jobs:
           chain_mode: ${{ inputs.agent_chain_mode }}
         run: |
           set -euo pipefail
-          allowed="00 10 20 40 50 60 70 71 75 76 80 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 101 102 103 104 105 107 108 109 110 111 112 113 114 115 116"
+          allowed="00 10 20 40 50 60 70 71 75 76 80 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116"
           names=()
           for token in $REQUESTED; do
             case " $allowed " in
@@ -444,6 +444,7 @@ jobs:
           buildx-cache-dir: ${{ runner.temp }}/buildx-cache
           node-cache-dir: ${{ runner.temp }}/buildx-node-cache
           onchain-scheduling: ${{ steps.plan.outputs.onchain }}
+          managed-databases: ${{ contains(inputs.suites, '106') && '1' || '0' }}
           agent-chain-mode: ${{ steps.plan.outputs.chain_mode }}
           node-variant: ${{ steps.plan.outputs.fast_challenges == 'true' && 'fast-challenges' || 'default' }}
 
@@ -495,7 +496,7 @@ jobs:
             # blocks, about 30 minutes) before its reward row; suite 84 waits for block 540;
             # suites 88 and 89 (K6) wait for validator rounds to close.
             suite_limit=1800
-            case " $name " in *" 108-"*) suite_limit=3600 ;; *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 00-"*|*" 76-"*|*" 80-"*|*" 84-"*|*" 85-"*|*" 86-"*|*" 87-"*|*" 88-"*|*" 91-"*|*" 92-"*|*" 95-"*|*" 97-"*|*" 99-"*|*" 10-"*|*" 20-"*|*" 50-"*|*" 96-"*|*" 98-"*|*" 103-"*|*" 105-"*|*" 113-"*) suite_limit=3600 ;; esac
+            case " $name " in *" 106-"*|*" 108-"*) suite_limit=3600 ;; *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 00-"*|*" 76-"*|*" 80-"*|*" 84-"*|*" 85-"*|*" 86-"*|*" 87-"*|*" 88-"*|*" 91-"*|*" 92-"*|*" 95-"*|*" 97-"*|*" 99-"*|*" 10-"*|*" 20-"*|*" 50-"*|*" 96-"*|*" 98-"*|*" 103-"*|*" 105-"*|*" 113-"*) suite_limit=3600 ;; esac
             out="$RUNNER_TEMP/suite-output-$name.txt"
             E2E_FUNCTIONS="$fn" E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" \
               E2E_SUITE_TIMEOUT_SECONDS="$suite_limit" tests/e2e/run.sh "$name" 2>&1 | tee "$out" || rc=$?
@@ -685,7 +686,7 @@ jobs:
           chain_mode: ${{ matrix.mode }}
         run: |
           set -euo pipefail
-          allowed="00 10 20 40 50 60 70 71 75 76 80 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 101 102 103 104 105 107 108 109 110 111 112 113 114 115 116"
+          allowed="00 10 20 40 50 60 70 71 75 76 80 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116"
           names=()
           for token in $SUITES; do
             case " $allowed " in
@@ -848,6 +849,7 @@ jobs:
           buildx-cache-dir: ${{ runner.temp }}/buildx-cache
           node-cache-dir: ${{ runner.temp }}/buildx-node-cache
           onchain-scheduling: ${{ steps.plan.outputs.onchain }}
+          managed-databases: ${{ contains(matrix.suites, '106') && '1' || '0' }}
           agent-chain-mode: ${{ steps.plan.outputs.chain_mode }}
           node-variant: ${{ steps.plan.outputs.fast_challenges == 'true' && 'fast-challenges' || 'default' }}
 
@@ -881,7 +883,7 @@ jobs:
             case " $name " in *" 98-"*) fn=1 ;; esac
             rc=0
             suite_limit=1800
-            case " $name " in *" 108-"*) suite_limit=3600 ;; *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 00-"*|*" 76-"*|*" 80-"*|*" 84-"*|*" 85-"*|*" 86-"*|*" 87-"*|*" 88-"*|*" 91-"*|*" 92-"*|*" 95-"*|*" 97-"*|*" 99-"*|*" 10-"*|*" 20-"*|*" 50-"*|*" 96-"*|*" 98-"*|*" 105-"*|*" 113-"*) suite_limit=3600 ;; esac
+            case " $name " in *" 106-"*|*" 108-"*) suite_limit=3600 ;; *" 90-"*) suite_limit=5400 ;; *" 89-"*) suite_limit=5400 ;; *" 00-"*|*" 76-"*|*" 80-"*|*" 84-"*|*" 85-"*|*" 86-"*|*" 87-"*|*" 88-"*|*" 91-"*|*" 92-"*|*" 95-"*|*" 97-"*|*" 99-"*|*" 10-"*|*" 20-"*|*" 50-"*|*" 96-"*|*" 98-"*|*" 105-"*|*" 113-"*) suite_limit=3600 ;; esac
             out="$RUNNER_TEMP/suite-output-$name.txt"
             E2E_FUNCTIONS="$fn" E2E_REPORT_DIR="$RUNNER_TEMP/e2e-reports" E2E_LOG_DIR="$RUNNER_TEMP/e2e-logs" \
               E2E_SUITE_TIMEOUT_SECONDS="$suite_limit" tests/e2e/run.sh "$name" 2>&1 | tee "$out" || rc=$?
