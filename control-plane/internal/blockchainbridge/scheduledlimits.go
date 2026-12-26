@@ -20,11 +20,22 @@ func FinalizedScheduledLimits(ctx context.Context, rpc *RPCClient, leaseID uint6
 	if err != nil || !found {
 		return limits, false, err
 	}
+	limits, err = decodeScheduledLimits(value)
+	if err != nil {
+		return limits, false, fmt.Errorf("ScheduledLeases[%d]: %w", leaseID, err)
+	}
+	return limits, true, nil
+}
+
+// decodeScheduledLimits reads the reserved CPU, RAM and storage from a SchedulingRecord. The offsets are fixed by
+// the runtime's type layout: cpu at 64, ram at 68, storage at 76.
+func decodeScheduledLimits(value []byte) (OnchainUsageLimits, error) {
+	var limits OnchainUsageLimits
 	if len(value) != scheduledLeaseRecordLen {
-		return limits, false, fmt.Errorf("blockchainbridge: ScheduledLeases[%d] is %d bytes, expected %d", leaseID, len(value), scheduledLeaseRecordLen)
+		return limits, fmt.Errorf("blockchainbridge: record is %d bytes, expected %d", len(value), scheduledLeaseRecordLen)
 	}
 	limits.CPUMillicores = binary.LittleEndian.Uint32(value[64:68])
 	limits.RAMMB = binary.LittleEndian.Uint64(value[68:76])
 	limits.StorageGB = binary.LittleEndian.Uint64(value[76:84])
-	return limits, true, nil
+	return limits, nil
 }
