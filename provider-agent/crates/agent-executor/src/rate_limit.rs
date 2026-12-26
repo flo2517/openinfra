@@ -5,14 +5,13 @@
 //! the ADR's Verification section), so this applies a Linux `tc`
 //! token-bucket-filter (`tbf`) qdisc directly against the *host* side of
 //! the workload's veth pair -- the same interface `bandwidth.rs` already
-//! resolves via `resolve_veth_name` to read usage counters, reused here
-//! rather than re-derived.
+//! resolves via `resolve_veth_name`, reused here rather than re-derived.
 //!
-//! Egress only, matching the ADR: `tbf` on the host-side veth caps what
-//! the *container* transmits, i.e. what the host side *receives* (see
-//! `bandwidth.rs`'s doc comment on the veth-pair mirroring). Symmetric
-//! ingress shaping would need an `ifb` redirect and is a deliberately
-//! deferred asymmetry, not solved here.
+//! **The egress limit is not enforced yet.** A root qdisc shapes what an
+//! interface transmits, and what the host side transmits is what the
+//! container *receives*. So this rule slows the workload's downloads to the
+//! egress figure and leaves what it sends unlimited. A VM's tap has the same
+//! fault. Limiting egress needs a rule on what the host side receives.
 //!
 //! Teardown: no separate cleanup call. A `tc qdisc` is kernel state
 //! scoped to the interface it is attached to, not to the Agent process --

@@ -13,7 +13,7 @@ use agent_core::gate::StartMounts;
 use agent_core::local_state::SecurityGroupRule;
 use agent_core::TenantAccount;
 use agent_executor::{
-    ContainerEngine, ContainerObservation, ContainerSpec, ContainerUsage, ExecutorError,
+    ContainerCounters, ContainerEngine, ContainerObservation, ContainerSpec, ExecutorError,
     TenantNetwork, TenantNetworkGrant, WorkloadBandwidth,
 };
 
@@ -161,11 +161,8 @@ impl ContainerEngine for GuardedEngine {
         self.inner.bandwidth(container_id).await
     }
 
-    async fn usage_counters(
-        &self,
-        container_id: &str,
-    ) -> Result<Option<ContainerUsage>, ExecutorError> {
-        self.inner.usage_counters(container_id).await
+    async fn counters(&self, container_id: &str) -> Result<ContainerCounters, ExecutorError> {
+        self.inner.counters(container_id).await
     }
 
     async fn rate_limit(&self, container_id: &str, egress_mbps: i32) -> Result<(), ExecutorError> {
