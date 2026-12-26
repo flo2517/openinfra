@@ -16,10 +16,12 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -46,6 +48,10 @@ var (
 	// ErrGatewayNotBuilt is returned for a route whose gateway did not come from New (SN6).
 	ErrGatewayNotBuilt = errors.New("the route's gateway must be built by New")
 	// ErrListenerStopped is returned by a second Serve on a listener that has stopped.
+	// ErrOpenFileLimit: the process may not hold every connection the listener admits.
+	ErrOpenFileLimit = errors.New("the open-file limit is too low for the listener")
+	// openFilesMargin: descriptors kept for the logs, the state files and the chain client.
+	openFilesMargin    = 64
 	ErrListenerStopped = errors.New("the SNI listener has stopped and cannot serve again")
 	// ErrAlreadyServing is returned by a second Serve while the first is running.
 	ErrAlreadyServing = errors.New("the SNI listener is already serving")
@@ -91,7 +97,8 @@ type OwnRoutes interface {
 
 // SNIListener routes connections by exact server name.
 type SNIListener struct {
-	cfg SNIConfig
+	cfg    SNIConfig
+	panics atomic.Uint64
 
 	mu          sync.Mutex
 	routes      map[string]*sniRoute
@@ -138,12 +145,30 @@ func NewSNIListener(cfg SNIConfig) (*SNIListener, error) {
 	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
 		return nil, ErrNotLoopback
 	}
+	var rl syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &rl); err != nil {
+		return nil, fmt.Errorf("the open-file limit cannot be read: %w", err)
+	}
+	if err := checkOpenFiles(rl.Cur, cfg); err != nil {
+		return nil, err
+	}
 	return &SNIListener{
 		cfg:         cfg,
 		routes:      map[string]*sniRoute{},
 		liveBySrc:   map[string]int{},
 		hellosBySrc: map[string]int{},
 	}, nil
+}
+
+// checkOpenFiles refuses a process whose open-file limit cannot hold every live connection
+// (client and backend) and every hello in flight, with a margin.
+func checkOpenFiles(limit uint64, cfg SNIConfig) error {
+	need := uint64(2*cfg.MaxConns + cfg.MaxHellos + openFilesMargin)
+	if limit < need {
+		return fmt.Errorf("%w: the limit is %d, the listener needs %d (2 x %d connections + %d hellos + %d)",
+			ErrOpenFileLimit, limit, need, cfg.MaxConns, cfg.MaxHellos, openFilesMargin)
+	}
+	return nil
 }
 
 // SetOwnRoutes serves own-domain names: a name with a live proven lease gets a
@@ -294,7 +319,7 @@ func (l *SNIListener) Serve(ctx context.Context) error {
 			continue
 		}
 		backoff = 5 * time.Millisecond
-		go l.handle(conn)
+		go l.handleSafely(conn)
 	}
 }
 
@@ -444,6 +469,21 @@ func (l *SNIListener) attach(sc *sniConn, backend net.Conn) bool {
 	sc.backend = backend
 	return true
 }
+
+// handleSafely runs one connection. A panic in it ends that connection only: the
+// connection is closed, the panic is counted, and every other connection keeps going.
+func (l *SNIListener) handleSafely(client net.Conn) {
+	defer func() {
+		if r := recover(); r != nil {
+			l.panics.Add(1)
+			_ = client.Close()
+		}
+	}()
+	l.handle(client)
+}
+
+// Panics counts the connections that ended in a panic since the listener was built.
+func (l *SNIListener) Panics() uint64 { return l.panics.Load() }
 
 func (l *SNIListener) handle(client net.Conn) {
 	defer client.Close()
