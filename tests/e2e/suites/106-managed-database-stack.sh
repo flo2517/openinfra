@@ -97,11 +97,14 @@ new_tenant() {
   local account
   account="$("$tenantctl" account --wallet "$work/$name.key" 2>/dev/null)"
   [[ "$account" =~ ^[0-9a-f]{64}$ ]] || fail "no account for $name"
-  SUBSTRATE_RPC_URL="$chain" "$repo_root/deployments/scripts/fund-dev-providers.sh" \
+  FUND_AMOUNT="${2:-}" SUBSTRATE_RPC_URL="$chain" "$repo_root/deployments/scripts/fund-dev-providers.sh" \
     "$account:storage-tenant" >"$work/fund-$name.log" 2>&1 || fail "funding $name: $(cat "$work/fund-$name.log")"
   echo "$account"
 }
-owner_account="$(new_tenant owner)"
+# The owner funds three escrows of up to ESCROW_MAX_CHARGE each (test money, as suite 108 does), so the owner's
+# wallet is funded with their total, and each escrow lasts through the suite at realistic use.
+ESCROW_MAX_CHARGE=250000
+owner_account="$(new_tenant owner $((3 * ESCROW_MAX_CHARGE + 1120)))"
 other_account="$(new_tenant other)"
 
 # One loopback mailbox for the Agent and the orders (as suites 99, 110 do).
@@ -230,7 +233,7 @@ fund_escrow() {
   start="$(date +%s)"
   set +e
   "$tenantctl" escrow fund --wallet "$wallet" --chain "$chain" --lease "$lease" --provider "$provider" \
-    --max-charge 400 --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 --schema 1 \
+    --max-charge "$ESCROW_MAX_CHARGE" --price-cpu 1 --price-ram 1 --price-storage 0 --price-network 0 --schema 1 \
     --cpu-millicores "$cpu" --ram-mb "$ram" --storage-gb 1 --network-mb-per-second 0 --yes >"$out" 2>&1
   rc=$?
   set -e
