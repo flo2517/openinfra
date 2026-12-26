@@ -461,4 +461,106 @@ mod tests {
         assert_eq!(settle(&setup).await, PartialOutcome::Paused);
         assert_eq!(setup.chain.submission_count(), 1);
     }
+
+    /// A funded escrow of lease 7 that prices RAM at one unit a MB second and locks `max_charge`.
+    fn ram_escrow(chain: &TestChain, provider: &[u8; 32], max_charge: u64) {
+        let mut value = vec![0x22; 32];
+        value.extend_from_slice(provider);
+        value.extend_from_slice(&7u64.to_le_bytes());
+        value.extend_from_slice(&max_charge.to_le_bytes());
+        for price in [0u64, 1, 0, 0] {
+            value.extend_from_slice(&price.to_le_bytes());
+        }
+        value.extend_from_slice(&1u16.to_le_bytes());
+        value.extend_from_slice(&[0; 8]);
+        value.push(0);
+        value.extend_from_slice(&[0; 4 + 1 + 1 + 8 + 8 + 1 + 1]);
+        chain
+            .storage
+            .lock()
+            .unwrap()
+            .insert(escrow_storage_key(7), value);
+    }
+
+    /// A 512 MB VM over one 60 second window is 30,720 MB seconds: at one unit each, that is the charge.
+    async fn vm_settles(max_charge: u64) -> PartialOutcome {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("identity.key");
+        std::fs::write(&key_path, [9u8; 32]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let identity = Arc::new(Ed25519IdentityManager::new(key_path).unwrap());
+        let account = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32])
+            .verifying_key()
+            .to_bytes();
+        let state = Arc::new(LocalState::open(dir.path().join("state")).unwrap());
+        state
+            .reserve_workload(
+                &WorkloadRecord {
+                    workload_id: "workload-7".into(),
+                    lease_id: "7".into(),
+                    image: String::new(),
+                    spec_hash: [1; 32],
+                    container_id: None,
+                    vm_handle: Some("vm-7".into()),
+                    runtime: Default::default(),
+                    phase: WorkloadPhase::Running,
+                    egress_mbps: 0,
+                    rate_limited: false,
+                    lease_end: None,
+                    first_lease_end: None,
+                    gpu_devices: Vec::new(),
+                    volume_mounts: Vec::new(),
+                    volume_uuid: None,
+                    security_group_rules: None,
+                    security_groups_applied: false,
+                    verified_deploy: None,
+                    chain: None,
+                    tenant: None,
+                    tenant_network: false,
+                    tenant_key: None,
+                },
+                4,
+            )
+            .unwrap();
+        let chain = Arc::new(TestChain::new());
+        ram_escrow(&chain, &account, max_charge);
+        chain.with_lease(7, &chain.lease(account, LeaseState::Active));
+        let settler = PartialSettler::new(
+            chain.clone(),
+            identity,
+            state,
+            Arc::new(Measures(UsageTotals {
+                ram_mb_seconds: 512 * 60,
+                ..UsageTotals::default()
+            })),
+            account,
+            PartialPolicy {
+                period_secs: 60,
+                min_charge: 1,
+            },
+        );
+        settler.settle("workload-7", 7, NOW).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_vm_statement_is_sent_in_full_when_the_escrow_is_large_enough() {
+        match vm_settles(200_000).await {
+            PartialOutcome::Sent { charge } => assert_eq!(charge, 512 * 60),
+            other => panic!("expected a statement of 30720, got {other:?}"),
+        }
+    }
+
+    /// The settler does not check the escrow's remaining balance: the chain caps the payout and moves
+    /// the escrow to Degraded. A local refusal here would stop the lease's charge without that check.
+    #[tokio::test]
+    async fn a_vm_statement_is_still_sent_when_the_escrow_is_only_600() {
+        match vm_settles(600).await {
+            PartialOutcome::Sent { charge } => assert_eq!(charge, 512 * 60),
+            other => panic!("the settler refused locally, which it must not do: {other:?}"),
+        }
+    }
 }
