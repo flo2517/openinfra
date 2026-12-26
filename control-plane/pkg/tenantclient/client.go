@@ -409,6 +409,15 @@ func (c *Client) SignAndSubmit(
 	if err != nil {
 		return "", fmt.Errorf("mortal era anchor: %w", err)
 	}
+	// The key signs for the account it acts for: a key rotated in for a customer's account wraps the call in
+	// act_as, and a rotated-out key is refused before anything is signed (ADR-049 Amendment 6).
+	acting, err := blockchainbridge.ActingAccount(ctx, c.rpc, c.account)
+	if err != nil {
+		return "", fmt.Errorf("the account this key acts for cannot be read as the present key; not sending: %w", err)
+	}
+	if acting != c.account {
+		call = blockchainbridge.ActAsCall(acting, call)
+	}
 	payload := signingPayload(call, nonce, version, genesis, anchor)
 	signature := ed25519.Sign(c.privateKey, payload)
 	extrinsic := BuildSignedExtrinsic(c.account, call, nonce, signature, anchor)

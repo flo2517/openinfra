@@ -1,0 +1,55 @@
+package blockchainbridge
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+)
+
+// ActingAccount is the account a signing key acts for at the finalized head: the identity the key was rotated in for
+// (Keys.IdentityOfKey), or the key itself when it was never rotated in. A key that is not the account's present key
+// (Keys.CurrentKey) is refused with ErrNotPresentKey, so a rotated-out key signs nothing.
+func ActingAccount(ctx context.Context, rpc *RPCClient, key [32]byte) ([32]byte, error) {
+	account := key
+	head, err := rpc.FinalizedHead(ctx)
+	if err != nil {
+		return account, err
+	}
+	identity, found, err := rpc.Storage(ctx, MapStorageKey("Keys", "IdentityOfKey", key[:]), head)
+	if err != nil {
+		return account, err
+	}
+	if found {
+		if len(identity) != 32 {
+			return account, fmt.Errorf("Keys.IdentityOfKey is %d bytes, want 32", len(identity))
+		}
+		copy(account[:], identity)
+	}
+	present := account
+	current, found, err := rpc.Storage(ctx, MapStorageKey("Keys", "CurrentKey", account[:]), head)
+	if err != nil {
+		return account, err
+	}
+	if found {
+		if len(current) != 32 {
+			return account, fmt.Errorf("Keys.CurrentKey is %d bytes, want 32", len(current))
+		}
+		present = [32]byte{}
+		copy(present[:], current)
+	}
+	if !bytes.Equal(present[:], key[:]) {
+		return account, ErrNotPresentKey
+	}
+	return account, nil
+}
+
+// ActAsCall wraps call so that the key which signs it acts for account: Keys.act_as(account, call). A balance transfer
+// is not wrapped, as on the Registrar (signedCall).
+func ActAsCall(account [32]byte, call []byte) []byte {
+	if len(call) > 0 && call[0] == balancesPalletIndex {
+		return call
+	}
+	wrapped := []byte{keysPalletIndex, keysActAsCallIndex}
+	wrapped = append(wrapped, account[:]...)
+	return append(wrapped, call...)
+}
