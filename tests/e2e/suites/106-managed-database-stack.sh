@@ -147,6 +147,8 @@ if docker exec "$other_container" getent hosts "$db_wid.pgdb.openinfra.internal"
 fi
 
 log "5. the switch is turned off while the database lease runs: the database keeps serving, a new one is refused"
+# Restores the Agent with the switch as the workflow set it, on every exit after this point.
+register_cleanup "${compose[*]} up -d --no-deps --force-recreate provider-agent >/dev/null 2>&1 || true"
 # Turned off for the Agent only, through the Compose environment (deployments/docker-compose.yml passes it).
 OPENINFRA_AGENT_MANAGED_DATABASES=0 "${compose[@]}" up -d --no-deps --force-recreate provider-agent >/dev/null 2>&1 \
   || fail "could not restart the Agent with the switch off"
@@ -162,7 +164,9 @@ third_wid="$(workload_id)"
 "$tenantctl" database create --dir "$new_dir" --workload-id "$third_wid" --wallet "$work/owner.key" \
   --chain "$chain" --mailboxes "$mailboxes" --image "$MDB_PG18_IMAGE" --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --duration-blocks 300 \
   >"$work/off-create.txt" 2>&1 || fail "the order was refused before the switch check (see $work/off-create.txt)"
-sleep 120
+# The refusal has its own reason in the Agent's log: the switch is off, not a quota or a lease problem.
+wait_until 180 5 "the Agent refuses the new database by the switch" bash -c "docker logs $agent_id 2>&1 | grep -q 'the database path is not enabled on this Agent'" \
+  || fail "the Agent did not refuse the new database by its switch"
 if docker ps -q --filter "label=openinfra.database-name=$third_wid" | grep -q .; then
   fail "a new database started with the switch off"
 fi
