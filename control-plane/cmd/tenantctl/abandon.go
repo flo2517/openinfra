@@ -134,6 +134,9 @@ func runLeaseAbandon(ctx context.Context, req leaseAbandonRequest, stdin io.Read
 	if err != nil {
 		return err
 	}
+	if err := client.ActForItsAccount(ctx); err != nil {
+		return err
+	}
 	state, err := blockchainbridge.ReadUnstartedLease(ctx, client.RPC(), req.lease)
 	if err != nil {
 		return fmt.Errorf("read lease %d at the finalized head: %w", req.lease, err)

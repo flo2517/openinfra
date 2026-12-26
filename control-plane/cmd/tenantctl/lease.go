@@ -135,6 +135,9 @@ func runStop(args []string) error {
 	if _, err := resolveSigningGenesis(ctx, client, *walletPath, *genesisOpts, os.Stderr); err != nil {
 		return err
 	}
+	if err := client.ActForItsAccount(ctx); err != nil {
+		return err
+	}
 	// Said before anything is signed: Stop first waits for the lease to
 	// start, so there is time to interrupt.
 	if lease, found, err := client.Lease(ctx, *leaseID); err == nil && found && lease.State == tenantclient.LeaseStateCreated {

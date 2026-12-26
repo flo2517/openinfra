@@ -187,6 +187,8 @@ func newReadersRun(t *testing.T) *readersRun {
 			result = map[string]any{"specVersion": 46, "transactionVersion": 29}
 		case "system_accountNextIndex":
 			result = 0
+		case "state_getStorage":
+			result = nil // no rotation on this chain: the key in force is the wallet's own
 		case "chain_getHeader":
 			zero := "0x" + strings.Repeat("07", 32)
 			result = map[string]any{"parentHash": zero, "number": "0x64", "stateRoot": zero, "extrinsicsRoot": zero}
