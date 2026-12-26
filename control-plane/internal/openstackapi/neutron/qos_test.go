@@ -117,8 +117,8 @@ func TestShowPolicyReportsTheExactMaxKbpsTheLedgerCommitted(t *testing.T) {
 			if rule.MaxKbps != 75_000 {
 				t.Fatalf("egress max_kbps = %d, want %d", rule.MaxKbps, 75_000)
 			}
-			if !rule.XOpeninfraEnforced {
-				t.Fatal("egress is enforced: the policer drops what the container sends over the rate (ADR-025 §3), and the rule must say so")
+			if rule.XOpeninfraEnforced {
+				t.Fatal("egress must not claim to be enforced: the Agent does not report whether it installed the rule (ADR-025 §3)")
 			}
 			if rule.MaxBurstKbps != 18_750 {
 				t.Fatalf("egress max_burst_kbps = %d, want 18750 (rate_limit.rs's police_burst_bytes: 250 ms at 75 Mbit/s)", rule.MaxBurstKbps)

@@ -484,8 +484,10 @@ services:
     # ADR-025 §3: the Agent process runs `tc` against the host side of
     # each workload's veth pair, to drop what the workload sends over its
     # egress limit and to hold what it receives to the same rate. That
-    # needs CAP_NET_ADMIN. In this stack the limits are not in place: the
-    # Agent is not root and its image does not install `tc`. This is the one capability
+    # needs CAP_NET_ADMIN. In this stack the egress limit is NOT enforced.
+    # It would take `tc` in the provider image (its Dockerfile installs
+    # nftables but not tc) and NET_ADMIN effective for the Agent's
+    # non-root user, which cap_add alone does not give. This is the one capability
     # added back after `cap_drop: ALL` above -- the workload containers
     # the Agent creates via Docker are unaffected (their own HostConfig
     # keeps `cap_drop: ALL`/`no-new-privileges` independently, applied by

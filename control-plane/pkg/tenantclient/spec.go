@@ -74,8 +74,8 @@ type SpecInputs struct {
 	// CPUCores / MemoryMB / EgressMbps are the limits the Agent will enforce
 	// (the on-chain requirements bound them -- check 3; the types mirror
 	// agent.proto's ResourceLimits: float / int64 / int32). EgressMbps
-	// limits what the workload sends, and separately what it receives; 0
-	// means no limit.
+	// limits what the workload sends, and separately what it receives, but
+	// not where the provider's Agent cannot run tc; 0 means no limit.
 	CPUCores   float32
 	MemoryMB   int64
 	EgressMbps int32
