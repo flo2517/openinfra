@@ -281,6 +281,11 @@ row3_storage_node_down() {
 }
 
 row4_agent_restart() {
+  # Any failure prints the read after the restart, whole, and where its declared gap sits.
+  row4_restart_and_read || { print_gap_context "$test_dir/row4.out" >&2; return 1; }
+}
+
+row4_restart_and_read() {
   # Needs row 2. The stack's Agent restarts while its container writes; the read afterwards shows no false loss.
   stop_log_agent || { log "row 4: the log Agent did not stop"; return 1; }
   # The "before" read is taken right after the stop, so it holds every line confirmed before the kill.
@@ -290,26 +295,26 @@ row4_agent_restart() {
   read_until_lines "$test_dir/row4-first.out" 3 || return 1
   read_until_lines "$test_dir/row4.out" "$(( $(line_numbers "$test_dir/row4-first.out" | wc -l) + 10 ))" || return 1
   # The Agent has no clean stop, so it declares the numbers it had reserved as a gap of unknown size (ADR-053 Amendment 5).
-  # The reader must print exactly one such gap, and it must sit at the stop: every line read before the stop comes
-  # before it, and no line read after the restart comes before it.
-  if (( $(grep -c "^declared gap" "$test_dir/row4.out") != 1 )) \
-    || grep "^declared gap" "$test_dir/row4.out" | grep -qv "an unknown number of lines may be missing"; then
-    cat "$test_dir/row4.out" >&2
-    log "row 4: the read after the restart does not report exactly one declared gap"
+  if awk '/^declared gap/ && !/an unknown number of lines may be missing/ { bad = 1 } END { exit !bad }' "$test_dir/row4.out"; then
+    log "row 4: the read after the restart declares a gap that is not of unknown size"
     return 1
   fi
-  # The Agent reserves numbers in blocks of 256 (log_session.rs RESERVE_BLOCK). A kill leaves the reserved block the
-  # Agent never sealed as the gap, so the gap must start right after the last sequence read before the stop, and
-  # the first record after it must start the next block. Records are "<sequence>TAB<payload>".
-  local gap_from gap_to last_before next_after
-  gap_from="$(sed -nE 's/^declared gap: sequences ([0-9]+) through ([0-9]+).*/\1/p' "$test_dir/row4.out")"
-  gap_to="$(sed -nE 's/^declared gap: sequences ([0-9]+) through ([0-9]+).*/\2/p' "$test_dir/row4.out")"
-  last_before="$(awk -F'\t' '$1 ~ /^[0-9]+$/ {print $1}' "$test_dir/row4-before.out" | sort -n | tail -n 1)"
-  next_after="$(awk -F'\t' 'seen && $1 ~ /^[0-9]+$/ {print $1; exit} /^declared gap/ {seen=1}' "$test_dir/row4.out")"
-  if [[ "$last_before" != "$((gap_from - 1))" || "$next_after" != "$((gap_to + 1))" ]]; then
+  # Exactly one gap, and it sits at the stop (check_gap_placement says how that is judged). The first record after the
+  # restart can arrive after this read, so while only that one is missing the row reads again, for 120 seconds at most.
+  local placement placement_rc deadline=$((SECONDS + 120))
+  while true; do
+    placement_rc=0
+    placement="$(check_gap_placement "$test_dir/row4-before.out" "$test_dir/row4.out")" || placement_rc=$?
+    (( placement_rc == 2 && SECONDS < deadline )) || break
+    sleep 5
+    # A read that fails keeps the last good one.
+    if read_logs "$test_dir/row4-again.out"; then mv "$test_dir/row4-again.out" "$test_dir/row4.out"; fi
+  done
+  if (( placement_rc != 0 )); then
+    echo "--- the read right after the stop" >&2
     cat "$test_dir/row4-before.out" >&2
-    echo "row 4: the last sequence read before the stop is ${last_before:-none}; the gap is $gap_from through $gap_to; the next record is ${next_after:-none}" >&2
-    log "row 4: the declared gap is not at the stop"
+    echo "row 4: $placement" >&2
+    log "row 4: the declared gap is not at the stop, or the first record after it never came"
     return 1
   fi
   check_sequence "$test_dir/row4.out" 3 || { log "row 4: the lines read after the restart are not complete"; return 1; }

@@ -40,4 +40,28 @@ expect "a later read with a moved line fails" 1 check_prefix "$good" "$moved"
 expect "a log without its first line fails" 1 check_sequence "$headless" 3
 expect "a log that grew passes" 0 check_grew "$good" "$later" 2
 expect "a log that did not grow fails" 1 check_grew "$good" "$good" 1
+
+# The gap of a killed Agent. The reader prints it after the records of its batch, so the good read ends with it.
+records() { # records <from> <to> <first line>: one "<seq><TAB>line N" per sequence
+  local seq n="$3"
+  for (( seq = $1; seq <= $2; seq++ )); do printf '%d\tline %d\n' "$seq" "$n"; n=$((n + 1)); done
+}
+gap_line() { echo "declared gap: sequences $1 through $2: an unknown number of lines may be missing"; }
+records 0 255 1 >"$work/before"
+{ records 0 255 1; records 512 767 257; gap_line 256 511; } >"$work/after"
+{ records 0 255 1; gap_line 256 511; records 512 767 257; } >"$work/after-in-order"
+grep -v '^512	' "$work/after" >"$work/no-first"
+sed 's/256 through 511/256 through 300/' "$work/after" >"$work/short-gap"
+sed 's/256 through 511/200 through 511/' "$work/after" >"$work/early-gap"
+{ cat "$work/after"; gap_line 768 1023; } >"$work/two-gaps"
+{ cat "$work/after"; printf '400\tline 9\n'; } >"$work/inside"
+{ records 0 255 1; records 512 767 257; } >"$work/no-gap"
+expect "a gap printed after every record passes" 0 check_gap_placement "$work/before" "$work/after"
+expect "a gap printed in its place passes" 0 check_gap_placement "$work/before" "$work/after-in-order"
+expect "the first record after the gap not read yet asks for another read" 2 check_gap_placement "$work/before" "$work/no-first"
+expect "a gap that ends inside a block fails" 1 check_gap_placement "$work/before" "$work/short-gap"
+expect "a gap that does not start at the stop fails" 1 check_gap_placement "$work/before" "$work/early-gap"
+expect "two gaps fail" 1 check_gap_placement "$work/before" "$work/two-gaps"
+expect "a record inside the gap fails" 1 check_gap_placement "$work/before" "$work/inside"
+expect "no gap fails" 1 check_gap_placement "$work/before" "$work/no-gap"
 exit "$failures"
