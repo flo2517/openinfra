@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/envelopesig"
 	"github.com/openinfra/network/internal/hybridkem"
 )
@@ -158,7 +159,13 @@ func Submit(ctx context.Context, c *Client, opts SubmitOptions) (SubmitResult, e
 	if err != nil {
 		return result, err
 	}
-	if _, err := c.SignAndSubmit(ctx, call, nonce, version, genesis); err != nil {
+	// The finalized head before the submit: the extrinsic can only land after it.
+	startBlock, err := blockchainbridge.FinalizedEraAnchor(ctx, c.rpc)
+	if err != nil {
+		return result, fmt.Errorf("read the finalized head before the submit: %w", err)
+	}
+	submitted, err := c.SignAndSubmit(ctx, call, nonce, version, genesis)
+	if err != nil {
 		return result, fmt.Errorf("submit schedule_workload: %w", err)
 	}
 
@@ -174,6 +181,11 @@ func Submit(ctx context.Context, c *Client, opts SubmitOptions) (SubmitResult, e
 	}
 	leaseID, consumer, err := c.WaitForScheduledWorkload(ctx, result.SpecHash, timeout, poll)
 	if err != nil {
+		if errors.Is(err, ErrTimedOut) {
+			if refusal := c.scheduleRefusal(ctx, submitted, startBlock.Number); refusal != nil {
+				return result, refusal
+			}
+		}
 		return result, fmt.Errorf("wait for the scheduling decision: %w (the request was submitted; re-running with the SAME spec bytes is the same request -- ADR-038 §2's idempotency returns the same decision)", err)
 	}
 	if consumer != c.Account() {
