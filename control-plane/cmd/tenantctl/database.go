@@ -16,7 +16,8 @@ import (
 // the command prints how to retry with them.
 const databaseUsage = `usage: tenantctl database create --dir <new-directory> --workload-id <uuid> [the same flags as tenantctl submit]
        tenantctl database connect --dir <database-directory> [--lease <n> --chain <json-rpc> --account <hex32>] [--address <private-ipv4>] [--show-password]
-       tenantctl database remove-record --dir <database-directory> --wallet <seed-file> --chain <json-rpc> --lease-id <n> [--trust-rpc]`
+       tenantctl database remove-record --dir <database-directory> --wallet <seed-file> --chain <json-rpc> --lease-id <n> [--trust-rpc]
+       tenantctl database record-held --dir <database-directory> --wallet <seed-file> --chain <json-rpc> [--trust-rpc]`
 
 func runDatabase(args []string, stdout, stderr io.Writer) error {
 	if len(args) > 0 && args[0] == "connect" {
@@ -25,9 +26,12 @@ func runDatabase(args []string, stdout, stderr io.Writer) error {
 	if len(args) > 0 && args[0] == "remove-record" {
 		return runDatabaseRemoveRecord(args[1:], stdout, stderr)
 	}
+	if len(args) > 0 && args[0] == "record-held" {
+		return runDatabaseRecordHeld(args[1:], stdout, stderr)
+	}
 	if len(args) == 0 || args[0] != "create" {
 		fmt.Fprintln(stderr, databaseUsage)
-		return errors.New("a `database` subcommand is required (`create`, `connect` or `remove-record`)")
+		return errors.New("a `database` subcommand is required (`create`, `connect`, `remove-record` or `record-held`)")
 	}
 	rest := args[1:]
 	dir, rest, err := takeValue(rest, "--dir")
