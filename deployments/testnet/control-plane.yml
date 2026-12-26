@@ -1,0 +1,161 @@
+# Control plane and its data tier for the public testnet (issue #340).
+#
+# Not launched by the repository. Run it after README.md, together with the
+# base file, which holds the chain (boot node, faucet, authorities):
+#
+#   cd deployments/testnet
+#   docker compose -f docker-compose.yml -f control-plane.yml up -d --build --wait
+#
+# Network layout:
+#   testnet  (bridge, from docker-compose.yml): the chain and the faucet, and
+#            control-plane, which reads the chain over JSON-RPC.
+#   data     (internal: no route out, no route to the host): PostgreSQL, Redis
+#            and IPFS. Only control-plane joins it. Nothing on it is published
+#            to the host, so no other container and no host port reaches them.
+#
+# Secrets stay in ./material/ (git-ignored) and in ./.env (git-ignored).
+# See docs/testnet/install-plan.md for the keys, backups and updates.
+
+services:
+  postgres:
+    image: postgres:17.6-alpine3.22@sha256:ef257d85f76e48da1c64832459b59fcaba1a4dac97bf5d7450c77753542eee94
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in .env}
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+    networks: [data]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 512m
+
+  redis:
+    image: redis:8.2.1-alpine3.22@sha256:987c376c727652f99625c7d205a1cba3cb2c53b92b0b62aade2bd48ee1593232
+    restart: unless-stopped
+    # The password comes from the environment, not from the command line, so
+    # it does not show in `ps` inside the container. Persistence is off:
+    # Redis holds heartbeats and cache, which the Control Plane rebuilds.
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
+    command:
+      - sh
+      - -c
+      - exec redis-server --appendonly no --save "" --requirepass "$$REDIS_PASSWORD"
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    networks: [data]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 128m
+
+  # Kubo, the reference IPFS node, for the frontend release store (ADR-037).
+  # It stays off the Internet: the data network has no route out, so the
+  # node cannot join the public DHT, and nothing publishes its ports.
+  ipfs:
+    image: ipfs/kubo:v0.35.0@sha256:6b59935acc23eed3181a0d4684e51e0d59597f028d593cdfe1cd1ed694d53fa6
+    restart: unless-stopped
+    volumes:
+      - ipfs-data:/data/ipfs
+    healthcheck:
+      test: ["CMD", "ipfs", "id"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    networks: [data]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 512m
+
+  control-plane:
+    build:
+      context: ../..
+      dockerfile: control-plane/Dockerfile
+    image: openinfra-control-plane:testnet
+    restart: unless-stopped
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid
+    environment:
+      # Same database as the dev stack, with the password from .env. The
+      # connection stays on the internal data network (no TLS to Postgres yet:
+      # see docs/testnet/install-plan.md, open points).
+      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable
+      # A password is required: the Control Plane refuses a Redis off loopback
+      # without one, and OPENINFRA_DEV_REDIS_INSECURE is not set here.
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      SUBSTRATE_RPC_URL: http://bootnode:9944
+      SUBSTRATE_SIGNER_KEY_FILE: /run/openinfra/bridge-key.pem
+      # Off until the operator decides (see the install plan).
+      OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED: "${OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED:-false}"
+      OPENINFRA_METERING_COLLECTOR_ENABLED: "${OPENINFRA_METERING_COLLECTOR_ENABLED:-false}"
+      OPENINFRA_METERING_EPOCH: "${OPENINFRA_METERING_EPOCH:-}"
+      OPENINFRA_EVENT_LOG_EARLIER_SIGNERS: "${OPENINFRA_EVENT_LOG_EARLIER_SIGNERS:-}"
+      CONTROL_PLANE_GRPC_ADDR: 0.0.0.0:50051
+      # The dashboard has tenant POST routes and no login. Without
+      # OPENINFRA_DEV_DASHBOARD_INSECURE the Control Plane only binds it to
+      # loopback, so it is reachable inside the container only (docker exec).
+      # Do NOT set the dev flag on a public network.
+      CONTROL_PLANE_HTTP_ADDR: 127.0.0.1:8080
+      # Production refuses private Agent endpoints: do NOT set
+      # OPENINFRA_DEV_ALLOW_INTERNAL_AGENT_ENDPOINTS here.
+      TLS_CERT_FILE: /run/openinfra/tls/server.crt
+      TLS_KEY_FILE: /run/openinfra/tls/server.key
+      TLS_CLIENT_CA_FILE: /run/openinfra/tls/ca.crt
+      CA_KEY_FILE: /run/openinfra/tls/ca.key
+      AGENT_CLIENT_TLS_CERT_FILE: /run/openinfra/tls/client.crt
+      AGENT_CLIENT_TLS_KEY_FILE: /run/openinfra/tls/client.key
+      AGENT_CLIENT_TLS_CA_FILE: /run/openinfra/tls/ca.crt
+      FRONTEND_RELEASE_PUBLIC_KEY: "${FRONTEND_RELEASE_PUBLIC_KEY:-}"
+      FRONTEND_RELEASE_COMPOSITE_PUBLIC_KEY: "${FRONTEND_RELEASE_COMPOSITE_PUBLIC_KEY:-}"
+    volumes:
+      - ./material/control-plane/tls:/run/openinfra/tls:ro
+      - ./material/control-plane/bridge-key.pem:/run/openinfra/bridge-key.pem:ro
+    ports:
+      # gRPC for providers is on loopback until the operator opens it on purpose.
+      - "127.0.0.1:${CONTROL_PLANE_GRPC_PORT:-50051}:50051"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      bootnode:
+        condition: service_started
+    healthcheck:
+      test:
+        - CMD
+        - /usr/local/bin/grpc-health-probe
+        - -addr=127.0.0.1:50051
+        - -tls
+        - -tls-ca-cert=/run/openinfra/tls/ca.crt
+        - -tls-client-cert=/run/openinfra/tls/client.crt
+        - -tls-client-key=/run/openinfra/tls/client.key
+        - -tls-server-name=control-plane
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+    networks:
+      - testnet
+      - data
+    mem_limit: 512m
+
+networks:
+  data:
+    driver: bridge
+    internal: true
+
+volumes:
+  postgres-data:
+  ipfs-data:

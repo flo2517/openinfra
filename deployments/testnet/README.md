@@ -1,7 +1,8 @@
 # Public testnet, Docker layout (issue #340)
 
 This directory holds the Compose layout for a public multi-operator testnet: one
-boot node and three authorities. It is **not launched by the repository**. Starting
+boot node, three authorities and a faucet. The control plane and its databases are in
+`control-plane.yml`, an overlay (see "Control plane and data tier" below). It is **not launched by the repository**. Starting
 it is a separate step that needs the project owner's go-ahead.
 
 Nothing in this directory carries secrets. Keys and the raw chain spec go under
@@ -53,13 +54,15 @@ Nothing in this directory carries secrets. Keys and the raw chain spec go under
 3. Create the boot node key and each authority's node key and keystore under
    `material/`. The keystore needs the authority's aura and grandpa keys, inserted
    with `openinfra-node key insert` (`--key-type aura` and `--key-type gran`).
-4. Start the boot node first, then read its multiaddr from its log. Set it as
-   `OPENINFRA_TESTNET_BOOTNODE` and start the authorities:
+4. Start the boot node first, then read its peer id from its log. On a single
+   VM the authorities reach the boot node by its service name, so set:
    ```bash
    cd deployments/testnet
-   OPENINFRA_TESTNET_BOOTNODE=/ip4/<host>/tcp/30333/p2p/<peer id> \
+   OPENINFRA_TESTNET_BOOTNODE=/dns4/bootnode/tcp/30333/p2p/<peer id> \
      docker compose up -d --build --wait
    ```
+   Keep the peer port unpublished for this first level. A multiaddr with a
+   public `/ip4/<host>` address is for level (b), when other operators join.
 
 ## Notes
 
@@ -67,11 +70,32 @@ Nothing in this directory carries secrets. Keys and the raw chain spec go under
   allocation file lists.
 - Each governance member also registers as a Network Validator once the chain
   runs, which needs a funded account.
-- The boot node publishes its peer port (30333) and JSON-RPC (9944), both on the host.
-  The RPC is on loopback only. Authorities expose no port.
+- The boot node publishes no peer port: nothing on the host listens on 30333. Its
+  JSON-RPC (9944) is on loopback only. Authorities expose no port.
+  (Before this change the peer port was published on every address, and Docker
+  bypasses the host firewall for published ports.)
 - The faucet serves a page on http://127.0.0.1:8090 and grants 1 000 per address per UTC
   day, with 100 000 per day in total. Its account is the genesis allocation below.
   It answers once the transfer is finalized, one transfer at a time. A 504 answer means the
   transfer could not be confirmed: check the balance, since the quota stays charged.
 - The existing `deployments/local/blockchain-testnet/` stack uses dev seeds and is
   for local use only. Do not reuse its keys here.
+
+## Control plane and data tier
+
+`control-plane.yml` adds the Control Plane, PostgreSQL, Redis and IPFS. Run it with the
+base file, and keep its secrets in `deployments/testnet/.env` and `material/control-plane/`
+(both git-ignored; `.env.example` lists the variables):
+
+```bash
+docker compose -f docker-compose.yml -f control-plane.yml up -d --build --wait
+```
+
+- `data` is an internal network: PostgreSQL, Redis and IPFS are on it and nothing else
+  is. It has no route out and nothing on it is published to the host. Only the Control
+  Plane joins it (and `testnet`, to reach the boot node's RPC).
+- Published on loopback only: the Control Plane's gRPC (50051) and the faucet and RPC as above.
+  The dashboard (HTTP) stays on loopback inside its container, without a port: read it with
+  `docker compose exec control-plane ...` or an SSH tunnel to the VM, never a published port.
+- Redis requires a password; the Control Plane refuses an unauthenticated Redis off loopback.
+- The full plan (keys, backups, updates, removal) is `docs/testnet/install-plan.md`.

@@ -43,8 +43,11 @@ services:
       - ./material/chain-spec.json:/run/openinfra/chain-spec.json:ro
       - ./material/bootnode.key:/run/openinfra/bootnode.key:ro
       - bootnode-data:/var/lib/openinfra
+    # No published peer port: the authorities and the Control Plane reach the
+    # boot node by its service name on the testnet network (dns4/bootnode).
+    # Level (b), open to other operators, must publish the peer port again,
+    # on purpose, with its own review (see docs/testnet/install-plan.md).
     ports:
-      - 30333:30333
       # JSON-RPC for the faucet and for wallets, on loopback only.
       - 127.0.0.1:9944:9944
 
