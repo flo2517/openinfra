@@ -1000,19 +1000,22 @@ impl SpecDelivery {
         // Without a finalized lease there is no key to check against, and no part is used.
         // LY10: the lease must be live (Created or Active) and assigned to this Agent at the same
         // head as the consumer is read. An ended lease or another provider's has no part for us.
-        let view =
-            match crate::callerauth_leases::read_finalized_lease(self.verifier.as_ref(), lease_id)
-                .await
-            {
-                Ok(Some(view)) => view,
-                Ok(None) | Err(_) => {
-                    warn!(
-                        lease_id,
-                        "no finalized lease to check the {what} part against"
-                    );
-                    return Ok(PartLookup::Absent);
-                }
-            };
+        // ADR-044 Amendment 10: the key in force for the consumer is read at the same finalized head as the lease.
+        let (view, signer) = match crate::callerauth_leases::read_lease_and_signer(
+            self.verifier.as_ref(),
+            lease_id,
+        )
+        .await
+        {
+            Ok(Some(pair)) => pair,
+            Ok(None) | Err(_) => {
+                warn!(
+                    lease_id,
+                    "no finalized lease to check the {what} part against"
+                );
+                return Ok(PartLookup::Absent);
+            }
+        };
         if view.provider != this_provider
             || view.state == agent_core::callerauth::LeaseViewState::Ended
         {
@@ -1022,7 +1025,7 @@ impl SpecDelivery {
             );
             return Ok(PartLookup::Absent);
         }
-        let consumer = view.consumer;
+        let consumer = signer;
         let candidates = self.channel.named_for(lease_id).await?;
         let path = format!("/envelopes/{lease_id}/{suffix}");
         // LY9: every candidate is asked, and the valid part with the latest not_after wins. A part

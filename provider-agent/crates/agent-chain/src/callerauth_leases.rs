@@ -97,6 +97,33 @@ pub async fn read_authority(
     ))
 }
 
+/// The lease, and the key in force for its consumer, both read at one finalized head (ADR-044 Amendment 10): the
+/// head is read before and after the two reads, and they are kept only when the head did not move. An absent key
+/// entry is the consumer's own account; a failed read is an error, never that.
+pub async fn read_lease_and_signer(
+    chain: &dyn ChainVerifier,
+    lease_id: u64,
+) -> Result<Option<(LeaseView, [u8; 32])>, CallerAuthError> {
+    for _ in 0..HEAD_TRIES {
+        let before = chain.finalized_head().await.map_err(chain_error)?;
+        let read = match read_finalized_lease(chain, lease_id).await? {
+            None => None,
+            Some(view) => {
+                let key = rotation::present_key(chain, &view.consumer)
+                    .await
+                    .map_err(chain_error)?;
+                Some((view, key))
+            }
+        };
+        if chain.finalized_head().await.map_err(chain_error)? == before {
+            return Ok(read);
+        }
+    }
+    Err(CallerAuthError::ChainRead(
+        "the finalized head moved during the lease and key reads".to_string(),
+    ))
+}
+
 /// Reads finalized leases through a borrowed [`ChainVerifier`].
 pub struct ChainLeases<'a> {
     chain: &'a dyn ChainVerifier,
