@@ -97,6 +97,12 @@ openssl x509 -req -days "$leaf_days" -in "$tls/agent-server.csr" \
   -CA "$tls/ca.crt" -CAkey "$tls/ca.key" -CAcreateserial -out "$tls/agent-server.crt" \
   -extfile <(printf 'subjectAltName=%s\nextendedKeyUsage=serverAuth\n' "$agent_san") 2>/dev/null
 
+# Portal key (ADR-027 Amendment 1): the public key Agents pin to accept this
+# Control Plane. It is derived from the client certificate, as the dev script does.
+openssl x509 -in "$tls/client.crt" -noout -pubkey | openssl pkey -pubin -outform DER \
+  | tail -c 32 | od -An -v -tx1 | tr -d ' \n' > "$material/control-plane/portal-public.hex"
+echo >> "$material/control-plane/portal-public.hex"
+
 rm -f "$tls"/*.csr "$tls"/*.srl "$material/control-plane/"*.csr
 chmod 0400 "$material"/*.key "$material"/*/*.key "$material"/*/*.pem "$material"/*/*/*.key "$material"/*/*/*.pem \
   "$material"/authority-*/node.key 2>/dev/null || true
@@ -115,6 +121,7 @@ Made the material of network "${ca_name}" in $material
   control-plane/tls/        CA, server, client and Agent certificates (Ed25519)
   control-plane/bridge-key.pem  funded in the allocation file (bridge-public.hex)
   faucet/signer.pem         funded in the allocation file (signer-public.hex)
+  control-plane/portal-public.hex   pinned by each Agent (from the client certificate)
   bootnode.key, authority-N/node.key   libp2p node keys
 
 Next, as the operator: set the owners (65532 for the Control Plane and the

@@ -113,8 +113,10 @@ services:
       # how to read it from the VM).
       # Do NOT set the dev flag on a public network.
       CONTROL_PLANE_HTTP_ADDR: 127.0.0.1:8080
-      # Production refuses private Agent endpoints: do NOT set
-      # OPENINFRA_DEV_ALLOW_INTERNAL_AGENT_ENDPOINTS here.
+      # Production refuses private Agent endpoints. Level one (one VM, one operator)
+      # needs the Agent on the VM's private bridge address, so the switch is on here.
+      # It must be off at level two: other operators' Agents are public.
+      OPENINFRA_DEV_ALLOW_INTERNAL_AGENT_ENDPOINTS: "${OPENINFRA_TESTNET_ALLOW_PRIVATE_AGENTS:-true}"
       TLS_CERT_FILE: /run/openinfra/tls/server.crt
       TLS_KEY_FILE: /run/openinfra/tls/server.key
       TLS_CLIENT_CA_FILE: /run/openinfra/tls/ca.crt
