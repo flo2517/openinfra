@@ -73,7 +73,8 @@ type SpecInputs struct {
 	ImageLayersDigest string
 	// CPUCores / MemoryMB / EgressMbps are the limits the Agent will enforce
 	// (the on-chain requirements bound them -- check 3; the types mirror
-	// agent.proto's ResourceLimits: float / int64 / int32).
+	// agent.proto's ResourceLimits: float / int64 / int32). EgressMbps is
+	// not enforced yet: what the workload sends is not limited.
 	CPUCores   float32
 	MemoryMB   int64
 	EgressMbps int32
