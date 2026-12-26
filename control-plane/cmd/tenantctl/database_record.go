@@ -125,6 +125,9 @@ func runDatabaseRemoveRecord(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if err := client.ActForItsAccount(ctx); err != nil {
+		return err
+	}
 	// The storage layouts and call numbers below hold for one runtime only.
 	if err := client.EnsureVersion(ctx); err != nil {
 		return err
