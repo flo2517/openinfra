@@ -79,6 +79,12 @@ func (c *meshChain) AtHead(context.Context) (MeshHead, error) {
 	return meshHead{c}, nil
 }
 
+// LeaseSigner: the mesh double has no key changes, so the consumer signs for itself.
+func (c *meshChain) LeaseSigner(ctx context.Context, id uint64) (LeaseFacts, bool, [32]byte, error) {
+	facts, exists, err := c.Lease(ctx, id)
+	return facts, exists, facts.Consumer, err
+}
+
 func (c *meshChain) Lease(_ context.Context, id uint64) (LeaseFacts, bool, error) {
 	facts, ok := c.leases[id]
 	return facts, ok, nil
