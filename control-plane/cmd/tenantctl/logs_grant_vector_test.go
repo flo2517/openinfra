@@ -177,6 +177,37 @@ func observationKeyFile(t *testing.T) string {
 	return path
 }
 
+// A grant sent again keeps the key it was made with, so another observation key is refused, not ignored.
+func TestAGrantIsNotSentAgainForAnotherObservationKey(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusCreated) }))
+	defer srv.Close()
+	p := testPlan(t, []string{srv.URL})
+	if err := issueLogGrant(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkCopyObservation(p.CopyPath, true, p.Observation, io.Discard); err != nil {
+		t.Fatalf("the same key: %v", err)
+	}
+	other, _, err := hybridkem.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkCopyObservation(p.CopyPath, true, other, io.Discard); err == nil || !strings.Contains(err.Error(), "--renew") {
+		t.Fatalf("another key on a grant that is sent again: %v", err)
+	}
+	var note bytes.Buffer
+	if err := checkCopyObservation(p.CopyPath, false, other, &note); err != nil || !strings.Contains(note.String(), "keep it") {
+		t.Fatalf("a renewal with another key: %v, %q", err, note.String())
+	}
+	old := filepath.Join(t.TempDir(), "old.copy")
+	if err := os.WriteFile(old, []byte(`{"frame":"aa"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkCopyObservation(old, true, other, io.Discard); err == nil {
+		t.Fatal("a copy that names no observation key was sent again")
+	}
+}
+
 func TestAnObservationKeyFileThatIsNotOneIsRefused(t *testing.T) {
 	if _, err := loadObservationPublicKey(observationKeyFile(t)); err != nil {
 		t.Fatal(err)
@@ -186,8 +217,8 @@ func TestAnObservationKeyFileThatIsNotOneIsRefused(t *testing.T) {
 		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := loadObservationPublicKey(path); err == nil {
-			t.Fatalf("%q passed as an observation public key", content)
+		if _, err := loadObservationPublicKey(path); err == nil || !strings.Contains(err.Error(), observationKeyHelp) {
+			t.Fatalf("%q as an observation public key: got %v, want a refusal that says where the key comes from", content, err)
 		}
 	}
 }

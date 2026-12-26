@@ -86,19 +86,20 @@ func encodeLogGrantPart(notAfter uint64, grant tenantobjects.WriteGrant, nodes [
 	return out, nil
 }
 
-// loadObservationPublicKey reads the tenant's observation public key: the hex `tenantctl keystore observation` prints.
+// loadObservationPublicKey reads the tenant's observation public key: the hex in the .pub file of
+// `tenantctl keystore observation`.
 func loadObservationPublicKey(path string) (*hybridkem.PublicKey, error) {
 	blob, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("read the observation public key: %w", err)
+		return nil, fmt.Errorf("read the observation public key: %w; %s", err, observationKeyHelp)
 	}
 	raw, err := hex.DecodeString(strings.TrimSpace(string(blob)))
 	if err != nil {
-		return nil, fmt.Errorf("%s does not hold an observation public key in hex", path)
+		return nil, fmt.Errorf("%s does not hold an observation public key in hex; %s", path, observationKeyHelp)
 	}
 	key, err := hybridkem.NewPublicKey(raw)
 	if err != nil {
-		return nil, fmt.Errorf("%s does not hold an observation public key: %w", path, err)
+		return nil, fmt.Errorf("%s does not hold an observation public key: %w; %s", path, err, observationKeyHelp)
 	}
 	return key, nil
 }
