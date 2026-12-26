@@ -51,6 +51,7 @@ func CancelledUnstarted(reason byte) bool {
 // reservation was rolled back and only the fee was charged), and creating the record cost 3 units. FeeAllowance is
 // 16, twice their sum of 8. Removing the record costs 2 units later and is not part of the order. The chain offers no
 // fee query on this runtime, so these figures come from submitted calls, not from payment_queryInfo.
+// They hold for that runtime only: a runtime step that changes a fee measures them again and moves FeeAllowance with it.
 const (
 	recordDepositUnits uint64 = 10
 	FeeAllowance       uint64 = 16

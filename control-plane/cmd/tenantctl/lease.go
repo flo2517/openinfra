@@ -105,7 +105,7 @@ func runStop(args []string) error {
 	waitSecs := flags.Int("wait-secs", 120, "how long to wait for the finalized chain to show the stop")
 	trustRPC := flags.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint (ADR-062 §4 Stage A; prints a warning on every run)")
 	flags.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: tenantctl stop --wallet <seed-file> --chain <json-rpc> --lease-id <n> [--trust-rpc]")
+		fmt.Fprintln(os.Stderr, "usage: tenantctl stop --wallet <seed-file> --chain <json-rpc> --lease-id <n> [--database-dir <database-directory>] [--trust-rpc]")
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(args); err != nil {
@@ -113,6 +113,9 @@ func runStop(args []string) error {
 	}
 	if *walletPath == "" || *chainRPC == "" || *leaseID == 0 {
 		return errors.New("missing required flags: --wallet, --chain and --lease-id")
+	}
+	if err := checkDatabaseDirOfLease(*databaseDir, *leaseID); err != nil {
+		return err
 	}
 	seed, err := loadWalletSeed(*walletPath)
 	if err != nil {
@@ -151,15 +154,10 @@ func runStop(args []string) error {
 	if err != nil {
 		return err
 	}
-	if *databaseDir != "" {
-		held, err := databaseRecordHeld(ctx, client, *databaseDir)
-		if err != nil {
-			return err
-		}
-		if msg := databaseHoldNotice(held, *databaseDir, *walletPath, *chainRPC, *leaseID); msg != "" {
-			fmt.Println(msg)
-		}
-	}
+	// Said last and never as a failure: the lease is already stopped.
+	defer func() {
+		fmt.Println(databaseDeposit(ctx, client, *databaseDir, *walletPath, *chainRPC, *leaseID))
+	}()
 	if outcome == tenantclient.StopCancelled {
 		fmt.Printf("lease %d: cancelled before it started (finalized). Within %d blocks of scheduling, the base scheduling deposit is burned; later the whole deposit is returned.\n", *leaseID, tenantclient.CancelFeeWindowBlocks)
 		return nil
