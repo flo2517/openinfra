@@ -298,11 +298,20 @@ row4_agent_restart() {
     log "row 4: the read after the restart does not report exactly one declared gap"
     return 1
   fi
-  local gap_at
-  gap_at="$(grep -n "^declared gap" "$test_dir/row4.out" | cut -d: -f1)"
-  head -n "$((gap_at - 1))" "$test_dir/row4.out" >"$test_dir/row4-before-gap.out"
-  diff <(line_numbers "$test_dir/row4-before.out") <(line_numbers "$test_dir/row4-before-gap.out") >/dev/null \
-    || { cat "$test_dir/row4.out" >&2; log "row 4: the declared gap is not at the stop: the lines before it differ from the read right after the stop"; return 1; }
+  # The Agent reserves numbers in blocks of 256 (log_session.rs RESERVE_BLOCK). A kill leaves the reserved block the
+  # Agent never sealed as the gap, so the gap must start right after the last sequence read before the stop, and
+  # the first record after it must start the next block. Records are "<sequence>TAB<payload>".
+  local gap_from gap_to last_before next_after
+  gap_from="$(sed -nE 's/^declared gap: sequences ([0-9]+) through ([0-9]+).*/\1/p' "$test_dir/row4.out")"
+  gap_to="$(sed -nE 's/^declared gap: sequences ([0-9]+) through ([0-9]+).*/\2/p' "$test_dir/row4.out")"
+  last_before="$(awk -F'\t' '$1 ~ /^[0-9]+$/ {print $1}' "$test_dir/row4-before.out" | sort -n | tail -n 1)"
+  next_after="$(awk -F'\t' 'seen && $1 ~ /^[0-9]+$/ {print $1; exit} /^declared gap/ {seen=1}' "$test_dir/row4.out")"
+  if [[ "$last_before" != "$((gap_from - 1))" || "$next_after" != "$((gap_to + 1))" ]]; then
+    cat "$test_dir/row4-before.out" >&2
+    echo "row 4: the last sequence read before the stop is ${last_before:-none}; the gap is $gap_from through $gap_to; the next record is ${next_after:-none}" >&2
+    log "row 4: the declared gap is not at the stop"
+    return 1
+  fi
   check_sequence "$test_dir/row4.out" 3 || { log "row 4: the lines read after the restart are not complete"; return 1; }
   check_prefix "$test_dir/row4-before.out" "$test_dir/row4.out" || { log "row 4: the read lost or repeated lines read before the stop"; return 1; }
 }
