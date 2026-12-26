@@ -133,6 +133,8 @@ func runQueue(args []string, out io.Writer) error {
 		return runQueueCreate(args[1:], out)
 	case "setup":
 		return runQueueSetup(args[1:], out)
+	case "readers":
+		return runQueueReaders(args[1:], out)
 	case "recover":
 		return runQueueRecover(args[1:], out)
 	case "dead-letters":
