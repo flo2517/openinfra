@@ -310,12 +310,18 @@ log "3b. after a stop during which another container took the database's address
 db_ip_before="$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{if ne $k "bridge"}}{{$v.IPAddress}} {{end}}{{end}}' "$db_container" | awk '{print $1}')"
 tenant_net="$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{if ne $k "bridge"}}{{$k}} {{end}}{{end}}' "$db_container" | awk '{print $1}')"
 [[ "$db_ip_before" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ && -n "$tenant_net" ]] || fail "the database's address or network is not readable for the move check"
+# The Agent's start loop restarts a database that stopped on its own, every 5 s, so the Agent is stopped for the
+# swap and started again after it: the order is certain, and the Agent starts the database that already exists.
+old_agent="$(agent_pid)"
+kill "$old_agent" 2>/dev/null || true
+for _ in $(seq 1 30); do kill -0 "$old_agent" 2>/dev/null || break; sleep 1; done
 docker stop "$db_container" >/dev/null || fail "could not stop the database container for the move check"
 probe="e2e-106-probe-$(unique_suffix)"
 docker run -d --name "$probe" --network "$tenant_net" --ip "$db_ip_before" --entrypoint sleep "$customer_image" 900 >/dev/null \
-  || fail "another container could not take the database's address during the stop (the start loop may have restarted it first)"
+  || fail "another container could not take the database's address during the stop"
 docker start "$db_container" >/dev/null || fail "the database container did not start again while the address was taken"
 docker rm -f "$probe" >/dev/null 2>&1 || true
+restart_agent 1
 db_ip_after="$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{if ne $k "bridge"}}{{$v.IPAddress}} {{end}}{{end}}' "$db_container" | awk '{print $1}')"
 echo "[106] the database's address moved from $db_ip_before to $db_ip_after; the customer's string is unchanged" >&2
 wait_until 180 5 "the same string reads the row after the move" read_row "$customer" \
