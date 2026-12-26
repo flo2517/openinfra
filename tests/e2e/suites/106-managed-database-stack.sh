@@ -66,7 +66,7 @@ new_tenant() {
   local account
   account="$("$tenantctl" account --wallet "$work/$name.key" 2>/dev/null)"
   [[ "$account" =~ ^[0-9a-f]{64}$ ]] || fail "no account for $name"
-  SUBSTRATE_RPC_URL="$chain" "$repo_root/deployments/scripts/fund-dev-providers.sh" \
+  SUBSTRATE_RPC_URL="http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)" "$repo_root/deployments/scripts/fund-dev-providers.sh" \
     "$account:storage-tenant" >"$work/fund-$name.log" 2>&1 || fail "funding $name: $(cat "$work/fund-$name.log")"
   echo "$account"
 }
