@@ -37,7 +37,7 @@ An invocation or request to an Agent passes two checks, in this order:
 1. **Transport: the Agent is who the chain says it is.** The caller connects to an address and key read from finalized chain state (ADR-045 §3 pattern). The Agent presents a self-signed TLS certificate whose public key is the one registered for that provider on chain. The caller pins that key. No CA is involved.
 2. **Request: the caller is who the lease says it is.** Each request carries a signature by the caller's key over the request body, the lease id, a nonce and an expiry. The Agent verifies the signature, then checks on finalized chain state that the key belongs to the lease's `consumer`. A request from any other key is refused before any container is created.
 
-For queues only, Amendment 3 (Proposed) would replace the consumer check: see there.
+For queues only, Amendment 3 replaces the consumer check: see there.
 
 Transport authenticates the Agent to the caller. Request signing authenticates the caller to the Agent. Neither depends on the Control Plane.
 
@@ -63,7 +63,7 @@ Transport authenticates the Agent to the caller. Request signing authenticates t
 | Part | Shared by | Notes |
 |---|---|---|
 | Transport: Agent key pinned from chain (§1.1) | Serverless (ADR-061), queues (ADR-060), autoscaling entry points (ADR-056) | One primitive. Peer traffic between replicas uses the mesh instead (ADR-065). |
-| Request signature and consumer check (§1.2) | Serverless, queues, load balancer entry | Same rule for each: the signer must be the lease consumer. Queues: Amendment 3 (Proposed). |
+| Request signature and consumer check (§1.2) | Serverless, queues, load balancer entry | Same rule for each: the signer must be the lease consumer. Queues: Amendment 3. |
 | Nonce and expiry (§3) | Serverless, queues | Each consumer keeps its own nonce set. |
 | Event log signing (#339, K9) | Not shared as a caller check | Provider-signed events are written by the Agent, not received from a caller. It reuses the key registration only. |
 

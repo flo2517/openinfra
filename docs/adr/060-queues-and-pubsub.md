@@ -732,6 +732,6 @@ repair backoff, and the stored entries stay. Space comes back as entries are ack
 
 Status: **Accepted** 2026-12-26 by the owner (Florian), through the coordinator. It goes with ADR-067 Amendment 3, which holds the rule and what it weakens, and restates the test E4 of Amendment 2.
 
-E4 would read: the node accepts a Receive, an Ack, a DeadLetters or a DeadLetterRead only from a caller on the queue's consumer list, under a lease that is live on this provider and belongs to the queue's owner. It accepts an Append only under such a lease. It refuses a caller not on the list before the replay record is written.
+E4 now reads: the node accepts a Receive, an Ack, a DeadLetters or a DeadLetterRead only from a caller on the queue's consumer list, under a lease that is live on this provider and belongs to the queue's owner. It accepts an Append only under such a lease. It refuses a caller not on the list before the replay record is written.
 
-Today E4 refuses a Receive from a caller who is not the lease's consumer, so a listed reader with no lease is refused. The commitment, the lists and the replica set do not change.
+Before this amendment E4 refused a Receive from a caller who is not the lease's consumer, so a listed reader with no lease was refused. The commitment, the lists and the replica set do not change.
