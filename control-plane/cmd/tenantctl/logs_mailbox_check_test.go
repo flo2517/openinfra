@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/openinfra/network/internal/compositesig"
@@ -72,7 +74,7 @@ func TestABadMailboxIsRefusedBeforePaying(t *testing.T) {
 		"--image", "r.example/a@sha256:" + strings.Repeat("a", 64),
 		"--workload-id", "11111111-1111-4111-8111-111111111111", "--salt-hex", strings.Repeat("07", 32),
 		"--cpu-millicores", "250", "--ram-mb", "64", "--storage-gb", "1", "--duration-blocks", "100",
-		"--logs", "--log-key", logKey, "--log-day-bytes", "1000", "--log-total-bytes", "10000"}
+		"--logs", "--log-key", logKey, "--log-observation-key", observationKeyFile(t), "--log-day-bytes", "1000", "--log-total-bytes", "10000"}
 	err := run(args)
 	if err == nil || !strings.Contains(err.Error(), "refused before paying") {
 		t.Fatalf("a bad mailbox: got %v, want a refusal before paying", err)
@@ -177,7 +179,7 @@ func TestTheLogGrantChecksRefuseBeforePaying(t *testing.T) {
 				"--image", "r.example/a@sha256:" + strings.Repeat("a", 64),
 				"--workload-id", "11111111-1111-4111-8111-111111111111", "--salt-hex", strings.Repeat("07", 32),
 				"--cpu-millicores", "250", "--ram-mb", "64", "--storage-gb", "1", "--duration-blocks", "100",
-				"--logs", "--log-key", logKey, "--log-day-bytes", "1000", "--log-total-bytes", "10000"}
+				"--logs", "--log-key", logKey, "--log-observation-key", observationKeyFile(t), "--log-day-bytes", "1000", "--log-total-bytes", "10000"}
 			args = append(args, clean...)
 			err := run(args)
 			if err == nil || !strings.Contains(err.Error(), "refused before paying") {
@@ -219,7 +221,51 @@ func TestTheLogGrantPreflightPassesWhenAllIsReady(t *testing.T) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}))
 	t.Cleanup(on.Close)
-	if err := logsGrantPreflight("http://127.0.0.1:9944", false, on.URL, "", true, logKey, copyPath, io.Discard); err != nil {
+	if _, err := logsGrantPreflight("http://127.0.0.1:9944", false, on.URL, "", true, logKey, copyPath, io.Discard); err != nil {
 		t.Fatalf("a complete setup was refused: %v", err)
+	}
+}
+
+// The Agent takes a log grant only from the lease's consumer: another log key is refused before paying.
+func TestALogKeyThatIsNotTheWalletIsRefusedBeforePaying(t *testing.T) {
+	t.Setenv(logsSwitchVar, "true")
+	box := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Allow", "GET, PUT")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}))
+	defer box.Close()
+	var paid atomic.Bool
+	chain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(raw), "author_") {
+			paid.Store(true)
+		}
+		fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"error":{"code":1,"message":"stub chain stops"}}`)
+	}))
+	defer chain.Close()
+	dir := t.TempDir()
+	t.Chdir(dir)
+	wallet, logKey := filepath.Join(dir, "w.key"), filepath.Join(dir, "storage.key")
+	for path, seed := range map[string][]byte{wallet: make([]byte, 32), logKey: bytes.Repeat([]byte{1}, 32)} {
+		if err := os.WriteFile(path, seed, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		writeGrantSeedFor(t, path)
+	}
+	submit := func(key string) error {
+		return run([]string{"submit", "--wallet", wallet, "--chain", chain.URL, "--mailboxes", box.URL, "--allow-http-mailboxes",
+			"--image", "r.example/a@sha256:" + strings.Repeat("a", 64),
+			"--workload-id", "11111111-1111-4111-8111-111111111111", "--salt-hex", strings.Repeat("07", 32),
+			"--cpu-millicores", "250", "--ram-mb", "64", "--storage-gb", "1", "--duration-blocks", "100",
+			"--logs", "--log-key", key, "--log-observation-key", observationKeyFile(t), "--log-day-bytes", "1000", "--log-total-bytes", "10000"})
+	}
+	if err := submit(logKey); err == nil || !strings.Contains(err.Error(), "not the wallet's key") {
+		t.Fatalf("another log key: %v", err)
+	}
+	if err := submit(wallet); err == nil || strings.Contains(err.Error(), "not the wallet's key") {
+		t.Fatalf("the wallet as the log key: %v", err)
+	}
+	if paid.Load() {
+		t.Fatal("a call that pays was sent")
 	}
 }

@@ -221,7 +221,8 @@ func run(args []string) error {
 	logsFlag := flags.Bool("logs", false, "give the workload's log objects a write grant at submit (refused until the log reader's checks are merged)")
 	logDayBytes := flags.Uint64("log-day-bytes", 0, "with --logs: the most bytes the logs may write per day (required, above zero; writing stops at the limit, the workload goes on)")
 	logTotalBytes := flags.Uint64("log-total-bytes", 0, "with --logs: the most bytes the logs may write in total (required, above zero)")
-	logKey := flags.String("log-key", "", "with --logs: the storage client key seed file (its grant key comes from `tenantctl object grant-key`)")
+	logKey := flags.String("log-key", "", "with --logs: the wallet's own seed file, which signs the log grant (its grant key comes from `tenantctl object grant-key`)")
+	logObservationKey := flags.String("log-observation-key", "", "with --logs: your observation public key file, which the logs are sealed to; "+observationKeyHelp)
 	logCopy := flags.String("log-copy", "", "with --logs: where the grant copy is saved (default logs-grant-<lease>.json)")
 	logStreams := flags.String("log-streams", "stdout,stderr", "with --logs: the streams the grant covers, stdout, stderr and/or metrics (metrics only when you want the Agent's samples read)")
 	tsiSeedPath := flags.String("tsi-seed", "", "the tenant's 64-byte composite TSI seed file (ADR-050 §1); its public key is sealed into the spec so the Agent can verify SecretUpdates for this workload")
@@ -259,6 +260,7 @@ func run(args []string) error {
 	}
 	var heldRerun *heldLeaseError
 	var logStreamsMask uint8
+	var logPublicKey ed25519.PublicKey
 	if *logsFlag {
 		// Before anything is paid: a wrong name or limits without room must not leave a paid lease without its grant.
 		mask, err := parseStreams(*logStreams)
@@ -273,7 +275,13 @@ func run(args []string) error {
 			return err
 		}
 		if *logKey == "" {
-			return errors.New("--logs needs --log-key (the storage client key seed file)")
+			return errors.New("--logs needs --log-key (the wallet's own seed file)")
+		}
+		if *logObservationKey == "" {
+			return errors.New("--logs needs --log-observation-key (your observation public key file); " + observationKeyHelp)
+		}
+		if _, err := loadObservationPublicKey(*logObservationKey); err != nil {
+			return fmt.Errorf("--log-observation-key: %w (refused before paying)", err)
 		}
 		if *noDeliver {
 			return errors.New("--logs cannot be combined with --no-deliver: the grant goes to the mailboxes after placement")
@@ -284,7 +292,7 @@ func run(args []string) error {
 		if err := logsMailboxCheck(*mailboxesRaw, *allowHTTPMailboxes); err != nil {
 			return err
 		}
-		if err := logsGrantPreflight(*chainRPC, *trustRPC, *mailboxesRaw, *mailboxCA, *allowHTTPMailboxes,
+		if logPublicKey, err = logsGrantPreflight(*chainRPC, *trustRPC, *mailboxesRaw, *mailboxCA, *allowHTTPMailboxes,
 			*logKey, preflightCopyPath(*logCopy), os.Stderr); err != nil {
 			return err
 		}
@@ -411,6 +419,11 @@ func run(args []string) error {
 		return err
 	}
 	defer zeroBytes(seed)
+	if *logsFlag {
+		if err := checkLogKeyIsTheWallet(logPublicKey, ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)); err != nil {
+			return fmt.Errorf("--log-key: %w (refused before paying)", err)
+		}
+	}
 
 	locators := splitLocators(*mailboxesRaw)
 	if len(locators) == 0 || len(locators) > tenantclient.MaxDeliveryLocators {
@@ -543,7 +556,7 @@ func run(args []string) error {
 		grant := logsGrantOptions{
 			wallet: *walletPath, key: *logKey, chain: *chainRPC, mailboxes: *mailboxesRaw, copyPath: copyPath,
 			lease: leaseID, dayBytes: *logDayBytes, totalBytes: *logTotalBytes,
-			allowHTTP: *allowHTTPMailboxes, mailboxCA: *mailboxCA, trustRPC: *trustRPC, streams: logStreamsMask,
+			allowHTTP: *allowHTTPMailboxes, mailboxCA: *mailboxCA, trustRPC: *trustRPC, streams: logStreamsMask, observationKey: *logObservationKey,
 		}
 		if err := issueLeaseLogGrant(ctx, grant, *genesisOpts, os.Stdout, os.Stderr); err != nil {
 			fmt.Fprintf(os.Stderr, "the lease %d is placed and its workload runs, but its log grant was not issued: %v\n", leaseID, err)
@@ -551,7 +564,7 @@ func run(args []string) error {
 				logKey: *logKey, chain: *chainRPC, mailboxes: *mailboxesRaw, dayBytes: *logDayBytes, totalBytes: *logTotalBytes,
 				streams:   retryStreams(logStreamsMask),
 				allowHTTP: *allowHTTPMailboxes, trustRPC: *trustRPC, mailboxCA: *mailboxCA, genesis: genesisOpts.Explicit,
-				copyPath: copyPath,
+				copyPath: copyPath, observationKey: *logObservationKey,
 			}))
 			return exitCodeError{code: 4, msg: fmt.Sprintf("lease %d placed without its log grant", leaseID)}
 		}

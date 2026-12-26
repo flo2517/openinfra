@@ -57,6 +57,15 @@ on:
         required: false
         default: "pull:90,84,94,60,70,pull:71,40 75 87,88,89,85,76,80,86,91,92,95,97,10,20,50,96,98,99,102,103,104"
         type: string
+      allow_node_build:
+        description: >-
+          Build the node here when no node cache entry matches this blockchain/ tree.
+          Without it, a run whose tree has no entry stops at once, so nobody waits an
+          hour for a build that a main run should have saved. Give it for a branch that
+          changes blockchain/. The stack step then gets 120 minutes instead of 90.
+        required: false
+        default: false
+        type: boolean
       k9_attestation:
         description: >-
           Set E2E_K9_ATTESTATION=1 for every group of this run: suite 70 turns on the
@@ -349,6 +358,28 @@ jobs:
             echo "::warning::no node cache for this content; building the node, about an hour more"
           fi
 
+      - name: Stop when the node cache is missing
+        # A hand-started run that finds no node entry for its own blockchain/
+        # tree would build the node for about an hour. It stops here instead,
+        # unless allow_node_build asks for the build. Suite 105's fast-challenges
+        # node is never cached, so that run is not stopped here.
+        env:
+          WANTED_NODE_KEY: buildx-node-v1-${{ hashFiles('blockchain/**') }}-${{ env.NODE_FEATURES }}
+          FOUND_NODE_KEY: ${{ steps.restore-node.outputs.cache-matched-key }}
+          FAST_CHALLENGES: ${{ steps.plan.outputs.fast_challenges }}
+          ALLOW_NODE_BUILD: ${{ inputs.allow_node_build }}
+        run: |
+          if [[ "$FAST_CHALLENGES" == "true" || "$FOUND_NODE_KEY" == "$WANTED_NODE_KEY" ]]; then
+            exit 0
+          fi
+          if [[ "$ALLOW_NODE_BUILD" == "true" ]]; then
+            echo "Node cache: none for this tree; building it, as allow_node_build asks." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "::error::node cache missing for this blockchain/ tree ($WANTED_NODE_KEY): rebuild it on main first (node-image-cache), or rerun with allow_node_build"
+          echo "Node cache: missing for this tree, so the run stopped before the build. Rebuild it on main first, or rerun with allow_node_build." >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+
       - name: Restore the other images' build cache
         id: restore-other
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -407,7 +438,7 @@ jobs:
       - name: Bring up the dev stack
         # A cold node build takes about 50 minutes; the cap only stops a real hang.
         # Suite 105's node is never cached: that step took 82 minutes (run 51678482799).
-        timeout-minutes: ${{ steps.plan.outputs.fast_challenges == 'true' && 150 || 90 }}
+        timeout-minutes: ${{ steps.plan.outputs.fast_challenges == 'true' && 150 || (inputs.allow_node_build && 120 || 90) }}
         uses: ./.github/actions/dev-stack
         with:
           buildx-cache-dir: ${{ runner.temp }}/buildx-cache
@@ -760,6 +791,28 @@ jobs:
             echo "::warning::no node cache for this content; building the node, about an hour more"
           fi
 
+      - name: Stop when the node cache is missing
+        # A hand-started run that finds no node entry for its own blockchain/
+        # tree would build the node for about an hour. It stops here instead,
+        # unless allow_node_build asks for the build. Suite 105's fast-challenges
+        # node is never cached, so that run is not stopped here.
+        env:
+          WANTED_NODE_KEY: buildx-node-v1-${{ hashFiles('blockchain/**') }}-${{ env.NODE_FEATURES }}
+          FOUND_NODE_KEY: ${{ steps.restore-node.outputs.cache-matched-key }}
+          FAST_CHALLENGES: ${{ steps.plan.outputs.fast_challenges }}
+          ALLOW_NODE_BUILD: ${{ inputs.allow_node_build }}
+        run: |
+          if [[ "$FAST_CHALLENGES" == "true" || "$FOUND_NODE_KEY" == "$WANTED_NODE_KEY" ]]; then
+            exit 0
+          fi
+          if [[ "$ALLOW_NODE_BUILD" == "true" ]]; then
+            echo "Node cache: none for this tree; building it, as allow_node_build asks." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "::error::node cache missing for this blockchain/ tree ($WANTED_NODE_KEY): rebuild it on main first (node-image-cache), or rerun with allow_node_build"
+          echo "Node cache: missing for this tree, so the run stopped before the build. Rebuild it on main first, or rerun with allow_node_build." >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+
       - name: Restore the other images' build cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
@@ -789,7 +842,7 @@ jobs:
       - name: Bring up the dev stack
         # A cold node build takes about 50 minutes; the cap only stops a real hang.
         # Suite 105's node is never cached: that step took 82 minutes (run 51678482799).
-        timeout-minutes: ${{ steps.plan.outputs.fast_challenges == 'true' && 150 || 90 }}
+        timeout-minutes: ${{ steps.plan.outputs.fast_challenges == 'true' && 150 || (inputs.allow_node_build && 120 || 90) }}
         uses: ./.github/actions/dev-stack
         with:
           buildx-cache-dir: ${{ runner.temp }}/buildx-cache

@@ -51,6 +51,8 @@ type logGrantCopy struct {
 	Body      string         `json:"body"`
 	PublicKey string         `json:"public_key"`
 	Signature string         `json:"signature"`
+	// Observation is the observation public key inside the sealed grant, hex: the frame itself does not show it.
+	Observation string `json:"observation_key,omitempty"`
 	// Frame and FrameSignature are the frame as it was sent, hex, and NotAfter its not_after. A grant that is still
 	// valid is sent again as these bytes, not signed again.
 	Frame          string `json:"frame,omitempty"`
@@ -79,8 +81,10 @@ type logGrantPlan struct {
 	Key        *tenantobjects.GrantKey
 	Consumer   ed25519.PrivateKey
 	Recipient  *hybridkem.PublicKey
-	Mailboxes  []string
-	CopyPath   string
+	// Observation is the tenant's observation public key: the Agent seals the logs to it.
+	Observation *hybridkem.PublicKey
+	Mailboxes   []string
+	CopyPath    string
 	// RecordPath is the lease record. It is written, with the lease and the chosen nodes, before the grant is sent.
 	RecordPath string
 	// Resend is the copy of a grant that is still valid: it is sent again as the bytes it was sent as.
@@ -149,13 +153,9 @@ func issueLogGrant(ctx context.Context, p logGrantPlan) error {
 	if notAfter <= p.PrevNotAfter {
 		notAfter = p.PrevNotAfter + 1
 	}
-	plain, err := json.Marshal(map[string]string{
-		"body":       hex.EncodeToString(grant.Body),
-		"public_key": hex.EncodeToString(grant.PublicKey),
-		"signature":  hex.EncodeToString(grant.Signature),
-	})
+	plain, err := encodeLogGrantPart(notAfter, grant, nodes, p.Observation)
 	if err != nil {
-		return fmt.Errorf("encode the grant: %w", err)
+		return err
 	}
 	sealed, err := sealLogGrant(p.Recipient, p.Genesis, p.Lease, plain)
 	if err != nil {
@@ -168,6 +168,7 @@ func issueLogGrant(ctx context.Context, p logGrantPlan) error {
 		Frame:          hex.EncodeToString(frame),
 		FrameSignature: hex.EncodeToString(signature),
 		NotAfter:       notAfter,
+		Observation:    hex.EncodeToString(p.Observation.Bytes()),
 		Lease:          p.Lease,
 		Genesis:        hex.EncodeToString(p.Genesis[:]),
 		Expiry:         expiry,
