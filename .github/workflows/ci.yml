@@ -476,8 +476,11 @@ jobs:
         run: |
           set -euo pipefail
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' \
-            cargo test --locked -p agent-executor --lib \
-            a_workload_cannot_send_faster_than_its_egress_limit -- --nocapture | tee egress.log
+            cargo test --locked -p agent-executor --lib -- \
+            a_workload_cannot_send_faster_than_its_egress_limit \
+            the_interface_is_read_from_the_containers_sysfs_and_nowhere_else \
+            --nocapture | tee egress.log
+          grep -q '2 passed' egress.log
           grep -q 'measured with a 50 Mbit/s limit: ' egress.log
       - name: Test the snapshot pause against the Docker daemon (ADR-057)
         if: steps.guard.outputs.run == 'true'
