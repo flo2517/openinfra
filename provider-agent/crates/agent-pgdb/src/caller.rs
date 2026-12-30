@@ -228,6 +228,17 @@ pub async fn place_with_material(
     gate(path, Some(block))?;
     let key = database_key(&tenant, lease_id);
     let mut spec = spec_from_block(block, key, path.container_bytes)?;
+    // DR5: the signed pin, the certificate and the key are checked on every placement,
+    // before anything is created. A missing secret is a refusal, never a skipped check.
+    let server_cert = material
+        .iter()
+        .find(|f| f.name == crate::SERVER_CERT_NAME)
+        .ok_or_else(|| PgError::Refused("the server certificate is missing".into()))?;
+    let server_key = material
+        .iter()
+        .find(|f| f.name == crate::SERVER_KEY_NAME)
+        .ok_or_else(|| PgError::Refused("the server key is missing".into()))?;
+    crate::rules::check_server_identity(&server_cert.value, &server_key.value, &block.server_key)?;
     if let Some(id) = customer_workload_id {
         let name_id = crate::database_name_id(id)?;
         if let Some(cert) = material.iter().find(|f| f.name == crate::SERVER_CERT_NAME) {

@@ -15,7 +15,6 @@
 //! [`MailboxDispatch`] runs each lane on its own worker thread with a bounded queue.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -233,8 +232,13 @@ impl Lane {
         }
     }
 
+    /// Queues a command. A forget applies at once, to what came before it: a copy of the same lease
+    /// that comes after it stays.
     fn command(&mut self, command: Command) {
-        self.commands.push_back(command);
+        match command {
+            Command::Forget { lease } => self.forget(lease),
+            command => self.commands.push_back(command),
+        }
     }
 
     /// Queues a copy for sending. A copy refused for good is not queued again.
@@ -782,7 +786,27 @@ pub struct ChannelMailboxes {
     operator: Vec<String>,
     options: agent_chain::delivery::DeliveryOptions,
     handle: tokio::runtime::Handle,
-    channels: BTreeMap<u64, (Arc<ReturnChannel>, Instant)>,
+    channels: BTreeMap<u64, Opened>,
+}
+
+/// One lease's channel, as it was last read.
+struct Opened {
+    channel: Arc<ReturnChannel>,
+    /// The account whose lease it is. Leases whose record is gone from the chain count as one tenant.
+    tenant: [u8; 32],
+    at: Instant,
+}
+
+impl ChannelMailboxes {
+    /// The lease's tenant, and whether the mailbox is one of the operator's own. The lease's channel
+    /// is the one [`LeaseMailboxes::for_lease`] last gave.
+    fn sender(&self, lease: u64, base: &str) -> Result<([u8; 32], bool), String> {
+        let opened = self
+            .channels
+            .get(&lease)
+            .ok_or("the lease's mailboxes were not read")?;
+        Ok((opened.tenant, opened.channel.is_operator(base)))
+    }
 }
 
 /// One mailbox of a lease's channel, by its index in the channel.
@@ -811,8 +835,8 @@ impl LeaseMailboxes for ChannelMailboxes {
         let fresh = self
             .channels
             .get(&lease)
-            .filter(|(_, opened)| opened.elapsed() < CHANNEL_TTL)
-            .map(|(channel, _)| Arc::clone(channel));
+            .filter(|opened| opened.at.elapsed() < CHANNEL_TTL)
+            .map(|opened| Arc::clone(&opened.channel));
         let channel = match fresh {
             Some(channel) => channel,
             None => {
@@ -825,11 +849,22 @@ impl LeaseMailboxes for ChannelMailboxes {
                         lease,
                     ))
                     .map(Arc::new)?;
+                let tenant = self
+                    .handle
+                    .block_on(self.verifier.read_lease(lease))
+                    .map_err(|error| error.to_string())?
+                    .map_or([0; 32], |record| record.consumer);
                 if self.channels.len() >= 4096 {
                     self.channels.clear();
                 }
-                self.channels
-                    .insert(lease, (Arc::clone(&opened), Instant::now()));
+                self.channels.insert(
+                    lease,
+                    Opened {
+                        channel: Arc::clone(&opened),
+                        tenant,
+                        at: Instant::now(),
+                    },
+                );
                 opened
             }
         };
@@ -894,52 +929,172 @@ fn lane_worker(base: String, rx: Receiver<Command>, events: Sender<Event>, idle:
 /// The mailboxes' dispatch: one worker thread per mailbox, each with its own bounded queue.
 pub struct MailboxDispatch {
     mailboxes: ChannelMailboxes,
-    workers: BTreeMap<String, SyncSender<Command>>,
-    events_tx: Sender<Event>,
+    lanes: Lanes,
     events_rx: Receiver<Event>,
     tally: Tally,
     serving: Serving,
-    /// Leases whose forget has not reached every worker yet.
-    pending_forgets: BTreeSet<u64>,
-    /// Lane workers running now, counted down by each worker when it ends.
-    live: Arc<AtomicUsize>,
     next_job: u64,
     _runtime: tokio::runtime::Runtime,
 }
 
-/// The most lane workers at once: one per mailbox being served.
+/// The most lane workers at once for the mailboxes that tenants name. The operator's own mailboxes
+/// always get a worker: there are only as many as its configuration names.
 const MAX_LANE_WORKERS: usize = 64;
+/// The most of those lanes that one tenant's leases use at once, whatever their mailboxes do.
+const MAX_LANES_PER_TENANT: usize = 8;
 /// A lane worker with nothing to do for this long ends. The next command starts it again.
 const LANE_IDLE: Duration = Duration::from_secs(300);
 
-/// Counts a running lane worker. The count falls when the worker ends, however it ends.
-struct WorkerGuard(Arc<AtomicUsize>);
+/// Whom a command is sent for.
+#[derive(Clone, Copy)]
+struct Origin {
+    lease: u64,
+    tenant: [u8; 32],
+    /// Whether the mailbox is one of the operator's own.
+    operator: bool,
+}
 
-impl Drop for WorkerGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+/// One running lane worker.
+struct Worker {
+    tx: SyncSender<Command>,
+    thread: std::thread::JoinHandle<()>,
+    operator: bool,
+    /// The leases the lane may hold something for, each with its tenant.
+    leases: BTreeMap<u64, [u8; 32]>,
+    /// The leases whose forget the lane has not taken yet: its queue was full. Always among `leases`.
+    forgets: BTreeSet<u64>,
+}
+
+impl Worker {
+    /// Queues the lease's pending forget, if there is one. False when the queue has no room.
+    fn deliver_forget(&mut self, lease: u64) -> bool {
+        if !self.forgets.contains(&lease) {
+            return true;
+        }
+        match self.tx.try_send(Command::Forget { lease }) {
+            Err(TrySendError::Full(_)) => false,
+            // A lane that ended holds nothing for the lease.
+            Ok(()) | Err(TrySendError::Disconnected(_)) => {
+                self.forgets.remove(&lease);
+                self.leases.remove(&lease);
+                true
+            }
+        }
     }
 }
 
-/// Sends a forget of each pending lease to every worker. A forget that finds a queue full stays
-/// pending and is sent at the next call: nothing else would send it, because the lease has no copies
-/// left to be forgotten by. A worker that has stopped is dropped from the map.
-fn deliver_forgets(
-    workers: &mut BTreeMap<String, SyncSender<Command>>,
-    pending: &mut BTreeSet<u64>,
-) {
-    pending.retain(|&lease| {
-        let mut done = true;
-        workers.retain(|_, tx| match tx.try_send(Command::Forget { lease }) {
-            Ok(()) => true,
-            Err(TrySendError::Full(_)) => {
-                done = false;
-                true
+/// The running lanes, by mailbox.
+struct Lanes {
+    workers: BTreeMap<String, Worker>,
+    events: Sender<Event>,
+    idle: Duration,
+}
+
+impl Lanes {
+    fn new(events: Sender<Event>, idle: Duration) -> Self {
+        Self {
+            workers: BTreeMap::new(),
+            events,
+            idle,
+        }
+    }
+
+    /// Hands a command to the mailbox's lane, starting its worker when there is none. An error leaves
+    /// the mailbox to the next check. A pending forget of the lease goes first, so it never drops a
+    /// copy that was sent after it.
+    fn send(&mut self, base: &str, from: Origin, command: Command) -> Result<(), String> {
+        self.workers
+            .retain(|_, worker| !worker.thread.is_finished());
+        if !from.operator && !self.has_share(base, &from.tenant) {
+            return Err("the tenant's leases already use their share of the lanes".to_owned());
+        }
+        let command = match self.workers.get_mut(base) {
+            None => command,
+            Some(worker) => {
+                if !worker.deliver_forget(from.lease) {
+                    return Err("the mailbox's queue is full".to_owned());
+                }
+                match worker.tx.try_send(command) {
+                    Ok(()) => {
+                        worker.leases.insert(from.lease, from.tenant);
+                        return Ok(());
+                    }
+                    Err(TrySendError::Full(_)) => {
+                        return Err("the mailbox's queue is full".to_owned())
+                    }
+                    // It ended while idle: the command is taken back and given to a new worker.
+                    Err(TrySendError::Disconnected(command)) => {
+                        self.workers.remove(base);
+                        command
+                    }
+                }
             }
-            Err(TrySendError::Disconnected(_)) => false,
-        });
-        !done
-    });
+        };
+        let tenants_lanes = self.workers.values().filter(|w| !w.operator).count();
+        if !from.operator && tenants_lanes >= MAX_LANE_WORKERS {
+            return Err("too many mailboxes are being served at once".to_owned());
+        }
+        let (tx, rx) = mpsc::sync_channel(WORKER_QUEUE_CAP);
+        tx.try_send(command)
+            .map_err(|_| "the mailbox's worker stopped".to_owned())?;
+        let (events, idle, name) = (self.events.clone(), self.idle, base.to_owned());
+        let thread = std::thread::spawn(move || lane_worker(name, rx, events, idle));
+        self.workers.insert(
+            base.to_owned(),
+            Worker {
+                tx,
+                thread,
+                operator: from.operator,
+                leases: BTreeMap::from([(from.lease, from.tenant)]),
+                forgets: BTreeSet::new(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Whether the tenant may use the mailbox's lane: it already does, or its leases use fewer lanes
+    /// than its share.
+    fn has_share(&self, base: &str, tenant: &[u8; 32]) -> bool {
+        let used: Vec<&String> = self
+            .workers
+            .iter()
+            .filter(|(_, w)| !w.operator && w.leases.values().any(|t| t == tenant))
+            .map(|(name, _)| name)
+            .collect();
+        used.len() < MAX_LANES_PER_TENANT || used.iter().any(|name| *name == base)
+    }
+
+    /// The mailbox's lane drops what it holds for the lease.
+    fn forget_at(&mut self, base: &str, lease: u64) {
+        if let Some(worker) = self.workers.get_mut(base) {
+            if worker.leases.contains_key(&lease) {
+                worker.forgets.insert(lease);
+                worker.deliver_forget(lease);
+            }
+        }
+    }
+
+    /// Every lane that may hold something for the lease drops it. The other lanes are sent nothing.
+    fn forget(&mut self, lease: u64) {
+        for worker in self.workers.values_mut() {
+            if worker.leases.contains_key(&lease) {
+                worker.forgets.insert(lease);
+                worker.deliver_forget(lease);
+            }
+        }
+    }
+
+    /// Sends the forgets that found a full queue, each to its own lane: nothing else would send them,
+    /// because their lease has no copies left to be forgotten by.
+    fn deliver_forgets(&mut self) {
+        for worker in self.workers.values_mut() {
+            for lease in worker.forgets.clone() {
+                if !worker.deliver_forget(lease) {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 impl MailboxDispatch {
@@ -963,81 +1118,28 @@ impl MailboxDispatch {
                 handle: runtime.handle().clone(),
                 channels: BTreeMap::new(),
             },
-            workers: BTreeMap::new(),
-            events_tx,
+            lanes: Lanes::new(events_tx, LANE_IDLE),
             events_rx,
             tally: Tally::default(),
             serving: Serving::default(),
-            pending_forgets: BTreeSet::new(),
-            live: Arc::new(AtomicUsize::new(0)),
             next_job: 0,
             _runtime: runtime,
         })
     }
 
-    /// Hands a command to the mailbox's worker. A full queue or a stopped worker gives an error; the
-    /// next check asks that mailbox again.
-    fn send(&mut self, base: &str, command: Command) -> Result<(), String> {
-        send_to_lane(
-            &mut self.workers,
-            &self.live,
-            &self.events_tx,
-            LANE_IDLE,
+    /// Hands a command of the lease to the mailbox's lane.
+    fn send(&mut self, base: &str, lease: u64, command: Command) -> Result<(), String> {
+        let (tenant, operator) = self.mailboxes.sender(lease, base)?;
+        self.lanes.send(
             base,
+            Origin {
+                lease,
+                tenant,
+                operator,
+            },
             command,
         )
     }
-}
-
-/// The sender of a mailbox's lane, starting its worker when there is none. A worker that ended after
-/// its idle time has no sender left, so the next call starts a new one.
-fn lane_for<'w>(
-    workers: &'w mut BTreeMap<String, SyncSender<Command>>,
-    live: &Arc<AtomicUsize>,
-    events: &Sender<Event>,
-    idle: Duration,
-    base: &str,
-) -> Result<&'w SyncSender<Command>, String> {
-    if !workers.contains_key(base) {
-        if live.load(Ordering::SeqCst) >= MAX_LANE_WORKERS {
-            return Err("too many mailboxes are being served at once".to_owned());
-        }
-        let (tx, rx) = mpsc::sync_channel(WORKER_QUEUE_CAP);
-        let events = events.clone();
-        let name = base.to_owned();
-        let guard = WorkerGuard(Arc::clone(live));
-        live.fetch_add(1, Ordering::SeqCst);
-        std::thread::spawn(move || {
-            let _guard = guard;
-            lane_worker(name, rx, events, idle);
-        });
-        workers.insert(base.to_owned(), tx);
-    }
-    Ok(workers.get(base).expect("the lane was just made"))
-}
-
-/// Hands a command to a mailbox's lane. A full queue fails this command only. A worker that ended
-/// while idle takes no more commands, so the command is taken back and given to a new worker: it is
-/// not lost, and the next check is not needed for it.
-fn send_to_lane(
-    workers: &mut BTreeMap<String, SyncSender<Command>>,
-    live: &Arc<AtomicUsize>,
-    events: &Sender<Event>,
-    idle: Duration,
-    base: &str,
-    command: Command,
-) -> Result<(), String> {
-    let command = match lane_for(workers, live, events, idle, base)?.try_send(command) {
-        Ok(()) => return Ok(()),
-        Err(TrySendError::Full(_)) => return Err("the mailbox's queue is full".to_owned()),
-        Err(TrySendError::Disconnected(command)) => {
-            workers.remove(base);
-            command
-        }
-    };
-    lane_for(workers, live, events, idle, base)?
-        .try_send(command)
-        .map_err(|_| "the mailbox's worker stopped".to_owned())
 }
 
 impl Dispatch for MailboxDispatch {
@@ -1051,9 +1153,7 @@ impl Dispatch for MailboxDispatch {
         });
         let bases: Vec<String> = mailboxes.iter().map(|(base, _)| base.clone()).collect();
         for base in self.serving.update(lease, &bases) {
-            if let Some(tx) = self.workers.get(&base) {
-                let _ = tx.try_send(Command::Forget { lease });
-            }
+            self.lanes.forget_at(&base, lease);
             self.tally.drop_base(lease, &base);
         }
         if mailboxes.is_empty() {
@@ -1078,7 +1178,7 @@ impl Dispatch for MailboxDispatch {
                         older: older.clone(),
                         port,
                     };
-                    if self.send(&base, command).is_err() {
+                    if self.send(&base, lease, command).is_err() {
                         self.tally.unsend_store(lease, sequence, &base);
                     }
                 }
@@ -1096,7 +1196,7 @@ impl Dispatch for MailboxDispatch {
                         copies: copies.clone(),
                         port,
                     };
-                    if let Err(_reason) = self.send(&base, command) {
+                    if let Err(_reason) = self.send(&base, lease, command) {
                         self.tally.apply(Event::Check {
                             job,
                             base,
@@ -1111,15 +1211,11 @@ impl Dispatch for MailboxDispatch {
     fn forget(&mut self, lease: u64, _now: Instant) {
         self.tally.forget_lease(lease);
         self.serving.forget(lease);
-        if self.pending_forgets.len() >= TALLY_CAP {
-            self.pending_forgets.pop_first();
-        }
-        self.pending_forgets.insert(lease);
-        deliver_forgets(&mut self.workers, &mut self.pending_forgets);
+        self.lanes.forget(lease);
     }
 
     fn drain(&mut self, _now: Instant) -> Vec<Done> {
-        deliver_forgets(&mut self.workers, &mut self.pending_forgets);
+        self.lanes.deliver_forgets();
         while let Ok(event) = self.events_rx.try_recv() {
             self.tally.apply(event);
         }
@@ -1428,61 +1524,226 @@ mod tests {
         );
     }
 
-    /// A forget that finds a full queue is kept and sent at the next delivery, because nothing else
-    /// would send it.
+    /// A mailbox that answers nothing until the test opens it, and counts the copies it took.
+    #[derive(Default)]
+    struct Gate {
+        open: Mutex<bool>,
+        opened: std::sync::Condvar,
+        taken: Mutex<Vec<(u64, u8)>>,
+    }
+
+    impl Gate {
+        fn open(&self) {
+            *self.open.lock().unwrap() = true;
+            self.opened.notify_all();
+        }
+
+        fn taken(&self) -> Vec<(u64, u8)> {
+            self.taken.lock().unwrap().clone()
+        }
+    }
+
+    impl MailboxPort for Gate {
+        fn put(&self, lease: u64, entry: &[u8]) -> PutAnswer {
+            let mut open = self.open.lock().unwrap();
+            while !*open {
+                open = self.opened.wait(open).unwrap();
+            }
+            self.taken.lock().unwrap().push((lease, entry[0]));
+            PutAnswer::Taken
+        }
+
+        fn held(&self, _lease: u64, _sequence: u64) -> Result<Option<Vec<u8>>, String> {
+            Ok(None)
+        }
+    }
+
+    fn store(lease: u64, byte: u8, port: &Arc<dyn MailboxPort>) -> Command {
+        Command::Store {
+            lease,
+            sequence: u64::from(byte),
+            entry: Arc::new(vec![byte]),
+            older: Vec::new(),
+            port: Arc::clone(port),
+        }
+    }
+
+    fn from(lease: u64, tenant: u8) -> Origin {
+        Origin {
+            lease,
+            tenant: [tenant; 32],
+            operator: false,
+        }
+    }
+
+    fn lanes(idle: Duration) -> (Lanes, Receiver<Event>) {
+        let (events, rx) = mpsc::channel();
+        (Lanes::new(events, idle), rx)
+    }
+
+    /// Fills the lane's queue with stores of the lease, while its worker waits on the mailbox.
+    fn fill(lanes: &mut Lanes, base: &str, lease: u64, port: &Arc<dyn MailboxPort>) {
+        lanes
+            .send(base, from(lease, 1), store(lease, 200, port))
+            .unwrap();
+        // The worker takes the first command and blocks in the mailbox, then the queue fills.
+        std::thread::sleep(Duration::from_millis(200));
+        while lanes
+            .send(base, from(lease, 1), store(lease, 201, port))
+            .is_ok()
+        {}
+    }
+
+    fn wait_for(what: &str, done: impl Fn() -> bool) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < until, "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A forget goes once, and only to the lanes that hold something for the lease. One that finds a
+    /// full queue waits for that lane alone.
     #[test]
-    fn a_forget_that_finds_a_full_queue_is_sent_at_the_next_delivery() {
-        let (tx, rx) = mpsc::sync_channel(1);
-        tx.try_send(Command::Forget { lease: 9 }).unwrap();
-        let mut workers = BTreeMap::from([("m".to_string(), tx)]);
-        let mut pending = BTreeSet::from([1u64]);
-        deliver_forgets(&mut workers, &mut pending);
+    fn a_forget_goes_once_to_each_lane_that_serves_the_lease() {
+        let (mut lanes, _rx) = lanes(LANE_IDLE);
+        let slow = Arc::new(Gate::default());
+        let slow_port: Arc<dyn MailboxPort> = slow.clone();
+        let quick: Arc<dyn MailboxPort> = Arc::new(Behaviour::Taken);
+        fill(&mut lanes, "slow", 1, &slow_port);
+        lanes
+            .send("quick", from(1, 1), store(1, 1, &quick))
+            .unwrap();
+        lanes
+            .send("other", from(2, 1), store(2, 1, &quick))
+            .unwrap();
+
+        lanes.forget(1);
+        assert!(lanes.workers["slow"].forgets.contains(&1), "it is kept");
+        assert!(lanes.workers["quick"].forgets.is_empty());
+        assert!(!lanes.workers["quick"].leases.contains_key(&1));
+        assert!(lanes.workers["other"].leases.contains_key(&2));
+        lanes.deliver_forgets();
+        assert!(lanes.workers["slow"].forgets.contains(&1));
+
+        // The healthy lane gets a new copy of the lease, and nothing drops it.
+        let healthy = Arc::new(Gate::default());
+        healthy.open();
+        let healthy_port: Arc<dyn MailboxPort> = healthy.clone();
+        lanes
+            .send("quick", from(1, 1), store(1, 7, &healthy_port))
+            .unwrap();
+        lanes.deliver_forgets();
+        wait_for("the new copy is sent", || healthy.taken() == [(1, 7)]);
+        assert!(lanes.workers["quick"].leases.contains_key(&1));
+
+        slow.open();
+        wait_for("the slow lane has room", || {
+            lanes.workers["slow"]
+                .tx
+                .try_send(Command::Forget { lease: 99 })
+                .is_ok()
+        });
+        lanes.deliver_forgets();
+        assert!(lanes.workers["slow"].forgets.is_empty());
+        assert!(!lanes.workers["slow"].leases.contains_key(&1));
+    }
+
+    /// A copy sent to a lane that still owes the lease a forget goes behind that forget, or not at all.
+    #[test]
+    fn a_new_copy_never_goes_before_a_forget_of_its_lease() {
+        let (mut lanes, _rx) = lanes(LANE_IDLE);
+        let slow = Arc::new(Gate::default());
+        let port: Arc<dyn MailboxPort> = slow.clone();
+        fill(&mut lanes, "m", 1, &port);
+        lanes.forget(1);
+        assert!(lanes.send("m", from(1, 1), store(1, 7, &port)).is_err());
+        assert!(lanes.workers["m"].forgets.contains(&1));
+        slow.open();
+        wait_for("the new copy is taken once there is room", || {
+            slow.taken().contains(&(1, 200))
+        });
+        let until = Instant::now() + Duration::from_secs(10);
+        while lanes.send("m", from(1, 1), store(1, 7, &port)).is_err() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(lanes.workers["m"].forgets.is_empty());
+        wait_for("the new copy is sent", || slow.taken().contains(&(1, 7)));
+    }
+
+    /// One tenant's silent mailboxes leave places for the others, and the operator's own mailbox gets
+    /// its lane whatever the tenants use.
+    #[test]
+    fn a_tenant_has_a_share_of_the_lanes_and_the_operator_always_gets_one() {
+        let (mut lanes, _rx) = lanes(LANE_IDLE);
+        let silent: Arc<dyn MailboxPort> = Arc::new(Behaviour::Silent);
+        let send = |lanes: &mut Lanes, base: &str, origin: Origin| {
+            lanes.send(base, origin, store(origin.lease, 1, &silent))
+        };
+        let mut lease = 0;
+        for tenant in 0..(MAX_LANE_WORKERS / MAX_LANES_PER_TENANT) as u8 {
+            for lane in 0..MAX_LANES_PER_TENANT {
+                lease += 1;
+                send(
+                    &mut lanes,
+                    &format!("t{tenant}-{lane}"),
+                    from(lease, tenant),
+                )
+                .unwrap();
+            }
+            let refused = send(&mut lanes, &format!("t{tenant}-more"), from(lease, tenant));
+            assert!(refused.is_err(), "tenant {tenant} used more than its share");
+            // Its own lanes still take its commands, another tenant's lane doesn't.
+            send(
+                &mut lanes,
+                &format!("t{tenant}-0"),
+                from(lease + 1000, tenant),
+            )
+            .unwrap();
+            if tenant > 0 {
+                assert!(send(&mut lanes, "t0-0", from(lease, tenant)).is_err());
+            }
+        }
         assert!(
-            pending.contains(&1),
-            "a forget that found a full queue must be kept"
+            send(&mut lanes, "new", from(5000, 250)).is_err(),
+            "all are used"
         );
-        while rx.try_recv().is_ok() {}
-        deliver_forgets(&mut workers, &mut pending);
-        assert!(pending.is_empty());
-        assert!(matches!(rx.try_recv(), Ok(Command::Forget { lease: 1 })));
+        let own = Origin {
+            operator: true,
+            ..from(5000, 0)
+        };
+        send(&mut lanes, "own", own).unwrap();
+
+        // The operator's lane costs a tenant nothing, and a forgotten lease gives its places back.
+        assert!(!lanes.has_share("t0-more", &[0; 32]));
+        lanes.forget(1);
+        assert!(lanes.workers["t0-0"].leases.contains_key(&1008));
+        assert!(!lanes.has_share("t0-more", &[0; 32]));
+        lanes.forget(1008);
+        lanes.forget(8);
+        assert!(lanes.has_share("t0-more", &[0; 32]));
     }
 
     /// A lane worker with nothing to do ends after its idle period, and a worker that has ended does
-    /// not take commands any more, so the dispatch starts a new one for the next command.
+    /// not take commands any more, so the next command starts a new one.
     #[test]
     fn a_command_sent_after_an_idle_worker_ended_starts_a_new_one() {
-        let (events_tx, _events_rx) = mpsc::channel();
-        let live = Arc::new(AtomicUsize::new(0));
-        let mut workers = BTreeMap::new();
-        let idle = Duration::from_millis(30);
-        send_to_lane(
-            &mut workers,
-            &live,
-            &events_tx,
-            idle,
-            "m",
-            Command::Forget { lease: 1 },
-        )
-        .unwrap();
-        std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(live.load(Ordering::SeqCst), 0, "the idle worker has ended");
-        let sent = send_to_lane(
-            &mut workers,
-            &live,
-            &events_tx,
-            idle,
-            "m",
-            Command::Forget { lease: 2 },
-        );
-        assert_eq!(
-            sent,
-            Ok(()),
-            "the command must not be lost to the ended worker"
-        );
-        assert_eq!(
-            live.load(Ordering::SeqCst),
-            1,
-            "a new worker serves the lane"
+        let (mut lanes, _rx) = lanes(Duration::from_millis(30));
+        let gate = Arc::new(Gate::default());
+        gate.open();
+        let port: Arc<dyn MailboxPort> = gate.clone();
+        lanes.send("m", from(1, 1), store(1, 1, &port)).unwrap();
+        wait_for("the idle worker ends", || {
+            lanes.workers["m"].thread.is_finished()
+        });
+        lanes.send("m", from(2, 1), store(2, 2, &port)).unwrap();
+        wait_for("the command is not lost", || {
+            gate.taken() == [(1, 1), (2, 2)]
+        });
+        assert!(
+            !lanes.workers["m"].leases.contains_key(&1),
+            "the new lane holds nothing for the first lease"
         );
     }
 
