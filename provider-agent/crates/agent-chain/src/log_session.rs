@@ -575,8 +575,6 @@ impl<T> SessionRegistry<T> {
         }
     }
 
-    /// Ends a workload. Returns its running session for the caller to stop. A session still
-    /// starting loses its slot, so it is handed back when it attaches.
     /// The keys of the running sessions (not the ones still starting).
     pub fn running_keys(&self) -> Vec<String> {
         let state = self
@@ -603,6 +601,8 @@ impl<T> SessionRegistry<T> {
         }
     }
 
+    /// Ends a workload. Returns its running session for the caller to stop. A session still
+    /// starting loses its slot, so it is handed back when it attaches.
     pub fn end(&self, workload: &str) -> Option<T> {
         let mut state = self
             .inner

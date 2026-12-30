@@ -910,6 +910,12 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             }
         }
 
+        // The next two checks are for a workload not started yet: a running one's spec passed them, and
+        // the lease's commitment binds the same bytes.
+        let already_running = records
+            .iter()
+            .any(|record| record.phase.consumes_capacity());
+
         // -- ADR-057 Amendment 4, rule 5: the tenant's composite key (field 20),
         // when the spec carries one, is checked against the finalized lease's
         // consumer before the deploy. The spec's commitment already binds the
@@ -917,8 +923,8 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         // cannot match and is refused with that reason.
         // The key must be the one in force for the consumer. It is read
         // from the finalized state now: the lease was read at the spec's head, and a read that fails
-        // refuses the spec.
-        if !request.tenant_public_key.is_empty() {
+        // refuses the spec. A key replaced since the workload started changes nothing for it.
+        if !already_running && !request.tenant_public_key.is_empty() {
             let signer =
                 agent_chain::rotation::present_key(self.verifier.as_ref(), &lease.consumer)
                     .await
@@ -928,9 +934,6 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
 
         // -- The provider's minimum terms, for a workload not yet started: a
         // running one is never refused here.
-        let already_running = records
-            .iter()
-            .any(|record| record.phase.consumes_capacity());
         // RUNNING is written once per container: unless an earlier record
         // already holds the container the deploy returns. A failed first deploy
         // leaves a record with no such container, so its retry still records.
@@ -2274,6 +2277,21 @@ mod tests {
             attestor.0.lock().unwrap().is_empty(),
             "a deploy over an existing record writes no RUNNING"
         );
+
+        // The customer's key was replaced since the workload started: it is not refused.
+        let spec = spec_bytes("tenant-wl-1", 1.5, 256);
+        let mut request = DeployRequest::decode(&spec[SPEC_SALT_LEN..]).expect("decode");
+        request.tenant_public_key = agent_core::composite::CompositeKeyPair::generate(
+            agent_core::composite::ParamSet::Composite65,
+        )
+        .expect("key")
+        .public_key();
+        let mut keyed = spec[..SPEC_SALT_LEN].to_vec();
+        keyed.append(&mut request.encode_to_vec());
+        handler
+            .on_verified_spec(verified(keyed))
+            .await
+            .expect("a running workload keeps its key");
     }
 
     #[tokio::test]

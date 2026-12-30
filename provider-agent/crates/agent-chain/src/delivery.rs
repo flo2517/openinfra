@@ -1063,12 +1063,13 @@ impl SpecDelivery {
         let candidates = self.channel.named_for(lease_id).await?;
         let path = format!("/envelopes/{lease_id}/{suffix}");
         // LY9: every candidate is asked, and the valid part with the latest not_after wins. A part
-        // whose not_after has passed never counts, so an old part cannot hide a renewed one.
+        // whose not_after has passed never counts, so an old part cannot hide a renewed one. A part of the
+        // key in force comes before one of a replaced key, whatever their not_after.
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let mut newest: Option<(u64, T)> = None;
+        let mut newest: Option<((bool, u64), T)> = None;
         let mut invalid: Option<String> = None;
         for candidate in &candidates {
             let base = &candidate.base;
@@ -1118,9 +1119,9 @@ impl SpecDelivery {
                                     }
                                 }
                             }
-                            let later = newest.as_ref().is_none_or(|(held, _)| not_after > *held);
-                            if later {
-                                newest = Some((not_after, part));
+                            let rank = (current, not_after);
+                            if newest.as_ref().is_none_or(|(held, _)| rank > *held) {
+                                newest = Some((rank, part));
                             }
                         }
                         Some(_) => {

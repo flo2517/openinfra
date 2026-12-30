@@ -3195,7 +3195,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     runtime: tokio::runtime::Handle::current(),
                     metrics: log_wiring::metrics_enabled_from_env(),
                 }));
-                // ADR-044 Amendment 10: a session under a replaced key ends with its period, within a minute.
+                // ADR-044 Amendment 10: a session whose key is replaced ends with that key's period, within a minute.
                 crate::log_observer::spawn_replaced_check(
                     Arc::clone(&observer),
                     std::time::Duration::from_secs(60),
