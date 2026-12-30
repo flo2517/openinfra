@@ -487,8 +487,16 @@ impl PgDatabaseAdmission {
             let Some(container) = record.container_id.clone() else {
                 continue;
             };
+            // A container already running with its record still Starting is a start the Agent did not finish
+            // (a crash between the container's start and its Running record): the start is run again, so the
+            // security-group step and the first-start confirmation are done (ADR-058 Amendment 7).
             match self.engine.inspect(&container).await {
-                Ok(observation) if observation.running => continue,
+                Ok(observation)
+                    if observation.running
+                        && record.phase == agent_core::local_state::WorkloadPhase::Running =>
+                {
+                    continue
+                }
                 Ok(_) => {}
                 Err(_) => continue,
             }

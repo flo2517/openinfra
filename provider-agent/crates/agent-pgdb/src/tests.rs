@@ -6323,6 +6323,47 @@ mod start_pass_tests {
         assert_eq!(pass.started, vec![DATABASE_ID.to_string()]);
     }
 
+    /// ADR-058 Amendment 7: the Agent stopped between the container's start and the saved Running record. The
+    /// container runs, the record is still Starting: the start pass runs the start again, which applies the
+    /// groups, saves Running and confirms the lease. A Running record whose container runs is left alone.
+    #[tokio::test]
+    async fn a_crash_between_the_container_start_and_its_record_is_finished_by_the_start_pass() {
+        let h = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+            hang: false,
+        });
+        let mut record = h.state.workload(DATABASE_ID).expect("record");
+        record.phase = WorkloadPhase::Starting;
+        h.state.store_workload(&record).expect("store Starting");
+        h.engine
+            .report_running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut memory = Default::default();
+        let pass = h
+            .admission
+            .start_pass(&mut memory, &gate_allowing(), Instant::now())
+            .await;
+        assert_eq!(starts(&h.engine), 1, "the interrupted start is run again");
+        assert_eq!(pass.started, vec![DATABASE_ID.to_string()]);
+
+        // The same running container with its record already Running: nothing to finish.
+        let mut record = h.state.workload(DATABASE_ID).expect("record");
+        record.phase = WorkloadPhase::Running;
+        h.state.store_workload(&record).expect("store Running");
+        let pass = h
+            .admission
+            .start_pass(&mut memory, &gate_allowing(), Instant::now())
+            .await;
+        assert_eq!(
+            starts(&h.engine),
+            1,
+            "a running database is not started again"
+        );
+        assert!(pass.started.is_empty());
+    }
+
     /// DP50: a start pass whose chain read never answers does not hold the fence up: the fence pass finishes
     /// on time while the start pass is still waiting.
     #[tokio::test]
