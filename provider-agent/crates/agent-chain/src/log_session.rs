@@ -1064,7 +1064,9 @@ mod tests {
         signer: &Arc<CompositeKeyPair>,
     ) -> LeaseLogSession {
         let slots = PipelineSlots::new(8);
-        // A busy runner can take well over two seconds to release the previous session's streams.
+        // A stopped session releases its streams when its workers have written the queued records
+        // (stop drains the queue, so the delay grows with the backlog: about 0.7 s for these 300 metrics
+        // numbers on an idle runner, about 1.7 s under CPU load). It is a drain, not a lost stream.
         for _ in 0..3000 {
             let attempt = start_session(spec(true, true, Accepts), &slots, |store| {
                 streams
