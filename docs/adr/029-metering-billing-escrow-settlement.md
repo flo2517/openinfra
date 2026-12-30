@@ -968,3 +968,25 @@ on every try to close the escrow (§6 of Amendment 1), with the same totals and 
 the updated Agent signs it in the new form. An Agent spends no try while the chain runs a version it
 was not built for. The provider must update its Agent before the payer's refund opens, a day after
 the end of the lease, as for any runtime upgrade.
+
+## Amendment 4 (2026-12-30): how long the final statement is asked for
+
+**Status: Accepted 2026-12-30. The project owner delegated the acceptance and can still change it: billing is not
+switched on.**
+
+The Control Plane asks the Agent of a stopped workload for its final statement during one hour. That hour is now
+counted only while the Control Plane could accept the statement.
+
+- **What does not count:** the time since the last count when the chain was not read recently enough, or when a
+  rotation of the provider's key is not settled (ADR-045 Amendment 9 §1); and the time during which the Control Plane
+  itself was not asking.
+- **What counts:** everything else. An Agent that does not answer gets no extra time.
+- **The end:** 23 hours after the stop, whatever happened in between. A payer can take back what is left of its escrow
+  one day after the lease ended (`EscrowRefundWindow`). A Control Plane lease has no escrow today; the rule holds if
+  one gets one.
+- The count is stored (`final_statement_windows`), so a restart neither loses it nor starts it again. A workload that
+  runs again and stops later gets a new hour.
+- A final statement carries the totals up to the stop, so the tenant pays for the same usage as if it had come at once.
+  Until the window closes, the tenant's usage view does not call the last span unavailable.
+
+This changes only the Control Plane's invoice. The closing of an escrow on chain (Amendment 1 §6) stays the Agent's.
