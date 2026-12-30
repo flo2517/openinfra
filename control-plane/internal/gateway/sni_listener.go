@@ -46,6 +46,13 @@ type SNIConfig struct {
 	OtherConns int
 	// MaxConnsPerName bounds live connections to one name. Zero means 64.
 	MaxConnsPerName int
+	// MaxNewPerSecond bounds connections admitted per second in total, for every name of the
+	// listener; MaxNewPerSecondPerSource per source (an IPv4 address or an IPv6 /64), and
+	// MaxNewPerSecondPerWidePrefix per IPv6 /48. Zero means 500, 10 and 40. The total is far
+	// above one source's share, so a few sources cannot use it up and shut the others out.
+	MaxNewPerSecond, MaxNewPerSecondPerSource, MaxNewPerSecondPerWidePrefix int
+	// MaxConnsPerWidePrefix bounds live connections per IPv6 /48. Zero means 64.
+	MaxConnsPerWidePrefix int
 }
 
 // Lifetime, idle and dial policy come from each route's Gateway configuration, so
@@ -119,10 +126,15 @@ type SNIListener struct {
 	liveBySrc   map[string]int
 	hellos      int
 	hellosBySrc map[string]int
-	helloQ      []*helloSlot // unfinished hellos, oldest first
-	serving     bool
-	own         OwnRoutes // nil: no own-domain names
-	ownGW       *Gateway  // the group gateway that holds the own targets
+	liveByWide  map[string]int
+	// srcNew, wideNew and totalNew count new connections per second.
+	srcNew   map[string]*sniWindow
+	wideNew  map[string]*sniWindow
+	totalNew sniWindow
+	helloQ   []*helloSlot // unfinished hellos, oldest first
+	serving  bool
+	own      OwnRoutes // nil: no own-domain names
+	ownGW    *Gateway  // the group gateway that holds the own targets
 	// denied is what the operator has taken down: no connection is admitted for it.
 	denied TakeDown
 	// group is the customer of the plain routes; zero means not said.
@@ -156,6 +168,18 @@ func NewSNIListener(cfg SNIConfig) (*SNIListener, error) {
 	if cfg.MaxConnsPerName == 0 {
 		cfg.MaxConnsPerName = 64
 	}
+	if cfg.MaxNewPerSecond == 0 {
+		cfg.MaxNewPerSecond = 500
+	}
+	if cfg.MaxNewPerSecondPerSource == 0 {
+		cfg.MaxNewPerSecondPerSource = 10
+	}
+	if cfg.MaxNewPerSecondPerWidePrefix == 0 {
+		cfg.MaxNewPerSecondPerWidePrefix = 40
+	}
+	if cfg.MaxConnsPerWidePrefix == 0 {
+		cfg.MaxConnsPerWidePrefix = 64
+	}
 	host, _, err := net.SplitHostPort(cfg.ListenAddr)
 	if err != nil {
 		return nil, err
@@ -176,17 +200,22 @@ func NewSNIListener(cfg SNIConfig) (*SNIListener, error) {
 		routes:      map[string]*sniRoute{},
 		liveBySrc:   map[string]int{},
 		hellosBySrc: map[string]int{},
+		liveByWide:  map[string]int{},
+		srcNew:      map[string]*sniWindow{},
+		wideNew:     map[string]*sniWindow{},
 	}, nil
 }
 
 // checkOpenFiles refuses a process whose open-file limit cannot hold every live connection
-// (client and backend) of all its listeners and every hello in flight, with a margin.
+// (client and backend) of all its listeners, every hello in flight and every connection of its
+// intakes, with a margin.
 func checkOpenFiles(limit uint64, cfg SNIConfig) error {
 	conns := cfg.MaxConns + cfg.OtherConns
-	need := uint64(2*conns + cfg.MaxHellos + openFilesMargin)
+	intakes := intakeListeners * intakeMaxConns
+	need := uint64(2*conns + cfg.MaxHellos + intakes + openFilesMargin)
 	if limit < need {
-		return fmt.Errorf("%w: the limit is %d, the gateway needs %d (2 x %d connections + %d hellos + %d)",
-			ErrOpenFileLimit, limit, need, conns, cfg.MaxHellos, openFilesMargin)
+		return fmt.Errorf("%w: the limit is %d, the gateway needs %d (2 x %d connections + %d hellos + %d on the intakes + %d)",
+			ErrOpenFileLimit, limit, need, conns, cfg.MaxHellos, intakes, openFilesMargin)
 	}
 	return nil
 }
@@ -339,6 +368,10 @@ func (l *SNIListener) Serve(ctx context.Context) error {
 			continue
 		}
 		backoff = 5 * time.Millisecond
+		if !l.admitNew(sourceKey(conn.RemoteAddr().String()), time.Now()) {
+			_ = conn.Close() // refused before a byte is read
+			continue
+		}
 		go l.handleSafely(conn)
 	}
 }
@@ -462,7 +495,8 @@ func (l *SNIListener) admitRoute(name, src string, client net.Conn) (*sniConn, *
 			return nil, nil, false
 		}
 	}
-	if l.live >= l.cfg.MaxConns || l.liveBySrc[src] >= l.cfg.MaxConnsPerSource {
+	if l.live >= l.cfg.MaxConns || l.liveBySrc[src] >= l.cfg.MaxConnsPerSource ||
+		l.liveByWide[wideKey(src)] >= l.cfg.MaxConnsPerWidePrefix {
 		return nil, nil, false
 	}
 	// One name cannot take every connection of the listener: its live connections are capped too.
@@ -471,6 +505,7 @@ func (l *SNIListener) admitRoute(name, src string, client net.Conn) (*sniConn, *
 	}
 	l.live++
 	l.liveBySrc[src]++
+	l.liveByWide[wideKey(src)]++
 	rt.conns[sc] = struct{}{}
 	return sc, rt.gw, true
 }
@@ -489,6 +524,10 @@ func (l *SNIListener) release(sc *sniConn) {
 	l.live--
 	if l.liveBySrc[sc.src]--; l.liveBySrc[sc.src] == 0 {
 		delete(l.liveBySrc, sc.src)
+	}
+	wide := wideKey(sc.src)
+	if l.liveByWide[wide]--; l.liveByWide[wide] == 0 {
+		delete(l.liveByWide, wide)
 	}
 }
 

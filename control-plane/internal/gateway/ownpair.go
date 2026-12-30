@@ -441,15 +441,18 @@ func (in *OwnIntake) logWait(kind string, lease uint64, reason string) {
 	in.logLine("waiting", kind, lease, reason)
 }
 
-// logKey is what one line a minute is counted by. The verb is a field of its own: a signer picks any
-// lease number, so no number may stand for another lease's waiting line.
+// logKey is what one line a minute is counted by: the verb, the lease and the reason. The verb is a
+// field of its own: a signer picks any lease number, so no number may stand for another lease's
+// waiting line. The reason is a field too: a line for one reason never hides a line for another
+// reason of the same lease.
 type logKey struct {
-	verb  string
-	lease uint64
+	verb   string
+	lease  uint64
+	reason string
 }
 
 func (in *OwnIntake) logLine(verb, kind string, lease uint64, reason string) {
-	key := logKey{verb: verb, lease: lease}
+	key := logKey{verb: verb, lease: lease, reason: reason}
 	in.mu.Lock()
 	if in.pairLogSeen == nil {
 		in.pairLogSeen = map[logKey]time.Time{}
