@@ -16,7 +16,7 @@ type LeaseFacts struct {
 	Over     bool
 	Consumer [32]byte // the lease's tenant account
 	// CompositeKey is the consumer's key in force on the finalized head. A declaration's key must be
-	// exactly this (DN23).
+	// exactly this.
 	CompositeKey []byte
 }
 
