@@ -182,6 +182,11 @@ impl ReturnChannel {
         self.candidates.iter().map(|c| c.base.clone()).collect()
     }
 
+    /// Whether the base URL is one of the operator's own mailboxes.
+    pub fn is_operator(&self, base: &str) -> bool {
+        self.channel.operator_bases().iter().any(|own| own == base)
+    }
+
     /// Sends the entry to the mailbox at `index` only. The caller combines the answers of all
     /// mailboxes with [`combine`].
     pub async fn put_at(&self, index: usize, lease_id: u64, entry: &[u8]) -> PutAnswer {
