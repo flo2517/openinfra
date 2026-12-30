@@ -59,6 +59,9 @@ pub struct KeyChange {
     pub high_water_unix: u64,
     /// Digests of the deliveries applied under `old_key` before the change.
     pub applied: BTreeSet<[u8; 32]>,
+    /// Whether the end of the period has been written to the log, so a restart does not write it again.
+    #[serde(default)]
+    pub closed_logged: bool,
 }
 
 /// Whether the period still holds.
@@ -83,6 +86,7 @@ impl KeyChange {
             first_seen_unix: now_unix,
             high_water_unix: now_unix,
             applied: BTreeSet::new(),
+            closed_logged: false,
         }
     }
 
