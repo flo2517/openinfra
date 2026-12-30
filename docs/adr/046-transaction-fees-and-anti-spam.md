@@ -289,15 +289,22 @@ the same way, since it did the same work. A replay scans nothing and pays for no
 | `fund_escrow` | 6 |
 | `request_completion` | 6 |
 | a transfer | 4 |
+| `governance.vote` | 19 |
+| `close_round`, refused or repeated | 14 |
+| `submit_evidence`, refused | 5 |
+
+A validator's first valid evidence for a round, and the first closing of a round, stay free.
 
 About one unit is added for every five providers listed. An order, its escrow and its stop cost 21 units together on a
 small network, 2% of `MinProviderStake`, which is the small fraction §6 asks for.
 
-**The bound has to be free at signing.** The fee is withdrawn before the call runs, so the signer of an order needs 211
-units free, and its deposit, even if the order costs 9. A group of eight replicas needs 590 and its deposits.
-`sdk/vectors/order-fees.json` holds these figures. The runtime's tests compute them from the calls, and `tenantctl`
-checks the balance against them before it signs. It also stops signing again for an order that is already placed, so a
-rerun needs no free balance.
+**The bound has to be free at signing.** The fee is withdrawn before the call runs, from the key that signs. The
+deposit is held on the account the order belongs to. So an order needs 211 units free on the signing key, even if it
+costs 9, and its deposit free on the account. A group of eight replicas needs 590 and its deposits. Until its first key
+change an account signs with its own key, and one balance covers both. After one, the new key has to hold the fee
+itself. `sdk/vectors/order-fees.json` holds these figures. The runtime's tests compute them from the calls, and
+`tenantctl` checks the account's balance against them before it signs. It also stops signing again for an order that is
+already placed, so a rerun needs no free balance.
 
 **Refused:** charging the bound. Every order would cost 210 units, more than many leases, for work the chain did not do.
 

@@ -256,6 +256,45 @@ fn at_most(call: impl Into<RuntimeCall>) -> u64 {
     TransactionPayment::compute_fee(bytes.len() as u32, &extrinsic.get_dispatch_info(), 0)
 }
 
+/// What validators and governance members pay. The first valid evidence and
+/// the first closing of a round stay free (ADR-047).
+#[test]
+fn the_prices_of_a_validators_and_a_members_calls() {
+    let caller = key_pair(9);
+    chain(core::slice::from_ref(&caller.1)).execute_with(|| {
+        let evidence = pallet_network_validator::Call::submit_evidence {
+            provider: id(1),
+            round: 1,
+            dimension: pallet_network_validator::ScoreDimension::Availability,
+            score_bps: 1,
+            sample_count: 1,
+            payload_hash: [0; 32],
+        };
+        let close = pallet_network_validator::Call::close_round {
+            provider: id(1),
+            round: 1,
+            dimension: pallet_network_validator::ScoreDimension::Availability,
+        };
+        let vote = pallet_governance::Call::vote {
+            proposal_id: 0,
+            approve: true,
+        };
+        let refused = |call: RuntimeCall| {
+            let (result, fee) = pay(&caller, call);
+            assert!(result.is_err());
+            fee
+        };
+        assert_eq!(
+            [
+                refused(vote.into()),
+                refused(close.into()),
+                refused(evidence.into())
+            ],
+            [19, 14, 5]
+        );
+    });
+}
+
 /// The tenant tools refuse an order that the account can't cover from this
 /// file: an order, and a group of 1 to 8 replicas, with every argument at its
 /// bound.
