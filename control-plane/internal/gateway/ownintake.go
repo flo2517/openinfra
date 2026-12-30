@@ -1181,6 +1181,17 @@ func (in *OwnIntake) OwnDeclaration(name string, lease uint64) (digest [32]byte,
 	return digest, r.Port, dc.Expiry, true
 }
 
+// OwnAccount returns the customer whose declaration put a name on a lease.
+func (in *OwnIntake) OwnAccount(name string, lease uint64) ([32]byte, bool) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	raw, err := hex.DecodeString(in.decls[dkey(name, lease)].Account)
+	if err != nil || len(raw) != 32 {
+		return [32]byte{}, false
+	}
+	return [32]byte(raw), true
+}
+
 // PreviousDigest returns the digest a renewal replaced on a lease, with its expiry block, while
 // that declaration is still valid. It exists only in pair mode, where version 1 records are kept.
 // The listener dials once more with it when the Agent refuses the present digest.
