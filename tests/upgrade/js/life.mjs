@@ -388,8 +388,8 @@ export const life = {
     await step('47: an order pays for the providers it read, and its bound is what it needs at signing', async () => {
       const listed = (await api.query.scheduling.schedulableProviders()).length;
       const tx = scheduleCall(api, 'priced', { delivery: [h('a'), h('b')].map((x) => x + '00'.repeat(96)) });
-      const bound = (await tx.paymentInfo(K.t1)).partialFee.toNumber();
       const res = await send(api, K.t1, tx);
+      const bound = find(res, 'balances', 'Withdraw').data.amount.toNumber();
       log(`  ${listed} providers listed: ${paid(res)} paid of ${bound} withdrawn`);
       equal('the bound', bound > 200 && bound <= 211, true);
       equal('the price', paid(res), 8 + Math.round(listed / 5));
