@@ -17,7 +17,7 @@ scale-info = { version = "2.11.6", default-features = false, features = ["derive
 # Pinned to the exact release already resolved elsewhere in this workspace
 # (via the runtime's polkadot-sdk umbrella pull), matching
 # pallet-network-validator's and pallet-escrow's Cargo.toml.
-pallet-balances = { version = "=50.0.0" }
+pallet-balances = { version = "=50.0.1" }
 sp-io = "48.0.0"
 sp-runtime = "48.0.0"
 
