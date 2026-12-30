@@ -55,6 +55,7 @@ pub mod ingress_slots;
 pub mod ingress_status;
 pub mod ingress_wiring;
 pub mod key_change_period;
+pub mod key_change_store;
 pub mod log_grant_part;
 pub mod log_session;
 pub mod mesh_chain;
