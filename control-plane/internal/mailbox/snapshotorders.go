@@ -422,11 +422,11 @@ func (s *Server) putSnapshotOrder(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusRequestEntityTooLarge, err.Error())
 		return
 	}
-	proven, ok := s.provePut(w, r)
+	ctx, proven, ok := s.provePut(w, r, leaseID)
 	if !ok {
 		return
 	}
-	facts, exists, signer, err := s.validator.LeaseSigner(r.Context(), leaseID)
+	facts, exists, signer, err := s.validator.LeaseSigner(ctx, leaseID)
 	if err != nil {
 		s.log.Warn("snapshot order PUT validation failed (chain unavailable); refusing", "lease_id", leaseID)
 		writeError(w, http.StatusServiceUnavailable, "mailbox: the finalized chain is unavailable; refusing")

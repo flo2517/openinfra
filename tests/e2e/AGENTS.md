@@ -188,16 +188,15 @@ provider's own Agent activates its lease (ADR-045 Amendment 2), and
 stack's network (`start_compose_controlplane_worker`), where the Agents' names
 resolve.
 
-**Still open** (Go-side, more invasive, deliberately not fixed here -- see
-the follow-up issue filed alongside this suite matrix): both
-`internal/orchestrator/worker.go`'s workload retry (`RetryLater`) and
-`internal/resourcemarket/reconciler.go`'s offer-withdrawal retry have no
-maximum attempt count or backoff -- a workload whose Agent has permanently
-died, or a provider that has permanently vanished, retries every 5s/30s
-forever rather than ever reaching a terminal state. `20-chaos-injection.sh`'s
-`scenario_agent_timeout` asserts the safe property this system does
-guarantee today (never falsely reports `RUNNING`, recovers cleanly once the
-Agent comes back) rather than "reaches FAILED", which is still false.
+**Still open:** the workload retry in `internal/orchestrator/worker.go`
+(`RetryLater`) is capped by `RetryPolicy.MaxAttempts` (default 10, with
+backoff from 5 s to 10 min). Once the cap is reached the workload is marked
+`FAILED`. It is not placed on another provider, so a provider that has died
+for good still ends its workload as `FAILED` rather than moving it.
+`20-chaos-injection.sh`'s `scenario_agent_timeout` asserts the safe property
+this system does guarantee today (never falsely reports `RUNNING`, recovers
+cleanly once the Agent comes back). It does not assert that the workload
+reaches `FAILED` within a fixed time.
 Confirmed live: enough accumulated retry traffic from repeated E2E runs
 that each left an orphaned provider behind produced a `1014: Priority is
 too low` transaction pool collision that needed a Control Plane restart to
