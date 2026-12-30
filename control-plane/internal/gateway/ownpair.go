@@ -134,6 +134,10 @@ func (in *OwnIntake) servePair(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	if code := in.reads.take(d1.Account[:], in.now()); code != 0 {
+		w.WriteHeader(code)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), intakeReqTimeout)
 	defer cancel()
 	hash, number, err := in.sharedHead(ctx)
@@ -153,6 +157,7 @@ func (in *OwnIntake) servePair(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(code)
 		return
 	}
+	in.reads.proved(d1.Account[:], in.now())
 	if withdrawal {
 		// The answer names the act, so the tool can tell a withdrawal from an opening or a
 		// lease that holds nothing.
