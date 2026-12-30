@@ -116,7 +116,9 @@ func Submit(ctx context.Context, c *Client, opts SubmitOptions) (SubmitResult, e
 		return result, err
 	}
 
-	if err := c.refuseRotatedDelivery(ctx); err != nil {
+	// A key rotated in for another account orders for that account (ADR-045 Amendment 12): the mailboxes take
+	// its envelopes under the key in force, so the order is no longer refused here.
+	if err := c.ActForItsAccount(ctx); err != nil {
 		return result, err
 	}
 

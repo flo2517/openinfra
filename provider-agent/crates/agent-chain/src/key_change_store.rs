@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
-use crate::key_change_period::{self, KeyChange, Period, PERIOD_BLOCKS, PERIOD_SECONDS};
+use crate::key_change_period::{self, KeyChange, Period, PERIOD_BLOCKS};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct AccountRecord {
@@ -91,7 +91,9 @@ impl KeyChangeStore {
         Ok(match open.iter().find(|change| change.old_key == *signer) {
             Some(change) => Standing::Open {
                 end_block: change.changed_at_block.saturating_add(PERIOD_BLOCKS),
-                end_unix: change.first_seen_unix.saturating_add(PERIOD_SECONDS),
+                end_unix: change
+                    .first_seen_unix
+                    .saturating_add(key_change_period::period_seconds()),
             },
             None => Standing::Closed,
         })
@@ -295,7 +297,7 @@ mod tests {
                 .unwrap(),
             Standing::Open {
                 end_block: 510 + PERIOD_BLOCKS,
-                end_unix: T0 + PERIOD_SECONDS
+                end_unix: T0 + key_change_period::PERIOD_SECONDS
             }
         );
         assert_eq!(

@@ -37,7 +37,7 @@ use tokio::sync::oneshot;
 use crate::log_grant::{check_live, GrantRefusal, WRITE_QUORUM};
 use crate::log_observer::{LogSink, SessionStarter, SignedBy, StartError};
 use crate::metrics_sampler;
-use agent_chain::key_change_period::PERIOD_SECONDS;
+use agent_chain::key_change_period::period_seconds;
 use agent_chain::key_change_store::Standing;
 
 /// Bytes a pump keeps for one line before it cuts it, and the cap on one read (bounded memory).
@@ -178,7 +178,7 @@ impl KeyWatch {
                 end_unix,
             }) => {
                 let left = end_unix.saturating_sub(self.sources.now_unix());
-                let ends = after(left.min(PERIOD_SECONDS));
+                let ends = after(left.min(period_seconds()));
                 *end = match *end {
                     Some((known, Some(_))) => Some((known.min(ends), Some(end_block))),
                     _ => Some((ends, Some(end_block))),
@@ -190,7 +190,7 @@ impl KeyWatch {
                     %reason,
                     "the key in force cannot be read; the logs go on until the end already known"
                 );
-                end.get_or_insert_with(|| (after(PERIOD_SECONDS), None));
+                end.get_or_insert_with(|| (after(period_seconds()), None));
             }
         }
         let Some((until, end_block)) = *end else {

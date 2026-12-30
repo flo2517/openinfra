@@ -187,15 +187,22 @@ func runPublishPart(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-
-	// The lease must be this tenant's, and the part goes to its provider.
-	leaseView, err := tenantobjects.Registry{RPC: rpc}.Lease(ctx, leaseID)
+	// The lease must be this tenant's, and the part goes to its provider. After a key change the wallet acts for the
+	// lease's account, read at the same finalized head as the lease (ADR-045 Amendment 12); the part is signed by the
+	// key in force.
+	head, err := client.FinalizedHead(ctx)
 	if err != nil {
 		return err
 	}
-	var consumer [32]byte
-	copy(consumer[:], consumerKey.Public().(ed25519.PublicKey))
-	if leaseView.Consumer != consumer {
+	account, err := client.AccountAt(ctx, head)
+	if err != nil {
+		return err
+	}
+	leaseView, err := tenantobjects.Registry{RPC: rpc}.LeaseAt(ctx, leaseID, head)
+	if err != nil {
+		return err
+	}
+	if leaseView.Consumer != account {
 		return fmt.Errorf("lease %d belongs to account %x, not to --wallet: no part made", leaseID, leaseView.Consumer)
 	}
 	if ttl <= 0 || ttl > tenantobjects.MaxGrantLifetime {

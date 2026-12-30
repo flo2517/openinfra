@@ -9,11 +9,17 @@ import (
 // (Keys.IdentityOfKey), or the key itself when it was never rotated in. A key that is not the account's present key
 // (Keys.CurrentKey) is refused with ErrNotPresentKey, so a rotated-out key signs nothing.
 func ActingAccount(ctx context.Context, rpc *RPCClient, key [32]byte) ([32]byte, error) {
-	account := key
 	head, err := rpc.FinalizedHead(ctx)
 	if err != nil {
-		return account, err
+		return key, err
 	}
+	return ActingAccountAt(ctx, rpc, key, head)
+}
+
+// ActingAccountAt is ActingAccount at the finalized head the caller pinned, so that a read of another object at the
+// same head describes the same block as this key's account.
+func ActingAccountAt(ctx context.Context, rpc *RPCClient, key [32]byte, head string) ([32]byte, error) {
+	account := key
 	identity, found, err := rpc.Storage(ctx, MapStorageKey("Keys", "IdentityOfKey", key[:]), head)
 	if err != nil {
 		return account, err

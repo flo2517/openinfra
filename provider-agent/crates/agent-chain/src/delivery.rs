@@ -962,7 +962,7 @@ impl SpecDelivery {
             .map(|change| {
                 let end = change
                     .first_seen_unix
-                    .saturating_add(key_period::PERIOD_SECONDS);
+                    .saturating_add(key_period::period_seconds());
                 (change.old_key, i64::try_from(end).unwrap_or(i64::MAX))
             })
             .collect();

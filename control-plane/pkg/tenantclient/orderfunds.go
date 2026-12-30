@@ -45,5 +45,18 @@ func (c *Client) checkOrderBalance(ctx context.Context, need uint64) error {
 	if err != nil {
 		return fmt.Errorf("read the free balance: %w", err)
 	}
-	return CheckOrderBalance(free, need)
+	if err := CheckOrderBalance(free, need); err != nil {
+		return err
+	}
+	// After a rotation the signing key pays the fees of the calls it signs, so it is checked as well.
+	if c.signer != c.account {
+		signing, err := c.SigningFreeBalance(ctx)
+		if err != nil {
+			return fmt.Errorf("read the signing key's free balance: %w", err)
+		}
+		if err := CheckOrderBalance(signing, need); err != nil {
+			return fmt.Errorf("the signing key, which pays the fees after the rotation: %w", err)
+		}
+	}
+	return nil
 }
