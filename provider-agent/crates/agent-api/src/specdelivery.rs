@@ -125,10 +125,9 @@ pub trait DatabaseAdmission: Send + Sync {
 
     /// Whether this lease already holds a served database here: its record is kept, its container is
     /// known and it is not withdrawn. Only such a delivery is answered while new databases are closed
-    /// (the switch is off); it is then served from the record and nothing is created.
-    fn serves_held(&self, _block: &DatabaseBlock, _lease: &VerifiedDatabaseLease) -> bool {
-        false
-    }
+    /// (the switch is off, or a prerequisite is missing); it is then served from the record and nothing
+    /// is created. No default: an admission that wraps another one must pass the question on.
+    fn serves_held(&self, block: &DatabaseBlock, lease: &VerifiedDatabaseLease) -> bool;
 
     /// The refusal of a new database while `accepting_new` is false. Says why it is closed.
     fn closed_reason(&self) -> String {
@@ -1829,6 +1828,9 @@ mod tests {
         async fn withdraw(&self, _lease: &VerifiedDatabaseLease) -> Result<(), String> {
             Ok(())
         }
+        fn serves_held(&self, _block: &DatabaseBlock, _lease: &VerifiedDatabaseLease) -> bool {
+            false
+        }
         fn accepting_new(&self) -> bool {
             false
         }
@@ -1986,6 +1988,9 @@ mod tests {
         }
         async fn withdraw(&self, _lease: &VerifiedDatabaseLease) -> Result<(), String> {
             Ok(())
+        }
+        fn serves_held(&self, _block: &DatabaseBlock, _lease: &VerifiedDatabaseLease) -> bool {
+            false
         }
     }
 

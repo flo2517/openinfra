@@ -1000,6 +1000,14 @@ impl agent_api::specdelivery::DatabaseAdmission for GatedAdmission {
     fn accepting_new(&self) -> bool {
         self.gate.open()
     }
+
+    fn serves_held(
+        &self,
+        block: &agent_api::proto::DatabaseBlock,
+        lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+    ) -> bool {
+        self.inner.serves_held(block, lease)
+    }
 }
 
 /// DP126: the admission of new databases, held until the managed database path has started. Until then
@@ -1200,6 +1208,13 @@ mod prerequisite_tests {
         ) -> Result<(), String> {
             Ok(())
         }
+        fn serves_held(
+            &self,
+            _block: &agent_api::proto::DatabaseBlock,
+            _lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+        ) -> bool {
+            false
+        }
     }
 
     #[test]
@@ -1231,6 +1246,13 @@ mod prerequisite_tests {
             _lease: &agent_api::specdelivery::VerifiedDatabaseLease,
         ) -> Result<(), String> {
             Ok(())
+        }
+        fn serves_held(
+            &self,
+            _block: &agent_api::proto::DatabaseBlock,
+            _lease: &agent_api::specdelivery::VerifiedDatabaseLease,
+        ) -> bool {
+            false
         }
     }
 

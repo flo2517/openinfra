@@ -6246,10 +6246,23 @@ mod start_pass_tests {
             lease_id: "8".to_string(),
             ..held.clone()
         };
+        // The same layers as the Agent builds: the placement, its prerequisite gate (closed here), the
+        // deferred start, then the switch.
+        let deferred = Arc::new(crate::epoch_source::DeferredAdmission::new());
         let closed = crate::epoch_source::SwitchOffAdmission {
-            inner: Arc::new(h.admission),
+            inner: deferred.clone(),
         };
         use agent_api::specdelivery::DatabaseAdmission as _;
+        assert!(
+            !closed.serves_held(&block, &held),
+            "nothing is served before the path has started"
+        );
+        deferred.set(Arc::new(crate::epoch_source::GatedAdmission {
+            inner: Arc::new(h.admission),
+            gate: Arc::new(crate::epoch_source::PrerequisiteGate::new(vec![
+                "the disk quota",
+            ])),
+        }));
         assert!(
             closed.serves_held(&block, &held),
             "the held lease is served"
