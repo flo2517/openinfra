@@ -51,6 +51,7 @@ func sealLegacyRoot(path string, root *tenantsecrets.Root) {
 	}
 	seed := root.Seed()
 	defer zeroBytes(seed)
+	fmt.Fprintf(os.Stderr, "tenantctl: %s is a plaintext secrets root; it is sealed under a passphrase now. Losing the passphrase means rebuilding the root from its recovery phrase (secrets recover).\n", path)
 	if err := sealAndWrite(seed, path, true); err != nil {
 		fmt.Fprintf(os.Stderr, "tenantctl: warning: %s stays plaintext: %v\n", path, err)
 		return

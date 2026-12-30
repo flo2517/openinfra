@@ -134,6 +134,11 @@ func sealAndWrite(seed []byte, dest string, replace bool) error {
 // writeAtomic writes blob to a temp file (0600) in dest's directory, fsyncs
 // it, and renames it onto dest. Without replace it refuses an existing dest.
 func writeAtomic(dest string, blob []byte, replace bool) error {
+	// A symlink is followed: the rename would otherwise replace the link and
+	// leave the old key in its target. A dangling link is written as it is.
+	if resolved, err := filepath.EvalSymlinks(dest); err == nil {
+		dest = resolved
+	}
 	dir := filepath.Dir(dest)
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(dest)+".tmp-*")
 	if err != nil {

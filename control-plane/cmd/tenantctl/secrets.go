@@ -65,7 +65,14 @@ func runSecrets(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 		}
 		return printPhrase(root, stdout, stderr, "")
 	default: // recover
-		phrase, err := bufio.NewReader(stdin).ReadString('\n')
+		// The phrase and the passphrase prompts that follow share one piped
+		// stdin. A reader of its own would buffer the passphrase lines and
+		// then lose them, so the process stdin goes through the shared reader.
+		phraseReader := bufio.NewReader(stdin)
+		if f, ok := stdin.(*os.File); ok && f == os.Stdin {
+			phraseReader = stdinReader
+		}
+		phrase, err := phraseReader.ReadString('\n')
 		if err != nil && !errors.Is(err, io.EOF) {
 			return fmt.Errorf("read the recovery phrase: %w", err)
 		}

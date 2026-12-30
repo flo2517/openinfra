@@ -385,6 +385,8 @@ The lease consumer signs this digest with the ADR-045 Amendment 1 wallet scheme.
 
 ## Amendment (30 Dec 2026): the tenant secrets root and the queue consumer key are sealed
 
+Status: Proposed (a change to the key formats; takes effect when its PR is merged).
+
 The secrets root (TSR) seed file and the queue consumer's private key were plain 32-byte or hex files (mode 0600). Both are long-lived secrets, and the wallet seed is already sealed under a passphrase (ADR-062 §3.2). Both files are now sealed in the same keystore format and with the same prompt, through `tenantkeystore`.
 
 - A new root or consumer key is written sealed. `tenantctl secrets init` and `recover` seal the seed; `queue consumer-key` seals the private key.

@@ -54,7 +54,7 @@ tenant_key="$("$tenantctl" object key --key "$test_dir/wallet.key" 2>/dev/null)"
 [[ "$tenant_key" =~ ^[0-9a-f]{64}$ ]] || fail "no storage public key"
 grant_key_id="$("$tenantctl" object grant-key --key "$test_dir/wallet.key")"
 [[ "$grant_key_id" =~ ^[0-9a-f]{64}$ ]] || fail "no grant key id"
-"$tenantctl" secrets init --root "$test_dir/root.seed" >/dev/null
+head -c 32 /dev/urandom >"$test_dir/root.seed" && chmod 600 "$test_dir/root.seed" # a plain 32-byte root: secrets init now seals it under a passphrase, which these suites do not use
 # The observation key: the Agent seals the logs to its public half, which goes into the grant at submit, and the reader
 # opens them with the keystore. So it is made once, before the first submit.
 printf '%s\n%s\n' suite-107-passphrase suite-107-passphrase \

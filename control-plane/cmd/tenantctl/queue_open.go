@@ -136,6 +136,7 @@ func sealLegacyConsumerKey(path string, seed []byte) {
 		fmt.Fprintf(os.Stderr, "tenantctl: warning: %s is a plaintext consumer key; open it from a terminal once to seal it under a passphrase\n", path)
 		return
 	}
+	fmt.Fprintf(os.Stderr, "tenantctl: %s is a plaintext consumer key; it is sealed under a passphrase now. Losing the passphrase loses this key: a consumer key has no recovery phrase.\n", path)
 	if err := sealAndWrite(seed, path, true); err != nil {
 		fmt.Fprintf(os.Stderr, "tenantctl: warning: %s stays plaintext: %v\n", path, err)
 		return

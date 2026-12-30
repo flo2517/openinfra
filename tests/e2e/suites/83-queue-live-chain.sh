@@ -57,6 +57,10 @@ go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/tenantctl" ./cmd/tenantc
 go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/queuenode" ./cmd/queuenode
 go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/mailbox" ./cmd/mailbox
 tenantctl="$E2E_BIN_DIR/tenantctl"
+# A consumer key is sealed under a passphrase (tenantctl queue consumer-key): every
+# command that opens one reads that passphrase as one line on stdin. Suite-only value.
+consumer_pass="e2e-consumer-passphrase"
+tenantctl_open() { printf '%s\n' "$consumer_pass" | "$tenantctl" "$@"; }
 queuenode="$E2E_BIN_DIR/queuenode"
 
 work="$(mktemp -d)"
@@ -87,7 +91,7 @@ producer_id="$(sed -n 's/^producer_id: *//p' <<<"$pk_out")"
 [[ "$producer_id" =~ ^[0-9a-f]{64}$ ]] || fail "could not read the producer id"
 printf '%s' "$producer_hex" >"$work/producer.hex"
 
-"$tenantctl" queue consumer-key --out "$work/consumer.priv" >"$work/consumer.pub" 2>/dev/null \
+printf '%s\n%s\n' "$consumer_pass" "$consumer_pass" | "$tenantctl" queue consumer-key --out "$work/consumer.priv" >"$work/consumer.pub" 2>/dev/null \
   || fail "tenantctl queue consumer-key failed"
 [[ -s "$work/consumer.pub" ]] || fail "consumer-key printed no public key"
 
@@ -295,7 +299,7 @@ b64() { printf '%s' "$1" | base64 -w0; }
 
 # 3. send, receive, ack
 send 1 "order #1" --first-send
-got="$("$tenantctl" queue receive "${recv[@]}" 2>/dev/null)" || fail "receive 1 failed"
+got="$(tenantctl_open queue receive "${recv[@]}" 2>/dev/null)" || fail "receive 1 failed"
 grep -q "$(b64 'order #1')" <<<"$got" || fail "receive 1 did not return the payload: $got"
 "$tenantctl" queue ack "${common[@]}" --producer-hex "$producer_id" --queue-id "$queue_id" --sequence 1 \
   >"$work/ack1.out" 2>&1 || fail "ack 1 failed: $(cat "$work/ack1.out")"
@@ -321,10 +325,10 @@ log "admission refused for a queue the registry does not hold: ok"
 
 # 4. crash and redelivery: receive without an ack, then receive again
 send 2 "order #2"
-first="$("$tenantctl" queue receive "${recv[@]}" 2>/dev/null)" || fail "receive 2 failed"
+first="$(tenantctl_open queue receive "${recv[@]}" 2>/dev/null)" || fail "receive 2 failed"
 grep -q "$(b64 'order #2')" <<<"$first" || fail "receive 2 did not return the payload"
 sleep 45
-again="$("$tenantctl" queue receive "${recv[@]}" 2>/dev/null)" || fail "redelivery of 2 failed"
+again="$(tenantctl_open queue receive "${recv[@]}" 2>/dev/null)" || fail "redelivery of 2 failed"
 grep -q "$(b64 'order #2')" <<<"$again" || fail "message 2 was not redelivered after the crash: $again"
 "$tenantctl" queue ack "${common[@]}" --producer-hex "$producer_id" --queue-id "$queue_id" --sequence 2 \
   >"$work/ack2.out" 2>&1 || fail "ack 2 failed: $(cat "$work/ack2.out")"
@@ -333,10 +337,10 @@ log "crash and redelivery: ok"
 # 5. dead-letter: receive message 3 without an ack until its receives run out
 send 3 "order #3"
 for n in 1 2 3; do
-  "$tenantctl" queue receive "${recv[@]}" >/dev/null 2>&1 || true
+  tenantctl_open queue receive "${recv[@]}" >/dev/null 2>&1 || true
   sleep 40
 done
-"$tenantctl" queue receive "${recv[@]}" >/dev/null 2>&1 || true
+tenantctl_open queue receive "${recv[@]}" >/dev/null 2>&1 || true
 dead="$("$tenantctl" queue dead-letters "${recv[@]}" 2>/dev/null)" || fail "dead-letters read failed"
 grep -q "$(b64 'order #3')" <<<"$dead" || fail "message 3 is not dead-lettered: $dead"
 log "dead-letter: ok"
@@ -356,7 +360,7 @@ for i in 1 2 3; do
   replica_args+=(--replica "$p@127.0.0.1:$((port + i - 1))")
 done
 set +e
-qout="$("$tenantctl" queue receive "${recv[@]}" --chain-rpc "$chain" --bundle "$work/bundle.bin" "${replica_args[@]}" 2>"$work/quorum.err")"
+qout="$(tenantctl_open queue receive "${recv[@]}" --chain-rpc "$chain" --bundle "$work/bundle.bin" "${replica_args[@]}" 2>"$work/quorum.err")"
 qrc=$?
 set -e
 if [[ "$qrc" == "0" ]]; then
@@ -366,7 +370,7 @@ else
   [[ -s "$work/quorum.err" ]] || fail "quorum read failed without a reason"
   log "quorum read refused: $(tail -1 "$work/quorum.err")"
 fi
-"$tenantctl" queue receive "${recv[@]}" >"$work/plain4.out" 2>/dev/null \
+tenantctl_open queue receive "${recv[@]}" >"$work/plain4.out" 2>/dev/null \
   || fail "plain receive of message 4 failed after the quorum read"
 grep -q "$(b64 'order #4')" "$work/plain4.out" || fail "plain receive of message 4 returned another payload"
 "$tenantctl" queue ack "${common[@]}" --producer-hex "$producer_id" --queue-id "$queue_id" --sequence 4 \
@@ -379,7 +383,7 @@ refused=(--wallet "$tenant_seed" --agent "$queue_agent" --genesis-hex "$genesis"
   --provider-hex "$provider_id" --lease-id "$refused_lease" --queue-id-hex "$queue_id"
   --producer-hex "$producer_id" --queue-id "$queue_id"
   --consumer-private-file "$work/consumer.priv" --producer-pub-file "$work/producer.hex")
-if "$tenantctl" queue receive "${refused[@]}" >"$work/refused.out" 2>&1; then
+if tenantctl_open queue receive "${refused[@]}" >"$work/refused.out" 2>&1; then
   fail "a receive on lease $refused_lease was accepted"
 fi
 log "refusal of a lease the caller does not hold: ok"
