@@ -20941,6 +20941,200 @@ mod tests {
     /// each connection. Needs root, nft, `nf_conntrack_bridge` and
     /// `OPENINFRA_TEST_DOCKER_IMAGE`. Without them it says why and returns;
     /// `OPENINFRA_REQUIRE_NETNS_TESTS=1` turns that skip into a failure.
+    /// SG197: a removed workload's connection record must not carry a reply to the next workload that gets
+    /// the same address. The control: before the next workload's rules are installed, the record is present
+    /// and the reply arrives. After the first installation the record is forgotten and the reply does not.
+    #[tokio::test]
+    async fn docker_integration_security_groups_do_not_pass_a_removed_workloads_replies() {
+        let skip = |reason: &str| {
+            assert!(
+                std::env::var_os("OPENINFRA_REQUIRE_NETNS_TESTS").is_none(),
+                "this test must run here, but: {reason}"
+            );
+            eprintln!("skipped: forgotten connections were not tried: {reason}");
+        };
+        let Ok(image) = std::env::var("OPENINFRA_TEST_DOCKER_IMAGE") else {
+            return skip("OPENINFRA_TEST_DOCKER_IMAGE is not set");
+        };
+        // SAFETY: no arguments, cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            return skip("not root");
+        }
+        let enforcer = SecurityGroupEnforcer::new(Arc::new(SystemCommandRunner));
+        if let Err(error) = enforcer.check_host() {
+            return skip(&error.to_string());
+        }
+
+        fn run(program: &str, args: &[&str]) -> (bool, String) {
+            let output = std::process::Command::new(program)
+                .args(args)
+                .output()
+                .expect("run");
+            let text = [output.stdout, output.stderr].concat();
+            (
+                output.status.success(),
+                String::from_utf8_lossy(&text).trim().to_string(),
+            )
+        }
+        fn must(program: &str, args: &[&str]) -> String {
+            let (done, text) = run(program, args);
+            assert!(done, "{program} {args:?}: {text}");
+            text
+        }
+        struct Cleanup(String, Vec<String>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for container in &self.1 {
+                    run("docker", &["rm", "-f", container]);
+                }
+                run("docker", &["network", "rm", &self.0]);
+            }
+        }
+
+        let network = format!("openinfra-test-{}", Uuid::new_v4());
+        let mut cleanup = Cleanup(network.clone(), Vec::new());
+        must("docker", &["network", "create", &network]);
+        let start = |cleanup: &mut Cleanup, script: &str| {
+            let id = must(
+                "docker",
+                &[
+                    "run",
+                    "-d",
+                    "--init",
+                    "--cap-add",
+                    "NET_ADMIN",
+                    "--network",
+                    &network,
+                    &image,
+                    "sh",
+                    "-c",
+                    script,
+                ],
+            );
+            cleanup.1.push(id.clone());
+            id
+        };
+        let address_of = |container: &str| {
+            let format = "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{.MacAddress}}{{end}}";
+            let text = must("docker", &["inspect", "-f", format, container]);
+            let mut words = text.split_whitespace();
+            let ip = words.next().expect("ip").to_string();
+            let mac = words.next().expect("mac").to_string();
+            (ip, mac)
+        };
+        let pid_of = |container: &str| {
+            must("docker", &["inspect", "-f", "{{.State.Pid}}", container])
+                .parse::<i64>()
+                .expect("pid")
+        };
+        let udp_egress = |port: u16| SecurityGroupRule {
+            direction: SecurityGroupDirection::Egress,
+            protocol: SecurityGroupProtocol::Udp,
+            port_range_min: Some(port),
+            port_range_max: Some(port),
+            remote_ip_prefix: "0.0.0.0/0".to_string(),
+        };
+
+        // The peer receives on its UDP port 7777 and keeps what arrives in /tmp/in.
+        let peer = start(
+            &mut cleanup,
+            "while true; do nc -u -l -p 7777 >> /tmp/in; done",
+        );
+        let (peer_ip, _) = address_of(&peer);
+
+        // The first workload sends from UDP 5353 to the peer, after the rules are in.
+        let first = start(
+            &mut cleanup,
+            &format!("sleep 4; echo hello | nc -u -p 5353 -w 1 {peer_ip} 7777; sleep 3600"),
+        );
+        let (first_ip, first_mac) = address_of(&first);
+        let first_addr =
+            security_group::WorkloadAddress::parse(&first_mac, &first_ip).expect("address");
+        enforcer
+            .apply(
+                std::path::Path::new("/"),
+                pid_of(&first),
+                &first_addr,
+                &[udp_egress(7777)],
+            )
+            .expect("first workload rules");
+        std::thread::sleep(Duration::from_secs(8));
+        assert!(
+            must("docker", &["exec", &peer, "cat", "/tmp/in"]).contains("hello"),
+            "the first workload's datagram did not reach the peer"
+        );
+        let record = run("conntrack", &["-L", "-p", "udp", "-s", &first_ip]).1;
+        println!("record while the first workload lives: {record}");
+
+        // The first workload is removed. Its address goes to the next one.
+        must("docker", &["rm", "-f", &first]);
+        let second = start(
+            &mut cleanup,
+            "while true; do nc -u -l -p 5353 >> /tmp/got; done",
+        );
+        let (second_ip, second_mac) = address_of(&second);
+        assert_eq!(
+            second_ip, first_ip,
+            "the next workload did not get the same address: this row proves nothing"
+        );
+        let second_addr =
+            security_group::WorkloadAddress::parse(&second_mac, &second_ip).expect("address");
+
+        // The control: the record is present, and the peer's reply arrives before any rule.
+        let kept = run("conntrack", &["-L", "-p", "udp", "-d", &second_ip]).1;
+        println!("record before the next workload's rules: {kept}");
+        assert!(
+            kept.contains(&peer_ip),
+            "no connection record for the peer survived the removal, so the next check proves nothing: {kept}"
+        );
+        must(
+            "docker",
+            &[
+                "exec",
+                &peer,
+                "sh",
+                "-c",
+                &format!("echo control | nc -u -p 7777 -w 1 {second_ip} 5353"),
+            ],
+        );
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(
+            must("docker", &["exec", &second, "cat", "/tmp/got"]).contains("control"),
+            "control: the reply does not reach the next workload while its record is kept"
+        );
+        must("docker", &["exec", &second, "sh", "-c", ": > /tmp/got"]);
+
+        // The next workload's rules: the first installation forgets the records of its address.
+        enforcer
+            .apply(
+                std::path::Path::new("/"),
+                pid_of(&second),
+                &second_addr,
+                &[],
+            )
+            .expect("next workload rules");
+        let after = run("conntrack", &["-L", "-p", "udp", "-d", &second_ip]).1;
+        println!("record after the next workload's first installation: {after}");
+        must(
+            "docker",
+            &[
+                "exec",
+                &peer,
+                "sh",
+                "-c",
+                &format!("echo late | nc -u -p 7777 -w 1 {second_ip} 5353"),
+            ],
+        );
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(
+            !must("docker", &["exec", &second, "cat", "/tmp/got"]).contains("late"),
+            "a reply of the removed workload's connection reached the next workload"
+        );
+        println!(
+            "forgotten: a reply of a removed workload's connection does not reach the next one"
+        );
+    }
+
     #[tokio::test]
     async fn docker_integration_security_groups_pass_replies_and_nothing_else() {
         use std::io::{Read, Write};
