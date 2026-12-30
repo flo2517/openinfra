@@ -317,16 +317,25 @@ func (n *Node) producerKeyInForce(caller callerauth.Request, compositePub []byte
 }
 
 // admitProducer is the Append check: the entry's producer must be listed. The list is checked in memory first, so
-// an unlisted producer costs no chain read (CR30-37).
+// an unlisted producer costs no chain read.
 func (n *Node) admitProducer(queueID, compositePub []byte) error {
-	a, err := n.lookupAdmission(queueID)
+	a, err := n.listedProducer(queueID, compositePub)
 	if err != nil {
 		return err
 	}
-	if !a.AllowsProducer(compositePub) {
-		return errors.New("producer is not listed for this queue")
-	}
 	return n.currentAdmission(queueID, a)
+}
+
+// listedProducer finds the queue's admission and refuses a producer it does not list. It reads no chain.
+func (n *Node) listedProducer(queueID, compositePub []byte) (*queueregistry.Admitted, error) {
+	a, err := n.lookupAdmission(queueID)
+	if err != nil {
+		return nil, err
+	}
+	if !a.AllowsProducer(compositePub) {
+		return nil, errors.New("producer is not listed for this queue")
+	}
+	return a, nil
 }
 
 // admitConsumer is the check for Receive, Ack and DeadLetters: the caller must

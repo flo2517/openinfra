@@ -102,7 +102,7 @@ func TestAppendWithUnreadableHeightRefused(t *testing.T) {
 	wantCode(t, err, codes.Unavailable, "append with an unreadable height")
 }
 
-// CR30-37: a producer the owner did not list is refused before the admission
+// A producer the owner did not list is refused before the admission
 // reads the chain. Every append from an unlisted caller used to cost one
 // finalized-height read, including the callers that proved nothing about
 // themselves beyond their signature.
