@@ -80,3 +80,19 @@ func TestSchedulingCallIsTheSetOnChainSchedulingCall(t *testing.T) {
 		t.Fatalf("on = %x, off = %x: the flag byte must be 1 and 0", on, off)
 	}
 }
+
+func TestDescribeGovernanceCallNamesTheEffect(t *testing.T) {
+	on, err := blockchainbridge.DescribeGovernanceCall(blockchainbridge.SetOnChainSchedulingCall(true))
+	if err != nil || !strings.Contains(on, "set_on_chain_scheduling(true)") {
+		t.Fatalf("on: %q, %v", on, err)
+	}
+	var provider [32]byte
+	provider[0] = 7
+	verify, err := blockchainbridge.DescribeGovernanceCall(blockchainbridge.EncodeVerifyProviderCall(provider))
+	if err != nil || !strings.Contains(verify, "Verified") || !strings.Contains(verify, "0x07") {
+		t.Fatalf("verify: %q, %v", verify, err)
+	}
+	if _, err := blockchainbridge.DescribeGovernanceCall([]byte{1, 2, 3}); err == nil {
+		t.Fatal("an unknown call was described instead of refused")
+	}
+}

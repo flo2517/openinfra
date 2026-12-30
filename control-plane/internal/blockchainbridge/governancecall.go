@@ -11,6 +11,7 @@ package blockchainbridge
 // stays the dev-chain path and never reaches these.
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -121,4 +122,26 @@ func ReadFinalizedProviderStatus(ctx context.Context, rpc *RPCClient, provider [
 		return 0, false, err
 	}
 	return view.providerStatus(ctx, provider)
+}
+
+// DescribeGovernanceCall says, in words, what an encoded proposal call does, so
+// a member votes on the effect and not on bytes. It recognizes the two calls
+// this tool proposes and refuses any other shape.
+func DescribeGovernanceCall(call []byte) (string, error) {
+	if bytes.Equal(call, encodeSetOnChainSchedulingCall(true)) {
+		return "set_on_chain_scheduling(true): turn on on-chain scheduling", nil
+	}
+	if bytes.Equal(call, encodeSetOnChainSchedulingCall(false)) {
+		return "set_on_chain_scheduling(false): turn off on-chain scheduling", nil
+	}
+	if len(call) == 2+32+1 && call[0] == providerRegistryPalletIndex && call[1] == setStatusCallIndex {
+		var provider [32]byte
+		copy(provider[:], call[2:34])
+		status := call[34]
+		if status == statusVerified {
+			return fmt.Sprintf("set_status(provider 0x%x, Verified): verify this provider", provider), nil
+		}
+		return fmt.Sprintf("set_status(provider 0x%x, status %d)", provider, status), nil
+	}
+	return "", fmt.Errorf("unrecognized call 0x%x: this tool does not vote on it", call)
 }

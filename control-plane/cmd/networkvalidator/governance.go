@@ -192,7 +192,11 @@ func runGovernance(ctx context.Context, chain *blockchainbridge.RPCClient, regis
 		if p.Proposal.HasVoted(signer) {
 			return fmt.Errorf("this member already voted on proposal %d", id)
 		}
-		fmt.Printf("proposal %d, call 0x%x, proposed by 0x%x\nwill vote %s\n", id, p.Proposal.Call, p.Proposal.Proposer, rest[2])
+		effect, err := blockchainbridge.DescribeGovernanceCall(p.Proposal.Call)
+		if err != nil {
+			return fmt.Errorf("proposal %d: %w", id, err)
+		}
+		fmt.Printf("proposal %d, proposed by 0x%x\neffect: %s\ncall: 0x%x\nwill vote %s\n", id, p.Proposal.Proposer, effect, p.Proposal.Call, rest[2])
 		if opts.dryRun {
 			return nil
 		}
@@ -218,7 +222,11 @@ func runGovernance(ctx context.Context, chain *blockchainbridge.RPCClient, regis
 		if err := checkExecutable(p); err != nil {
 			return fmt.Errorf("proposal %d: %w", id, err)
 		}
-		fmt.Printf("proposal %d, call 0x%x, executable at block %d, finalized head %d\nwill execute it\n", id, p.Proposal.Call, p.Proposal.ExecutableAt, p.Number)
+		effect, err := blockchainbridge.DescribeGovernanceCall(p.Proposal.Call)
+		if err != nil {
+			return fmt.Errorf("proposal %d: %w", id, err)
+		}
+		fmt.Printf("proposal %d, executable at block %d, finalized head %d\neffect: %s\ncall: 0x%x\nwill execute it\n", id, p.Proposal.ExecutableAt, p.Number, effect, p.Proposal.Call)
 		if opts.dryRun {
 			return nil
 		}
@@ -249,7 +257,11 @@ func runGovernance(ctx context.Context, chain *blockchainbridge.RPCClient, regis
 			if p.Proposal.Approved {
 				state = fmt.Sprintf("approved, executable from block %d until block %d", p.Proposal.ExecutableAt, p.Proposal.ExpiresAt)
 			}
-			fmt.Printf("proposal %d: call 0x%x, %d approve, %d reject, %s\n", id, p.Proposal.Call, approve, reject, state)
+			effect, err := blockchainbridge.DescribeGovernanceCall(p.Proposal.Call)
+			if err != nil {
+				effect = err.Error()
+			}
+			fmt.Printf("proposal %d: %s\n  call 0x%x, %d approve, %d reject, %s\n", id, effect, p.Proposal.Call, approve, reject, state)
 		}
 		on, err := blockchainbridge.ReadOnChainSchedulingEnabled(ctx, chain)
 		if err != nil {
