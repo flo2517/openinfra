@@ -8,6 +8,7 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -16,6 +17,34 @@ use sha2::{Digest, Sha256};
 pub const PERIOD_SECONDS: u64 = 24 * 60 * 60;
 /// The finalized-block length of the period.
 pub const PERIOD_BLOCKS: u64 = 28_800;
+/// The test override of the wall-clock period, in seconds. It may only shorten the period: a value that is not a
+/// positive whole number, or one of PERIOD_SECONDS or more, is ignored, and the Agent says so at each start.
+pub const TEST_PERIOD_ENV: &str = "OPENINFRA_KEY_CHANGE_TEST_PERIOD_SECONDS";
+
+/// The wall-clock period in use: PERIOD_SECONDS, or the shorter test period when TEST_PERIOD_ENV is set.
+pub fn period_seconds() -> u64 {
+    static PERIOD: OnceLock<u64> = OnceLock::new();
+    *PERIOD.get_or_init(|| period_from(std::env::var(TEST_PERIOD_ENV).ok().as_deref()))
+}
+
+/// The period a raw override gives. Only a shorter period is used.
+pub fn period_from(raw: Option<&str>) -> u64 {
+    match raw.map(str::trim).map(str::parse::<u64>) {
+        Some(Ok(seconds)) if (1..PERIOD_SECONDS).contains(&seconds) => seconds,
+        _ => PERIOD_SECONDS,
+    }
+}
+
+/// The notice the Agent prints at each start while TEST_PERIOD_ENV is set; None when it is not set.
+pub fn period_override_notice() -> Option<String> {
+    let raw = std::env::var(TEST_PERIOD_ENV).ok()?;
+    let used = period_from(Some(&raw));
+    Some(if used == PERIOD_SECONDS {
+        format!("{TEST_PERIOD_ENV}={raw} is not a shorter period and is ignored: a replaced key keeps its deliveries for 24 hours")
+    } else {
+        format!("{TEST_PERIOD_ENV} is set: a replaced key keeps its deliveries for {used} seconds, not 24 hours. Never set this on a network with customers")
+    })
+}
 
 /// One replaced key of one account, with the digests of the deliveries it applied before the change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,7 +89,7 @@ impl KeyChange {
     /// The period at `now_unix` and the finalized `head_block`. Moves the high-water mark forward only.
     pub fn observe(&mut self, now_unix: u64, head_block: u64) -> Period {
         self.high_water_unix = self.high_water_unix.max(now_unix);
-        let by_time = self.high_water_unix < self.first_seen_unix.saturating_add(PERIOD_SECONDS);
+        let by_time = self.high_water_unix < self.first_seen_unix.saturating_add(period_seconds());
         let by_blocks = head_block < self.changed_at_block.saturating_add(PERIOD_BLOCKS);
         if by_time && by_blocks {
             Period::Open
@@ -175,5 +204,23 @@ mod tests {
         assert_eq!(KeyChange::load(&path).unwrap(), None);
         std::fs::write(&path, b"{not json").unwrap();
         assert!(KeyChange::load(&path).is_err());
+    }
+}
+
+#[cfg(test)]
+mod override_tests {
+    use super::*;
+
+    // The override can only shorten the period. Anything else is the 24 hours.
+    #[test]
+    fn the_test_period_only_shortens_the_period() {
+        assert_eq!(period_from(None), PERIOD_SECONDS);
+        assert_eq!(period_from(Some("120")), 120);
+        assert_eq!(period_from(Some(" 120 ")), 120);
+        assert_eq!(period_from(Some("0")), PERIOD_SECONDS);
+        assert_eq!(period_from(Some("-5")), PERIOD_SECONDS);
+        assert_eq!(period_from(Some("abc")), PERIOD_SECONDS);
+        assert_eq!(period_from(Some("86400")), PERIOD_SECONDS);
+        assert_eq!(period_from(Some("999999")), PERIOD_SECONDS);
     }
 }

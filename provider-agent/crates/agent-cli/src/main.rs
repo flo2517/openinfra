@@ -1800,6 +1800,10 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     };
     let allow_non_public_dev = config.chain.allow_non_public_locators_dev;
     warn_if_unpaid(config.chain.chain_mode, "start");
+    if let Some(notice) = agent_chain::key_change_period::period_override_notice() {
+        warn!("{notice}");
+        eprintln!("WARNING (start): {notice}");
+    }
     // ADR-079: refused before anything starts.
     disk_waiver::check_vm_backend(
         config.executor.vm_enabled,
