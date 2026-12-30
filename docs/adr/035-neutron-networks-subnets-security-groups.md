@@ -411,3 +411,97 @@ confirmed identity/projects is the referenced-not-blocked-on dependency per the 
 number and no open PR claims it).
 
 Refs #170. Refs #25.
+
+## Amendment 1 (2026-12-30): security groups are enforced on the bridge, with connection state (Proposed)
+
+Status: **Proposed**. It waits for the repository owner's decision. The Status section at the top is
+about the original text and is unchanged. No code for this amendment merges before the owner accepts
+it. If accepted, it replaces §3's "Concrete mechanics" points 1 and 3. The fail-closed default, the
+rule vocabulary and the enforcement on the workload's own interface stay.
+
+### The problem
+
+§3 put a default-drop chain of the `netdev` family on the workload's host-side interface. Such a chain
+sees single packets, not connections, and it sees every protocol. Two things follow:
+
+- **ARP is dropped.** Every accept rule needs an IPv4 match, so the workload cannot find the address of
+  its gateway or of a neighbour.
+- **Replies are dropped.** A rule names the destination port in its own direction. The answer to a
+  connection goes back to a port chosen by the client, which no rule names.
+
+So a workload with a security group has no usable network, whatever its rules. For example, with an
+egress rule for TCP 5000-6000 to `0.0.0.0/0`, a connection to a peer's port 5500 times out. This
+fails closed: it is not a leak.
+
+### Decision
+
+1. **One table of the `bridge` family, `openinfra_sg`, two chains for each managed interface.**
+   `from_<interface>` is on the `prerouting` hook and has what the workload sends. `to_<interface>` is
+   on the `postrouting` hook and has what it is about to receive. Together they see traffic to another
+   container on the bridge, to the host, and beyond it. A bridge hook sees the frames of every bridge
+   port on the host. So each chain first accepts the frames of other interfaces, and its last rule
+   drops the rest. A drop *policy* would cut every other container.
+2. **Replies pass.** Both chains accept IPv4 packets whose connection state is `established` or
+   `related` (`related` covers ICMP errors about an accepted connection). A new connection still needs
+   one of the customer's rules. IPv6 stays refused, as before.
+3. **ARP passes, for the workload's own address only.** A workload may send ARP only if the sender
+   fields are the MAC and IPv4 address Docker gave it. ARP towards the workload passes. For the same
+   reason, frames from another MAC, and IPv4 packets from another address, are dropped: a workload that
+   could borrow an address could also join a connection accepted for that address.
+4. **One transaction.** The chains and all their rules are installed in one `nft` run. The kernel takes
+   all of it or none, so no moment exists with half of the rules.
+5. **Upgrade: new first, old after.** The Agent installs the bridge chains, and only then deletes the
+   interface's `netdev` chains. If the install fails, the old chains stay, the workload stays closed,
+   and the failure is reported. The Agent's existing rule then applies: it tries again on each check,
+   and after three failures in a row it stops the workload and keeps its data. If an old chain cannot be
+   deleted, that is a failure too, since the workload would stay cut off.
+6. **No connection tracking, no security groups.** The kernel must be able to track connections on a
+   bridge (`nf_conntrack_bridge`, `CONFIG_NF_CONNTRACK_BRIDGE`). The Agent asks the kernel with a check
+   that changes nothing: at start, where it logs the refusal, before it creates a container that has
+   security groups, and before each application of rules. If the kernel refuses, the Agent refuses the
+   workload and says why. It never falls back to rules without connection state. Workloads without
+   security groups are not concerned. An interface that is not a bridge port is refused too, because
+   these chains would not see its traffic.
+7. **Teardown is no longer implicit.** §3 point 3 relied on the chains going with the interface. A
+   bridge chain matches an interface by name and stays. Once the interface is gone it matches nothing.
+   Each application of rules removes the chains, of both families, whose interface no longer exists.
+8. **Restore.** The periodic check counts the rules as present only if both bridge chains exist and no
+   `netdev` chain of an earlier Agent is left on the interface. Otherwise it applies them again.
+
+### Privilege
+
+None is expected beyond the `CAP_NET_ADMIN` that ADR-025 §3 already grants: the same `nft` command
+works on another table family. The kernel loads the tracking module itself when a rule needs it. That
+the real Agent service needs nothing more is **untested**: the CI test runs as root.
+
+### What this does not cover
+
+- **Workloads without security groups.** They get no chain, so nothing stops one of them from claiming
+  another address on the bridge, that of a protected workload included.
+- **Connections older than the rules.** The rules are applied just after the container starts. A
+  connection opened in that moment is `established` and stays open; the old chains would have cut it.
+  For the same reason, a rule removed from a running workload would not close connections it had
+  accepted. Today rules are only set at deploy.
+- **A refused connection routed by the host.** The host records a connection that it routes to the
+  workload, such as one to a published port, before the bridge refuses it. If the workload then sends
+  from that same port to that same peer, this counts as a reply and passes. So a workload and an
+  outside peer that cooperate can get past the rules for that pair of ports. Between two containers on
+  one bridge this does not happen: a refused connection is never recorded. This comes from reading how
+  the kernel works, not from a test.
+- **More than one Docker network.** A container with security groups must be on exactly one, or its
+  rules are refused.
+
+### Proof required
+
+On a CI runner, as root, with real containers, and with a skip counted as a failure: allowed inbound
+with its reply; refused inbound; allowed outbound; refused outbound; the same rows after an upgrade from
+the old chains and after an Agent restart; and an ARP claim to another address that gets no answer.
+
+### Alternatives
+
+- **Keep `netdev` and accept packets that look like replies** (TCP without a bare SYN, or high ports).
+  Rejected: without state, any peer can make such packets.
+- **The `inet` forward hook.** Traffic between two containers on one bridge reaches it only with
+  `br_netfilter` on, a host setting that the Agent does not own.
+- **Rules inside the container's namespace.** Rejected: a workload that gains `CAP_NET_ADMIN` there
+  could remove them.
