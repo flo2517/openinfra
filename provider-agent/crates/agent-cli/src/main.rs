@@ -3139,7 +3139,17 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                             },
                         )
                         .map_err(|error| anyhow::anyhow!("operator-configured mailboxes: {error}"))?
-                        .with_previous_keys(previous_encryption_keys.clone()),
+                        .with_previous_keys(previous_encryption_keys.clone())
+                        .with_key_changes(
+                            agent_chain::key_change_store::KeyChangeStore::new(
+                                config
+                                    .executor
+                                    .state_path
+                                    .parent()
+                                    .unwrap_or_else(|| std::path::Path::new("."))
+                                    .join("key-changes"),
+                            ),
+                        ),
                     ))
                 }
                 None => None,

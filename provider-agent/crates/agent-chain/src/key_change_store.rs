@@ -8,7 +8,7 @@
 //! [`crate::key_change_period`]). If the chain gives the block of the change, a later version may use it.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
