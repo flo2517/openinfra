@@ -12,10 +12,12 @@ An authority has three keys:
 | Finality key (GRANDPA) | The node's keystore | Votes on finality |
 | Operator key | Offline, never on the server | Replaces the other two |
 
-Three rules:
+Four rules:
 
 - **A key never runs on two machines.** A spare server gets keys of its own. Two machines voting with one key lose the place.
 - **A key never serves two chains**, test networks included.
+- **Never start a node from an old copy of its database with the same keys.** The database holds the votes it already
+  gave, and without them it can vote twice. Sync from the network, and make new keys.
 - Use at least four authorities. With three, finality stops as soon as one is down.
 
 The commands below are those of `networkvalidator`. `SUBSTRATE_RPC_URL` is the RPC address of the node, and
@@ -68,6 +70,8 @@ networkvalidator governance propose-remove-authority <operator-hex> --expect-gen
 ```
 
 A removal is refused when four or fewer remain. To replace an authority of a list of four, admit the new one first.
+The removed authority keeps its node running until `authority show` prints the same, higher list number for the chain and
+for the node: until then its vote may still be needed.
 
 If an operator key is lost, governance gives the place to a new account, with the same keys:
 

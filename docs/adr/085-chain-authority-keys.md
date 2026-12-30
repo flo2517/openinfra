@@ -132,7 +132,7 @@ upgrade has to be given the number that the nodes count.
 
 ## Amendment 1: what the pallet does
 
-Status: Proposed, 2026-12-30. In force from runtime version 49 (`pallet-authorities`, index 28).
+Status: Accepted, 2026-12-30, by the coordinator under the repository owner's delegation. In force from runtime version 49 (`pallet-authorities`, index 28).
 
 1. **Governance adopts the present authorities with one call.** The upgrade changes no list. `adopt` names the operator of
    each authority, repeats the keys the chain has now, and gives the number the nodes count for the list of voters. The

@@ -501,7 +501,7 @@ rounds up to the one of a new bond are refused; a round at the last block of its
 
 ## Amendment 3 (2026-12-30): a penalty needs a bond
 
-Status: Proposed, 2026-12-30. In force from runtime version 49. Changes §2.
+Status: Accepted, 2026-12-30, by the coordinator under the repository owner's delegation. In force from runtime version 49. Changes §2.
 
 - `record_breach` is refused (`NoBond`) when the provider has no bond, or one that is used up. So an open penalty
   always has a bond behind it, placed before the rounds it answers for.
