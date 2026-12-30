@@ -50,6 +50,13 @@ type SNIConfig struct {
 	// set for it, and its own-domain names. Zero means a quarter of MaxConns. It must stay below
 	// MaxConns, so one customer cannot fill the listener.
 	MaxConnsPerCustomer int
+	// MaxNewPerSecond bounds connections admitted per second in total, for every name of the
+	// listener; MaxNewPerSecondPerSource per source (an IPv4 address or an IPv6 /64), and
+	// MaxNewPerSecondPerWidePrefix per IPv6 /48. Zero means 500, 10 and 40. The total is far
+	// above one source's share, so a few sources cannot use it up and shut the others out.
+	MaxNewPerSecond, MaxNewPerSecondPerSource, MaxNewPerSecondPerWidePrefix int
+	// MaxConnsPerWidePrefix bounds live connections per IPv6 /48. Zero means 64.
+	MaxConnsPerWidePrefix int
 }
 
 // Lifetime, idle and dial policy come from each route's Gateway configuration, so
@@ -132,10 +139,15 @@ type SNIListener struct {
 	liveByCustomer map[[32]byte]int
 	hellos         int
 	hellosBySrc    map[string]int
-	helloQ         []*helloSlot // unfinished hellos, oldest first
-	serving        bool
-	own            OwnRoutes // nil: no own-domain names
-	ownGW          *Gateway  // the group gateway that holds the own targets
+	liveByWide     map[string]int
+	// srcNew, wideNew and totalNew count new connections per second.
+	srcNew   map[string]*sniWindow
+	wideNew  map[string]*sniWindow
+	totalNew sniWindow
+	helloQ   []*helloSlot // unfinished hellos, oldest first
+	serving  bool
+	own      OwnRoutes // nil: no own-domain names
+	ownGW    *Gateway  // the group gateway that holds the own targets
 	// denied is what the operator has taken down: no connection is admitted for it.
 	denied TakeDown
 	// group is the customer of the plain routes; zero means not said.
@@ -174,6 +186,18 @@ func NewSNIListener(cfg SNIConfig) (*SNIListener, error) {
 	} else if cfg.MaxConnsPerCustomer >= cfg.MaxConns {
 		return nil, ErrCustomerFillsListener
 	}
+	if cfg.MaxNewPerSecond == 0 {
+		cfg.MaxNewPerSecond = 500
+	}
+	if cfg.MaxNewPerSecondPerSource == 0 {
+		cfg.MaxNewPerSecondPerSource = 10
+	}
+	if cfg.MaxNewPerSecondPerWidePrefix == 0 {
+		cfg.MaxNewPerSecondPerWidePrefix = 40
+	}
+	if cfg.MaxConnsPerWidePrefix == 0 {
+		cfg.MaxConnsPerWidePrefix = 64
+	}
 	host, _, err := net.SplitHostPort(cfg.ListenAddr)
 	if err != nil {
 		return nil, err
@@ -195,6 +219,9 @@ func NewSNIListener(cfg SNIConfig) (*SNIListener, error) {
 		liveBySrc:      map[string]int{},
 		hellosBySrc:    map[string]int{},
 		liveByCustomer: map[[32]byte]int{},
+		liveByWide:     map[string]int{},
+		srcNew:         map[string]*sniWindow{},
+		wideNew:        map[string]*sniWindow{},
 	}, nil
 }
 
@@ -408,6 +435,10 @@ func (l *SNIListener) Serve(ctx context.Context) error {
 			continue
 		}
 		backoff = 5 * time.Millisecond
+		if !l.admitNew(sourceKey(conn.RemoteAddr().String()), time.Now()) {
+			_ = conn.Close() // refused before a byte is read
+			continue
+		}
 		go l.handleSafely(conn)
 	}
 }
@@ -545,7 +576,8 @@ func (l *SNIListener) admitRoute(name, src string, client net.Conn) (*sniConn, *
 	if sc.counted && l.liveByCustomer[sc.customer] >= l.cfg.MaxConnsPerCustomer {
 		return nil, nil, false
 	}
-	if l.live >= l.cfg.MaxConns || l.liveBySrc[src] >= l.cfg.MaxConnsPerSource {
+	if l.live >= l.cfg.MaxConns || l.liveBySrc[src] >= l.cfg.MaxConnsPerSource ||
+		l.liveByWide[wideKey(src)] >= l.cfg.MaxConnsPerWidePrefix {
 		return nil, nil, false
 	}
 	// One name cannot take every connection of the listener: its live connections are capped too.
@@ -557,6 +589,7 @@ func (l *SNIListener) admitRoute(name, src string, client net.Conn) (*sniConn, *
 	if sc.counted {
 		l.liveByCustomer[sc.customer]++
 	}
+	l.liveByWide[wideKey(src)]++
 	rt.conns[sc] = struct{}{}
 	return sc, rt.gw, true
 }
@@ -581,6 +614,10 @@ func (l *SNIListener) release(sc *sniConn) {
 		if l.liveByCustomer[sc.customer]--; l.liveByCustomer[sc.customer] == 0 {
 			delete(l.liveByCustomer, sc.customer)
 		}
+	}
+	wide := wideKey(sc.src)
+	if l.liveByWide[wide]--; l.liveByWide[wide] == 0 {
+		delete(l.liveByWide, wide)
 	}
 }
 
