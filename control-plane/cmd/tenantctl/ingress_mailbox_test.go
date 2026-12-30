@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -612,5 +613,17 @@ func TestAWithdrawalByGatewayFindsASettledOne(t *testing.T) {
 	}
 	if n != 2 {
 		t.Fatalf("chose slot %d, want 2", n)
+	}
+}
+
+// A slot held under a key this wallet does not hold is not refused: it is marked, so its revision still counts as the floor.
+func TestAHeldSlotUnderAReplacedKeyIsNotARefusal(t *testing.T) {
+	view := ingressSlotView{Slot: 0, Held: true, Revision: 7, Frame: []byte{1, 2, 3}}
+	err := verifyIngressView(view, [32]byte{}, 9, [32]byte{})
+	if !errors.Is(err, errHeldUnderOtherKey) {
+		t.Fatalf("a held frame this wallet cannot verify: got %v, want errHeldUnderOtherKey", err)
+	}
+	if err := verifyIngressView(ingressSlotView{Slot: 0, Held: false}, [32]byte{}, 9, [32]byte{}); err != nil {
+		t.Fatalf("an empty slot: %v", err)
 	}
 }

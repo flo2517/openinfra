@@ -209,6 +209,11 @@ func checkHTTPSOrLoopback(raw string) error {
 	return errors.New("the mailbox must be https, or loopback http for tests")
 }
 
+// errHeldUnderOtherKey says a held frame does not verify under this wallet's key: it was signed under a key the
+// customer replaced. The slot is not refused for it: its revision still counts as the floor (a replaced key's
+// frame stays held for its period), and a new declaration must be above it.
+var errHeldUnderOtherKey = errors.New("the frame is held under a key other than this wallet's")
+
 // verifyIngressView checks a frame the mailbox returned, against this wallet, before its
 // revision is used: a frame that does not verify is not counted.
 func verifyIngressView(v ingressSlotView, genesis [32]byte, lease uint64, consumer [32]byte) error {
@@ -217,7 +222,7 @@ func verifyIngressView(v ingressSlotView, genesis [32]byte, lease uint64, consum
 	}
 	parsed, ok := envelopesig.VerifyIngressFrame(genesis, lease, consumer, v.Frame)
 	if !ok {
-		return errors.New("the frame does not verify against this wallet")
+		return errHeldUnderOtherKey
 	}
 	if int(parsed.Slot) != v.Slot {
 		return errors.New("the frame is signed for another slot")
@@ -384,7 +389,6 @@ func readIngressChain(ctx context.Context, f ingressChainFlags, leaseID uint64) 
 		out.wipe()
 		return out, err
 	}
-	consumer := out.consumer.Public().(ed25519.PublicKey)
 	out.headHash, err = client.FinalizedHead(ctx)
 	if err != nil {
 		return out, fmt.Errorf("read the finalized head: %w", err)
@@ -401,7 +405,12 @@ func readIngressChain(ctx context.Context, f ingressChainFlags, leaseID uint64) 
 	if !found {
 		return out, fmt.Errorf("lease %d does not exist at the finalized head: nothing is sent", leaseID)
 	}
-	if !bytes.Equal(out.lease.Consumer[:], consumer) {
+	// After a rotation the wallet acts for its account: the lease's consumer is that account (ADR-045 Amendment 12).
+	if err := client.ActForItsAccount(ctx); err != nil {
+		out.wipe()
+		return out, err
+	}
+	if out.lease.Consumer != client.Account() {
 		out.wipe()
 		return out, errors.New("the wallet is not this lease's consumer: nothing is sent")
 	}
@@ -517,7 +526,7 @@ func planIngressSend(ctx context.Context, cf ingressChainFlags, s ingressSend) (
 		if err != nil {
 			return ingressPlan{}, err
 		}
-		if err := verifyIngressView(views[n], chain.genesis, s.lease, consumer); err != nil {
+		if err := verifyIngressView(views[n], chain.genesis, s.lease, consumer); err != nil && !errors.Is(err, errHeldUnderOtherKey) {
 			return ingressPlan{}, fmt.Errorf("slot %d: %w; nothing is sent", n, err)
 		}
 	}
