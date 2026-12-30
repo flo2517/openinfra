@@ -108,11 +108,13 @@ func (n *Node) doHeldEntry(msg []byte) (proto.Message, error) {
 	if err := compositesig.Verify(q.CompositePublicKey, queuequery.Context, queuequery.Core(&q), q.QuerySignature); err != nil {
 		return nil, status.Error(codes.PermissionDenied, err.Error())
 	}
-	if err := n.admitProducer(q.QueueId, q.CompositePublicKey); err != nil {
-		return nil, status.Error(codes.PermissionDenied, err.Error())
-	}
+	// The rate limit comes before the admission: a listed producer's query
+	// costs a chain read there, and a flood must not reach the chain unbounded.
 	if !n.held.allow(now, producer) {
 		return nil, status.Error(codes.ResourceExhausted, "held-entry queries are rate-limited; retry later")
+	}
+	if err := n.admitProducer(q.QueueId, q.CompositePublicKey); err != nil {
+		return nil, status.Error(codes.PermissionDenied, err.Error())
 	}
 	n.gate.Lock()
 	defer n.gate.Unlock()
