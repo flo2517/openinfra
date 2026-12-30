@@ -1279,9 +1279,10 @@ signature checked inside a call reads the present key. A rotation followed by an
 key in the same block is refused. The transaction version moves with this step.
 
 The rotation returns the outgoing key's balance to the identity (not at the first rotation, where the
-identity's own account is that key), then moves a bounded amount to the new key for fees. That amount
-and the burn come from the identity's free balance. The rotation never fails for the fee amount, which
-shrinks to what is there. An identity whose balance is all held needs funds sent to it first.
+identity's own account is that key), then moves up to 250 units to the new key for fees (ADR-046 Amendment 3:
+what an order withdraws at signing has to fit). That amount and the burn come from the identity's free
+balance. The rotation never fails for the fee amount, which shrinks to what is there. An identity whose
+balance is all held needs funds sent to it first.
 
 ### History and price
 

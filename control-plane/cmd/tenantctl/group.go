@@ -4,8 +4,8 @@ package main
 // signed by the tenant's own wallet key, like `submit`. Each replica is a
 // workload with its own lease, funded and committed by the chain as a single
 // lease is. The command prints the plan (commitment, replicas, deposits, free
-// balance) before it signs anything, refuses when the balance cannot hold the
-// deposits, and reports success only once the group record is finalized and
+// balance) before it signs anything, refuses when the balance cannot cover the
+// highest fee and the deposits, and reports success only once the group record is finalized and
 // every replica's envelope is delivered.
 
 import (
@@ -197,6 +197,7 @@ func runScheduleGroup(args []string, out, errOut io.Writer) error {
 	}
 	perReplica := tenantclient.GroupDepositPerReplica(len(locators))
 	total := perReplica * uint64(n)
+	needed := tenantclient.RequiredGroupBalance(n, len(locators))
 
 	fmt.Fprintf(out, "replica group: %d replica(s), commitment %x\n", n, commitment)
 	for i := range ids {
@@ -206,11 +207,11 @@ func runScheduleGroup(args []string, out, errOut io.Writer) error {
 	fmt.Fprintf(out, "locators:      %s\n", strings.Join(locators, ", "))
 	fmt.Fprintf(out, "deposit:       %d per replica, %d in total (held per lease, released when the lease ends)\n", perReplica, total)
 	fmt.Fprintf(out, "free balance:  %d\n", free)
-	fmt.Fprintln(out, "transaction fee: added by the chain on top of the deposit; not shown (this client does not compute it)")
+	fmt.Fprintf(out, "at signing:    %d free are needed: the highest fee the chain can ask, most of which it gives back in the same block, and the deposit\n", needed)
 	if placed {
 		fmt.Fprintln(out, "already placed: this request is on chain; resuming delivery (no deposit check, no second signature or fee)")
-	} else if free < total {
-		return fmt.Errorf("the free balance %d cannot hold the %d deposit: fund the account first (tenantctl balance; deployments/scripts/fund-dev-providers.sh)", free, total)
+	} else if err := tenantclient.CheckOrderBalance(free, needed); err != nil {
+		return err
 	}
 
 	result, err := tenantclient.SubmitGroup(ctx, client, submit)
