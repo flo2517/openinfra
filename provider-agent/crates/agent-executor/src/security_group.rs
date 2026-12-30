@@ -354,7 +354,7 @@ impl SecurityGroupEnforcer {
             && Side::BOTH
                 .iter()
                 .all(|side| self.chain_has(&veth, *side, |line| line == "drop"))
-            && !OLD_CHAINS.iter().any(|prefix| old(&prefix)))
+            && !OLD_CHAINS.iter().any(old))
     }
 
     /// The chains of the table in `family`; none when nft cannot list it, which
