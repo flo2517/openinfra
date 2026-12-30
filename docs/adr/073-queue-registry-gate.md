@@ -144,8 +144,8 @@ no queue exists yet on a real network, so no migration is needed.
 Status: Proposed. No code lands before it is accepted. It answers the question the Decision left open ("no deposit in this gate") with
 the rule of ADR-046 §3: state that stays in storage needs a refundable deposit.
 
-1. **The deposit.** `register` holds 10 units from the owner's free balance, under a hold reason of the pallet's own. That is what an
-   encryption key costs to store, for a record of about the same size. Without the balance the call is refused
+1. **The deposit.** `register` holds 10 units from the owner's free balance, under a hold reason of the pallet's own. It is the
+   amount the other deposits of ADR-046 §3 start from (an order, an encryption key, a member of a private network). Without the balance the call is refused
    (`InsufficientFreeBalance`). `update_commitment` and `retire` hold nothing more.
 2. **Getting it back.** A new call, `remove` (index 3), is for the owner of a retired queue. It deletes the record, gives the deposit back
    and frees one of the owner's 64 places. An active queue is refused (`NotRetired`): it has to be retired first.
