@@ -21391,27 +21391,6 @@ mod tests {
 
         // The first workload is removed. Its address goes to the next one.
         must("docker", &["rm", "-f", &first]);
-        // Docker clears the connection records of an address when its container leaves the network. The
-        // record the removal cleared is put back with the same five values, so the Agent's clearing is
-        // proved on a record that is there, whoever left it. The guard below still stops the row if it is absent.
-        must(
-            "conntrack",
-            &[
-                "-I",
-                "-p",
-                "udp",
-                "-s",
-                &peer_ip,
-                "-d",
-                &first_ip,
-                "--sport",
-                "5353",
-                "--dport",
-                "7777",
-                "--timeout",
-                "120",
-            ],
-        );
         let second = start(
             &mut cleanup,
             "while true; do nc -u -l -p 5353 >> /tmp/got; done",
@@ -21424,12 +21403,36 @@ mod tests {
         let second_addr =
             security_group::WorkloadAddress::parse(&second_mac, &second_ip).expect("address");
 
+        // Docker clears the records of an address when its container leaves the network. The first
+        // workload's record is put back as it was, so what the Agent clears is really there.
+        let put_back = || {
+            must(
+                "conntrack",
+                &[
+                    "-I",
+                    "-p",
+                    "udp",
+                    "-s",
+                    &first_ip,
+                    "-d",
+                    &peer_ip,
+                    "--sport",
+                    "5353",
+                    "--dport",
+                    "7777",
+                    "--timeout",
+                    "120",
+                ],
+            )
+        };
+        put_back();
+
         // The control: the record is present, and the peer's reply arrives before any rule.
-        let kept = run("conntrack", &["-L", "-p", "udp", "-d", &second_ip]).1;
+        let kept = run("conntrack", &["-L", "-p", "udp", "-s", &second_ip]).1;
         println!("record before the next workload's rules: {kept}");
         assert!(
             kept.contains(&peer_ip),
-            "no connection record for the peer survived the removal, so the next check proves nothing: {kept}"
+            "the first workload's connection record is not there, so the next check proves nothing: {kept}"
         );
         must(
             "docker",
@@ -21457,8 +21460,12 @@ mod tests {
                 &[],
             )
             .expect("next workload rules");
-        let after = run("conntrack", &["-L", "-p", "udp", "-d", &second_ip]).1;
+        let after = run("conntrack", &["-L", "-p", "udp", "-s", &second_ip]).1;
         println!("record after the next workload's first installation: {after}");
+        assert!(
+            !after.contains(&peer_ip),
+            "the record is still there: {after}"
+        );
         must(
             "docker",
             &[
@@ -21473,6 +21480,28 @@ mod tests {
         assert!(
             !must("docker", &["exec", &second, "cat", "/tmp/got"]).contains("late"),
             "a reply of the removed workload's connection reached the next workload"
+        );
+
+        // With the record back, the same datagram passes: its absence is what stopped the last one.
+        run(
+            "conntrack",
+            &["-D", "-p", "udp", "-s", &peer_ip, "-d", &second_ip],
+        );
+        put_back();
+        must(
+            "docker",
+            &[
+                "exec",
+                &peer,
+                "sh",
+                "-c",
+                &format!("echo again | nc -u -p 7777 -w 1 {second_ip} 5353"),
+            ],
+        );
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(
+            must("docker", &["exec", &second, "cat", "/tmp/got"]).contains("again"),
+            "the datagram is stopped even with the record, so the last check proves nothing"
         );
         println!(
             "forgotten: a reply of a removed workload's connection does not reach the next one"
