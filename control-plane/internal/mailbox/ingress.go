@@ -250,6 +250,10 @@ func (s *Server) putIngress(w http.ResponseWriter, r *http.Request, leaseID uint
 		writeError(w, http.StatusBadRequest, ErrIngressFrame.Error())
 		return
 	}
+	proven, ok := s.provePut(w, r)
+	if !ok {
+		return
+	}
 	facts, exists, signer, err := s.validator.LeaseSigner(r.Context(), leaseID)
 	if err != nil {
 		s.log.Warn("PutIngress validation failed (chain unavailable); refusing", "lease_id", leaseID, "err", err)
@@ -281,6 +285,7 @@ func (s *Server) putIngress(w http.ResponseWriter, r *http.Request, leaseID uint
 		writeError(w, http.StatusForbidden, ErrIngressConsumer.Error())
 		return
 	}
+	proven()
 	frame, ok := envelopesig.VerifyIngressFrame(genesis, leaseID, signer, body)
 	if !ok {
 		writeError(w, http.StatusForbidden, ErrIngressSignature.Error())
