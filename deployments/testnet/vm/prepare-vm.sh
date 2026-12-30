@@ -4,12 +4,20 @@
 # quotas that Docker's overlay2 needs, installs Docker, the log limits, the address
 # pool, and the VM's own firewall. It writes no secret and no key.
 #
-# Usage (inside the VM):  sudo DATA_DEV=/dev/vdb bash prepare-vm.sh
-# Safe to run again: each step checks what is already there.
+# Usage (inside the VM):
+#   sudo DATA_DEV=/dev/vdb HOST_ADDRESSES="203.0.113.7" bash prepare-vm.sh
+# HOST_ADDRESSES: the public IPv4 addresses the host answers on, separated by spaces.
+# Safe to run again: each step checks what is already there. Docker is restarted, so the
+# containers stop for a moment.
+#
+# This firewall is a second line only: root in the VM can remove it, and a provider's Agent
+# is as strong as root. The host must refuse the same traffic itself: host-guard.sh, run on
+# the host before this VM runs anything.
 set -euo pipefail
 
 DATA_DEV=${DATA_DEV:-/dev/vdb}
 GATEWAY=${GATEWAY:-192.168.250.1}   # the host's bridge address: DNS and the operator's SSH
+HOST_ADDRESSES=${HOST_ADDRESSES:?the public IPv4 addresses of the host, separated by spaces}
 
 if [ "$(id -u)" != 0 ]; then
   echo "run as root (sudo)" >&2
@@ -17,6 +25,20 @@ if [ "$(id -u)" != 0 ]; then
 fi
 if [ ! -b "$DATA_DEV" ]; then
   echo "$DATA_DEV is not a block device" >&2
+  exit 1
+fi
+
+for address in $GATEWAY $HOST_ADDRESSES; do
+  if ! [[ $address =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+    echo "$address is not an IPv4 address" >&2
+    exit 1
+  fi
+done
+# The interface that leaves the VM. The firewall is written on it, so it holds for every
+# container network, whatever its addresses are.
+UPLINK=$(ip -4 -o route get "$GATEWAY" | sed -n 's/.* dev \([^ ]*\).*/\1/p')
+if ! [[ $UPLINK =~ ^e[a-z0-9]+$ ]]; then
+  echo "the interface towards $GATEWAY is '$UPLINK': expected the VM's Ethernet interface" >&2
   exit 1
 fi
 
@@ -67,31 +89,41 @@ if [ "$(docker info -f '{{.Driver}}')" != overlay2 ]; then
   echo "Docker does not use overlay2" >&2
   exit 1
 fi
-usermod -aG docker openinfra 2>/dev/null || true
+usermod -aG docker openinfra   # the operator's account, which already has sudo
 
 # 3. SSH: keys only, no root login. The operator logs in as openinfra from the host.
 install -d -m 0755 /etc/ssh/sshd_config.d
-cat > /etc/ssh/sshd_config.d/90-openinfra.conf <<'SSHD'
+# sshd keeps the FIRST value it reads, and cloud-init may write 50-cloud-init.conf.
+cat > /etc/ssh/sshd_config.d/00-openinfra.conf <<'SSHD'
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 PermitRootLogin no
 SSHD
+install -d -m 0755 /run/sshd
 sshd -t
+for setting in 'passwordauthentication no' 'kbdinteractiveauthentication no' 'permitrootlogin no'; do
+  if ! sshd -T | grep -x "$setting" >/dev/null; then
+    echo "sshd does not apply '$setting'" >&2
+    exit 1
+  fi
+done
 systemctl reload ssh 2>/dev/null || systemctl reload sshd
 
-# 4. The VM's own firewall, in its own table (Docker's rules are not touched).
-#    Inbound: SSH and DHCP answers from the host only. Outbound: the host's DNS only
-#    to private addresses; the private ranges (the host, the LAN, the other VMs, the
-#    ZeroTier range 172.16/12) are refused. Containers are refused the same ranges
-#    when they forward to them.
+# 4. The VM's own firewall, in its own table (Docker's rules and the Agent's isolation table
+#    are not touched).
+#    Inbound: SSH and DHCP answers from the host only; no new connection from outside reaches
+#    a container. Outbound: the host's DNS is the only private address; the private ranges
+#    (the host, the LAN, the other VMs, a VPN's range) and the host's public addresses are
+#    refused, for the VM and for every container, whatever source address it writes.
+#    IPv6 does not leave the VM.
 cat > /etc/nftables.conf <<NFT
 #!/usr/sbin/nft -f
-add table inet openinfra_vm
-flush table inet openinfra_vm
-table inet openinfra_vm {
-  set private_ranges {
-    type ipv4_addr; flags interval;
-    elements = { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 }
+add table inet openinfra_host
+delete table inet openinfra_host
+table inet openinfra_host {
+  set refused {
+    type ipv4_addr; flags interval; auto-merge;
+    elements = { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, 224.0.0.0/4, 240.0.0.0/4, ${HOST_ADDRESSES// /, } }
   }
   chain input {
     type filter hook input priority 0; policy drop;
@@ -99,30 +131,39 @@ table inet openinfra_vm {
     ct state established,related accept
     ct state invalid drop
     icmp type echo-request accept
-    ip saddr $GATEWAY tcp dport 22 accept
-    ip saddr $GATEWAY udp sport 67 udp dport 68 accept
+    iifname "$UPLINK" ip saddr $GATEWAY tcp dport 22 accept
+    iifname "$UPLINK" ip saddr $GATEWAY udp sport 67 udp dport 68 accept
   }
   chain output {
     type filter hook output priority 0; policy accept;
-    oif lo accept
+    oifname != "$UPLINK" accept
     ct state established,related accept
-    udp dport 67 accept
-    ip daddr $GATEWAY udp dport 53 accept
-    ip daddr $GATEWAY tcp dport 53 accept
-    ip daddr @private_ranges drop
+    udp sport 68 udp dport 67 accept
+    ip daddr $GATEWAY meta l4proto { tcp, udp } th dport 53 accept
+    ip daddr @refused drop
+    meta nfproto ipv6 drop
   }
   chain forward {
-    type filter hook forward priority 0; policy accept;
+    type filter hook forward priority 0; policy drop;
     ct state established,related accept
-    ip saddr 198.18.0.0/16 ip daddr $GATEWAY udp dport 53 accept
-    ip saddr 198.18.0.0/16 ip daddr $GATEWAY tcp dport 53 accept
-    ip saddr 198.18.0.0/16 ip daddr @private_ranges drop
+    iifname "$UPLINK" drop
+    oifname != "$UPLINK" accept
+    ip daddr $GATEWAY meta l4proto { tcp, udp } th dport 53 accept
+    ip daddr @refused drop
+    meta nfproto ipv4 accept
   }
 }
 NFT
 nft -c -f /etc/nftables.conf
-nft -f /etc/nftables.conf
-systemctl enable --now nftables.service
+# The packaged unit empties every table when it stops, Docker's and the Agent's isolation included.
+install -d -m 0755 /etc/systemd/system/nftables.service.d
+cat > /etc/systemd/system/nftables.service.d/openinfra.conf <<'UNIT'
+[Service]
+ExecStop=
+UNIT
+systemctl daemon-reload
+systemctl enable nftables.service
+systemctl restart nftables.service
 
 # 5. A marker for the next steps (contains no secret).
 install -d -m 0755 /etc/openinfra
