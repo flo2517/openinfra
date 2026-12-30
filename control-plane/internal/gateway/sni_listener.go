@@ -84,6 +84,10 @@ type sniConn struct {
 	closed  bool
 	lease   uint64
 	leased  bool
+	// account is the customer the connection is served for; known says whether it was read. Set
+	// with the route on a plain name, with the lease on an own name. Guarded by SNIListener.mu.
+	account [32]byte
+	known   bool
 }
 
 // OwnRoutes gives the live own-domain leases of a name, proven and not revoked,
@@ -98,13 +102,13 @@ type OwnRoutes interface {
 	// PreviousDigest is the digest a renewal replaced on a lease, with its expiry block, while it
 	// is still valid. The listener dials once more with it when the Agent refuses the present one.
 	PreviousDigest(name string, lease uint64) ([32]byte, uint64, bool)
+	// OwnAccount is the customer whose declaration put a name on a lease.
+	OwnAccount(name string, lease uint64) ([32]byte, bool)
 }
 
 // SNIListener routes connections by exact server name.
 type SNIListener struct {
-	cfg SNIConfig
-	// denied are the names the operator has taken down: no route is made for them.
-	denied map[string]struct{}
+	cfg    SNIConfig
 	panics panicLog
 
 	mu          sync.Mutex
@@ -119,6 +123,10 @@ type SNIListener struct {
 	serving     bool
 	own         OwnRoutes // nil: no own-domain names
 	ownGW       *Gateway  // the group gateway that holds the own targets
+	// denied is what the operator has taken down: no connection is admitted for it.
+	denied TakeDown
+	// group is the customer of the plain routes; zero means not said.
+	group [32]byte
 }
 
 // helloSlot is one connection that has not finished its hello.
@@ -168,7 +176,6 @@ func NewSNIListener(cfg SNIConfig) (*SNIListener, error) {
 		routes:      map[string]*sniRoute{},
 		liveBySrc:   map[string]int{},
 		hellosBySrc: map[string]int{},
-		denied:      map[string]struct{}{},
 	}, nil
 }
 
@@ -235,9 +242,6 @@ func (l *SNIListener) SetRoute(name string, gw *Gateway) error {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if _, taken := l.denied[name]; taken {
-		return ErrNameDenied
-	}
 	if rt, ok := l.routes[name]; ok {
 		rt.gw = gw
 		return nil
@@ -440,7 +444,7 @@ func (l *SNIListener) admitRoute(name, src string, client net.Conn) (*sniConn, *
 	if l.stopped {
 		return nil, nil, false
 	}
-	if _, taken := l.denied[name]; taken {
+	if l.denied.name(name) {
 		return nil, nil, false
 	}
 	rt := l.routes[name]
@@ -451,6 +455,13 @@ func (l *SNIListener) admitRoute(name, src string, client net.Conn) (*sniConn, *
 		rt = &sniRoute{gw: ownGW, conns: map[*sniConn]struct{}{}, own: true}
 		l.routes[name] = rt
 	}
+	sc := &sniConn{src: src, rt: rt, client: client}
+	if !rt.own {
+		sc.account, sc.known = l.group, l.group != [32]byte{}
+		if l.denied.account(sc.account, sc.known) {
+			return nil, nil, false
+		}
+	}
 	if l.live >= l.cfg.MaxConns || l.liveBySrc[src] >= l.cfg.MaxConnsPerSource {
 		return nil, nil, false
 	}
@@ -458,7 +469,6 @@ func (l *SNIListener) admitRoute(name, src string, client net.Conn) (*sniConn, *
 	if len(rt.conns) >= l.cfg.MaxConnsPerName {
 		return nil, nil, false
 	}
-	sc := &sniConn{src: src, rt: rt, client: client}
 	l.live++
 	l.liveBySrc[src]++
 	rt.conns[sc] = struct{}{}
@@ -735,16 +745,28 @@ func (l *SNIListener) ownCandidates(name string) []uint64 {
 
 // setLease records the lease a connection uses before its dial. An own-domain
 // connection then checks the name's live leases again: a revocation that ran before
-// the record is caught there, one that ran after it closes the connection.
+// the record is caught there, one that ran after it closes the connection. The same
+// holds for a customer taken down: the account is recorded and checked under one lock.
 func (l *SNIListener) setLease(sc *sniConn, name string, lease uint64) bool {
 	l.mu.Lock()
-	if sc.closed {
+	src := l.own
+	own := sc.rt.own
+	l.mu.Unlock()
+	var account [32]byte
+	var known bool
+	if own && src != nil {
+		account, known = src.OwnAccount(name, lease) // read outside the listener's lock, like the table
+	}
+	l.mu.Lock()
+	if sc.closed || own && l.denied.account(account, known) {
 		l.mu.Unlock()
 		return false
 	}
 	sc.lease = lease
 	sc.leased = true
-	own := sc.rt.own
+	if own {
+		sc.account, sc.known = account, known
+	}
 	l.mu.Unlock()
 	if !own {
 		return true

@@ -64,7 +64,7 @@ func run() error {
 	routeAddr := flags.String("listen", "127.0.0.1:8443", "the route listen address (loopback only)")
 	sniAddr := flags.String("sni-listen", "", "an optional SNI listen address (loopback only)")
 	sniName := flags.String("sni-name", "", "with --sni-listen: the one host name routed to this gateway's route")
-	takeDownFile := flags.String("take-down-file", "", "with --sni-listen: a list of host names taken down, read again every 30 s; a line that is not a host name keeps the list in force")
+	takeDownFile := flags.String("take-down-file", "", "with --sni-listen: the names (exact host names) and customers (\"account <hex>\") taken down there, one per line. Read before serving (a list that is missing or wrong stops the start) and again every 30 s (then the list in force stays). It does not cover --listen")
 	revisionsFile := flags.String("revisions", "gateway-revisions.log", "the revision store file")
 	statementPins := flags.String("statement-pins", "gateway-statement-pins.json", "the file pinning each provider's composite key, written atomically (ADR-069)")
 	ownDomain := flags.Bool("own-domain", false, "serve the own-domain intake (ADR-082). Off by default: no name opens without its DNS checks, which are not built yet")
