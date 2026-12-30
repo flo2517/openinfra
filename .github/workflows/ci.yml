@@ -700,6 +700,18 @@ jobs:
       - name: Check on-chain scheduling Compose wiring
         if: steps.guard.outputs.run == 'true'
         run: deployments/tests/onchain-scheduling-compose.sh
+      - name: Run the e2e helper self-tests (no Docker)
+        if: steps.guard.outputs.run == 'true'
+        # These checks ran only by hand before. They need no Docker and no
+        # network. chain-source-selftest.sh is left out: it reads the repo's
+        # .env and a live chain.
+        run: |
+          set -euo pipefail
+          for t in tests/e2e/lib/genesis_gate_test.sh tests/e2e/lib/line_sequence_test.sh \
+                   tests/e2e/lib/probe_image_test.sh tests/e2e/lib/test_k67_results.sh; do
+            bash "$t"
+          done
+          (cd tests/e2e/tools && python3 -m unittest test_image_store)
       - name: Start Postgres via the real Compose stack
         if: steps.guard.outputs.run == 'true'
         # This suite deliberately drives against the actual Compose
