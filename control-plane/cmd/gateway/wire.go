@@ -287,7 +287,7 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 		a.ownLn = oln
 	}
 	if s.sniAddr != "" {
-		sni, err := gateway.NewSNIListener(gateway.SNIConfig{Enabled: true, ListenAddr: s.sniAddr})
+		sni, err := gateway.NewSNIListener(gateway.SNIConfig{Enabled: true, ListenAddr: s.sniAddr, OtherConns: gw.MaxConns()})
 		if err != nil {
 			_ = revisions.Close()
 			_ = ln.Close()

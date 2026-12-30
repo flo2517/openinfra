@@ -386,7 +386,7 @@ volumes_before="$(docker volume ls -q | { grep -vE '^[0-9a-f]{64}$' || true; } |
 third_lease="$(grep -oE 'lease[ =:]+[0-9]+' "$work/off-create.txt" | grep -oE '[0-9]+' | head -1 || true)"
 [[ -n "$third_lease" ]] || fail "the new database's order names no lease (see $work/off-create.txt)"
 # The Agent received this order and refused it because of the switch, not for another reason.
-wait_until 180 3 "the Agent refuses the new database because of the switch" bash -c "grep -F 'the database path is not enabled on this Agent' '$agent_dir/start.log' | grep -q 'lease_id=$third_lease'" \
+wait_until 180 3 "the Agent refuses the new database because of the switch" bash -c "grep -F 'managed databases are off on this Agent' '$agent_dir/start.log' | grep -q 'lease_id=$third_lease'" \
   || fail "the Agent did not refuse the new database for the switch (lease $third_lease)"
 sleep 60
 third_status="$("$tenantctl" status --chain "$chain" --lease-id "$third_lease" 2>/dev/null)" \
@@ -399,6 +399,15 @@ if docker ps -aq --filter "label=openinfra.database-name=$third_wid" | grep -q .
 fi
 if [[ "$(docker volume ls -q | { grep -vE '^[0-9a-f]{64}$' || true; } | sort)" != "$volumes_before" ]]; then
   fail "a volume was made for the new database with the switch off"
+fi
+
+log "5c. with the switch off, the held database's own lease is not refused: its customer connects and no refusal names it"
+# The Agent does not deliver a lease again while it holds its record, so this row does not force a delivery: it checks
+# that no refusal names the held lease and that its customer still connects. Row 5 above proves the refusal's text.
+wait_until 180 5 "the customer connects with the switch off" read_row "$customer" \
+  || fail "the customer cannot read its row with the switch off"
+if grep -F 'managed databases are off on this Agent' "$agent_dir/start.log" | grep -q "lease_id=$db_lease"; then
+  fail "the held database's lease (lease $db_lease) is refused with the switch off"
 fi
 
 log "5b. removal is refused while the lease is open"
@@ -445,8 +454,8 @@ before_remove="$(settle_balance)" || fail "the balance does not settle after the
   >"$work/remove.txt" 2>&1 || fail "remove-record was refused after the lease ended (see $work/remove.txt)"
 after_remove="$(settle_balance)" || fail "the balance does not settle after the removal"
 moved=$(( after_remove - before_remove ))
-# The deposit is 10 units and the removal's fee is 2 (measured on the local chain): the net is +8.
-[[ "$moved" -eq 8 ]] || fail "the removal moved $moved units, expected +8 (the deposit of 10 minus the fee of 2)"
+# The deposit is 10 units and the removal's fee is 4 (runtime test the_prices_of_a_tenants_calls): the net is +6.
+[[ "$moved" -eq 6 ]] || fail "the removal moved $moved units, expected +6 (the deposit of 10 minus the fee of 4)"
 # The answer is on stdout; the plaintext-seed warning is on stderr and is not part of the answer.
 held="$("$tenantctl" database record-held --dir "$db_dir" --wallet "$work/owner.key" --chain "$chain" 2>/dev/null)" \
   || fail "the record cannot be read after the removal: $held"

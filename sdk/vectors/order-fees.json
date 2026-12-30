@@ -1,0 +1,5 @@
+{
+  "note": "the most a tenant's order can cost, in units: the fee the runtime withdraws at signing, before it gives back what the order did not use (ADR-046 Amendment 3). groups: 1 to 8 replicas",
+  "order": 211,
+  "groups": [253, 301, 349, 398, 446, 495, 543, 590]
+}

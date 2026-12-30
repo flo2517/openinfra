@@ -226,7 +226,8 @@ impl FinalityTracker {
 /// dispute ruling names the score (ADR-018 Amendment 2) and an ended lease says
 /// why (ADR-045 Amendment 10); no call this Agent signs changes. 45 -> 46: a
 /// ruling that upholds a dispute sets the score (ADR-018 Amendment 3).
-pub const EXPECTED_SPEC_VERSION: u32 = 46;
+/// 46 -> 47: what a signed call costs (ADR-046 Amendment 3).
+pub const EXPECTED_SPEC_VERSION: u32 = 47;
 pub const EXPECTED_TRANSACTION_VERSION: u32 = 29;
 
 /// The runtime version pair an Agent build was compiled for (see

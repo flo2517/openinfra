@@ -112,6 +112,8 @@ use tracing::{info, warn};
 
 use crate::codec::{self, Lease, LeaseState, SchedulingRecord};
 use crate::hybridkem::{self, PrivateKey};
+use crate::key_change_period::{self as key_period, KeyChange};
+use crate::key_change_store::KeyChangeStore;
 use crate::previous_keys::PreviousKeys;
 use crate::verifier::{ChainError, ChainVerifier};
 
@@ -506,6 +508,9 @@ pub struct SpecDelivery {
     verifier: Arc<dyn ChainVerifier>,
     private_key: Arc<PrivateKey>,
     previous_keys: PreviousKeys,
+    /// ADR-044 Amendment 10: the keys in force and the deliveries applied under them. None keeps the
+    /// layer and log-grant parts to the key in force alone.
+    key_changes: Option<KeyChangeStore>,
     channel: Mailboxes,
     handler: Arc<dyn VerifiedSpecHandler>,
     /// PQ4: the leases whose deploy runs in a task, from the hand-off until the task ends. A lease is
@@ -617,6 +622,13 @@ impl SpecDelivery {
         self
     }
 
+    /// ADR-044 Amendment 10: the store of the keys in force, which lets a delivery applied under a replaced
+    /// key stay valid for its period.
+    pub fn with_key_changes(mut self, store: KeyChangeStore) -> Self {
+        self.key_changes = Some(store);
+        self
+    }
+
     /// Opens with the current key, then with the replaced ones.
     fn open_envelope(
         &self,
@@ -647,6 +659,7 @@ impl SpecDelivery {
             verifier,
             private_key: Arc::new(private_key),
             previous_keys: PreviousKeys::default(),
+            key_changes: None,
             handler,
             deploying: Arc::new(StdMutex::new(HashSet::new())),
             slots: Arc::new(tokio::sync::Semaphore::new(DELIVERY_TASKS)),
@@ -813,7 +826,7 @@ impl SpecDelivery {
         &self,
         lease_id: u64,
         this_provider: [u8; 32],
-    ) -> Result<Option<crate::log_grant_part::LogGrantPart>, ChainError> {
+    ) -> Result<Option<(crate::log_grant_part::LogGrantPart, [u8; 32])>, ChainError> {
         let lookup = self
             .fetch_part(
                 lease_id,
@@ -836,12 +849,15 @@ impl SpecDelivery {
                         this_provider,
                     )
                     .ok()?;
-                    (part.not_after_unix == frame_not_after).then_some((frame_not_after, part))
+                    // The key the frame was checked under (the key in force, or a replaced key in its
+                    // period) comes back with the part: the log session needs it to end at the period's end.
+                    (part.not_after_unix == frame_not_after)
+                        .then_some((frame_not_after, (part, *consumer)))
                 },
             )
             .await?;
         Ok(match lookup {
-            PartLookup::Found(part) => Some(part),
+            PartLookup::Found(found) => Some(found),
             PartLookup::Absent | PartLookup::Invalid(_) => None,
         })
     }
@@ -1024,15 +1040,36 @@ impl SpecDelivery {
             return Ok(PartLookup::Absent);
         }
         let consumer = signer;
+        let account = view.consumer;
+        // The periods of the replaced keys still open. A failed store read or write opens none and records
+        // nothing, so the key in force alone decides, which is the fail-closed side.
+        let old_changes: Vec<KeyChange> = match &self.key_changes {
+            Some(store) => {
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let head = self.verifier.finalized_head().await?.number;
+                match store.observe(&account, &signer, head, now_secs) {
+                    Ok(open) => open,
+                    Err(reason) => {
+                        warn!(lease_id, %reason, "key change record not read; {what} uses the key in force only");
+                        Vec::new()
+                    }
+                }
+            }
+            None => Vec::new(),
+        };
         let candidates = self.channel.named_for(lease_id).await?;
         let path = format!("/envelopes/{lease_id}/{suffix}");
         // LY9: every candidate is asked, and the valid part with the latest not_after wins. A part
-        // whose not_after has passed never counts, so an old part cannot hide a renewed one.
+        // whose not_after has passed never counts, so an old part cannot hide a renewed one. A part of the
+        // key in force comes before one of a replaced key, whatever their not_after.
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let mut newest: Option<(u64, T)> = None;
+        let mut newest: Option<((bool, u64), T)> = None;
         let mut invalid: Option<String> = None;
         for candidate in &candidates {
             let base = &candidate.base;
@@ -1052,12 +1089,39 @@ impl SpecDelivery {
                     let previous = self.previous_keys.current();
                     let opened = std::iter::once(&*self.private_key)
                         .chain(previous.iter())
-                        .find_map(|key| open(key, &genesis, lease_id, &consumer, &envelope));
+                        .find_map(|key| open(key, &genesis, lease_id, &consumer, &envelope))
+                        .map(|opened| (opened, true));
+                    // A part applied under a replaced key is accepted only inside its period, and only when
+                    // its digest was recorded before the change (ADR-044 Amendment 10).
+                    let opened = opened.or_else(|| {
+                        open_under_replaced(&old_changes, &envelope, |old_key| {
+                            std::iter::once(&*self.private_key)
+                                .chain(previous.iter())
+                                .find_map(|key| open(key, &genesis, lease_id, old_key, &envelope))
+                        })
+                        .map(|opened| (opened, false))
+                    });
                     match opened {
-                        Some((not_after, part)) if not_after > now => {
-                            let later = newest.as_ref().is_none_or(|(held, _)| not_after > *held);
-                            if later {
-                                newest = Some((not_after, part));
+                        Some(((not_after, part), current)) if not_after > now => {
+                            if current {
+                                if let Some(store) = &self.key_changes {
+                                    // Recorded before it is used: if the record cannot be written, the part is not used.
+                                    if let Err(reason) =
+                                        store.record_applied(&account, &signer, &envelope)
+                                    {
+                                        warn!(lease_id, locator = %base, %reason, "{what} part not recorded; skipped");
+                                        invalid.get_or_insert_with(|| {
+                                            format!(
+                                                "the {what} part could not be recorded: {reason}"
+                                            )
+                                        });
+                                        continue;
+                                    }
+                                }
+                            }
+                            let rank = (current, not_after);
+                            if newest.as_ref().is_none_or(|(held, _)| rank > *held) {
+                                newest = Some((rank, part));
                             }
                         }
                         Some(_) => {
@@ -1808,6 +1872,20 @@ fn trim_nul_terminator(bytes: &[u8]) -> &[u8] {
 pub const INGRESS_MAILBOX_LIMIT: Duration = Duration::from_secs(5);
 pub const INGRESS_LEASE_LIMIT: Duration = Duration::from_secs(30);
 pub const INGRESS_LEASE_CONCURRENCY: usize = 4;
+
+/// ADR-044 Amendment 10: opens a part under a replaced key, when its digest was recorded under that key before
+/// the change and the key's period is open. Only those digests are tried.
+fn open_under_replaced<T>(
+    changes: &[KeyChange],
+    envelope: &[u8],
+    mut open_under: impl FnMut(&[u8; 32]) -> Option<T>,
+) -> Option<T> {
+    let digest = key_period::digest(envelope);
+    changes
+        .iter()
+        .filter(|change| change.applied.contains(&digest))
+        .find_map(|change| open_under(&change.old_key))
+}
 
 #[cfg(test)]
 mod tests {
@@ -2623,5 +2701,48 @@ mod tests {
         let (second, _) = rx.recv().await.expect("lease 7 answers too");
         assert_eq!(second, 7);
         drop(listener);
+    }
+}
+
+#[cfg(test)]
+mod replaced_key_part_tests {
+    use super::*;
+
+    const OLD: [u8; 32] = [0x11; 32];
+    const NEW: [u8; 32] = [0x99; 32];
+
+    fn change_with(old: [u8; 32], frame: &[u8]) -> KeyChange {
+        let mut change = KeyChange::first_seen([0x22; 32], old, 500, 1_000);
+        change.record_applied(key_period::digest(frame));
+        change
+    }
+
+    #[test]
+    fn a_part_recorded_under_the_replaced_key_opens_with_that_key() {
+        let frame = b"layers part";
+        let changes = vec![change_with(OLD, frame)];
+        let opened = open_under_replaced(&changes, frame, |key| (*key == OLD).then_some(7));
+        assert_eq!(opened, Some(7));
+    }
+
+    #[test]
+    fn a_part_that_was_not_recorded_under_the_replaced_key_is_not_tried() {
+        let changes = vec![change_with(OLD, b"the recorded part")];
+        let opened = open_under_replaced(&changes, b"another part", |_| Some(7));
+        assert_eq!(opened, None);
+    }
+
+    #[test]
+    fn a_record_is_tried_under_its_own_old_key() {
+        let frame = b"layers part";
+        let changes = vec![change_with(NEW, frame)];
+        let opened = open_under_replaced(&changes, frame, |key| (*key == NEW).then_some(7));
+        assert_eq!(
+            opened,
+            Some(7),
+            "the old key of this record is NEW, so it is tried with NEW"
+        );
+        let none = open_under_replaced(&[], frame, |_| Some(7));
+        assert_eq!(none, None);
     }
 }

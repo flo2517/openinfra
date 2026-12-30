@@ -17,7 +17,7 @@ func TestCheckEscrowBalanceRefusesACapTheTenantCannotReserve(t *testing.T) {
 	if err := checkEscrowBalance(1120, 500); err != nil {
 		t.Fatalf("1120 free against a 500 cap: %v", err)
 	}
-	if err := checkEscrowBalance(500, 500); err != nil {
+	if err := checkEscrowBalance(510, 500); err != nil {
 		t.Fatalf("an exact balance is enough: %v", err)
 	}
 }

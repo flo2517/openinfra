@@ -240,8 +240,8 @@ func readDatabaseLease(dir string) (uint64, [32]byte, error) {
 	return leaseID, spec, nil
 }
 
-// databaseBalanceCheck refuses to pay for a database order the customer cannot cover: the scheduling reservation,
-// the record's deposit and the fee allowance. Nothing is sent when it refuses. An order that the chain has already
+// databaseBalanceCheck refuses to pay for a database order the customer cannot cover: the fees at signing, the
+// scheduling deposit and the record's. Nothing is sent when it refuses. An order that the chain has already
 // placed is not checked: its reservation is paid, and a rerun must be able to finish it.
 func databaseBalanceCheck(ctx context.Context, client *tenantclient.Client, specHash [32]byte, locators int, stdout io.Writer) error {
 	if _, _, placed, err := client.ScheduledWorkload(ctx, specHash); err != nil {
@@ -255,9 +255,9 @@ func databaseBalanceCheck(ctx context.Context, client *tenantclient.Client, spec
 	}
 	need := tenantclient.RequiredDatabaseBalance(locators)
 	if free < need {
-		return fmt.Errorf("the free balance is %d units, and this database needs %d (reservation, record deposit and fee allowance): nothing is paid", free, need)
+		return fmt.Errorf("the free balance is %d units, and this database needs %d at signing (the highest fees the chain can ask, most of which it gives back, and two deposits): nothing is paid", free, need)
 	}
-	fmt.Fprintf(stdout, "free balance %d units covers the %d units this order holds or pays in fees (the lease's escrow comes on top).\n", free, need)
+	fmt.Fprintf(stdout, "free balance %d units covers the %d units this order needs at signing (the lease's escrow comes on top).\n", free, need)
 	return nil
 }
 
