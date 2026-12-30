@@ -7,9 +7,12 @@ import (
 
 // intakeMaxConns bounds the connections an intake's HTTP server holds at once. Each connection holds
 // an open file of the whole process, and the server has no limit of its own. A connection that is
-// not accepted waits in the kernel's queue; an idle one ends by the intake's timeouts, which free its
-// place.
+// not accepted waits in the kernel's queue. A slow one ends by the intake's read timeout, which frees
+// its place. The cap is for all the callers together: a limit per source belongs in front of the intake.
 const intakeMaxConns = 128
+
+// intakeListeners is how many intakes one process may serve: the group's and the own-domain one.
+const intakeListeners = 2
 
 // capListener accepts at most cap connections at once. A place is given back when its connection closes.
 type capListener struct {

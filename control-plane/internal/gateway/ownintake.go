@@ -369,6 +369,8 @@ func (in *OwnIntake) Serve(ctx context.Context, ln net.Listener) error {
 		<-ctx.Done()
 		_ = srv.Close()
 	}()
+	// One request a connection: an idle connection would keep a place that others wait for.
+	srv.SetKeepAlivesEnabled(false)
 	err := srv.Serve(limitConnections(ln, intakeMaxConns))
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
