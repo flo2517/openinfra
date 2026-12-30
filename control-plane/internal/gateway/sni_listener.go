@@ -46,6 +46,9 @@ type SNIConfig struct {
 	OtherConns int
 	// MaxConnsPerName bounds live connections to one name. Zero means 64.
 	MaxConnsPerName int
+	// MaxNewPerSecond bounds connections admitted per second in total, and
+	// MaxNewPerSecondPerSource per source. Zero means 50 and 10.
+	MaxNewPerSecond, MaxNewPerSecondPerSource int
 }
 
 // Lifetime, idle and dial policy come from each route's Gateway configuration, so
@@ -113,10 +116,13 @@ type SNIListener struct {
 	liveBySrc   map[string]int
 	hellos      int
 	hellosBySrc map[string]int
-	helloQ      []*helloSlot // unfinished hellos, oldest first
-	serving     bool
-	own         OwnRoutes // nil: no own-domain names
-	ownGW       *Gateway  // the group gateway that holds the own targets
+	// srcNew and totalNew count new connections per second (CF27).
+	srcNew   map[string]*sniWindow
+	totalNew sniWindow
+	helloQ   []*helloSlot // unfinished hellos, oldest first
+	serving  bool
+	own      OwnRoutes // nil: no own-domain names
+	ownGW    *Gateway  // the group gateway that holds the own targets
 }
 
 // helloSlot is one connection that has not finished its hello.
@@ -146,6 +152,12 @@ func NewSNIListener(cfg SNIConfig) (*SNIListener, error) {
 	if cfg.MaxConnsPerName == 0 {
 		cfg.MaxConnsPerName = 64
 	}
+	if cfg.MaxNewPerSecond == 0 {
+		cfg.MaxNewPerSecond = 50
+	}
+	if cfg.MaxNewPerSecondPerSource == 0 {
+		cfg.MaxNewPerSecondPerSource = 10
+	}
 	host, _, err := net.SplitHostPort(cfg.ListenAddr)
 	if err != nil {
 		return nil, err
@@ -166,6 +178,7 @@ func NewSNIListener(cfg SNIConfig) (*SNIListener, error) {
 		routes:      map[string]*sniRoute{},
 		liveBySrc:   map[string]int{},
 		hellosBySrc: map[string]int{},
+		srcNew:      map[string]*sniWindow{},
 	}, nil
 }
 
@@ -329,6 +342,10 @@ func (l *SNIListener) Serve(ctx context.Context) error {
 			continue
 		}
 		backoff = 5 * time.Millisecond
+		if !l.admitNew(sourceKey(conn.RemoteAddr().String()), time.Now()) {
+			_ = conn.Close() // refused before a byte is read
+			continue
+		}
 		go l.handleSafely(conn)
 	}
 }
