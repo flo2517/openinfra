@@ -18,7 +18,7 @@ State on `main`, from [`ROADMAP.md`](ROADMAP.md) and the code. "Off by default" 
 | Managed databases | On main, off by default. The Agent turns it on with `OPENINFRA_AGENT_MANAGED_DATABASES=1`. |
 | Virtual machines | On main, off by default. Needs a KVM host. |
 | Serverless functions | On main, off by default. Needs a security review before use. |
-| Own domains and public ingress (gateway) | Gateway on main, off by default. Names the network provides come in a later version (#55). |
+| Own domains and public ingress (gateway) | Gateway on main, off by default. A customer's own domain is proven end to end (suite 109). The public listener is not open yet (#1681). Names the network provides come in a later version (#55). |
 | Logs and metrics | On main, off by default. Logs need `OPENINFRA_TENANT_LOGS_ENABLED`. Metrics need `OPENINFRA_TENANT_METRICS_ENABLED` as well. |
 | Console | Stage C0 on main: a read-only page that reads finalized chain heads in the browser. It signs nothing and holds no key. Offer and provider views are not built yet. |
 | Snapshot restore on another provider | Planned for v4.1. |
@@ -201,13 +201,13 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs these jobs:
 - **Transport.** mTLS everywhere between the Control Plane and Agents. Internal certificates are Ed25519 only (RSA is allowed only for browser-facing HTTPS), and only X25519 or hybrid X25519MLKEM768 key exchange. NIST curves are refused in Go, in rustls and on the node's p2p transport ([ADR-048](docs/adr/048-no-nist-p256.md)). An Agent takes commands only from the Portal keys its operator configured ([ADR-027 Amendment 1](docs/adr/027-mtls-pki-enrollment-rotation-revocation.md)).
 - **Post-quantum migration.** Long-lived identities are moving to composite Ed25519 + ML-DSA signatures, and stored encryption to hybrid X25519 + ML-KEM ([ADR-050](docs/adr/050-post-quantum-hybrid-signatures.md)).
 - **Workloads.** Every container gets CPU, memory and PID quotas, `cap_drop: ALL` and `no-new-privileges`. The Agent reaches Docker only through `docker-socket-proxy`.
-- **`CAP_NET_ADMIN`.** The Agent holds this one capability, to enforce each workload's egress reservation with `tc` ([ADR-025 §3](docs/adr/025-bandwidth-usage-reporting-and-rate-limit-enforcement.md)).
+- **`CAP_NET_ADMIN`.** The Agent holds this one capability, for the `tc` bandwidth limit of each workload ([ADR-025 §3](docs/adr/025-bandwidth-usage-reporting-and-rate-limit-enforcement.md)). The egress limit is not enforced yet: the rule slows what a container receives, not what it sends.
 - **What goes on chain.** Only hashes and commitments. Never tenant payloads, logs, secrets or personal data.
 
 ## Known limits
 
 - **Not in production.** There is no public network and no real customer yet. Nothing here should be used to run paid workloads.
-- **Roadmap.** v3.0 (decentralized Control Plane and data) is done. v4.0 (P2P mesh and global fabric) is in progress: the mesh passed its Control-Plane-kill test, while gateway nodes and tenant names are not finished. See [`ROADMAP.md`](ROADMAP.md).
+- **Roadmap.** v3.0 (decentralized Control Plane and data) is done. v4.0 (P2P mesh, private networks, gateway ingress and own domains) is done on a tested tree; the limits are in [`ROADMAP.md`](ROADMAP.md). The gateway does not listen publicly yet.
 - **Off by default.** Optional features stay off unless an operator turns them on. These include the mesh, snapshots, VM execution, the image-layer mirror, secret sync, tenant networks, on-chain scheduling and the metering collector. Every switch and its default is in [`docs/feature-switches.md`](docs/feature-switches.md).
 - **Development-only chain.** The genesis authorities are Alice (and Bob), the chain has a development `sudo` account. None of this is production governance or consensus.
 - **The Control Plane is still on the critical path** for workload scheduling unless the on-chain switch is on, and for the parts of spec delivery that ADR-045 has not moved to the Agent yet. Every switch and its default is on [`docs/feature-switches.md`](docs/feature-switches.md).
