@@ -976,8 +976,9 @@ func runPutEnvelope(args []string) error {
 	leaseID := flags.Uint64("lease-id", 0, "the lease id the envelope binds to (the signature binds it)")
 	envelopePath := flags.String("envelope", "", "the sealed envelope file (raw bytes -- exactly what gets signed and PUT)")
 	trustRPC := flags.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint whose answers are NOT verified against finalized headers (ADR-062 §4 Stage A; prints a warning on every run)")
+	mailboxCA := flags.String("mailbox-ca", "", "with an https:// --mailbox: the PEM certificate of that mailbox (required there)")
 	flags.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: tenantctl put-envelope --wallet <seed-file> --chain <json-rpc> --mailbox <url> --lease-id <n> --envelope <file>")
+		fmt.Fprintln(os.Stderr, "usage: tenantctl put-envelope --wallet <seed-file> --chain <json-rpc> --mailbox <url> --lease-id <n> --envelope <file> [--mailbox-ca <file>]")
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(args); err != nil {
@@ -1001,6 +1002,11 @@ func runPutEnvelope(args []string) error {
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf("missing required flags: %s", strings.Join(missing, ", "))
+	}
+	// SG144: an https mailbox is trusted only through its own --mailbox-ca, as the other commands that write to one are.
+	mailboxClientsByURL, err := mailboxClients(*mailboxURL, *mailboxCA)
+	if err != nil {
+		return err
 	}
 	seed, err := loadWalletSeed(*walletPath)
 	if err != nil {
@@ -1034,7 +1040,11 @@ func runPutEnvelope(args []string) error {
 		return err
 	}
 	signature := client.SignEnvelope(genesis, *leaseID, envelope)
-	statusCode, err := tenantclient.PutEnvelope(ctx, client.HTTPClient(), *mailboxURL, *leaseID, envelope, signature)
+	httpClient := client.HTTPClient()
+	if mailbox, ok := mailboxClientsByURL[*mailboxURL]; ok {
+		httpClient = mailbox
+	}
+	statusCode, err := tenantclient.PutEnvelope(ctx, httpClient, *mailboxURL, *leaseID, envelope, signature)
 	if err != nil {
 		return fmt.Errorf("put the envelope: %w", err)
 	}

@@ -127,6 +127,7 @@ func runSecretUpdate(args []string) error {
 	version := flags.Uint64("version", 0, "the new version, strictly greater than the one the Agent last applied")
 	notAfter := flags.Uint64("not-after", 0, "the block number after which the Agent must refuse this update")
 	trustRPC := flags.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint whose answers are not verified against finalized headers (ADR-062 §4 Stage A)")
+	mailboxCA := flags.String("mailbox-ca", "", "with an https:// --mailbox: the PEM certificate of that mailbox (required there)")
 	flags.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: tenantctl secret-update --wallet <seed> --tsi-seed <file> --chain <json-rpc> --mailbox <url> --lease-id <n> [--provider <hex32>] --secret-name <name> --value-file <file> --version <n> --not-after <block>")
 		flags.PrintDefaults()
@@ -152,6 +153,11 @@ func runSecretUpdate(args []string) error {
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf("missing required flags: %s", strings.Join(missing, ", "))
+	}
+	// SG144: an https mailbox is trusted only through its own --mailbox-ca, before anything is read or sent.
+	mailboxClientsByURL, err := mailboxClients(*mailboxURL, *mailboxCA)
+	if err != nil {
+		return err
 	}
 	// --provider is optional: the provider is taken from the lease on chain, and the
 	// flag only cross-checks it (SV2).
@@ -265,7 +271,11 @@ func runSecretUpdate(args []string) error {
 	if err != nil {
 		return err
 	}
-	status, err := putSecretUpdate(ctx, client.HTTPClient(), *mailboxURL, *leaseID, req)
+	httpClient := client.HTTPClient()
+	if mailbox, ok := mailboxClientsByURL[*mailboxURL]; ok {
+		httpClient = mailbox
+	}
+	status, err := putSecretUpdate(ctx, httpClient, *mailboxURL, *leaseID, req)
 	if err != nil {
 		return fmt.Errorf("put the secret update: %w", err)
 	}

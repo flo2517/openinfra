@@ -55,7 +55,7 @@ const publishPartUsage = `usage:
 
 // runPublishPart dispatches `tenantctl images publish-part`.
 func runPublishPart(args []string, stdout, stderr io.Writer) error {
-	var wallet, key, index, root, chain, lease, list, nodesRaw, mailboxRaw string
+	var wallet, key, index, root, chain, lease, list, nodesRaw, mailboxRaw, mailboxCA string
 	var ttl time.Duration
 	var trustRPC bool
 	flags := flag.NewFlagSet("tenantctl images publish-part", flag.ContinueOnError)
@@ -70,6 +70,7 @@ func runPublishPart(args []string, stdout, stderr io.Writer) error {
 	flags.StringVar(&list, "list", "", "the layer list push-layers wrote with --out")
 	flags.StringVar(&nodesRaw, "nodes", "", "storage nodes that hold the layers, comma-separated <account>@<host>:<port>")
 	flags.StringVar(&mailboxRaw, "mailbox", "", "mailbox base URLs to PUT the part to, comma-separated")
+	flags.StringVar(&mailboxCA, "mailbox-ca", "", "with https:// mailboxes: the PEM certificate of each mailbox, one file or one per mailbox in order")
 	flags.DurationVar(&ttl, "ttl", defaultGrantTTL, "how long the part's grant lasts, up to the lease's end")
 	genesisOpts := genesisFlags(flags)
 	if err := flags.Parse(args); err != nil {
@@ -88,6 +89,11 @@ func runPublishPart(args []string, stdout, stderr io.Writer) error {
 	leaseID, err := strconv.ParseUint(lease, 10, 64)
 	if err != nil {
 		return fmt.Errorf("--lease: %q is not a lease id", lease)
+	}
+	// SG144: each https mailbox is trusted only through its own --mailbox-ca, before anything is signed or sent.
+	mailboxClientsByURL, err := mailboxClients(mailboxRaw, mailboxCA)
+	if err != nil {
+		return err
 	}
 
 	endpoints, err := tenantclient.ParseEndpoints(chain)
@@ -329,7 +335,11 @@ func runPublishPart(args []string, stdout, stderr io.Writer) error {
 	httpClient := &http.Client{Timeout: 15 * time.Second}
 	failed := false
 	for _, mailbox := range splitLocators(mailboxRaw) {
-		status, err := putLayersPart(ctx, httpClient, mailbox, leaseID, frame, signature)
+		client := httpClient
+		if own, ok := mailboxClientsByURL[mailbox]; ok {
+			client = own
+		}
+		status, err := putLayersPart(ctx, client, mailbox, leaseID, frame, signature)
 		if err != nil {
 			fmt.Fprintf(stdout, "%s: %v\n", mailbox, err)
 			failed = true
