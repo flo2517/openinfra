@@ -305,7 +305,7 @@ Every step below is one the installation must reproduce or check.
 - Provider verification: proposed, two approvals, executed, read as Verified (block 425).
 - Agent registered and joined; ACTIVE with heartbeats.
 - One order (httpd image pinned by digest): escrow funded, spec delivered and verified,
-  container running, deploy confirmed on chain (block 838 for the same kind of lease),
+  container running, deploy confirmed on chain (block 838 for the second order),
   stopped by the tenant (`tenantctl stop`, lease Completed), container stopped by the Agent.
 - Balances (plain units, read from `System.Account` at the finalized head):
 
@@ -315,8 +315,8 @@ Every step below is one the installation must reproduce or check.
 | after the stop (block ~956) | 13905 | 6036 | 18946 | 1010 |
 
 - **Money back is not complete.** The escrow of this lease (2000) is still held: `tenantctl escrow
-  refund` says the refund window runs until block 29744 (about one day). The 12 units that left
-  "reserved" are the lease's own deposit and fee lines, not the escrow. The tenant can claim the
+  refund` says the refund window runs until block 29744 (about one day). The reserved figure fell by
+  12 and the free figure rose by 6; I have not yet established where the rest went (the stop's fee and any deposit). The tenant can claim the
   escrow back after that block; a first claim before it is refused. Rerun the refund then and
   record the final balances here.
 
