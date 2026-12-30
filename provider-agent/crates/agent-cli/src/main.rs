@@ -1090,6 +1090,9 @@ async fn run_bond_once(
             "bond released after being satisfied -- automatic re-bond disabled; explicit \
              `agent-cli bond` re-places it (owner directive 2026-12-09)"
         ),
+        Err(error @ BondError::SubmissionPending { .. }) => {
+            anyhow::bail!("{error} -- wait for the Agent's loop or the chain, then re-run")
+        }
         Err(BondError::Chain(error)) => Err(anyhow::anyhow!("bond submission failed: {error}")),
     }
 }
