@@ -157,7 +157,8 @@ grep -qx 'Network isolation: OK' <<<"$report" || fail 'network isolation is not 
 grep -qx 'Disk quota: OK' <<<"$report" || fail 'the disk quota is not enforced'
 ```
 
-The `Payment:` line of `doctor` only looks at `chain_mode`: it says OK without `chain.payment`.
+Without a price above zero in `chain.payment`, the `Payment:` line of `doctor` says `NOT CHECKED`, and the
+Agent refuses to start on this chain.
 The disk quota check matters most here: the Agent ignores the development waiver only when a Control
 Plane is not local, and on one VM it is local. Never set the waiver on this network.
 
@@ -367,9 +368,9 @@ Every step below is one the installation must reproduce or check.
    loopback, and never relies on a tenant's locator. The Agent accepts `http://` for any address
    given there, so the operator keeps it to loopback; mailboxes on other machines use `https://`. This is not a weakening: the operator
    chooses the mailbox, the tenant does not. Level (a) cannot pass without this setting.
-3. **`chain.payment` is mandatory.** Without it the Agent starts leases without checking they are
-   paid (only a warning in its log). The installation sets it, and the check in section 3a fails when it
-   is missing. The rehearsal used price floors of 0 with `min_funded_secs: 3600`; an operator sets
+3. **`chain.payment` is mandatory.** Without it, or with every price at 0, the Agent refuses to start
+   on a chain that is not a development one. The installation sets it, and the check in section 3a fails
+   when it is missing. The rehearsal used price floors of 0 with `min_funded_secs: 3600`; an operator sets
    real prices.
 4. **Network isolation must be loaded before any container starts.** Without it the deploy is
    refused ("network isolation is not in place on the Docker host"). On the VM it is a permanent

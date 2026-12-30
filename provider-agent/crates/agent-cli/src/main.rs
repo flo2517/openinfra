@@ -461,6 +461,11 @@ fn payment_status(config: Option<&AgentConfig>) -> String {
         None => "UNKNOWN (no readable config.yaml)".to_string(),
         Some(config) => match unpaid_notice(config.chain.chain_mode) {
             Some(notice) => format!("NOT PAID (chain_mode off). {notice}"),
+            None if !asks_a_price(config.chain.payment.as_ref()) => {
+                "NOT CHECKED (chain.payment is not set, or every price in it is zero): only a \
+                 development chain may run like this, elsewhere the Agent refuses to start"
+                    .to_string()
+            }
             None => format!(
                 "OK (chain_mode {})",
                 format!("{:?}", config.chain.chain_mode).to_lowercase()
@@ -486,28 +491,46 @@ async fn handle_doctor() -> Result<()> {
     Ok(())
 }
 
-/// Only the mesh is reported so far (ADR-065 §6).
-/// Why the Agent refuses to start without `chain.payment`, if it does. `development` is the chain
-/// spec's own flag (`chainType` Development or Local); `None` means no spec was read. Only a
-/// development chain may run without a payment setting.
-fn missing_payment_refusal(development: Option<bool>) -> Option<String> {
-    match development {
-        Some(true) => None,
-        Some(false) => Some(
-            "chain.payment is not set on a real network: without it the Agent starts leases \
-             without checking that they are paid for. Set chain.payment in config.yaml to the \
-             minimum terms this provider accepts, then start again."
-                .to_string(),
-        ),
-        None => Some(
-            "chain.payment is not set and no chain spec was read, so the Agent cannot tell a \
-             development chain from a real one. Set chain.payment in config.yaml, or set \
-             chain.chain_spec_path to the chain spec, then start again."
-                .to_string(),
-        ),
-    }
+/// Whether the provider asks anything of an escrow. Without `chain.payment` nothing is checked, and
+/// with every minimum price at zero an escrow that pays nothing is accepted.
+fn asks_a_price(payment: Option<&agent_core::PaymentSettings>) -> bool {
+    payment.is_some_and(|terms| {
+        [
+            terms.min_price_cpu_core_second,
+            terms.min_price_ram_mb_second,
+            terms.min_price_storage_gb_second,
+            terms.min_price_network_mb,
+        ]
+        .iter()
+        .any(|price| *price > 0)
+    })
 }
 
+/// Why the Agent refuses to start with these payment terms, if it does. `development` is the chain
+/// spec's own flag (`chainType` Development or Local); `None` means no spec is configured. Only a
+/// development chain may run without a price.
+fn missing_payment_refusal(
+    payment: Option<&agent_core::PaymentSettings>,
+    development: Option<bool>,
+) -> Option<String> {
+    if asks_a_price(payment) || development == Some(true) {
+        return None;
+    }
+    let network = match development {
+        Some(_) => "this is not a development chain",
+        None => {
+            "no chain spec is configured, so the Agent cannot tell a development chain from a \
+             real one (chain.chain_spec_path)"
+        }
+    };
+    Some(format!(
+        "chain.payment is not set, or every price in it is zero: the Agent would run workloads \
+         that nobody pays for, and {network}. In config.yaml, under chain, set payment with at \
+         least one price above zero, for example min_price_cpu_core_second: 1, then start again."
+    ))
+}
+
+/// Only the mesh is reported so far (ADR-065 §6).
 fn handle_status() -> Result<()> {
     print!("{}", mesh::status(&load_config()?));
     println!("other status is not implemented");
@@ -1888,12 +1911,12 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     if config.chain.payment.is_some() && chain_verifier.is_none() {
         anyhow::bail!("chain.payment needs a chain source: set chain_mode to verify or pull");
     }
-    // Without a payment setting the Agent starts any lease, funded or not. On a real network that
-    // is refused at start: a provider must say what it asks before it runs a tenant's workload.
-    if chain_verifier.is_some() && config.chain.payment.is_none() {
+    // Without a price the Agent starts any lease, paid for or not. On a real network that is
+    // refused at start: a provider must say what it asks before it runs a tenant's workload.
+    if chain_verifier.is_some() && !asks_a_price(config.chain.payment.as_ref()) {
         let development =
             agent_chain::configured_chain_spec(&config.chain)?.map(|spec| spec.development);
-        if let Some(message) = missing_payment_refusal(development) {
+        if let Some(message) = missing_payment_refusal(config.chain.payment.as_ref(), development) {
             anyhow::bail!(message);
         }
     }
@@ -6849,7 +6872,7 @@ mod tests {
         let mut config = AgentConfig::default();
         assert!(payment_status(Some(&config)).starts_with("NOT PAID"));
         config.chain.chain_mode = agent_core::ChainMode::Pull;
-        assert_eq!(payment_status(Some(&config)), "OK (chain_mode pull)");
+        assert!(payment_status(Some(&config)).starts_with("NOT CHECKED"));
         assert!(payment_status(None).starts_with("UNKNOWN"));
     }
 
@@ -8697,23 +8720,55 @@ mod database_hold_tests {
 
 #[cfg(test)]
 mod missing_payment_tests {
-    use super::missing_payment_refusal;
+    use super::{missing_payment_refusal, payment_status, AgentConfig};
 
-    #[test]
-    fn a_development_chain_may_run_without_a_payment_setting() {
-        assert_eq!(missing_payment_refusal(Some(true)), None);
+    fn terms(ram: u64) -> agent_core::PaymentSettings {
+        agent_core::PaymentSettings {
+            min_price_cpu_core_second: 0,
+            min_price_ram_mb_second: ram,
+            min_price_storage_gb_second: 0,
+            min_price_network_mb: 0,
+            min_funded_secs: 3_600,
+            metering_schema_version: 1,
+        }
     }
 
     #[test]
-    fn a_real_network_refuses_to_start_without_a_payment_setting() {
-        let message = missing_payment_refusal(Some(false)).expect("refused");
-        assert!(message.contains("chain.payment is not set on a real network"));
-        assert!(message.contains("config.yaml"));
+    fn a_development_chain_may_run_without_a_price() {
+        assert_eq!(missing_payment_refusal(None, Some(true)), None);
+        assert_eq!(missing_payment_refusal(Some(&terms(0)), Some(true)), None);
     }
 
     #[test]
-    fn no_chain_spec_read_is_refused_too() {
-        let message = missing_payment_refusal(None).expect("refused");
-        assert!(message.contains("no chain spec was read"));
+    fn a_real_network_refuses_to_start_without_a_price() {
+        for payment in [None, Some(&terms(0))] {
+            let message = missing_payment_refusal(payment, Some(false)).expect("refused");
+            assert!(
+                message.contains("this is not a development chain"),
+                "{message}"
+            );
+            assert!(message.contains("min_price_cpu_core_second"), "{message}");
+        }
+        assert_eq!(missing_payment_refusal(Some(&terms(1)), Some(false)), None);
+    }
+
+    #[test]
+    fn without_a_chain_spec_it_is_refused_too() {
+        let message = missing_payment_refusal(None, None).expect("refused");
+        assert!(message.contains("chain.chain_spec_path"), "{message}");
+        assert_eq!(missing_payment_refusal(Some(&terms(1)), None), None);
+    }
+
+    #[test]
+    fn doctor_does_not_say_ok_without_a_price() {
+        let mut config = AgentConfig::default();
+        config.chain.chain_mode = agent_core::ChainMode::Pull;
+        for payment in [None, Some(terms(0))] {
+            config.chain.payment = payment;
+            let line = payment_status(Some(&config));
+            assert!(line.starts_with("NOT CHECKED"), "{line}");
+        }
+        config.chain.payment = Some(terms(1));
+        assert_eq!(payment_status(Some(&config)), "OK (chain_mode pull)");
     }
 }
