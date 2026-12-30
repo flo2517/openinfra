@@ -129,10 +129,12 @@ type OwnIntake struct {
 	verified map[string]bool
 
 	mu       sync.Mutex
-	lookups  map[string][]time.Time   // DN31: lookup starts per account, the last minute
-	inflight chan struct{}            // DN31: lookups running now
-	keyReads map[[32]byte][]time.Time // DN66: chain reads per declared key, the last minute
-	allReads []time.Time              // DN66: chain reads of all keys, the last minute
+	lookups  map[string][]time.Time // DN31: lookup starts per account, the last minute
+	inflight chan struct{}          // DN31: lookups running now
+
+	// keyReads and allReads are the chain reads of a declared key and of all keys, the last minute.
+	keyReads map[[32]byte][]time.Time
+	allReads []time.Time
 	// decideMu serializes the decision: the count of pairs, the open or replace of the name,
 	// and the record of the floor happen as one step (DN35). Network lookups run outside it.
 	decideMu sync.Mutex
