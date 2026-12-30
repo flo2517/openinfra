@@ -872,3 +872,15 @@ ADR-056 §1 says the group's spec is tenant-signed, and ADR-045 §3–§4 makes 
 
 1. Accept the amendment as the route to v2 groups (recommended), or keep groups custodial until a separate ADR?
 2. Should a v2 group allow one shared spec envelope for all replicas, or one per replica? Recommendation: one per replica, because each replica's definition differs by `replica_index` (ADR-056 §1), and each has its own commitment.
+
+## Amendment 3: who is in the list of providers
+
+Status: Proposed, 2026-12-30. In force from runtime version 48.
+
+A provider is in `SchedulableProviders` while it is active and has an offer, whatever part of the offer is
+reserved. One that lowers its offer below what its leases already hold stays in the list and is passed
+over like any provider without room; it takes orders again as soon as it has room, with no call to make.
+The filters of §3 are unchanged, and so is the bound of the list.
+
+Test: an offer lowered below the reserved amount keeps the place, gets no order, and gets one once it is
+large enough again.

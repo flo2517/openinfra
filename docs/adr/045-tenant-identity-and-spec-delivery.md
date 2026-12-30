@@ -1030,3 +1030,27 @@ window.
 The consumer closes at once, anyone else only from the timeout on. Refused for a scheduled id, an `Active`,
 `Disputed` or `Completed` lease, one past its `end`, and a second time. The escrow comes back whole and the
 provider receives nothing; a paused escrow is refundable later; a disputed one is untouched.
+
+## Amendment 13: a started lease that was never confirmed is its provider's to give up
+
+Status: Proposed, 2026-12-30. In force from runtime version 48. Changes who may call `abandon_unstarted_lease` (ADR-038 §2).
+
+The call still needs a scheduled lease, no confirmation of the deployment, and `DeploymentTimeout` blocks
+since the order. What it does now depends on the lease:
+
+| State | Who may call | What happens to the lease |
+|---|---|---|
+| `Created` | anyone | its `end` becomes the current block, as before |
+| `Active` | its provider | it is `Completed`, with the reason `ProviderClosed` (Amendment 10) |
+| `Disputed` | nobody (`LeaseDisputed`) | it waits for its end or for the ruling |
+| `Completed`, `Expired` | anyone | only the leftover record is removed, as before |
+
+A provider that activated a lease and could not run it gives the capacity back in one call, and the lease
+stops there: nothing more can be billed on it. Another caller is refused with
+`NotTheScheduledProvider`. The consumer ends a started lease with `request_completion`, and anyone may
+expire it at its end, as today.
+
+The Provider Agent already abandons only its own leases, and the Control Plane only those still `Created`.
+
+Tests: another account and the consumer are refused on a started lease; its provider ends it, once, and
+the capacity and the deposit come back once; a disputed lease is refused to everyone.

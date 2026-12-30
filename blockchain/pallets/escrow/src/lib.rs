@@ -2668,6 +2668,20 @@ pub mod pallet {
                 .max(LapsedDisputes::<T>::get(lease_id).map(|lapsed| lapsed.lapsed_at))
         }
 
+        /// The block the payer's right to contest an escrow settled at
+        /// `settled_at` counts from. While the escrows are paused nobody can, so
+        /// it has not started.
+        pub fn dispute_window_from(
+            lease_id: LeaseId,
+            settled_at: BlockNumberFor<T>,
+        ) -> BlockNumberFor<T> {
+            if EscrowPaused::<T>::get() {
+                frame_system::Pallet::<T>::block_number()
+            } else {
+                Self::counted_from(lease_id, settled_at)
+            }
+        }
+
         /// Where a deadline counted from `anchor` starts, so that paused and
         /// disputed time counts for none.
         fn counted_from(lease_id: LeaseId, anchor: BlockNumberFor<T>) -> BlockNumberFor<T> {

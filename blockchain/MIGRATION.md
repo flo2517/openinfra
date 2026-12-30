@@ -114,3 +114,16 @@ No migration runs. Fees rise by 1 to 7 units for most calls (ADR-046 Amendment 3
 - Each Provider Agent and Network Validator keeps its fee float. Its duties stay free when they succeed.
 - A key change moves up to 250 units to the new key. A key that took over before this version keeps what it holds: its
   customer tops it up before the next order.
+
+## Spec 48: rules corrected after a review
+
+No migration runs and no call changes. What to know before the upgrade:
+
+- An appeal against a provider penalty has 7 days to be answered, counted from the end of its first day, and this also
+  holds for one opened before (ADR-036 Amendment 2). List `providerSlashing.pendingSlashes`: one that is `Appealed` and
+  more than 8 days old can be applied by anyone as soon as the upgrade is in. Answer it first if it should be.
+- An appeal needs 100 units free, held until it is answered or ends.
+- A provider keeps the bond and the rounds it has. A bond placed from then on answers only for the rounds after it.
+- `scheduling.abandon_unstarted_lease` on a started lease is for its provider only, and ends the lease.
+- `lease.create_lease`, `providerRegistry.bond_stake` and the appeal calls cost a few units more: their weight is now
+  measured.

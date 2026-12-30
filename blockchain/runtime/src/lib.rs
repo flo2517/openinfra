@@ -506,7 +506,13 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 46 -> 47, transaction_version stays 29: the weight part of a fee is
     // charged as computed, and an order pays for the candidates it scanned
     // (ADR-046 Amendment 3). No call, event or storage changes.
-    spec_version: 47,
+    // 47 -> 48, transaction_version stays 29: rules corrected after a review of
+    // the whole code (ADR-018 Amendment 4, ADR-036 Amendment 2, ADR-038
+    // Amendment 3, ADR-045 Amendment 13, ADR-047 Amendment 7), one new error in
+    // pallet-scheduling and one in pallet-provider-slashing. An open slash appeal
+    // has a deposit, in one new map and under one new hold reason. No call or
+    // event changes and no migration.
+    spec_version: 48,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -1193,6 +1199,11 @@ parameter_types! {
     // existing magnitude -- long enough for a provider to assemble
     // off-chain counter-evidence for a human-reviewed appeal.
     pub const SlashAppealWindow: u32 = DAYS;
+    // ADR-036 Amendment 2: what governance has to answer an appeal, counted
+    // from the end of that window. As long as an escrow dispute has.
+    pub const SlashAppealResolutionPeriod: u32 = 7 * DAYS;
+    // The bond of a round dispute, the other way a provider contests a score.
+    pub const SlashAppealDeposit: u64 = ValidatorDisputeBond::get();
     // --- ADR-046 (issue #230): fee, deposit, and anti-spam parameters --
     // ADR-046 §6: "runtime constants set at implementation, chosen so
     // that a normal tenant workflow costs a small fraction of
@@ -1605,19 +1616,28 @@ impl pallet_provider_registry::ProviderSlashInspector<interface::AccountId>
     for ProviderSlashInspectorBridge
 {
     fn has_pending_slash(provider: &interface::AccountId) -> bool {
-        [
-            pallet_provider_slashing::ScoreDimension::Compute,
-            pallet_provider_slashing::ScoreDimension::Storage,
-            pallet_provider_slashing::ScoreDimension::Network,
-            pallet_provider_slashing::ScoreDimension::Availability,
-            pallet_provider_slashing::ScoreDimension::Reliability,
-        ]
-        .into_iter()
-        .any(|dimension| {
+        SCORE_DIMENSIONS.into_iter().any(|dimension| {
             pallet_provider_slashing::PendingSlashes::<Runtime>::contains_key((provider, dimension))
         })
     }
+    fn newly_bonded(provider: &interface::AccountId) {
+        // The length of a round is a constant above zero: this cannot fail.
+        let Ok(round) = NetworkValidator::current_round() else {
+            return;
+        };
+        for dimension in SCORE_DIMENSIONS {
+            ProviderSlashing::count_rounds_after(provider, dimension, round);
+        }
+    }
 }
+
+const SCORE_DIMENSIONS: [pallet_provider_slashing::ScoreDimension; 5] = [
+    pallet_provider_slashing::ScoreDimension::Compute,
+    pallet_provider_slashing::ScoreDimension::Storage,
+    pallet_provider_slashing::ScoreDimension::Network,
+    pallet_provider_slashing::ScoreDimension::Availability,
+    pallet_provider_slashing::ScoreDimension::Reliability,
+];
 
 /// Measured (`ProviderRegistryBench`): each call that moves a provider in or
 /// out of the scheduling mirror runs against the full list.
@@ -1633,7 +1653,7 @@ impl pallet_provider_registry::WeightInfo for ProviderRegistryWeightInfo {
     }
 
     fn bond_stake() -> Weight {
-        measured(64_400_000, 3_796, 9, 4)
+        measured(170_000_000, 4_000, 14, 9)
     }
 
     fn request_unbond() -> Weight {
@@ -1769,6 +1789,9 @@ impl pallet_scheduling::CandidateSource<interface::AccountId> for SchedulingCand
             offer.storage.checked_sub(committed.storage)?,
         ))
     }
+    fn has_offer(provider: &interface::AccountId) -> bool {
+        pallet_resource_market::Offers::<Runtime>::contains_key(provider)
+    }
     fn available_gpus(provider: &interface::AccountId) -> u8 {
         pallet_resource_market::Offers::<Runtime>::get(provider).map_or(0, |offer| {
             offer
@@ -1874,6 +1897,9 @@ impl pallet_scheduling::LeaseCreator<interface::AccountId, BlockNumberFor<Runtim
         // ADR-065 §1: the terminal hook never fires for a lease that did not
         // start, so it leaves its mesh network here.
         pallet_mesh::Pallet::<Runtime>::remove_lease(lease_id);
+    }
+    fn close_started_lease(lease_id: u64) {
+        pallet_openinfra_lease::Pallet::<Runtime>::complete_on_closing(lease_id);
     }
     fn lease_cancelled(lease_id: u64) {
         // Closing fails only if the payer's reservation is already short.
@@ -2062,9 +2088,10 @@ impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
     }
 
     fn abandon_unstarted_lease() -> Weight {
-        // Measured: a lease with max-shape delivery locators that is also a
-        // member of a full mesh network, so every removal has a key to remove.
-        measured(240_000_000, 5_490, 17, 14)
+        // Measured: a started lease, which also ends, with max-shape delivery
+        // locators and a place in a full mesh network, so every removal has a key
+        // to remove.
+        measured(420_000_000, 5_600, 18, 15)
     }
 
     /// Measured (`SchedulingBench`): a funded escrow, cancelled inside the
@@ -2124,15 +2151,12 @@ impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
 /// real `OnLeaseTerminal` bridge (steps 10, repeat 20), with a scheduled
 /// record behind the lease: the worst case. `dispute_lease` is derived, and
 /// `resolve_lease_dispute` runs the same terminal arm as
-/// `request_completion`. `create_lease` keeps its pre-existing zero stub
-/// (ADR-038 §3).
+/// `request_completion`.
 pub struct LeaseWeightInfo;
 
 impl pallet_openinfra_lease::WeightInfo for LeaseWeightInfo {
     fn create_lease() -> Weight {
-        // Pre-existing zero stub -- out of scope here (see the struct
-        // comment; ADR-038 §3 names it as pre-existing follow-up work).
-        Weight::zero()
+        measured(50_000_000, 4_000, 6, 3)
     }
 
     fn activate_lease() -> Weight {
@@ -2375,7 +2399,9 @@ impl pallet_openinfra_rewards::EscrowInspector<interface::AccountId, BlockNumber
                 payer: escrow.payer,
                 provider: escrow.provider,
                 state,
-                settled_at: escrow.settled_at,
+                settled_at: escrow
+                    .settled_at
+                    .map(|at| pallet_escrow::Pallet::<Runtime>::dispute_window_from(lease_id, at)),
                 charged_nonzero: !escrow.cumulative_charged.is_zero(),
                 streamed: escrow.last_streamed_at.is_some(),
                 last_period_end_block: escrow.last_period_end_block,
@@ -2414,7 +2440,7 @@ impl pallet_openinfra_rewards::WeightInfo for RewardsWeightInfo {
     }
 
     fn settle_provider_reward() -> Weight {
-        measured(87_700_000, 4_783, 13, 4)
+        measured(105_000_000, 4_900, 16, 4)
     }
 }
 
@@ -3262,15 +3288,15 @@ impl pallet_provider_slashing::WeightInfo for ProviderSlashingWeightInfo {
     }
 
     fn appeal_slash() -> Weight {
-        measured(28_200_000, 3_662, 5, 3)
+        measured(180_000_000, 3_800, 7, 6)
     }
 
     fn resolve_slash_appeal() -> Weight {
-        measured(158_000_000, 36_892, 11, 9)
+        measured(220_000_000, 37_100, 13, 11)
     }
 
     fn execute_slash() -> Weight {
-        measured(154_000_000, 36_892, 11, 9)
+        measured(220_000_000, 37_100, 13, 11)
     }
 }
 
@@ -3288,6 +3314,10 @@ impl pallet_provider_slashing::Config for Runtime {
     type BreachRounds = ProviderBreachRounds;
     type ProviderSlashAmount = ProviderSlashAmount;
     type SlashAppealWindow = SlashAppealWindow;
+    type AppealResolutionPeriod = SlashAppealResolutionPeriod;
+    type AppealDeposit = SlashAppealDeposit;
+    type Currency = Balances;
+    type RuntimeHoldReason = RuntimeHoldReason;
     type WeightInfo = ProviderSlashingWeightInfo;
 }
 
@@ -7108,13 +7138,11 @@ mod tests {
             );
         }
         // Issue #253 item 2 (PR #272 review O-2): the lease terminal-path
-        // weight is measured + wired (non-zero), and create_lease keeps
-        // its documented pre-existing zero stub.
+        // weight is measured + wired (non-zero).
         assert!(
             LeaseWeightInfo::request_completion().ref_time() > 0,
             "the terminal-path lease calls carry the terminal-path weight"
         );
-        assert_eq!(LeaseWeightInfo::create_lease(), Weight::zero());
     }
 
     #[test]
@@ -9859,6 +9887,7 @@ mod tests {
 
     mod duties;
     mod fees;
+    mod review_fixes;
     #[cfg(not(feature = "fast-challenges"))]
     mod storage_challenges;
     mod threats;
