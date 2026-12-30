@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -29,6 +30,7 @@ type settings struct {
 	mailboxes                               []string
 	dev                                     bool
 	intakeAddr, routeAddr, sniAddr, sniName string
+	takeDownFile                            string
 	revisionsFile                           string
 	// Own-domain intake (ADR-082 Amendment 1). Off by default: nothing listens for it and no
 	// name opens. ownRecordCheck and ownCNAMECheck are the DNS lookups; nil opens nothing.
@@ -59,6 +61,7 @@ type app struct {
 	gw        *gateway.Gateway
 	builder   *gateway.RouteBuilder
 	sni       *gateway.SNIListener
+	takeDown  string
 	revisions *gateway.RevisionStore
 	own       *gateway.OwnIntake
 	ownLn     net.Listener
@@ -286,6 +289,9 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 		}
 		a.ownLn = oln
 	}
+	if s.takeDownFile != "" && s.sniAddr == "" {
+		return nil, errors.New("--take-down-file needs --sni-listen")
+	}
 	if s.sniAddr != "" {
 		sni, err := gateway.NewSNIListener(gateway.SNIConfig{Enabled: true, ListenAddr: s.sniAddr, OtherConns: gw.MaxConns()})
 		if err != nil {
@@ -310,6 +316,7 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 		}
 		sniCut = sni
 		a.sni = sni
+		a.takeDown = s.takeDownFile
 	} else if s.ownDomain {
 		_ = revisions.Close()
 		_ = ln.Close()
@@ -364,6 +371,11 @@ func (a *app) serve(ctx context.Context, logger *slog.Logger) error {
 	}
 	if a.sni != nil {
 		go func() { errs <- a.sni.Serve(ctx) }()
+		if a.takeDown != "" {
+			go gateway.WatchTakeDown(ctx, a.sni, a.takeDown, 30*time.Second, func(format string, args ...any) {
+				logger.Info(fmt.Sprintf(format, args...))
+			})
+		}
 	}
 	if a.ownRoute.builder != nil {
 		go func() { errs <- a.ownRoute.builder.Run(ctx, gateway.DefaultRefreshInterval, randFloat) }()

@@ -102,7 +102,9 @@ type OwnRoutes interface {
 
 // SNIListener routes connections by exact server name.
 type SNIListener struct {
-	cfg    SNIConfig
+	cfg SNIConfig
+	// denied are the names the operator has taken down: no route is made for them.
+	denied map[string]struct{}
 	panics panicLog
 
 	mu          sync.Mutex
@@ -166,6 +168,7 @@ func NewSNIListener(cfg SNIConfig) (*SNIListener, error) {
 		routes:      map[string]*sniRoute{},
 		liveBySrc:   map[string]int{},
 		hellosBySrc: map[string]int{},
+		denied:      map[string]struct{}{},
 	}, nil
 }
 
@@ -232,6 +235,9 @@ func (l *SNIListener) SetRoute(name string, gw *Gateway) error {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if _, taken := l.denied[name]; taken {
+		return ErrNameDenied
+	}
 	if rt, ok := l.routes[name]; ok {
 		rt.gw = gw
 		return nil
@@ -432,6 +438,9 @@ func (l *SNIListener) admitRoute(name, src string, client net.Conn) (*sniConn, *
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.stopped {
+		return nil, nil, false
+	}
+	if _, taken := l.denied[name]; taken {
 		return nil, nil, false
 	}
 	rt := l.routes[name]
