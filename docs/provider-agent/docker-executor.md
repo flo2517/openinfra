@@ -15,7 +15,7 @@ executor:
   pids_limit: 128
 ```
 
-An order that declares no outgoing limit gets `default_egress_mbps` (100 Mbit/s by default). It must be above 0 and no more than `max_egress_mbps`, or the Agent refuses to start. A managed database's container gets its outgoing limit at each start, as a workload does. Customers are told the limit in [Outgoing limit](../guides/outgoing-limit.md).
+An order that declares no outgoing limit gets `default_egress_mbps` (100 Mbit/s by default). It must be above 0, or the Agent refuses to start; a provider whose `max_egress_mbps` is lower gives its maximum instead. `OPENINFRA_AGENT_DEFAULT_EGRESS_MBPS` sets it too. A VM gets the same limit. A managed database's container gets its outgoing limit at each start, as a workload does. Customers are told the limit in [Outgoing limit](../guides/outgoing-limit.md).
 
 ```yaml
 executor:
