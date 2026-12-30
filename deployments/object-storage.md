@@ -139,7 +139,7 @@ tenantctl object grant $base --root root.seed \
 
 ## After you change your key
 
-A storage node that reads the chain follows `tenantctl keys rotate` by itself ([ADR-068 Amendment 5](../docs/adr/068-storage-nodes-and-encrypted-objects.md)): when your storage key is your account's key, use the new key with `--key` once the change is finalized. The operators keep listing your account, and your objects and quota stay. The replaced key makes no more calls; grants it signed are still taken for 28,800 blocks, about two days.
+A storage node that reads the chain follows `tenantctl keys rotate` by itself ([ADR-068 Amendment 5](../docs/adr/068-storage-nodes-and-encrypted-objects.md)): when your storage key is your account's key, use the new key with `--key` once the change is finalized. The operators keep listing your account, and your objects and quota stay. The replaced key makes no more calls; grants it signed are still taken for 28,800 blocks, about one day.
 
 To keep signing grants, copy the ML-DSA half next to the new key, so that the id the operators list still matches:
 

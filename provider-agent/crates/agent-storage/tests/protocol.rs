@@ -243,14 +243,24 @@ impl Leases for Chain {
         Ok(self.finalized.load(Ordering::Relaxed))
     }
 
-    async fn signers(&self, accounts: &[[u8; 32]]) -> Result<Vec<Signer>, String> {
+    async fn identity_of(&self, key: &[u8; 32]) -> Result<Option<[u8; 32]>, String> {
         if self.down.load(Ordering::Relaxed) {
             return Err("down".to_string());
         }
-        Ok(accounts
+        let rotated = self.rotated.lock().unwrap();
+        Ok(rotated
             .iter()
-            .map(|account| self.signer(account))
-            .collect())
+            .find(|(_, present)| *present == key)
+            .map(|(account, _)| *account))
+    }
+
+    async fn signs_for_itself(&self, key: &[u8; 32]) -> Result<bool, String> {
+        if self.down.load(Ordering::Relaxed) {
+            return Err("down".to_string());
+        }
+        let replaced = self.replaced.lock().unwrap();
+        Ok(!self.rotated.lock().unwrap().contains_key(key)
+            && !replaced.values().flatten().any(|past| past.key == *key))
     }
 }
 

@@ -38,9 +38,13 @@ pub trait Leases: Send + Sync {
     /// The finalized height, as told to a tenant that lists its names.
     async fn finalized_height(&self) -> Result<u64, String>;
 
-    /// For each of `accounts`, in order, the key that signs for it, all read at
-    /// one finalized head (ADR-068 Amendment 5).
-    async fn signers(&self, accounts: &[[u8; 32]]) -> Result<Vec<Signer>, String>;
+    /// The account that `key` was rotated in for and is in force for, if it is
+    /// one (`Keys::IdentityOfKey`), on the finalized chain.
+    async fn identity_of(&self, key: &[u8; 32]) -> Result<Option<[u8; 32]>, String>;
+
+    /// Whether `key` still signs for itself on the finalized chain: it has not
+    /// rotated, and is not a key that was replaced.
+    async fn signs_for_itself(&self, key: &[u8; 32]) -> Result<bool, String>;
 }
 
 /// How long after a change of key a grant signed by the replaced key is still
@@ -50,13 +54,13 @@ pub const REPLACED_KEY_BLOCKS: u64 = 28_800;
 /// The most replaced keys of an account a node looks at.
 pub const MAX_REPLACED_KEYS: usize = 4;
 
-/// What the chain says signs for an account.
+/// What the chain says signs for the consumer of a lease.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Signer {
     /// The key in force for the account: its own until it has rotated.
     pub key: [u8; 32],
-    /// The account's own key was itself replaced and signs nothing: the listed
-    /// key was never an account that rotated, but a key of one.
+    /// The account's own key was itself replaced and signs nothing: the account
+    /// is a key that signed for another one.
     pub retired: bool,
     /// The keys the account rotated away from within [`REPLACED_KEY_BLOCKS`],
     /// the latest first, at most [`MAX_REPLACED_KEYS`].
@@ -114,18 +118,17 @@ pub(crate) enum LeaseError {
     NotRunning,
 }
 
-/// Each key that acts for a listed account, and that account. A key in force
-/// that was rotated to wins over the same key listed by itself, so that a
-/// customer keeps the names and the quota of the listed account.
-fn acting_keys(listed: &[[u8; 32]], signers: &[Signer]) -> HashMap<[u8; 32], [u8; 32]> {
-    let pairs = || listed.iter().zip(signers);
-    let own = pairs()
-        .filter(|(account, signer)| signer.key == **account && signer.in_force(account, account))
-        .map(|(account, _)| (*account, *account));
-    let rotated = pairs()
-        .filter(|(account, signer)| signer.key != **account)
-        .map(|(account, signer)| (signer.key, *account));
-    own.chain(rotated).collect()
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// What the last read says of `key`, while it holds.
+fn held(answers: &KeyAnswers, key: &[u8; 32]) -> Option<Result<Option<[u8; 32]>, LeaseError>> {
+    let answers = lock(answers);
+    let (until, answer) = answers.get(key)?;
+    (Instant::now() < *until).then_some(*answer)
 }
 
 /// A lease: the genesis of its chain, and its number.
@@ -138,22 +141,25 @@ type Answer = (Instant, Result<Option<[u8; 32]>, LeaseError>);
 /// The same, for what a write grant reads.
 type View = (Instant, Result<Option<Seen>, LeaseError>);
 
-/// Which listed account each key acts for, and until when that holds.
-struct Acting {
-    until: Instant,
-    accounts: Result<HashMap<[u8; 32], [u8; 32]>, LeaseError>,
-}
+/// The last answer for a key: until when it holds, and which listed account the
+/// key acts for, unless the read failed.
+type KeyAnswer = (Instant, Result<Option<[u8; 32]>, LeaseError>);
+
+type KeyAnswers = Mutex<HashMap<[u8; 32], KeyAnswer>>;
 
 #[derive(Default)]
 pub(crate) struct Gate {
     source: Option<Arc<dyn Leases>>,
     answers: Mutex<HashMap<Id, Answer>>,
     views: Mutex<HashMap<Id, View>>,
-    /// The keys the operator lists, each the name of an account.
-    listed: Vec<[u8; 32]>,
-    acting: Mutex<Option<Acting>>,
-    /// One read of the listed accounts' keys at a time.
-    reading: tokio::sync::Mutex<()>,
+    /// The keys the operator lists, each the name of an account, and the lock
+    /// that keeps to one read of each at a time.
+    listed: HashMap<[u8; 32], Arc<tokio::sync::Mutex<()>>>,
+    /// The one read at a time of all the keys that are not listed, so that many
+    /// of them neither fill the chain source nor delay the listed ones.
+    unlisted: tokio::sync::Mutex<()>,
+    listed_answers: KeyAnswers,
+    unlisted_answers: KeyAnswers,
 }
 
 impl std::fmt::Debug for Gate {
@@ -169,7 +175,10 @@ impl Gate {
     pub(crate) fn new(source: Arc<dyn Leases>, listed: Vec<[u8; 32]>) -> Self {
         Self {
             source: Some(source),
-            listed,
+            listed: listed
+                .into_iter()
+                .map(|key| (key, Arc::default()))
+                .collect(),
             ..Self::default()
         }
     }
@@ -179,67 +188,66 @@ impl Gate {
         self.source.is_some()
     }
 
-    /// The listed account that `key` acts for now (ADR-068 Amendment 5): the
-    /// account whose key in force it is. A replaced key acts for none.
+    /// The listed account that `key` acts for now (ADR-068 Amendment 5): the one
+    /// it was rotated in for, or itself if it is listed and has neither rotated
+    /// nor been replaced. A replaced key acts for none. Each key is looked up by
+    /// itself, so that a read that fails refuses that key only.
     pub(crate) async fn account_of(&self, key: &[u8; 32]) -> Result<Option<[u8; 32]>, LeaseError> {
-        if let Some(account) = self.known(key) {
-            return account;
-        }
-        self.read_accounts().await?;
-        self.known(key).unwrap_or(Err(LeaseError::Unreadable))
-    }
-
-    /// What the last read says of `key`, while it holds.
-    fn known(&self, key: &[u8; 32]) -> Option<Result<Option<[u8; 32]>, LeaseError>> {
-        let acting = self.acting();
-        let acting = acting.as_ref()?;
-        (Instant::now() < acting.until).then(|| match &acting.accounts {
-            Ok(accounts) => Ok(accounts.get(key).copied()),
-            Err(error) => Err(*error),
-        })
-    }
-
-    /// Reads the listed accounts' keys, unless the last read still holds.
-    async fn read_accounts(&self) -> Result<(), LeaseError> {
         let Some(source) = &self.source else {
             return Err(LeaseError::NoChain);
         };
-        let _alone = self.reading.lock().await;
-        let holds = self
-            .acting()
-            .as_ref()
-            .is_some_and(|acting| Instant::now() < acting.until);
-        if holds {
-            return Ok(());
+        let (alone, answers) = match self.listed.get(key) {
+            Some(alone) => (alone.as_ref(), &self.listed_answers),
+            None => (&self.unlisted, &self.unlisted_answers),
+        };
+        if let Some(answer) = held(answers, key) {
+            return answer;
+        }
+        // The wait is bounded too; running out of it says nothing of the key.
+        let _alone = tokio::time::timeout(READ, alone.lock())
+            .await
+            .map_err(|_| LeaseError::Unreadable)?;
+        if let Some(answer) = held(answers, key) {
+            return answer;
         }
         let asked = Instant::now();
-        let accounts = tokio::time::timeout(READ, source.signers(&self.listed))
+        let answer = tokio::time::timeout(READ, self.read_key(source.as_ref(), key))
             .await
             .unwrap_or_else(|_| Err("the read took too long".to_string()))
-            .and_then(|signers| {
-                if signers.len() == self.listed.len() {
-                    Ok(acting_keys(&self.listed, &signers))
-                } else {
-                    Err("the chain source answered for another number of accounts".to_string())
-                }
-            })
             .map_err(|reason| {
-                tracing::warn!(%reason, "the keys of the listed accounts cannot be read");
+                tracing::warn!(%reason, "the account of a storage key cannot be read");
                 LeaseError::Unreadable
             });
-        let until = match accounts {
+        let until = match answer {
             Ok(_) => asked + FRESH,
             Err(_) => Instant::now() + FAILED,
         };
-        let failed = accounts.as_ref().err().copied();
-        *self.acting() = Some(Acting { until, accounts });
-        failed.map_or(Ok(()), Err)
+        let mut answers = lock(answers);
+        if answers.len() >= KEPT {
+            let now = Instant::now();
+            answers.retain(|_, (until, _)| now < *until);
+            if answers.len() >= KEPT {
+                answers.clear();
+            }
+        }
+        answers.insert(*key, (until, answer));
+        answer
     }
 
-    fn acting(&self) -> MutexGuard<'_, Option<Acting>> {
-        self.acting
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    /// At most three reads: the account the key was rotated in for, and, for a
+    /// listed key, whether it has rotated or was replaced.
+    async fn read_key(
+        &self,
+        source: &dyn Leases,
+        key: &[u8; 32],
+    ) -> Result<Option<[u8; 32]>, String> {
+        if let Some(account) = source.identity_of(key).await? {
+            if self.listed.contains_key(&account) {
+                return Ok(Some(account));
+            }
+        }
+        let own = self.listed.contains_key(key) && source.signs_for_itself(key).await?;
+        Ok(own.then_some(*key))
     }
 
     /// Lets through only the provider of a lease that runs.
@@ -403,35 +411,151 @@ mod tests {
             Err("not asked here".to_string())
         }
 
-        async fn signers(&self, _accounts: &[[u8; 32]]) -> Result<Vec<Signer>, String> {
+        async fn identity_of(&self, _key: &[u8; 32]) -> Result<Option<[u8; 32]>, String> {
+            Err("not asked here".to_string())
+        }
+
+        async fn signs_for_itself(&self, _key: &[u8; 32]) -> Result<bool, String> {
             Err("not asked here".to_string())
         }
     }
 
-    #[test]
-    fn a_key_acts_for_the_account_that_has_it_in_force() {
-        let signer = |key: u8, retired| Signer {
-            key: [key; 32],
-            retired,
-            replaced: Vec::new(),
-        };
+    /// The keys of a chain: who each was rotated in for, those that sign for
+    /// themselves no more, and those whose read fails or never ends.
+    #[derive(Default)]
+    struct Keys {
+        rotated_in: HashMap<[u8; 32], [u8; 32]>,
+        gone: Vec<[u8; 32]>,
+        failing: Vec<[u8; 32]>,
+        hanging: Vec<[u8; 32]>,
+        reads: AtomicUsize,
+    }
+
+    #[tonic::async_trait]
+    impl Leases for Keys {
+        async fn running_provider(
+            &self,
+            _genesis: &[u8; 32],
+            _id: u64,
+        ) -> Result<Option<[u8; 32]>, String> {
+            Err("not asked here".to_string())
+        }
+
+        async fn observed_lease(
+            &self,
+            _genesis: &[u8; 32],
+            _id: u64,
+        ) -> Result<Option<Seen>, String> {
+            Err("not asked here".to_string())
+        }
+
+        async fn finalized_height(&self) -> Result<u64, String> {
+            Err("not asked here".to_string())
+        }
+
+        async fn identity_of(&self, key: &[u8; 32]) -> Result<Option<[u8; 32]>, String> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            if self.hanging.contains(key) {
+                std::future::pending::<()>().await;
+            }
+            if self.failing.contains(key) {
+                return Err("no such value".to_string());
+            }
+            Ok(self.rotated_in.get(key).copied())
+        }
+
+        async fn signs_for_itself(&self, key: &[u8; 32]) -> Result<bool, String> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Ok(!self.gone.contains(key))
+        }
+    }
+
+    fn keys_gate(keys: Keys, listed: &[u8]) -> (Arc<Keys>, Arc<Gate>) {
+        let keys = Arc::new(keys);
+        let listed = listed.iter().map(|key| [*key; 32]).collect();
+        (keys.clone(), Arc::new(Gate::new(keys, listed)))
+    }
+
+    #[tokio::test]
+    async fn a_key_acts_for_the_account_that_has_it_in_force() {
         // Account 1 has not rotated; account 2 is now key 9; the listed key 3 is
         // a key that was itself replaced; account 4 is now key 5, which the
-        // operator also listed.
-        let listed = [[1; 32], [2; 32], [3; 32], [4; 32], [5; 32]];
-        let signers = [
-            signer(1, false),
-            signer(9, false),
-            signer(3, true),
-            signer(5, false),
-            signer(5, false),
-        ];
-        let acting = acting_keys(&listed, &signers);
-        assert_eq!(acting.get(&[1; 32]), Some(&[1; 32]));
-        assert_eq!(acting.get(&[9; 32]), Some(&[2; 32]));
-        assert_eq!(acting.get(&[5; 32]), Some(&[4; 32]));
-        for replaced in [[2; 32], [3; 32], [4; 32]] {
-            assert_eq!(acting.get(&replaced), None);
+        // operator also listed. Key 6 is in force for an account nobody listed,
+        // and is listed itself; key 7 is in force for another such account.
+        let keys = Keys {
+            rotated_in: HashMap::from([
+                ([9; 32], [2; 32]),
+                ([5; 32], [4; 32]),
+                ([6; 32], [60; 32]),
+                ([7; 32], [70; 32]),
+            ]),
+            gone: vec![[2; 32], [3; 32], [4; 32]],
+            ..Keys::default()
+        };
+        let (_, gate) = keys_gate(keys, &[1, 2, 3, 4, 5, 6]);
+        for (key, account) in [
+            (1, Some(1)),
+            (9, Some(2)),
+            (2, None),
+            (3, None),
+            (5, Some(4)),
+            (4, None),
+            (6, Some(6)),
+            (7, None),
+            (8, None),
+        ] {
+            assert_eq!(
+                gate.account_of(&[key; 32]).await,
+                Ok(account.map(|a| [a; 32])),
+                "key {key}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_key_that_cannot_be_read_leaves_the_others_served() {
+        let keys = Keys {
+            failing: vec![[1; 32]],
+            ..Keys::default()
+        };
+        let (keys, gate) = keys_gate(keys, &[1, 2]);
+        assert_eq!(gate.account_of(&[1; 32]).await, Err(LeaseError::Unreadable));
+        assert_eq!(gate.account_of(&[2; 32]).await, Ok(Some([2; 32])));
+        // A failure is answered again for a second, an answer for six.
+        let asked = keys.reads.load(Ordering::Relaxed);
+        assert_eq!(gate.account_of(&[1; 32]).await, Err(LeaseError::Unreadable));
+        assert_eq!(gate.account_of(&[2; 32]).await, Ok(Some([2; 32])));
+        assert_eq!(keys.reads.load(Ordering::Relaxed), asked);
+        tokio::time::advance(FAILED).await;
+        assert_eq!(gate.account_of(&[1; 32]).await, Err(LeaseError::Unreadable));
+        assert_eq!(keys.reads.load(Ordering::Relaxed), asked + 1);
+        tokio::time::advance(FRESH).await;
+        assert_eq!(gate.account_of(&[2; 32]).await, Ok(Some([2; 32])));
+        assert_eq!(keys.reads.load(Ordering::Relaxed), asked + 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unlisted_keys_that_wait_do_not_delay_a_listed_one() {
+        let keys = Keys {
+            hanging: vec![[8; 32], [9; 32]],
+            ..Keys::default()
+        };
+        let (keys, gate) = keys_gate(keys, &[1]);
+        let waiting: Vec<_> = [8u8, 9]
+            .into_iter()
+            .map(|key| {
+                let gate = gate.clone();
+                tokio::spawn(async move { gate.account_of(&[key; 32]).await })
+            })
+            .collect();
+        tokio::task::yield_now().await;
+        let before = Instant::now();
+        assert_eq!(gate.account_of(&[1; 32]).await, Ok(Some([1; 32])));
+        assert_eq!(Instant::now(), before);
+        // One unlisted key is read at a time.
+        assert_eq!(keys.reads.load(Ordering::Relaxed), 1 + 2);
+        for call in waiting {
+            assert_eq!(call.await.unwrap(), Err(LeaseError::Unreadable));
         }
     }
 

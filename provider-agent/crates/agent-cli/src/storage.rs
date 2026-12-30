@@ -246,23 +246,28 @@ impl Leases for ChainLeases {
         Err(HEAD_MOVED.to_owned())
     }
 
-    async fn signers(&self, accounts: &[[u8; 32]]) -> Result<Vec<Signer>, String> {
+    async fn identity_of(&self, key: &[u8; 32]) -> Result<Option<[u8; 32]>, String> {
         let chain = &self.0;
         chain.readiness().await.map_err(|error| error.to_string())?;
-        let mut signers = Vec::with_capacity(accounts.len());
-        // Each account's records are one finalized head's.
-        'account: for account in accounts {
-            for _ in 0..HEAD_TRIES {
-                let before = head(chain.as_ref()).await?;
-                let seen = signer(chain.as_ref(), account, before.0).await?;
-                if head(chain.as_ref()).await? == before {
-                    signers.push(seen);
-                    continue 'account;
-                }
-            }
-            return Err(HEAD_MOVED.to_owned());
+        agent_chain::rotation::identity_of(chain.as_ref(), key)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn signs_for_itself(&self, key: &[u8; 32]) -> Result<bool, String> {
+        let chain = &self.0;
+        chain.readiness().await.map_err(|error| error.to_string())?;
+        // Neither record is ever taken back, so the two reads need no one head.
+        let present = agent_chain::rotation::present_key(chain.as_ref(), key)
+            .await
+            .map_err(|error| error.to_string())?;
+        if present != *key {
+            return Ok(false);
         }
-        Ok(signers)
+        agent_chain::rotation::is_retired(chain.as_ref(), key)
+            .await
+            .map(|retired| !retired)
+            .map_err(|error| error.to_string())
     }
 
     async fn finalized_height(&self) -> Result<u64, String> {
@@ -621,6 +626,10 @@ mod tests {
             ),
             (key_history_storage_key(&[2; 32], 0), past),
             (
+                map_storage_key("Keys", "IdentityOfKey", &[5; 32]),
+                vec![2; 32],
+            ),
+            (
                 map_storage_key("Keys", "RetiredKeys", &[6; 32]),
                 30u32.to_le_bytes().to_vec(),
             ),
@@ -634,15 +643,16 @@ mod tests {
                 at: 40,
             }],
         };
-        let listed = |key: u8, retired| Signer {
-            key: [key; 32],
-            retired,
-            replaced: Vec::new(),
-        };
-        assert_eq!(
-            chain.signers(&[[2; 32], [4; 32], [6; 32]]).await.unwrap(),
-            vec![rotated.clone(), listed(4, false), listed(6, true)]
-        );
+        assert_eq!(chain.identity_of(&[5; 32]).await.unwrap(), Some([2; 32]));
+        assert_eq!(chain.identity_of(&[4; 32]).await.unwrap(), None);
+        // 2 rotated, 6 was replaced, 4 neither.
+        for (key, own) in [(2, false), (6, false), (4, true)] {
+            assert_eq!(
+                chain.signs_for_itself(&[key; 32]).await.unwrap(),
+                own,
+                "key {key}"
+            );
+        }
         let seen = chain.observed_lease(&[9; 32], 7).await.unwrap().unwrap();
         assert_eq!(seen.lease, Some(([1; 32], 100)));
         assert_eq!(seen.provider_key, Some([1; 32]));

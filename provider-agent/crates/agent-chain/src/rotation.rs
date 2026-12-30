@@ -267,6 +267,23 @@ pub async fn present_key<V: ChainVerifier + ?Sized>(
     }
 }
 
+/// The account that `key` was rotated in for and is in force for, if it is one.
+pub async fn identity_of<V: ChainVerifier + ?Sized>(
+    verifier: &V,
+    key: &[u8; 32],
+) -> Result<Option<[u8; 32]>, ChainError> {
+    verifier
+        .read_storage_finalized(&map_storage_key("Keys", "IdentityOfKey", key))
+        .await?
+        .map(|bytes| {
+            bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| ChainError::Source("Keys.IdentityOfKey is not an account".to_owned()))
+        })
+        .transpose()
+}
+
 /// Whether `key` signed for an account and was replaced. An account's own
 /// first key is not listed here: [`present_key`] says that it was.
 pub async fn is_retired<V: ChainVerifier + ?Sized>(

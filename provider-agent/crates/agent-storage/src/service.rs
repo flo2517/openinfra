@@ -563,7 +563,7 @@ fn peer_of<T>(request: &Request<T>) -> Option<Peer> {
 }
 
 fn keys_unreadable(_: LeaseError) -> Status {
-    Status::unavailable("the keys of the listed accounts cannot be read on the chain")
+    Status::unavailable("the account of this key cannot be read on the chain")
 }
 
 fn lease_refusal(error: LeaseError) -> Status {
