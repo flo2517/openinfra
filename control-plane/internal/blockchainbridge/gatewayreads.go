@@ -7,10 +7,12 @@ package blockchainbridge
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ReadHead returns the finalized head as the RPC layer names it.
@@ -44,7 +46,17 @@ type LeaseFacts struct {
 	Active      bool
 	End         uint32
 	BlockNumber uint64
+	// Over is the clear answer that the lease has ended at this block: Completed or
+	// Expired in storage, or Active with the block at or past its end. Created, Disputed
+	// and a missing lease are not a clear answer, so they do not set it.
+	Over bool
 }
+
+// Lease states as the pallet stores them (lease.State).
+const (
+	leaseStateOverCompleted = 2
+	leaseStateOverExpired   = 3
+)
 
 // FinalizedLeaseFactsAt reads one lease at the given finalized head. found is false
 // for a lease the chain does not know.
@@ -59,6 +71,8 @@ func (r *Registrar) FinalizedLeaseFactsAt(ctx context.Context, head string, leas
 		Active:      l.State == leaseStateActive,
 		End:         l.End,
 		BlockNumber: l.FinalizedBlockNumber,
+		Over: l.State == leaseStateOverCompleted || l.State == leaseStateOverExpired ||
+			(l.State == leaseStateActive && l.FinalizedBlockNumber >= uint64(l.End)),
 	}, true, nil
 }
 
@@ -94,6 +108,19 @@ func (r *Registrar) HeaderNumberAt(ctx context.Context, head string) (uint64, er
 	return n, nil
 }
 
+// ChainTimeAt reads the chain's own clock at a finalized head: Timestamp.Now, u64 little-endian milliseconds
+// The gateway compares it with its clock to tell how old its view is.
+func (r *Registrar) ChainTimeAt(ctx context.Context, head string) (time.Time, error) {
+	value, found, err := r.rpc.Storage(ctx, TimestampNowStorageKey(), head)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if !found || len(value) != 8 {
+		return time.Time{}, fmt.Errorf("Timestamp.Now is missing or not 8 bytes at the head")
+	}
+	return time.UnixMilli(int64(binary.LittleEndian.Uint64(value))), nil
+}
+
 // NewReadOnlyRegistrar returns a registrar for finalized reads only. It holds no key, so
 // it cannot sign: the gateway and the route source use it to read the chain.
 func NewReadOnlyRegistrar(rpc *RPCClient) (*Registrar, error) {
@@ -101,4 +128,20 @@ func NewReadOnlyRegistrar(rpc *RPCClient) (*Registrar, error) {
 		return nil, errors.New("Substrate RPC client is required")
 	}
 	return &Registrar{rpc: rpc}, nil
+}
+
+// IdentityOfKeyAt returns the identity a key was rotated in for, at head (Keys::IdentityOfKey). found is false for a
+// key that is not in force for any rotated identity: the account itself, or a retired key. A value that is not 32
+// bytes is an error, never a guess.
+func (r *Registrar) IdentityOfKeyAt(ctx context.Context, head string, key [32]byte) ([32]byte, bool, error) {
+	var identity [32]byte
+	value, found, err := r.rpc.Storage(ctx, MapStorageKey("Keys", "IdentityOfKey", key[:]), head)
+	if err != nil || !found {
+		return identity, false, err
+	}
+	if len(value) != 32 {
+		return identity, false, fmt.Errorf("Keys.IdentityOfKey is %d bytes, want 32", len(value))
+	}
+	copy(identity[:], value)
+	return identity, true, nil
 }

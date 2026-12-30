@@ -51,12 +51,12 @@ var ErrNotConfirmable = errors.New("queuereplica: the node may not confirm this 
 
 // SignConfirmation signs the confirmation of an entry. It signs only when the entry
 // is durable and the node is caught up, so the signature always means a vote.
-func (s *NodeSigner) SignConfirmation(genesis, entryHash [32]byte, sequence uint64, durable, caught bool) (status byte, sig []byte, err error) {
+func (s *NodeSigner) SignConfirmation(genesis, provider, entryHash [32]byte, sequence uint64, durable, caught bool) (status byte, sig []byte, err error) {
 	if !durable || !caught {
 		return 0, nil, ErrNotConfirmable
 	}
 	status = queuestore.StatusConfirmed
-	return status, ed25519.Sign(s.priv, queuestore.ConfirmMessage(genesis, entryHash, sequence, status)), nil
+	return status, ed25519.Sign(s.priv, queuestore.ConfirmMessage(genesis, provider, entryHash, sequence, status)), nil
 }
 
 func readNodeSeed(path string) ([]byte, error) {
@@ -148,4 +148,21 @@ func InitNodeKey(path string) (*NodeSigner, error) {
 		return nil, err
 	}
 	return LoadNodeKey(path)
+}
+
+// SignRepairAnswer signs a repair answer (ADR-084 Amendment 2) with the node key. The
+// caller builds the message with queuestore.RepairAnswerMessage, so the bytes are checked
+// in one place.
+func (s *NodeSigner) SignRepairAnswer(msg []byte) []byte {
+	return ed25519.Sign(s.priv, msg)
+}
+
+// PrivateKey returns the node key for signing repair requests (the caller key of ADR-084
+// Amendment 2). It never leaves the process.
+func (s *NodeSigner) PrivateKey() ed25519.PrivateKey { return s.priv }
+
+// SignSettled signs a settled-state answer (ADR-084 Amendment 3) with the node key. The caller builds the
+// message with queuestore.SettledMessage.
+func (s *NodeSigner) SignSettled(msg []byte) []byte {
+	return ed25519.Sign(s.priv, msg)
 }

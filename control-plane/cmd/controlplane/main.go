@@ -86,6 +86,16 @@ func run() error {
 	if err := migrations.Apply(pingCtx, pool); err != nil {
 		return fmt.Errorf("migrate PostgreSQL: %w", err)
 	}
+	// ADR-078: the date from which collected usage is priced, unset by default.
+	// Checked at every start, whether or not the collector runs, and before
+	// anything is started.
+	meteringEpoch, err := metering.ResolveEpoch(ctx, metering.NewPostgresRepository(pool), os.Getenv(metering.EpochSetting), time.Now())
+	if err != nil {
+		return err
+	}
+	if meteringEpoch.Set {
+		slog.Info("metering epoch set: usage from that date is priced", "epoch", meteringEpoch.Start.UTC().Format(time.RFC3339))
+	}
 	redisURL := os.Getenv("REDIS_URL")
 	if redisURL == "" {
 		return errors.New("REDIS_URL is required")
@@ -133,6 +143,10 @@ func run() error {
 	signerKeyFile := os.Getenv("SUBSTRATE_SIGNER_KEY_FILE")
 	if signerKeyFile == "" {
 		return errors.New("SUBSTRATE_SIGNER_KEY_FILE is required")
+	}
+	earlierSigners, err := parseEarlierSigners(os.Getenv(earlierSignersEnv))
+	if err != nil {
+		return err
 	}
 	registrar, err := blockchainbridge.NewRegistrarFromPKCS8File(chainClient, signerKeyFile)
 	if err != nil {
@@ -200,7 +214,7 @@ func run() error {
 		// ADR-027 §4: every RPC, not only the ones the TLS handshake
 		// already gated -- an already-open connection's very next call
 		// after revocation must be rejected too.
-		interceptors = append([]grpc.UnaryServerInterceptor{pki.UnaryServerInterceptor(ca, revocationChecker)}, interceptors...)
+		interceptors = append([]grpc.UnaryServerInterceptor{pki.UnaryServerInterceptor(ca, revocationChecker, providerjoin.NewPostgresRepository(pool))}, interceptors...)
 	}
 	// ADR-039 §10's SubscribeEvents is this server's first streaming RPC,
 	// and the unary chain above does not apply to streams: wire the same
@@ -212,7 +226,7 @@ func run() error {
 	// identity alone cannot read any subject's event history.
 	streamInterceptors := []grpc.StreamServerInterceptor{userauth.NewStreamInterceptor(userRepository, limiter)}
 	if ca != nil {
-		streamInterceptors = append([]grpc.StreamServerInterceptor{pki.StreamServerInterceptor(ca, revocationChecker)}, streamInterceptors...)
+		streamInterceptors = append([]grpc.StreamServerInterceptor{pki.StreamServerInterceptor(ca, revocationChecker, providerjoin.NewPostgresRepository(pool))}, streamInterceptors...)
 	}
 	options = append(options,
 		grpc.MaxRecvMsgSize(1<<20), // 1 MiB: bounds a WorkloadDefinition/image payload far above any legitimate size
@@ -299,6 +313,13 @@ func run() error {
 	}
 	providerRepository := providerjoin.NewPostgresRepository(pool)
 	service := providerjoin.NewService(providerRepository, providerjoin.NewRedisHeartbeatStore(redisClient), registrar)
+	service.SetChainGenesis(genesisHash)
+	service.SetJoinChain(chainClient)
+	// ADR-045 Amendment 9 §1: the key in force comes from the chain at one finalized block, kept current by a sync
+	// that also serves the one read a refused signature may cause.
+	if err := startKeyInForceSync(ctx, pool, chainClient, service); err != nil {
+		return err
+	}
 	service.SetWorkloadService(workloadService)
 	service.SetEventExporter(eventLogRepository)
 	// ADR-039 §3 / issue #339: accept Provider Agent-signed event entries.
@@ -335,6 +356,15 @@ func run() error {
 		// ADR-027 §2/§3: CompleteJoin issues an enrollment certificate when
 		// asked (tls_public_key set), and RenewCertificate becomes callable.
 		service.SetCertificateAuthority(ca)
+		// For a test stack that has to see a renewal: the lifetime can only be shortened.
+		leafTTL, err := pki.ParseLeafTTL(os.Getenv("OPENINFRA_LEAF_CERTIFICATE_TTL"))
+		if err != nil {
+			return fmt.Errorf("OPENINFRA_LEAF_CERTIFICATE_TTL: %w", err)
+		}
+		if leafTTL != pki.DefaultLeafTTL {
+			slog.Warn("certificates are issued with a shortened lifetime", "lifetime", leafTTL)
+		}
+		service.SetCertificateLifetime(leafTTL)
 		service.SetRenewalNonceStore(providerjoin.NewRedisRenewalNonceStore(redisClient))
 	}
 	// Independently drives provider_chain_registrations rows left in
@@ -420,9 +450,8 @@ func run() error {
 	go orchestrator.NewLeaseJanitor(workloadRepository, registrar, orchestrator.DefaultJanitorInterval).Run(ctx)
 	// Issue #147 / ADR-078: periodic usage collection. Off by default: when
 	// OPENINFRA_METERING_COLLECTOR_ENABLED is not true, nothing polls Agents
-	// for metering evidence. Even when on, the metering epoch stays unset
-	// unless the owner sets it, so the collected counters are recorded and
-	// priced at zero.
+	// for metering evidence. Even when on, without a metering epoch the
+	// collected counters are recorded and priced at zero.
 	if raw := os.Getenv("OPENINFRA_METERING_COLLECTOR_ENABLED"); raw != "" {
 		enabled, parseErr := strconv.ParseBool(raw)
 		if parseErr != nil {
@@ -430,7 +459,8 @@ func run() error {
 		} else if enabled {
 			collectorInterval := time.Duration(envIntOrDefault("OPENINFRA_METERING_COLLECTOR_INTERVAL_SECONDS", int(metering.DefaultCollectorInterval/time.Second))) * time.Second
 			providerLookup := agentmanager.NewPostgresRegistry(pool)
-			meteringRepository := metering.NewPostgresRepository(pool)
+			// When a workload ran is read from entries signed with the present key or an earlier one.
+			meteringRepository := metering.NewPostgresRepository(pool).WithLifecycleSigners(append(earlierSigners, registrar.PublicKey())...)
 			fetchUsage := func(ctx context.Context, providerID, workloadID string) (*agentv1.GetUsageSummaryResponse, error) {
 				provider, err := providerLookup.GetProvider(ctx, providerID)
 				if err != nil {
@@ -439,9 +469,9 @@ func run() error {
 				return agentClient.FetchUsageSummary(ctx, provider, workloadID)
 			}
 			// An Agent's statement names the chain its lease is on (ADR-029 Amendment 3).
-			meteringService := metering.NewService(meteringRepository).WithGenesis(genesisHash)
+			meteringService := metering.NewService(meteringRepository).WithGenesis(genesisHash).WithEpoch(meteringEpoch).WithEpochStore(meteringRepository)
 			go metering.NewCollector(meteringRepository, fetchUsage, meteringService, collectorInterval).Run(ctx)
-			slog.Info("metering usage collector enabled (evidence is recorded; the metering epoch decides pricing)", "interval", collectorInterval)
+			slog.Info("metering usage collector enabled (evidence is recorded; the metering epoch decides pricing)", "interval", collectorInterval, "earlier_event_log_keys", len(earlierSigners))
 		}
 	}
 	controlplanev1.RegisterControlPlaneServiceServer(server, service)
@@ -523,7 +553,7 @@ func run() error {
 		WithUserLimiter(limiter).
 		WithOverviewLimiter(overviewLimiter).
 		WithTrustedProxies(trustedProxies).
-		WithMetering(metering.NewPostgresRepository(pool)).
+		WithMetering(metering.NewPostgresRepository(pool).WithLifecycleSigners(append(earlierSigners, registrar.PublicKey())...)).
 		WithAllowedOrigins(allowedOrigins).
 		WithFrontendReleases(releaseRepository).
 		WithFrontendReleaseTrustKey(frontendReleaseTrustedKey).

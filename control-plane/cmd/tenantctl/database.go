@@ -14,12 +14,24 @@ import (
 // directory first, then submits the spec with those files. The keys are on disk before anything is sent, so
 // a database is never created whose keys the tenant does not hold. If the submit fails, the keys are kept and
 // the command prints how to retry with them.
-const databaseUsage = `usage: tenantctl database create --dir <new-directory> --workload-id <uuid> [the same flags as tenantctl submit]`
+const databaseUsage = `usage: tenantctl database create --dir <new-directory> --workload-id <uuid> [the same flags as tenantctl submit]
+       tenantctl database connect --dir <database-directory> [--lease <n> --chain <json-rpc> --account <hex32>] [--address <private-ipv4>] [--show-password]
+       tenantctl database remove-record --dir <database-directory> --wallet <seed-file> --chain <json-rpc> --lease-id <n> [--trust-rpc]
+       tenantctl database record-held --dir <database-directory> --wallet <seed-file> --chain <json-rpc> [--trust-rpc]`
 
 func runDatabase(args []string, stdout, stderr io.Writer) error {
+	if len(args) > 0 && args[0] == "connect" {
+		return runConnect(args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "remove-record" {
+		return runDatabaseRemoveRecord(args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "record-held" {
+		return runDatabaseRecordHeld(args[1:], stdout, stderr)
+	}
 	if len(args) == 0 || args[0] != "create" {
 		fmt.Fprintln(stderr, databaseUsage)
-		return errors.New("a `database` subcommand is required (`create`)")
+		return errors.New("a `database` subcommand is required (`create`, `connect`, `remove-record` or `record-held`)")
 	}
 	rest := args[1:]
 	dir, rest, err := takeValue(rest, "--dir")
@@ -51,6 +63,7 @@ func runDatabase(args []string, stdout, stderr io.Writer) error {
 	fmt.Fprintf(stdout, "database keys written to %s (the tenant password is in %s, mode 0600; it is never printed)\n",
 		dir, tenantdbkeys.PasswordFile)
 
+	// The notice is printed by submit, before anything is paid (DP127).
 	submit := append(append([]string{"submit"}, rest...), "--workload-id", workload, "--database-dir", dir)
 	if err := run(submit); err != nil {
 		fmt.Fprintf(stderr, "the submit failed; the keys in %s are kept. Retry with the same keys: tenantctl %s\n",
@@ -80,4 +93,20 @@ func takeValue(args []string, flag string) (string, []string, error) {
 		}
 	}
 	return value, out, nil
+}
+
+// databaseProviderNotice is what a customer reads before paying for a database. The provider may refuse
+// it, and a refused lease stays pending. It names the way back, as the image-layer advice does.
+func databaseProviderNotice() string {
+	return "notice: a provider takes a managed database only when its database switch is on and every prerequisite is present, " +
+		"so it may refuse this one. " + databaseSameProviderNotice() + " " +
+		"A refused lease stays pending and does not start. " +
+		"To get the deposit and the escrow back, run `tenantctl stop` from the block it names, or `tenantctl abandon` later."
+}
+
+// databaseSameProviderNotice is also read before paying for a container that connects to a database: the chain
+// chooses that container's provider too, and from another provider it cannot reach the database.
+func databaseSameProviderNotice() string {
+	return "For now only a container on the database's own provider can reach it, and you cannot choose a container's provider yet (issue #1577): " +
+		"with several providers, yours may land on another one, where it is billed and cannot connect."
 }

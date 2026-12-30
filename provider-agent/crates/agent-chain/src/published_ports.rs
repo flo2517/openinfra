@@ -48,6 +48,9 @@ impl PortRange {
 /// (AW6).
 pub const FREED_HOLD_SECS: u64 = 3600;
 
+/// The gateway of each slot of a lease that has a line.
+pub type SlotLines = BTreeMap<u8, [u8; 32]>;
+
 #[derive(Serialize, Deserialize)]
 struct Saved {
     range: String,
@@ -61,7 +64,7 @@ struct Saved {
     freed: Vec<(u16, u64)>,
     /// The gateways the relay was sent a line for, per lease (AW3).
     #[serde(default)]
-    lines: BTreeMap<u64, std::collections::BTreeSet<[u8; 32]>>,
+    slots: BTreeMap<u64, SlotLines>,
 }
 
 /// The lease-to-port choices, kept on disk next to the slot floors.
@@ -72,7 +75,7 @@ pub struct PublishedPorts {
     leases: BTreeMap<u64, u16>,
     containers: BTreeMap<u64, u16>,
     freed: Vec<(u16, u64)>,
-    lines: BTreeMap<u64, std::collections::BTreeSet<[u8; 32]>>,
+    slots: BTreeMap<u64, SlotLines>,
 }
 
 impl PublishedPorts {
@@ -92,7 +95,7 @@ impl PublishedPorts {
                 leases: BTreeMap::new(),
                 containers: BTreeMap::new(),
                 freed: Vec::new(),
-                lines: BTreeMap::new(),
+                slots: BTreeMap::new(),
             },
             Err(e) => return Err(PortError::Io(e.to_string())),
         };
@@ -102,7 +105,7 @@ impl PublishedPorts {
             leases: saved.leases,
             containers: saved.containers,
             freed: saved.freed,
-            lines: saved.lines,
+            slots: saved.slots,
         })
     }
 
@@ -111,6 +114,12 @@ impl PublishedPorts {
     }
 
     /// The container port C recorded for a lease with an accepted declaration.
+    /// The leases that hold a port, so that one which ended while the Agent was down is still
+    /// visited and freed.
+    pub fn leased(&self) -> Vec<u64> {
+        self.leases.keys().copied().collect()
+    }
+
     pub fn container_port(&self, lease: u64) -> Option<u16> {
         self.containers.get(&lease).copied()
     }
@@ -170,7 +179,7 @@ impl PublishedPorts {
             return Ok(());
         };
         let container = self.containers.remove(&lease);
-        let lines = self.lines.remove(&lease);
+        let slots = self.slots.remove(&lease);
         self.freed.push((port, now));
         if let Err(e) = self.save() {
             self.freed.pop();
@@ -178,60 +187,54 @@ impl PublishedPorts {
             if let Some(c) = container {
                 self.containers.insert(lease, c);
             }
-            if let Some(l) = lines {
-                self.lines.insert(lease, l);
+            if let Some(l) = slots {
+                self.slots.insert(lease, l);
             }
             return Err(e);
         }
         Ok(())
     }
 
-    /// The gateways the relay holds a line for this lease (AW3).
+    /// Which gateway each slot of the lease has a line for (AW3, AW13).
+    pub fn slot_lines(&self, lease: u64) -> SlotLines {
+        self.slots.get(&lease).cloned().unwrap_or_default()
+    }
+
+    /// The gateways the relay holds a line for this lease, each once.
     pub fn held_gateways(&self, lease: u64) -> Vec<[u8; 32]> {
-        self.lines
-            .get(&lease)
-            .map(|set| set.iter().copied().collect())
-            .unwrap_or_default()
+        self.slot_lines(lease)
+            .into_values()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
 
-    /// Records that the relay now holds a line for (lease, gateway). Called after a successful send.
-    pub fn add_line(&mut self, lease: u64, gateway: [u8; 32]) -> Result<(), PortError> {
-        if self.lines.entry(lease).or_default().insert(gateway) {
-            if let Err(e) = self.save() {
-                if let Some(set) = self.lines.get_mut(&lease) {
-                    set.remove(&gateway);
-                }
-                return Err(e);
-            }
+    /// Records the lease's lines, slot by slot, once the relay's table has them. When none is left,
+    /// the saved container port goes too (AW11): C lives as long as one accepted declaration
+    /// stands.
+    pub fn record_lines(&mut self, lease: u64, lines: SlotLines) -> Result<(), PortError> {
+        if lines == self.slot_lines(lease)
+            && (!lines.is_empty() || !self.containers.contains_key(&lease))
+        {
+            return Ok(());
         }
-        Ok(())
-    }
-
-    /// Records that the relay no longer holds a line for (lease, gateway). Called after a successful send.
-    /// When the last line of a lease goes, its saved container port goes with it (AW11): C lives as
-    /// long as one accepted declaration stands.
-    pub fn drop_line(&mut self, lease: u64, gateway: [u8; 32]) -> Result<(), PortError> {
-        let removed = match self.lines.get_mut(&lease) {
-            Some(set) => set.remove(&gateway),
-            None => false,
+        let old = match lines.is_empty() {
+            true => self.slots.remove(&lease),
+            false => self.slots.insert(lease, lines),
         };
-        let emptied = self.lines.get(&lease).is_some_and(|s| s.is_empty());
-        if emptied {
-            self.lines.remove(&lease);
-        }
-        let forgotten = if emptied {
-            self.containers.remove(&lease)
-        } else {
-            None
+        let forgotten = match self.slots.contains_key(&lease) {
+            true => None,
+            false => self.containers.remove(&lease),
         };
-        if removed || emptied {
-            if let Err(e) = self.save() {
-                self.lines.entry(lease).or_default().insert(gateway);
-                if let Some(c) = forgotten {
-                    self.containers.insert(lease, c);
-                }
-                return Err(e);
+        if let Err(e) = self.save() {
+            match old {
+                Some(v) => self.slots.insert(lease, v),
+                None => self.slots.remove(&lease),
+            };
+            if let Some(c) = forgotten {
+                self.containers.insert(lease, c);
             }
+            return Err(e);
         }
         Ok(())
     }
@@ -241,7 +244,7 @@ impl PublishedPorts {
     pub fn saved_containers(&self) -> Vec<(u64, u16)> {
         self.containers
             .iter()
-            .filter(|(lease, _)| self.lines.get(lease).is_some_and(|set| !set.is_empty()))
+            .filter(|(lease, _)| self.slots.contains_key(lease))
             .map(|(lease, port)| (*lease, *port))
             .collect()
     }
@@ -252,7 +255,7 @@ impl PublishedPorts {
             leases: self.leases.clone(),
             containers: self.containers.clone(),
             freed: self.freed.clone(),
-            lines: self.lines.clone(),
+            slots: self.slots.clone(),
         };
         let bytes = serde_json::to_vec(&saved).map_err(|e| PortError::Io(e.to_string()))?;
         let tmp = self.path.with_extension("json.tmp");
@@ -435,13 +438,16 @@ mod tests {
         let r = PortRange::parse("20000-20999").unwrap();
         {
             let mut p = PublishedPorts::open(&path, r).unwrap();
-            p.add_line(7, [1; 32]).unwrap();
-            p.add_line(7, [2; 32]).unwrap();
+            p.record_lines(
+                7,
+                SlotLines::from([(0, [1; 32]), (1, [2; 32]), (2, [1; 32])]),
+            )
+            .unwrap();
         }
         let mut again = PublishedPorts::open(&path, r).unwrap();
         assert_eq!(again.held_gateways(7), vec![[1; 32], [2; 32]]);
-        again.drop_line(7, [1; 32]).unwrap();
-        again.drop_line(7, [2; 32]).unwrap();
+        assert_eq!(again.slot_lines(7).get(&1), Some(&[2; 32]));
+        again.record_lines(7, SlotLines::new()).unwrap();
         assert!(again.held_gateways(7).is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -453,12 +459,12 @@ mod tests {
         let r = PortRange::parse("20000-20999").unwrap();
         {
             let mut p = PublishedPorts::open(&path, r).unwrap();
-            p.add_line(7, [1; 32]).unwrap();
-            p.add_line(7, [2; 32]).unwrap();
             p.set_container_port(7, 80).unwrap();
-            p.drop_line(7, [1; 32]).unwrap();
+            p.record_lines(7, SlotLines::from([(0, [1; 32]), (1, [2; 32])]))
+                .unwrap();
+            p.record_lines(7, SlotLines::from([(1, [2; 32])])).unwrap();
             assert_eq!(p.container_port(7), Some(80), "another line still stands");
-            p.drop_line(7, [2; 32]).unwrap();
+            p.record_lines(7, SlotLines::new()).unwrap();
             assert_eq!(
                 p.container_port(7),
                 None,
@@ -481,8 +487,8 @@ mod tests {
         let r = PortRange::parse("20000-20999").unwrap();
         {
             let mut p = PublishedPorts::open(&path, r).unwrap();
-            p.add_line(7, [1; 32]).unwrap();
             p.set_container_port(7, 8080).unwrap();
+            p.record_lines(7, SlotLines::from([(0, [1; 32])])).unwrap();
             p.set_container_port(8, 9090).unwrap();
         }
         let again = PublishedPorts::open(&path, r).unwrap();

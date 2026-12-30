@@ -1,0 +1,9 @@
+{
+  "domain": "openinfra/managed-database/group/v1",
+  "note": "Inputs are fixed bytes: genesis[i]=i+1, group[i]=0x40+i, server[i]=0x80+i, writer[i]=0xc0+i. Engine postgresql, version 18, one member (the writer). The Agent-side reader is a later PR.",
+  "genesis_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+  "group_id_hex": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+  "server_key_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+  "writer_hex": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf",
+  "group_hash_hex": "bd17224edf62ae62b0aa92c7697fa43d3edd3175f69330c25e3177a057614278"
+}

@@ -40,6 +40,13 @@
 //	               to announce the disposable Agent's offer before it stops
 //	               the Control Plane. Issue #281's re-run added it.
 //
+//	agent-active   Read one Agent's heartbeat payload on stdin (the signed
+//	               bytes the Control Plane keeps in Redis) and print, one per
+//	               line, the workloads that hold a place on that Agent by its
+//	               own record. Suite 10 uses it to check that a stop gives the
+//	               place back (issue #152): neither the database nor Docker
+//	               shows it.
+//
 // Exit codes (the suite branches on them): 0 = the operation completed (the
 // printed line says what it concluded), 1 = usage error, 2 = transport/
 // connectivity error (the suite retries or waits), 3 = a malformed value
@@ -79,6 +86,13 @@ const (
 	defaultPushBudget = 45 * time.Second
 )
 
+// defaultRPCURL is the node's loopback JSON-RPC address: 9944 plus
+// OPENINFRA_PORT_OFFSET (default 0), so one offset moves the tool with the stack.
+func defaultRPCURL() string {
+	offset, _ := strconv.Atoi(os.Getenv("OPENINFRA_PORT_OFFSET"))
+	return fmt.Sprintf("http://127.0.0.1:%d", 9944+offset)
+}
+
 func main() {
 	if len(os.Args) < 2 {
 		usage()
@@ -87,10 +101,18 @@ func main() {
 	switch os.Args[1] {
 	case "deploy-push":
 		err = runDeployPush(os.Args[2:])
+	case "tcp-proxy":
+		err = runTCPProxy(os.Args[2:])
+	case "portal-call":
+		err = runPortalCall(os.Args[2:])
 	case "confirmation":
 		err = runConfirmation(os.Args[2:])
 	case "offer":
 		err = runOffer(os.Args[2:])
+	case "storage-commitments":
+		err = runStorageCommitments(os.Args[2:])
+	case "agent-active":
+		err = runAgentActive(os.Args[2:], os.Stdin, os.Stdout)
 	default:
 		fmt.Fprintf(os.Stderr, "chainverify: unknown subcommand %q\n", os.Args[1])
 		usage()
@@ -106,45 +128,50 @@ func usage() {
   chainverify deploy-push --agent HOST:PORT --workload-id ID --lease-id ID
                           [--image DIGEST] [--tls-cert F] [--tls-key F]
                           [--tls-ca F] [--tls-server-name N] [--timeout D]
+  chainverify portal-call --call status|stop|stop-keeping-data|usage|delete-volume --agent HOST:PORT
+                          [--workload-id ID] [--lease-id ID] [--volume-id ID]
+                          [--tls-cert F] [--tls-key F] [--tls-ca F] [--tls-server-name N] [--timeout D]
+  chainverify tcp-proxy --listen HOST:PORT --to HOST:PORT
   chainverify confirmation --lease-id ID [--rpc URL] [--timeout D]
   chainverify offer --account HEX64 [--rpc URL] [--timeout D]
+  chainverify agent-active --provider HEX64 < heartbeat-payload
+  chainverify storage-commitments --node HEX64 --tenant HEX64 [--rpc URL] [--timeout D]
 `)
 	os.Exit(exitUsage)
 }
 
-// ---------------------------------------------------------------------------
-// deploy-push
-// ---------------------------------------------------------------------------
+// agentEndpoint is how a subcommand reaches a Provider Agent: its address, and the client identity it calls as.
+type agentEndpoint struct {
+	agent, certFile, keyFile, caFile, serverName *string
+}
 
-func runDeployPush(args []string) error {
-	fs := flag.NewFlagSet("deploy-push", flag.ContinueOnError)
-	agent := fs.String("agent", "", "the Agent's gRPC endpoint (host:port)")
-	workloadID := fs.String("workload-id", "", "workload_id to push (free-form for a forged push)")
-	leaseID := fs.String("lease-id", "", "lease_id to push (the forged part: any value)")
-	image := fs.String("image", "", "image reference (optional; the refusal checks fire before the image is ever executed)")
-	certFile := fs.String("tls-cert", "", "client certificate PEM (the dev CA-chained client identity)")
-	keyFile := fs.String("tls-key", "", "client key PEM")
-	caFile := fs.String("tls-ca", "", "CA PEM the Agent's server trusts")
-	serverName := fs.String("tls-server-name", "localhost", "TLS server name (must match the Agent certificate's SAN)")
-	timeout := fs.Duration("timeout", defaultPushBudget, "RPC deadline")
-	if err := fs.Parse(args); err != nil {
-		return err
+func agentFlags(fs *flag.FlagSet) agentEndpoint {
+	return agentEndpoint{
+		agent:      fs.String("agent", "", "the Agent's gRPC endpoint (host:port)"),
+		certFile:   fs.String("tls-cert", "", "client certificate PEM (the dev CA-chained client identity)"),
+		keyFile:    fs.String("tls-key", "", "client key PEM"),
+		caFile:     fs.String("tls-ca", "", "CA PEM the Agent's server trusts"),
+		serverName: fs.String("tls-server-name", "localhost", "TLS server name (must match the Agent certificate's SAN)"),
 	}
-	if *agent == "" || *workloadID == "" || *leaseID == "" || *certFile == "" || *keyFile == "" || *caFile == "" {
-		return fmt.Errorf("deploy-push requires --agent, --workload-id, --lease-id, --tls-cert, --tls-key, --tls-ca")
-	}
+}
 
-	cert, err := tls.LoadX509KeyPair(*certFile, *keyFile)
-	if err != nil {
-		return fmt.Errorf("load client identity: %w", err)
+// dial returns a connection to the Agent, which is made at the first call. A dial that cannot be set up ends the
+// process with the transport exit code.
+func (e agentEndpoint) dial() (*grpc.ClientConn, error) {
+	if *e.agent == "" || *e.certFile == "" || *e.keyFile == "" || *e.caFile == "" {
+		return nil, fmt.Errorf("--agent, --tls-cert, --tls-key and --tls-ca are required")
 	}
-	caPEM, err := os.ReadFile(*caFile)
+	cert, err := tls.LoadX509KeyPair(*e.certFile, *e.keyFile)
 	if err != nil {
-		return fmt.Errorf("read CA file: %w", err)
+		return nil, fmt.Errorf("load client identity: %w", err)
+	}
+	caPEM, err := os.ReadFile(*e.caFile)
+	if err != nil {
+		return nil, fmt.Errorf("read CA file: %w", err)
 	}
 	caPool := x509.NewCertPool()
 	if !caPool.AppendCertsFromPEM(caPEM) {
-		return fmt.Errorf("CA file contains no certificate")
+		return nil, fmt.Errorf("CA file contains no certificate")
 	}
 	// ADR-048: no NIST-curve transport defaults -- the same key-exchange
 	// preference the Control Plane's internal/pki helper sets. The Agent's
@@ -154,14 +181,39 @@ func runDeployPush(args []string) error {
 		MinVersion:       tls.VersionTLS13,
 		Certificates:     []tls.Certificate{cert},
 		RootCAs:          caPool,
-		ServerName:       *serverName,
+		ServerName:       *e.serverName,
 		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519},
 	}
 
-	conn, err := grpc.NewClient(*agent, grpc.WithTransportCredentials(credentials.NewTLS(tlsConfig)))
+	conn, err := grpc.NewClient(*e.agent, grpc.WithTransportCredentials(credentials.NewTLS(tlsConfig)))
 	if err != nil {
-		fmt.Printf("DEPLOY_TRANSPORT_ERROR dial: %v\n", err)
+		fmt.Printf("AGENT_TRANSPORT_ERROR dial: %v\n", err)
 		os.Exit(exitTransport)
+	}
+	return conn, nil
+}
+
+// ---------------------------------------------------------------------------
+// deploy-push
+// ---------------------------------------------------------------------------
+
+func runDeployPush(args []string) error {
+	fs := flag.NewFlagSet("deploy-push", flag.ContinueOnError)
+	endpoint := agentFlags(fs)
+	workloadID := fs.String("workload-id", "", "workload_id to push (free-form for a forged push)")
+	leaseID := fs.String("lease-id", "", "lease_id to push (the forged part: any value)")
+	image := fs.String("image", "", "image reference (optional; the refusal checks fire before the image is ever executed)")
+	timeout := fs.Duration("timeout", defaultPushBudget, "RPC deadline")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *workloadID == "" || *leaseID == "" {
+		return fmt.Errorf("deploy-push requires --workload-id and --lease-id")
+	}
+
+	conn, err := endpoint.dial()
+	if err != nil {
+		return err
 	}
 	defer conn.Close() //nolint:errcheck // test tool; the process is ending
 
@@ -203,7 +255,7 @@ func runDeployPush(args []string) error {
 func runConfirmation(args []string) error {
 	fs := flag.NewFlagSet("confirmation", flag.ContinueOnError)
 	leaseID := fs.String("lease-id", "", "the lease whose DeployConfirmations entry to read")
-	rpc := fs.String("rpc", "http://127.0.0.1:9944", "the chain node's JSON-RPC endpoint (loopback; test-side reference read)")
+	rpc := fs.String("rpc", defaultRPCURL(), "the chain node's JSON-RPC endpoint (loopback; test-side reference read)")
 	timeout := fs.Duration("timeout", 30*time.Second, "per-RPC deadline")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -291,8 +343,9 @@ func runConfirmation(args []string) error {
 func runOffer(args []string) error {
 	fs := flag.NewFlagSet("offer", flag.ContinueOnError)
 	accountFlag := fs.String("account", "", "the provider's 64-hex chain account whose Offers entry to read")
-	rpc := fs.String("rpc", "http://127.0.0.1:9944", "the chain node's JSON-RPC endpoint (loopback; test-side reference read)")
+	rpc := fs.String("rpc", defaultRPCURL(), "the chain node's JSON-RPC endpoint (loopback; test-side reference read)")
 	timeout := fs.Duration("timeout", 30*time.Second, "per-RPC deadline")
+	requireVM := fs.Bool("require-vm", false, "exit absent (4) until the offer declares virtualization_capable")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -337,12 +390,18 @@ func runOffer(args []string) error {
 		fmt.Printf("OFFER_MALFORMED storage value is not hex: %v\n", err)
 		os.Exit(exitMalformed)
 	}
-	cpu, ram, storageGB, err := decodeResourceOfferShape(decodedValue)
+	cpu, ram, storageGB, virtualization, err := decodeResourceOffer(decodedValue)
 	if err != nil {
 		fmt.Printf("OFFER_MALFORMED %v\n", err)
 		os.Exit(exitMalformed)
 	}
-	fmt.Printf("OFFER_PRESENT cpu=%d ram=%d storage=%d\n", cpu, ram, storageGB)
+	if *requireVM && !virtualization {
+		// The Announce step creates the offer before DeclareAttributes sets virtualization_capable,
+		// and the chain refuses a VM order until it is set. Absent (retry) until it is.
+		fmt.Printf("OFFER_NO_VM cpu=%d ram=%d storage=%d virtualization=false\n", cpu, ram, storageGB)
+		os.Exit(exitAbsent)
+	}
+	fmt.Printf("OFFER_PRESENT cpu=%d ram=%d storage=%d virtualization=%t\n", cpu, ram, storageGB, virtualization)
 	return nil
 }
 
@@ -355,9 +414,9 @@ func runOffer(args []string) error {
 // announce_offer's call arguments do not. Any deviation from this shape is a
 // malformed value (the runtime's layout drifted), never a guessed decode; the
 // test reads the bytes the runtime itself wrote.
-func decodeResourceOfferShape(data []byte) (cpu uint32, ram uint64, storageGB uint64, err error) {
+func decodeResourceOffer(data []byte) (cpu uint32, ram uint64, storageGB uint64, virtualization bool, err error) {
 	if len(data) < 20 {
-		return 0, 0, 0, fmt.Errorf("ResourceOffer is %d bytes, shorter than its 20-byte fixed prefix", len(data))
+		return 0, 0, 0, false, fmt.Errorf("ResourceOffer is %d bytes, shorter than its 20-byte fixed prefix", len(data))
 	}
 	cpu = binary.LittleEndian.Uint32(data[0:4])
 	ram = binary.LittleEndian.Uint64(data[4:12])
@@ -376,23 +435,30 @@ func decodeResourceOfferShape(data []byte) (cpu uint32, ram uint64, storageGB ui
 	}
 	for _, field := range [2]string{"capabilities", "zone"} {
 		if err := skipBytes(field); err != nil {
-			return 0, 0, 0, err
+			return 0, 0, 0, false, err
 		}
 	}
 	if len(data)-pos < 2 {
-		return 0, 0, 0, fmt.Errorf("ResourceOffer has %d bytes past zone, too few for virtualization_capable and gpu_count", len(data)-pos)
+		return 0, 0, 0, false, fmt.Errorf("ResourceOffer has %d bytes past zone, too few for virtualization_capable and gpu_count", len(data)-pos)
 	}
 	if data[pos] > 1 {
-		return 0, 0, 0, fmt.Errorf("ResourceOffer virtualization_capable is 0x%02x, not a SCALE bool", data[pos])
+		return 0, 0, 0, false, fmt.Errorf("ResourceOffer virtualization_capable is 0x%02x, not a SCALE bool", data[pos])
 	}
+	virtualization = data[pos] == 1
 	pos += 2
 	if err := skipBytes("gpu_class"); err != nil {
-		return 0, 0, 0, err
+		return 0, 0, 0, false, err
 	}
 	if pos != len(data) {
-		return 0, 0, 0, fmt.Errorf("ResourceOffer has %d bytes past gpu_class", len(data)-pos)
+		return 0, 0, 0, false, fmt.Errorf("ResourceOffer has %d bytes past gpu_class", len(data)-pos)
 	}
-	return cpu, ram, storageGB, nil
+	return cpu, ram, storageGB, virtualization, nil
+}
+
+// decodeResourceOfferShape is decodeResourceOffer without the virtualization flag.
+func decodeResourceOfferShape(data []byte) (cpu uint32, ram uint64, storageGB uint64, err error) {
+	cpu, ram, storageGB, _, err = decodeResourceOffer(data)
+	return cpu, ram, storageGB, err
 }
 
 // decodeCompactBounded decodes a SCALE compact-unsigned length for a bounded

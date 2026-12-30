@@ -39,12 +39,14 @@ pub mod activate;
 pub mod bond;
 pub mod callerauth_leases;
 pub mod chain_records;
+pub mod challenge_answer;
 pub mod closing;
 pub mod codec;
 pub mod delivery;
 pub mod eclipse;
 pub mod encryption;
 pub mod epoch_reader;
+pub mod finalized_cache;
 pub mod gateway_registry;
 pub mod granted_store;
 pub mod hybridkem;
@@ -52,6 +54,8 @@ pub mod image_layers_part;
 pub mod ingress_slots;
 pub mod ingress_status;
 pub mod ingress_wiring;
+pub mod key_change_period;
+pub mod key_change_store;
 pub mod log_grant_part;
 pub mod log_session;
 pub mod mesh_chain;
@@ -60,6 +64,7 @@ pub mod metering;
 pub mod observation_chain;
 pub mod observation_head;
 pub mod observation_pipeline;
+pub mod observation_positions;
 pub mod observation_seal;
 pub mod offer;
 pub mod order_channel;
@@ -72,6 +77,7 @@ pub mod provided_leases;
 pub mod published_ports;
 pub mod pull;
 pub mod register;
+pub mod relay_link;
 pub mod relay_opening;
 pub mod relay_wire;
 pub mod return_channel;
@@ -82,6 +88,7 @@ pub mod source_light;
 pub mod source_operator;
 pub mod ss58;
 pub mod storage_directory;
+pub mod storage_duty;
 pub mod storage_mailboxes;
 pub mod storage_node_key;
 pub mod submit;
@@ -136,6 +143,8 @@ pub fn multiaddr_is_adr048_compliant(multiaddr: &str) -> bool {
 /// undetected.
 #[derive(Debug, Clone)]
 pub struct ChainSpecDocument {
+    /// The spec's `chainType` is `Development` or `Local`: a test network.
+    pub development: bool,
     /// The spec's `name` field (e.g. "OpenInfra Local Testnet").
     pub name: String,
     /// The spec's `id` field (e.g. "openinfra-local").
@@ -308,7 +317,12 @@ impl ChainSpecDocument {
         let sanitized_json = serde_json::to_string(&value)
             .map_err(|error| ChainError::ChainSpec(format!("re-serialize chain spec: {error}")))?;
 
+        let development = matches!(
+            value.get("chainType").and_then(serde_json::Value::as_str),
+            Some("Development" | "Local")
+        );
         Ok(Self {
+            development,
             name,
             id,
             state_root_hash,
@@ -397,9 +411,10 @@ pub async fn build_verifier(
 ///
 /// The `off` promise is untouched by this: the DAEMON's chain machinery
 /// still goes through [`build_verifier`], which builds nothing in `off` mode
-/// (required test 9 / ADR-044 §8's release-N posture). This function is only
-/// ever called by the operator's explicit one-shot commands -- an action the
-/// operator initiated, not a daemon reflex -- and it fails closed on any
+/// (required test 9 / ADR-044 §8's release-N posture). This function is
+/// called by the operator's explicit one-shot commands, and by a daemon that
+/// starts in `off` for one thing: to withdraw the offer left on the chain
+/// ([`offer::withdraw_left_offer`], ADR-044 Amendment 8). It fails closed on any
 /// source the mode-gated path would have refused (an unconfigured or remote
 /// source is a loud config error here too).
 pub async fn build_verifier_any_mode(
@@ -720,6 +735,57 @@ mod tests {
             verifier.signing_genesis_hash().await.ok(),
             Some([0xcdu8; 32]),
             "the genesis binding must come from the chain, not the config"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_operator_source_reads_block_zero_again_when_asked() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake operator node");
+        let addr = listener.local_addr().expect("fake operator node addr");
+        // The node is wiped and started on a new chain after the first answer.
+        tokio::spawn(async move {
+            for byte in ["cd", "ef"] {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let mut buf = vec![0u8; 8192];
+                let _ = socket.read(&mut buf).await.expect("read request");
+                let body = format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"result":"0x{}"}}"#,
+                    byte.repeat(32)
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("write response");
+                socket.shutdown().await.ok();
+            }
+        });
+
+        let settings = ChainSettings {
+            chain_mode: agent_core::ChainMode::Verify,
+            source: agent_core::ChainSource::OperatorNode,
+            operator_node_endpoint: format!("http://{addr}"),
+            ..ChainSettings::default()
+        };
+        let verifier = build_verifier(&settings)
+            .await
+            .expect("build")
+            .expect("a verifier");
+        assert_eq!(
+            verifier.current_genesis_hash().await.ok(),
+            Some([0xefu8; 32])
+        );
+        // Signatures stay bound to the chain of the start.
+        assert_eq!(
+            verifier.signing_genesis_hash().await.ok(),
+            Some([0xcdu8; 32])
         );
     }
 

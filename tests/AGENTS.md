@@ -11,3 +11,7 @@ This directory contains integration tests, E2E scenarios, and non-sensitive fixt
 See `e2e/AGENTS.md` for the E2E suite matrix's own layout (`lib/common.sh`
 shared helpers, `suites/*.sh` independent scenarios, `run.sh` dispatcher) and
 what is deliberately out of scope for black-box Compose manipulation.
+
+See `upgrade/README.md` for the rehearsal of runtime upgrades on a private chain
+that already holds data: run it for every new runtime version before a network
+gets it. It does not run in CI.

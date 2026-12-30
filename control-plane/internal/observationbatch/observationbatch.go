@@ -17,6 +17,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 
 	"google.golang.org/protobuf/proto"
 
@@ -92,12 +93,26 @@ type Record struct {
 	Payload      []byte
 }
 
+// UnknownDropped is the DroppedRecords value of a gap whose number of lost lines is not known
+// (SG52). It is the same value as the Agent's UNKNOWN_DROPPED (agent-core), checked by the shared
+// vector in the tests on both sides. No counted gap carries it: a count is at most MaxKnownDropped.
+const UnknownDropped uint64 = math.MaxUint64
+
+// MaxKnownDropped is the largest count a gap can carry: one below UnknownDropped.
+const MaxKnownDropped uint64 = math.MaxUint64 - 1
+
 // Gap is a contiguous range of dropped records (ADR-053 §8).
 type Gap struct {
 	FirstSequence  uint64
 	LastSequence   uint64
 	DroppedRecords uint64
 	DroppedBytes   uint64
+}
+
+// Unknown reports whether the gap's number of lost lines is not known (SG52). Such a gap is shown
+// by its time range, never by a number.
+func (g Gap) Unknown() bool {
+	return g.DroppedRecords == UnknownDropped
 }
 
 // Opened is a batch after a successful Open.
@@ -142,6 +157,24 @@ func Open(recipient *hybridkem.PrivateKey, genesis [32]byte, signerPublicKey []b
 
 // VerifySignature checks one sealed batch's signature with the provider's key, before anything
 // else is read from it (SG14): an unsigned or forged file is refused, not taken as a fork.
+// CheckDigest reports whether the sealed digest is the digest of its envelope and header. The signature
+// covers the digest field, not the envelope, so a copy whose envelope was changed under an unchanged digest
+// and signature verifies by the signature alone (SG91). This check closes that.
+func CheckDigest(sealed Sealed) error {
+	if digestOf(sealed.Envelope, sealed.Header) != sealed.Digest {
+		return ErrDigestMismatch
+	}
+	return nil
+}
+
+// VerifySealed is the digest check and the signature check together: what a reader accepts.
+func VerifySealed(signerPublicKey []byte, sealed Sealed) error {
+	if err := CheckDigest(sealed); err != nil {
+		return err
+	}
+	return VerifySignature(signerPublicKey, sealed)
+}
+
 func VerifySignature(signerPublicKey []byte, sealed Sealed) error {
 	if err := compositesig.Verify(signerPublicKey, SignatureContext, signedMessage(sealed.Header, sealed.Digest), sealed.Signature); err != nil {
 		return fmt.Errorf("%w: %v", ErrSignature, err)

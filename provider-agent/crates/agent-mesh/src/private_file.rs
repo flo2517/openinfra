@@ -30,8 +30,30 @@ pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     fs::rename(&staging, path)?;
-    match path.parent() {
-        Some(directory) => File::open(directory)?.sync_all(),
-        None => Ok(()),
+    // A bare file name has an empty parent, which opens as ENOENT: the current folder is the parent.
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    File::open(directory)?.sync_all()
+}
+
+/// A file with a bare name has an empty parent. Replacing it must sync the current folder.
+#[cfg(test)]
+mod bare_name_tests {
+    use super::*;
+
+    #[test]
+    fn a_file_with_a_bare_name_is_replaced_and_its_folder_synced() {
+        struct Removed(std::path::PathBuf);
+        impl Drop for Removed {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let name = format!("private-bare-{}.key", std::process::id());
+        let _cleanup = Removed(name.clone().into());
+        replace(Path::new(&name), b"x").expect("replaced and synced");
+        assert_eq!(std::fs::read(&name).expect("read"), b"x");
     }
 }

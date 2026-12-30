@@ -117,6 +117,9 @@ type Result struct {
 	EvidenceID    string
 	InvoiceLineID string
 	TotalAmount   uint64
+	// Behind is set with OutcomeClockSkew when the statement covers a full
+	// period that is too old: the Agent has later periods to hand over.
+	Behind bool
 }
 
 // WorkloadRef is the subset of a workloads row RecordUsage needs to
@@ -129,6 +132,36 @@ type WorkloadRef struct {
 	// CreatedAt is when the workload was created. The Agent's counters start
 	// once it runs, so a workload created after an epoch has no usage before it.
 	CreatedAt time.Time
+	// Reservation is what the workload reserved on its provider, which limits
+	// what it can be billed.
+	Reservation Reservation
+	// Runs is when the workload ran; empty counts it from its creation.
+	Runs []Run
+	// StopRequestedAt is when its customer asked for it to stop, zero when
+	// they have not.
+	StopRequestedAt time.Time
+}
+
+// billingBound limits the billing of a statement received at received.
+func (w WorkloadRef) billingBound(received time.Time) BillingBound {
+	until := received
+	if stop := w.StopRequestedAt.Add(stopMargin); !w.StopRequestedAt.IsZero() && stop.Before(until) {
+		until = stop
+	}
+	runs := w.Runs
+	if len(runs) == 0 {
+		runs = []Run{{From: w.CreatedAt}}
+	}
+	bound := BillingBound{Reservation: w.Reservation}
+	for _, run := range runs {
+		if run.To.IsZero() || run.To.After(until) {
+			run.To = until
+		}
+		if run.To.After(run.From) {
+			bound.Runs = append(bound.Runs, run)
+		}
+	}
+	return bound
 }
 
 // Baseline says where the counters a statement adds start (see AcceptRequest's
@@ -183,6 +216,8 @@ type AcceptRequest struct {
 	// Totals are the signed figures. The repository bills what they add to
 	// the lease's highest accepted ones, under its own lock.
 	Totals Usage
+	// Bound limits what is billed. Nil sets no limit.
+	Bound *BillingBound
 	// FinalStatement is the signed closing-statement flag (ADR-029
 	// Amendment 1); it decides the settlement kind.
 	FinalStatement bool
@@ -224,6 +259,9 @@ type Service struct {
 	// epoch gates billing (ADR-078): the zero value is unset, so an
 	// unconfigured service records evidence but charges nothing.
 	epoch Epoch
+	// epochStore, when set, is read for each statement, so that a date accepted
+	// by another replica counts here too.
+	epochStore EpochStore
 	// genesisHash names the chain whose statements are accepted.
 	genesisHash [32]byte
 }
@@ -237,6 +275,30 @@ func NewService(repository Repository) *Service {
 func (s *Service) WithEpoch(epoch Epoch) *Service {
 	s.epoch = epoch
 	return s
+}
+
+// WithEpochStore makes the service read the accepted epoch for each statement:
+// a replica that started before any date was accepted then prices from the date
+// another one stored.
+func (s *Service) WithEpochStore(store EpochStore) *Service {
+	s.epochStore = store
+	return s
+}
+
+// epochInForce is the accepted epoch when there is one, else the service's own.
+func (s *Service) epochInForce(ctx context.Context) (Epoch, error) {
+	epoch := s.epoch
+	if s.epochStore == nil {
+		return epoch, nil
+	}
+	stored, found, err := s.epochStore.StoredEpoch(ctx)
+	if err != nil {
+		return Epoch{}, fmt.Errorf("read the metering epoch: %w", err)
+	}
+	if found {
+		epoch.Set, epoch.Start = true, stored
+	}
+	return epoch, nil
 }
 
 // WithGenesis sets the genesis block hash of the chain the leases are on: only
@@ -257,6 +319,13 @@ func (s *Service) WithGenesis(genesisHash [32]byte) *Service {
 // against that specific provider's registered public key before
 // accepting anything, exactly as ReportHeartbeat does.
 func (s *Service) RecordUsage(ctx context.Context, providerID string, response *agentv1.GetUsageSummaryResponse) (Result, error) {
+	return s.recordUsage(ctx, providerID, response, false)
+}
+
+// recordUsage is RecordUsage for the collector, which says when it is still
+// working through an Agent's backlog: the first late statement of a catch-up
+// writes the rejection row, and the following ones write none.
+func (s *Service) recordUsage(ctx context.Context, providerID string, response *agentv1.GetUsageSummaryResponse, catchingUp bool) (Result, error) {
 	if response == nil || response.Summary == nil {
 		return s.reject(ctx, providerID, nil, 0, OutcomeBoundsViolation, "missing summary")
 	}
@@ -272,9 +341,19 @@ func (s *Service) RecordUsage(ctx context.Context, providerID string, response *
 
 	now := s.now().UTC()
 	periodEnd := time.Unix(int64(summary.PeriodEnd), 0).UTC()
-	if periodEnd.Before(now.Add(-maxMeteringClockSkew)) || periodEnd.After(now.Add(maxMeteringClockSkew)) {
-		return s.reject(ctx, providerID, summary, summary.Sequence, OutcomeClockSkew,
+	late := periodEnd.Before(now.Add(-maxMeteringClockSkew))
+	if late || periodEnd.After(now.Add(maxMeteringClockSkew)) {
+		// An Agent cuts a period at the maximum length only when it is behind.
+		// A shorter one that is late comes from a clock that is wrong, which
+		// reading again does not mend.
+		behind := late && summary.PeriodEnd-summary.PeriodStart == maxMeteringPeriodSeconds
+		if behind && catchingUp {
+			return Result{Outcome: OutcomeClockSkew, Behind: true}, nil
+		}
+		result, err := s.reject(ctx, providerID, summary, summary.Sequence, OutcomeClockSkew,
 			fmt.Sprintf("period_end %s is outside the allowed clock skew of server time %s", periodEnd, now))
+		result.Behind = behind
+		return result, err
 	}
 
 	publicKey, err := s.repository.ProviderPublicKey(ctx, providerID)
@@ -335,6 +414,11 @@ func (s *Service) RecordUsage(ctx context.Context, providerID string, response *
 			fmt.Sprintf("current price version %d has no schedule", CurrentPriceVersion))
 	}
 	periodStart := time.Unix(int64(summary.PeriodStart), 0).UTC()
+	// Unread, the date is not taken for unset: the statement is read again later.
+	epoch, err := s.epochInForce(ctx)
+	if err != nil {
+		return Result{}, err
+	}
 	price := func(added Usage, baseline Baseline) (Charge, error) {
 		// ADR-078 §4 (MU5): the counters a statement adds start at the previous
 		// accepted statement, or at the workload's creation for the first one.
@@ -342,17 +426,19 @@ func (s *Service) RecordUsage(ctx context.Context, providerID string, response *
 		// before the epoch is never billed, even when the first accepted
 		// statement comes after the epoch. The start is the server's own time
 		// (MU7), never the provider's period_start.
-		if !s.epoch.BaselineInEpoch(baseline) {
+		if !epoch.BaselineInEpoch(baseline) {
 			return Charge{}, nil
 		}
 		start := baseline.WorkloadCreatedAt
 		if baseline.PreviousAcceptedAt != nil {
 			start = *baseline.PreviousAcceptedAt
 		}
-		return ChargeForPeriod(s.epoch, start, schedule, added.CPUCoreSeconds, added.RAMMBSeconds, added.StorageGBSeconds, added.NetworkEgressMB, added.NetworkIngressMB)
+		return ChargeForPeriod(epoch, start, schedule, added.CPUCoreSeconds, added.RAMMBSeconds, added.StorageGBSeconds, added.NetworkEgressMB, added.NetworkIngressMB)
 	}
 
 	hash := evidenceHash(signedBytes(s.genesisHash, summary))
+	acceptedAt := s.now().UTC()
+	bound := workload.billingBound(acceptedAt)
 	result, err := s.repository.AcceptEvidence(ctx, AcceptRequest{
 		ProviderID:    providerID,
 		WorkloadID:    summary.WorkloadId,
@@ -370,13 +456,14 @@ func (s *Service) RecordUsage(ctx context.Context, providerID string, response *
 			NetworkIngressMB: summary.NetworkIngressMb,
 			GPUSeconds:       summary.GpuSeconds,
 		},
+		Bound:              &bound,
 		FinalStatement:     summary.FinalStatement,
 		Signature:          response.Signature,
 		CompositeSignature: compositeSignature,
 		EvidenceHash:       hash,
 		PriceVersion:       CurrentPriceVersion,
 		WorkloadCreatedAt:  workload.CreatedAt,
-		AcceptedAt:         s.now().UTC(),
+		AcceptedAt:         acceptedAt,
 		Price:              price,
 	})
 	if err != nil {

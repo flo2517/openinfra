@@ -29,7 +29,9 @@ services:
       - --name=openinfra-bootnode
       - --base-path=/var/lib/openinfra
       - --node-key-file=/run/openinfra/bootnode.key
-      - --port=30333
+      # WebSocket: the Agent's light client dials nothing else, so every
+      # address of this node ends in /ws/p2p/<peer id>.
+      - --listen-addr=/ip4/0.0.0.0/tcp/30333/ws
       - --no-prometheus
       - --rpc-external
       - --rpc-methods=safe
@@ -43,8 +45,11 @@ services:
       - ./material/chain-spec.json:/run/openinfra/chain-spec.json:ro
       - ./material/bootnode.key:/run/openinfra/bootnode.key:ro
       - bootnode-data:/var/lib/openinfra
+    # No published peer port: the authorities and the Control Plane reach the
+    # boot node by its service name on the testnet network (dns4/bootnode).
+    # Level (b), open to other operators, must publish the peer port again,
+    # on purpose, with its own review (see docs/testnet/install-plan.md).
     ports:
-      - 30333:30333
       # JSON-RPC for the faucet and for wallets, on loopback only.
       - 127.0.0.1:9944:9944
 

@@ -92,11 +92,13 @@ Progressively remove centralized frontend, database, scheduler, and operational 
 
 ## v4.0 — P2P Mesh & Global Fabric
 
-Full P2P WireGuard mesh with peer discovery through mailbox records (ADR-065), a private network per tenant (K8: the workloads one tenant puts in one network reach each other over WireGuard; unlike a cloud VPC it has no subnets, route tables or security groups, only membership, at most 16 leases per network, and no tunnel for a lease in no network), and decentralized ingress/DNS. DHT geo-discovery is #56, in v5.0. Stage 2 of ADR-012 §5: remove the Control Plane from the packet path. Depends on #36, because peer authentication cannot rest on a Control-Plane-issued allowlist once the Control Plane is no longer in the path.
+Full P2P WireGuard mesh with peer discovery through mailbox records (ADR-065), a private network per tenant (K8: the workloads one tenant puts in one network reach each other over WireGuard; unlike a cloud VPC it has no subnets, route tables or security groups, only membership, at most 16 leases per network, and no tunnel for a lease in no network), and ingress through gateway nodes. In v4.0 a public name is in the tenant's own domain; names the network provides (#55, ADR-082) come in a later version. DHT geo-discovery is #56, in v5.0. Stage 2 of ADR-012 §5: remove the Control Plane from the packet path. Depends on #36, because peer authentication cannot rest on a Control-Plane-issued allowlist once the Control Plane is no longer in the path.
 
-Issues #53 (P2P mesh), #54 (gateway nodes), #55 (decentralized DNS) — all gated by ADR-020.
+Issues #53 (P2P mesh), #54 (gateway nodes), #55 (names the network provides, later version than v4.0) — all gated by ADR-020.
 
-**K8 passed (2026-12-23); v4.0 as a whole is not done** (gateway nodes and names remain). Proof: CI run [51451725613](https://github.com/flo2517/openinfra/actions/runs/51451725613), suite `tests/e2e/suites/99-mesh.sh` alone, head `06c3abbb`, with kernel WireGuard. That head was on a branch; `main` holds the same content except one `sed` line of the script. All 12 rows passed:
+**Status: done (2026-12-26), with the limits below.** The criteria of v4.0 are met on one tested tree: the mesh between providers, the private network per tenant (K8), the entry through gateways, and a customer's own domain, plus the basic path. Proof: run [51988971450](https://github.com/flo2517/openinfra/actions/runs/51988971450) on head `2ec65c5c` (suites 00, 70, 82, 97 and 109: all green; suite 70's K9 row is SKIPPED by design, as K9 is v3.0's proof). Run [51997337866](https://github.com/flo2517/openinfra/actions/runs/51997337866) on head `229a1588` (suites 99 and 102: green). Suite 99 passed all 12 rows with the kernel WireGuard module loaded. Suite 109 passed all 8 rows; its row 5 does not run the silent-lease check, which is still to come. Suite 82 passed its checks 1 to 6, 8 and 9; check 7 is not written. Suite 102 passed its steps 1 to 9. Both heads include #1666 and #1674, which are now on main. Main's tree equals the tested tree apart from docs and the suite 107 files.
+
+K8 passed (2026-12-23) with the first proof of the mesh. Its detail: Proof: CI run [51451725613](https://github.com/flo2517/openinfra/actions/runs/51451725613), suite `tests/e2e/suites/99-mesh.sh` alone, head `06c3abbb` (first proof). Re-proven on main: CI run [51621686390](https://github.com/flo2517/openinfra/actions/runs/51621686390), group 99 (suite `99-mesh`), head `4f3f20c6`, 12 of 12 rows PASS, with kernel WireGuard. That head was on a branch; `main` holds the same content except one `sed` line of the script. All 12 rows passed:
 
 1. A workload in no network has no mesh interface.
 2. K8: two workloads of one tenant network, on two providers, reach each other by content in both directions, never in clear, with no Control Plane.
@@ -121,7 +123,24 @@ Limits of this proof and of what is built:
 - The mailbox of the run is plain http on loopback.
 - ADR-065 Amendment 1's 15 s between reconciliations is not guaranteed while the chain source is slow.
 - A peer learns the other provider's address.
+- Two providers on one host, joined by an isolated link. No run on two physical hosts over the Internet, and no NAT traversal.
+- The gateway is not open to the public: the tests use a loopback listener. The checks of #1681 (budgets, address, challenge, mailbox outage, chain-read 503) are needed before it listens publicly.
 - The Control Plane's `internal/wireguard` overlay stays for one release.
+
+### Volume snapshots: what a customer can restore today (2026-12-25)
+
+- **Can.** Snapshot a directory they hold on their own machine to storage nodes with `tenantctl snapshot`, and restore it byte for byte into an empty directory on their own machine, with one of the three holders stopped. Proof: suite `tests/e2e/suites/97-snapshot-restore.sh`, CI run [51621686390](https://github.com/flo2517/openinfra/actions/runs/51621686390), group 97.
+- **Cannot.** Snapshot the volume of a workload running on a provider: the Agent's snapshot loop cannot be turned on yet, and the Agent uploads nothing (ADR-068 Amendment 4 is proposed). Restore a snapshot into a volume on any provider, the same or another one: nothing carries it there (ADR-057 Amendment 3).
+- To keep the data of a volume today, the workload itself has to copy it out before the lease ends.
+
+Restoring a volume's snapshot on another provider is not part of v4.0. It moved to v4.1.
+
+## v4.1 — Restore a volume on another provider
+
+The repository owner moved this from v4.0 on 2026-12-25. It comes first after v4.0, before any real customer. Refs #349.
+
+- **Done when.** A snapshot of a volume on one provider restores as a volume on another provider with identical bytes.
+- **Left to build.** The Agent takes and uploads the snapshot of its volume (ADR-068 Amendment 4, to be accepted first). The snapshot restores into a volume on the other provider (needs a new ADR, ADR-057 Amendment 3).
 
 ## v5.0 — Geo-Distributed Economy & Storage
 
@@ -165,11 +184,11 @@ Issues: #342 (GPU, ADR-054), #344 (secrets, ADR-051), #346 (CLI, SDK and Terrafo
 
 Issues: #345 (image registry, ADR-052 and ADR-077), #343 (observability, ADR-053 and ADR-078), #349 (snapshots, ADR-057).
 
-- **Delivers.** Images pinned by digest and signed by the tenant. Tenant logs, metrics and alarms that are readable without the Control Plane. Portable snapshots of volumes that restore on another provider.
+- **Delivers.** Images pinned by digest and signed by the tenant. Tenant logs, metrics and alarms that are readable without the Control Plane. Portable snapshots of volumes. Restoring them on another provider is v4.1.
 - **Depends on.** Object storage (#58, ADR-068), in v5.0. Its client is open as #488.
 - **How we build it.** Image enforcement goes in stages: report-only first, then enforcement, which stays off by default until the report data exists. Logs and metrics are sealed and signed before they are stored. Snapshot restores are checked byte for byte against the format in ADR-057.
-- **Done when.** An image is pulled with its signature checked, under enforcement. A tenant reads its logs and metrics from storage with the Control Plane stopped. A snapshot restores on another provider with identical bytes.
-- **Today (2026-12-23, `main` 8b5e4b47).** Storage: ADR-068 and the storage node are merged (#453, #471), and so is the storage client (#488). `pallet-storage` is on main (index 23). The S3 gateway slice and the bucket pointer's use: not verified in this pass. Images: digest pinning (#464), the signature carrier (#470) and `tenantctl` signing (#477) are merged. ADR-077 is merged as a proposal (#511). Its enforcement stays off until report data exists, and it needs a security review before use. Observability: the observation buffer (#451), log capture (#468) and sealing and signing (#469) are merged. Metrics and alarms: not verified in this pass. ADR-078 is merged as a proposal (#514), and its metering epoch is owner-set. Snapshots: the format (#497) and manifest signing (#498) are merged. Restore and ADR-057 Amendment 2: not verified in this pass.
+- **Done when.** An image is pulled with its signature checked, under enforcement. A tenant reads its logs and metrics from storage with the Control Plane stopped. (A snapshot restoring on another provider with identical bytes moved to v4.1.)
+- **Today (2026-12-23, `main` 8b5e4b47).** Storage: ADR-068 and the storage node are merged (#453, #471), and so is the storage client (#488). `pallet-storage` is on main (index 23). The S3 gateway slice and the bucket pointer's use: not verified in this pass. Images: digest pinning (#464), the signature carrier (#470) and `tenantctl` signing (#477) are merged. ADR-077 is merged as a proposal (#511). Image layers are on by default where a layer source, the Docker disk probe and a disk limit are set (#1534), and they are off otherwise. Proven on `main` by CI run 51769050994 (suites 00, 70, 96, 98 and 101, all green); suite 114 (refusal, stop and refund) passes on PR #1592 (CI run 51807852814). Still open for images: signature enforcement stays off until report data exists, and it needs a security review before use. The "Done when" signed pull under enforcement is not proven. Observability: the observation buffer (#451), log capture (#468) and sealing and signing (#469) are merged. Metrics and alarms: not verified in this pass. ADR-078 is merged as a proposal (#514), and its metering epoch is owner-set. Snapshots: the format (#497) and manifest signing (#498) are merged. Restore (2026-12-25): proven only for a directory the tenant holds, see "what a customer can restore today" under v4.0.
 
 ### AWS 3 — Managed databases, queues and load balancing
 

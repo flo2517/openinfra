@@ -56,11 +56,16 @@ type PersistentStore interface {
 	// does not move it.
 	MarkLeased(ctx context.Context, item workloadapi.Workload, leaseID uint64, blockHash [32]byte) error
 	RetryLater(context.Context, workloadapi.Workload, string, string, time.Duration) error
+	// ReplaceLeaseNumber gives a workload in LEASE_PENDING another lease id,
+	// for one the chain holds for another account.
+	ReplaceLeaseNumber(context.Context, workloadapi.Workload) error
 	// RetryBusy reschedules a workload whose provider account's submission line was
 	// full. It does not count an attempt (see waitBusy).
 	RetryBusy(context.Context, workloadapi.Workload, string, string, time.Duration) error
 	// BusyWaitSince reports when the workload's current registrar wait began.
 	BusyWaitSince(context.Context, string) (time.Time, bool, error)
+	// FirstRefusalSince reports the first refusal of the workload's waits, which a download does not restart (CP22).
+	FirstRefusalSince(context.Context, string) (time.Time, bool, error)
 	// MarkFailed is retry's terminal counterpart, used once RetryPolicy's
 	// MaxAttempts is reached: see PostgresRepository.MarkFailed's doc
 	// comment (issue #138).
@@ -96,7 +101,9 @@ type LeaseRegistrar interface {
 	// WaitLeaseActive returns once the provider's own activate_lease is
 	// visible in finalized storage (ADR-045 Amendment 2); it submits nothing.
 	WaitLeaseActive(context.Context, uint64, [32]byte, [32]byte, uint32) (blockchainbridge.FinalizedLease, error)
-	EnsureLeaseCompleted(context.Context, uint64) (blockchainbridge.FinalizedLease, error)
+	// EnsureLeaseCompleted completes the lease with that resource hash; another
+	// lease under the id is left as it is.
+	EnsureLeaseCompleted(context.Context, uint64, [32]byte) (blockchainbridge.FinalizedLease, error)
 }
 
 // OnChainScheduler is the orchestrator's view of pallet-scheduling (ADR-038
@@ -113,7 +120,7 @@ type OnChainScheduler interface {
 
 type AgentDispatcher interface {
 	DeployAndConfirm(context.Context, agentmanager.RegisteredProvider, *agentv1.DeployRequest) (string, error)
-	StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string) error
+	StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string, string) error
 }
 
 // DeploymentReconciler queries authoritative Agent state before replaying a
@@ -181,6 +188,7 @@ type SecurityGroupResolver interface {
 }
 
 type Worker struct {
+	leasesTaken         takenLeases
 	store               PersistentStore
 	directory           ProviderDirectory
 	leases              LeaseRegistrar
@@ -228,6 +236,8 @@ type RetryPolicy struct {
 	// BusyLimit bounds one wait for the provider account's submission line, from its
 	// first busy refusal. Past it the workload fails instead of waiting forever.
 	BusyLimit time.Duration
+	// WaitLimit bounds all the waits of one deployment, from its first refusal, the downloads included (CP22).
+	WaitLimit time.Duration
 }
 
 // DefaultRetryPolicy matches providerjoin.DefaultReconcilerConfig's retry
@@ -236,7 +246,7 @@ type RetryPolicy struct {
 // ~30 minutes of doubling backoff (5s, 10s, ..., capped at 10m) across 10
 // attempts before a workload is declared FAILED.
 func DefaultRetryPolicy() RetryPolicy {
-	return RetryPolicy{MaxAttempts: 10, BaseBackoff: 5 * time.Second, MaxBackoff: 10 * time.Minute, BusyLimit: 30 * time.Minute}
+	return RetryPolicy{MaxAttempts: 10, BaseBackoff: 5 * time.Second, MaxBackoff: 10 * time.Minute, BusyLimit: 30 * time.Minute, WaitLimit: 90 * time.Minute}
 }
 
 func (p RetryPolicy) withDefaults() RetryPolicy {
@@ -249,6 +259,9 @@ func (p RetryPolicy) withDefaults() RetryPolicy {
 	}
 	if p.BusyLimit <= 0 {
 		p.BusyLimit = defaults.BusyLimit
+	}
+	if p.WaitLimit <= 0 {
+		p.WaitLimit = defaults.WaitLimit
 	}
 	if p.MaxBackoff <= 0 {
 		p.MaxBackoff = defaults.MaxBackoff
@@ -387,6 +400,16 @@ func (w *Worker) processItem(ctx context.Context, item workloadapi.Workload) err
 		// provider's own activate_lease makes it Active, and the DEPLOYING
 		// step below waits for that before reporting RUNNING.
 		finalized, err := w.leases.EnsureLeaseCreated(leaseCtx, leaseID, providerKey, item.ResourceHash, duration)
+		if errors.Is(err, blockchainbridge.ErrLeaseNumberTaken) {
+			// The next pass creates the lease under the new id. A crash here
+			// leaves either id stored, and the chain is read before anything is
+			// sent under it.
+			w.leasesTaken.note(time.Now())
+			if replaceErr := w.store.ReplaceLeaseNumber(ctx, item); replaceErr != nil {
+				err = errors.Join(err, replaceErr)
+			}
+			return w.retry(ctx, item, "LEASE_NUMBER_TAKEN", err)
+		}
 		if err != nil {
 			return w.retry(ctx, item, "LEASE_NOT_FINALIZED", err)
 		}
@@ -458,12 +481,9 @@ func (w *Worker) processItem(ctx context.Context, item workloadapi.Workload) err
 		// ADR-034 §7 / issue #26 security review: populate
 		// DeployRequest.volumes from whatever Cinder volumes are
 		// currently attached to this workload. Meaningful only for a
-		// RUNTIME_CONTAINER workload (agent-executor's vm::VmExecutor
-		// ignores this field entirely, matching Runtime/VmSpec's own
-		// "ignored for a VM-flavored request" precedent above) but
-		// populated unconditionally here anyway -- simpler than
-		// branching on runtime, and harmless for a VM request since
-		// the Agent-side VM path never reads it.
+		// RUNTIME_CONTAINER workload. Populated whatever the runtime: the
+		// Agent refuses a VM request that carries volumes, so a VM never
+		// runs without the data somebody meant it to keep.
 		if w.volumes != nil {
 			attached, err := w.volumes.ListAttachedForWorkload(ctx, item.WorkloadID)
 			if err != nil {
@@ -500,6 +520,9 @@ func (w *Worker) processItem(ctx context.Context, item workloadapi.Workload) err
 		slog.Info("workload deployment attempt started", "workload_id", item.WorkloadID, "attempt", item.AttemptCount+1)
 		containerID, err := w.dispatcher.DeployAndConfirm(deployCtx, provider.RegisteredProvider, request)
 		if err != nil {
+			if errors.Is(err, agentmanager.ErrAgentGaveUp) {
+				return w.giveUpOnProvider(ctx, item, err)
+			}
 			return w.retry(ctx, item, "AGENT_DEPLOY_FAILED", agentDeployError(err))
 		}
 		// An Agent chooses this text. One of an unusual form is retried here,
@@ -515,11 +538,11 @@ func (w *Worker) processItem(ctx context.Context, item workloadapi.Workload) err
 		// deployment from its persisted mapping), never a RUNNING report.
 		activeCtx, activeCancel := context.WithTimeout(ctx, w.activationBudget)
 		defer activeCancel()
-		if len(provider.PublicKey) != 32 {
-			return w.retry(ctx, item, "PROVIDER_UNAVAILABLE", errors.New("provider public key is invalid"))
+		if len(provider.Account) != 32 {
+			return w.retry(ctx, item, "PROVIDER_UNAVAILABLE", errors.New("provider account is invalid"))
 		}
 		var providerKey [32]byte
-		copy(providerKey[:], provider.PublicKey)
+		copy(providerKey[:], provider.Account)
 		activeLeaseID, err := strconv.ParseUint(item.LeaseID, 10, 64)
 		if err != nil {
 			return fmt.Errorf("parse persisted lease id: %w", err)
@@ -576,7 +599,7 @@ func (w *Worker) processItem(ctx context.Context, item workloadapi.Workload) err
 		}
 		stopCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 		defer cancel()
-		if err := w.dispatcher.StopAndConfirm(stopCtx, provider.RegisteredProvider, item.WorkloadID); err != nil {
+		if err := w.dispatcher.StopAndConfirm(stopCtx, provider.RegisteredProvider, item.WorkloadID, item.LeaseID); err != nil {
 			return w.retry(ctx, item, "AGENT_STOP_FAILED", err)
 		}
 		if w.overlay != nil {
@@ -586,7 +609,12 @@ func (w *Worker) processItem(ctx context.Context, item workloadapi.Workload) err
 		}
 		chainCtx, chainCancel := context.WithTimeout(ctx, 30*time.Second)
 		defer chainCancel()
-		if _, err := w.leases.EnsureLeaseCompleted(chainCtx, leaseID); err != nil {
+		if _, err := w.leases.EnsureLeaseCompleted(chainCtx, leaseID, item.ResourceHash); err != nil {
+			if errors.Is(err, blockchainbridge.ErrLeaseOfAnotherWorkload) {
+				// Nothing of this workload's is left to end on chain.
+				slog.Warn("the lease under a stopped workload's id is another workload's; left as it is", "workload_id", item.WorkloadID, "lease_id", leaseID)
+				return w.store.MarkStopped(ctx, item, leaseID)
+			}
 			if errors.Is(err, blockchainbridge.ErrLeaseNotActivated) {
 				// The container is stopped. Retrying here would hold the workload in
 				// STOPPING for as long as the chain keeps the lease Created, so it ends
@@ -613,6 +641,9 @@ func (w *Worker) retry(ctx context.Context, item workloadapi.Workload, code stri
 	if errors.Is(cause, blockchainbridge.ErrRegistrarBusy) {
 		return w.waitBusy(ctx, item, cause, "REGISTRAR_BUSY", "the provider account's submissions")
 	}
+	if errors.Is(cause, ErrAgentPulling) {
+		return w.waitBusy(ctx, item, cause, "AGENT_PULLING", "the Agent's image pull for this deployment")
+	}
 	if errors.Is(cause, ErrAgentBusy) {
 		return w.waitBusy(ctx, item, cause, "AGENT_BUSY", "the Agent's image pulls")
 	}
@@ -638,6 +669,26 @@ func (w *Worker) retry(ctx context.Context, item workloadapi.Workload, code stri
 	return recordedOutcome{cause}
 }
 
+// giveUpOnProvider ends a workload whose Agent gave its image pull up for good (CP28 (c)): the attempt is
+// counted once and the workload is FAILED with the Agent's own text, with no further try on this provider.
+func (w *Worker) giveUpOnProvider(ctx context.Context, item workloadapi.Workload, cause error) error {
+	terminal := fmt.Errorf("%w; no further try on this provider (AGENT_GAVE_UP): submit a new workload to another provider or with a smaller image", cause)
+	recordCtx, cancelRecord := recordContext(ctx)
+	defer cancelRecord()
+	if err := w.store.MarkFailed(recordCtx, item, "AGENT_GAVE_UP", terminal.Error()); err != nil {
+		return fmt.Errorf("%w: %w", errOutcomeNotRecorded, err)
+	}
+	return recordedOutcome{terminal}
+}
+
+// agentPullingMessage starts the Agent's answer while the image pull of this deployment is still
+// going on. The Agent sends it as ResourceExhausted, like a full pull limit; the message tells them apart.
+const agentPullingMessage = "the image pull for this deployment is in progress"
+
+// ErrAgentPulling reports that the Agent is still pulling this deployment's image. Nothing was
+// started and no attempt is counted: the place is freed and the deployment is asked again shortly.
+var ErrAgentPulling = errors.New("the Agent is still pulling this deployment's image")
+
 // ErrAgentBusy reports that the Agent cannot start a deployment now: its image pull limits are
 // full. The Agent sends this as ResourceExhausted, and nothing was started.
 var ErrAgentBusy = errors.New("the Agent cannot start this deployment now: its image pulls are full")
@@ -645,10 +696,20 @@ var ErrAgentBusy = errors.New("the Agent cannot start this deployment now: its i
 // agentDeployError marks a deploy the Agent refused as busy, so retry waits for it without counting
 // an attempt. An Agent that never sends ResourceExhausted for a deploy keeps today's counting.
 func agentDeployError(err error) error {
-	if status.Code(err) == codes.ResourceExhausted {
-		return fmt.Errorf("%w: %w", ErrAgentBusy, err)
+	// CP3: the client wraps the RPC error, and status.Convert would read the whole wrapped text as the
+	// message. The status is taken from the chain, so the Agent's own message is what is compared.
+	var grpcErr interface{ GRPCStatus() *status.Status }
+	if !errors.As(err, &grpcErr) {
+		return err
 	}
-	return err
+	st := grpcErr.GRPCStatus()
+	if st.Code() != codes.ResourceExhausted {
+		return err
+	}
+	if strings.HasPrefix(st.Message(), agentPullingMessage) {
+		return fmt.Errorf("%w: %w", ErrAgentPulling, err)
+	}
+	return fmt.Errorf("%w: %w", ErrAgentBusy, err)
 }
 
 // waitBusy retries a workload refused as busy (code names the refusal, what says what it waited
@@ -664,6 +725,18 @@ func (w *Worker) waitBusy(ctx context.Context, item workloadapi.Workload, cause 
 	// outcome is recorded (errOutcomeNotRecorded and recordedOutcome, as in retry).
 	recordCtx, cancelRecord := recordContext(ctx)
 	defer cancelRecord()
+	first, refused, err := w.store.FirstRefusalSince(recordCtx, item.WorkloadID)
+	if err != nil {
+		return err
+	}
+	// CP23: a stop is not held to the limit: a stop that meets a busy line waits as before.
+	if refused && item.State != "STOPPING" && time.Since(first) >= w.retryPolicy.WaitLimit {
+		terminal := fmt.Errorf("giving up %s after its first refusal for %s (%s), the download included: %w", w.retryPolicy.WaitLimit, what, code, cause)
+		if err := w.store.MarkFailed(recordCtx, item, code+"_TIMEOUT", terminal.Error()); err != nil {
+			return fmt.Errorf("%w: %w", errOutcomeNotRecorded, err)
+		}
+		return recordedOutcome{terminal}
+	}
 	if waiting && time.Since(since) >= w.retryPolicy.BusyLimit {
 		terminal := fmt.Errorf("giving up after waiting %s for %s (%s): %w", w.retryPolicy.BusyLimit, what, code, cause)
 		if err := w.store.MarkFailed(recordCtx, item, code+"_TIMEOUT", terminal.Error()); err != nil {
@@ -706,11 +779,11 @@ func (w *Worker) providerKey(ctx context.Context, id string) ([32]byte, error) {
 	if err != nil {
 		return [32]byte{}, err
 	}
-	if len(provider.PublicKey) != 32 {
-		return [32]byte{}, errors.New("provider public key is invalid")
+	if len(provider.Account) != 32 {
+		return [32]byte{}, errors.New("provider account is invalid")
 	}
 	var key [32]byte
-	copy(key[:], provider.PublicKey)
+	copy(key[:], provider.Account)
 	return key, nil
 }
 func (w *Worker) provider(ctx context.Context, id string) (agentmanager.SchedulableProvider, error) {
@@ -782,9 +855,9 @@ func (w *Worker) rankableCandidates(ctx context.Context, providers []agentmanage
 				TotalEgressMbps:    capacityEgressMbps,
 			}
 		}
-		if w.reputation != nil && len(p.PublicKey) == 32 {
+		if w.reputation != nil && len(p.Account) == 32 {
 			var key [32]byte
-			copy(key[:], p.PublicKey)
+			copy(key[:], p.Account)
 			if vector, found, err := w.reputation.LatestReputationVector(ctx, key); err == nil {
 				candidate.Reputation = scheduler.ReputationVector{
 					Compute: vector.Compute, Storage: vector.Storage, Network: vector.Network,

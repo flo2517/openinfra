@@ -472,6 +472,12 @@ holds only ciphertext (§10).
 - **Replication** of the Q1 store across real nodes is wired (ADR-070 quorum over StoreNode) but off by default, and
   no endpoint carries it yet.
 
+**Who listens.** Items 1 to 4 describe the tenant path through the Agent. The replica set is different: a
+replica is dialed by the tenant client and by its peers at its own address, so when a node serves public addresses
+(`--listen-public`, ADR-084 Amendment 3) it terminates TLS itself. `TENANT_RPCS` does not protect those calls. The
+node's own checks do (the replica certificate, the caller signature, the rate limits), and they must be complete
+before a public port is opened. Until that decision, a replica listens on loopback only.
+
 ## Amendment 3: sealing, payload_hash, and what a consumer needs to open (Accepted 2026-12-21, decided by the coordinator under Florian's delegation)
 
 **What exists.** `tenantctl queue send` seals the plaintext itself (`internal/queuepayload`): X-Wing HPKE to the consumer's hybrid key, with its own context labels.
@@ -525,6 +531,13 @@ Status: **Proposed**. Nothing merges on it, and no code for it is written yet, u
 
 **Why there is no copy route past the deadline.** A replica that holds the entry could copy it to the others. The copy would need a proof that it was stored before the deadline. The only proof available is one replica's signed statement of the height at which it stored the entry, and a single lying replica can make that statement. Other replicas would then accept an entry past its deadline on one node's word. So this amendment does not allow a copy past the deadline. The cost is that an entry held by fewer than W replicas after its deadline stays under quorum, and its durability is the operator's problem until a separate design exists.
 
+**Exception for a freeze's carry-over (ADR-084 Amendment 4, step 2).** The rule above is lifted for one case only: a replica
+frozen for replacing a lost replica (ADR-084 Amendment 4) may copy an entry past its deadline to the survivors, so that the
+history is kept. The copy is marked as copied past its deadline, and it is delivered with the note that it expired. The copy
+confirms nothing: no node accepts a new append for it, and a confirmation under the old version is not counted after the freeze
+(ADR-084 Amendment 4, "Rules added before acceptance"). The owner abandons nothing silently; an entry left under quorum after
+its deadline is reported as before. Outside a freeze, the rule above stands unchanged.
+
 **Way out for a stuck producer.** The owner publishes a new policy version with a fresh producer key, through the setup bundle (ADR-073 Amendment 1) and an on-chain commitment update. The new key starts a new chain at sequence 1, with the zero predecessor hash, so the stuck chain never blocks the queue. The old chain stays readable up to its last entry held by a quorum of replicas, and a consumer reads it up to that point. The old producer key is not listed in the new policy, so the node refuses its appends after the admission renews. Nothing is copied and no deadline is extended.
 
 **What a consumer does with an under-quorum entry.** An entry held by fewer than W replicas may appear at some replicas and not others. The consumer treats it as not delivered: it does not open it, does not acknowledge it, and does not advance its record past the last entry that a quorum holds. A consumer that opened it before learning it was under quorum has already recorded a delivery; it must not ack that sequence, and it reports the sequence so the owner can see it. Receiving from one replica is not enough to call an entry delivered.
@@ -570,7 +583,7 @@ Status: **Proposed**. Built on `claude/queue-create` after the text is in, in it
 - **Send.** After it opens and records a delivery, the consumer sends the acknowledgement of that sequence to every replica of the policy, each with its own signed request. A replica accepts the ack only when the request verifies under the consumer's key and the entry hash matches the entry the replica stores at that sequence.
 - **Done at a quorum.** The sequence counts as acknowledged once W replicas have accepted it. The consumer then advances its record. The record is the reference: a replica's state does not move it.
 - **Late replicas.** A replica that did not confirm is written into the consumer record as owed. The next run of the consumer retries each owed ack before it reads anything new. A late replica that comes back still holding the entry does not deliver it again: it returns it only to a consumer whose lease on it is not acked, and the consumer's record already says that sequence is acknowledged. Delivery stays at least once, and the record is the place where it is decided.
-- **Space.** A replica frees the storage of a segment only when retention has passed and every entry in it is acked by every consumer on the policy's list, on a signed ack that it verified. A replica with no consumer list frees nothing. Retention alone no longer frees unacked data.
+- **Space.** A replica frees the storage of a segment only when retention has passed and every entry in it is acked by every consumer on the policy's list, on a signed ack that it verified. A replica with no consumer list frees nothing. Retention alone no longer frees unacked data. A segment may also be freed when three providers whose first retained sequence is above it say that its entries are gone there (ADR-084 Amendment 5, rule 4). The entries then count as settled for that free only. A consumer added to the queue later does not receive the freed entries: the owner may add it, with a notice (ADR-084 Amendment 5).
 
 **What the owner sees when an entry stays below quorum.** The consumer reports "held by N of M at sequence S; not delivered", names the replicas that disagree, and exits non-zero. Nothing after S on that producer's chain is delivered, because the consumer never moves past an unacknowledged entry. Other producer chains of the same queue are not affected. The blocked chain stays blocked and visible: the owner sees the sequence and the count in the consumer's report, and does not see it cleared by time.
 
@@ -689,3 +702,54 @@ text says how the client uses it, and the client had no call. This amendment wri
 
 Unchanged: the node accepts a dead-letter only with the hash of the entry it stores (Amendment 5, QA3b); a repeated settle is
 idempotent; a sequence the consumer acknowledged cannot be dead-lettered (Amendment 5).
+
+## Amendment 8: the owner states the size, and a replica admits a queue only with room (Accepted, 2026-12-25)
+
+Accepted 2026-12-25: the principle (the customer sets a required maximum size, and a provider refuses a queue it cannot hold) is the repository owner's, given in the project chat. The details below marked as coordinator decisions are the coordinator's technical settlements of that principle, and the owner may change them.
+
+The owner's signed policy states `max_bytes`, the most the queue may hold on each replica. It is part of the canonical policy,
+so the commitment on chain covers it, and it needs no runtime change. `max_bytes` counts each entry as stored, with its signatures: about 3.6 KB for an entry of a few bytes of payload, so a queue of small messages fills much faster than its message count suggests. A queue states at least two entries more than the producers its policy lists, each of the largest size as stored, so that each producer's newest segment fits with room for two entries. A segment is a quarter of the size per producer. A bundle that states no size is refused. There is no
+default size: the 1 GiB of the store's own default never applies on a node. The bundle format changes with this field, so an
+older bundle, which states no size, is refused at admission with a clear message; no compatibility code is kept.
+
+Each node has two settings of its own: the most it accepts for one queue, and the most for all queues together, counting what it
+has promised. It admits a queue only if both hold once it is added, and it says no at admission, before the first entry is
+stored (`ResourceExhausted`, naming the limit). A lower size from a later bundle stops new entries only; it never deletes
+unacknowledged entries. A raised size needs room in the node's total. At start-up, a node that does not have room for one queue refuses that queue by name and does not serve it; it serves the
+others. A queue it already holds and is lowered below its entries stays open for reads and acknowledgements, and new entries
+to it are refused.
+
+Coordinator decisions (2026-12-25, technical consequences of the principle above; the owner may change them):
+- Only the queue's owner can change its size, and only through a newer signed policy. An older policy can never bring back an earlier size.
+- A sender that reaches a replica which is full gets a clear "queue full" answer, which is distinct from a node that is down.
+- The customer's tooling shows roughly how many small messages a size holds, from the size counted as stored.
+
+A replica that is full does not vote in a send: a send needs its write quorum W of durable confirmations, and it never counts
+fewer copies than W. A repair on a full replica neither deletes what it holds nor loops: the refused append waits for the
+repair backoff, and the stored entries stay. Space comes back as entries are acknowledged and retention removes them.
+
+## Amendment 9: a consumer may give up one message that its key does not open (Accepted 2026-12-26 by the owner (Florian), through the coordinator, 2026-12-26)
+
+A message sealed to another reader's key stopped this consumer's chain at that message until a new producer key was published.
+This amendment adds a third exit to the two of Amendment 5, and one exception to Amendment 3's "never acknowledges on an error".
+
+The consumer may settle its next entry as a dead letter without opening it, only when all of this holds:
+
+1. A write quorum of the policy's replicas agrees on the sequence and the entry hash. A disagreement is never skipped.
+2. The entry is the consumer's next one and continues its acknowledged chain, so nothing is jumped over.
+3. At least one agreeing replica returns the entry's real body with a producer's signature that verifies under the pinned key, and
+   that body does not open with the consumer's key. Answers that fail those checks prove nothing about the message: no skip.
+4. The person runs an explicit command that names the sequence and the entry hash. No program skips by itself.
+
+The skip is a dead-letter settle (Amendment 5): it needs a write quorum, it concerns this consumer only, the entry stays in the store
+until retention ends, and the record keeps its hash so the next entry still continues the chain. It is not a gap: a quorum holds the
+entry, and the consumer has checked that the producer signed it. It cannot be undone, so the command's text says first to check the
+key file: the tool cannot tell a message for another reader from a key file that is the wrong one.
+
+## Amendment 10: E4 restated, a queue is used under its owner's lease (Accepted 2026-12-26 by the owner, Florian, through the coordinator)
+
+Status: **Accepted** 2026-12-26 by the owner (Florian), through the coordinator. It goes with ADR-067 Amendment 3, which holds the rule and what it weakens, and restates the test E4 of Amendment 2.
+
+E4 now reads: the node accepts a Receive, an Ack, a DeadLetters or a DeadLetterRead only from a caller on the queue's consumer list, under a lease that is live on this provider and belongs to the queue's owner. It accepts an Append only under such a lease. It refuses a caller not on the list before the replay record is written.
+
+Before this amendment E4 refused a Receive from a caller who is not the lease's consumer, so a listed reader with no lease was refused. The commitment, the lists and the replica set do not change.

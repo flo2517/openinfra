@@ -33,7 +33,11 @@ type volumeResponseBody struct {
 	Multiattach bool             `json:"multiattach"`
 	Attachments []attachmentBody `json:"attachments"`
 	CreatedAt   string           `json:"created_at"`
+	// DataRetention is an extension, not Cinder's: it says when the data goes (ADR-034 Amendment 1).
+	DataRetention string `json:"openinfra:data_retention"`
 }
+
+const dataRetention = "copy the data out before the lease is stopped or ends; the provider erases it 7 days after the last lease that mounted the volume is over"
 
 func volumeBody(volume Volume) volumeResponseBody {
 	attachments := make([]attachmentBody, 0, 1)
@@ -65,6 +69,8 @@ func volumeBody(volume Volume) volumeResponseBody {
 		Multiattach: false,
 		Attachments: attachments,
 		CreatedAt:   volume.CreatedAt.UTC().Format(time.RFC3339),
+
+		DataRetention: dataRetention,
 	}
 }
 

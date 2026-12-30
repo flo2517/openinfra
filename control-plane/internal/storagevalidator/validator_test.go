@@ -406,15 +406,17 @@ func TestOneSourceCannotTakeThePlacesOfOthers(t *testing.T) {
 	f := newBoundedFixture(t, 100, 2)
 	f.expect(t, 4)
 	first, second := f.silent(t, "127.0.0.2"), f.silent(t, "127.0.0.2")
-	if third := f.silent(t, "127.0.0.2"); !closed(third, time.Second) {
-		t.Fatal("a third connection of one source was left to wait")
+	// A third one of the same source takes the place of its oldest.
+	third := f.silent(t, "127.0.0.2")
+	if !closed(first, time.Second) {
+		t.Fatal("a source was given a third place")
 	}
 	if err := f.attend(t, f.node, behaviour{round: 4}); err != nil {
 		t.Fatal(err)
 	}
 	one(t, f.settled(t), 10_000, "answered")
 	// The silent ones are dropped when their time to prove themselves is up.
-	for _, conn := range []net.Conn{first, second} {
+	for _, conn := range []net.Conn{second, third} {
 		if !closed(conn, handshakeTimeout+2*time.Second) {
 			t.Fatal("a silent connection was kept")
 		}

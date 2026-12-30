@@ -106,6 +106,37 @@ type fakeValidator struct {
 	stateReads int
 	genesis    [32]byte
 	head       uint64
+	// keysInForce is the key that signs for an account after a change of key (ADR-045 Amendment 12); an
+	// account absent from it signs for itself.
+	keysInForce map[[32]byte][32]byte
+	// keyReadFails scripts a failed read of the key in force, with the lease read still good.
+	keyReadFails bool
+}
+
+func (v *fakeValidator) setKeyInForce(account, key [32]byte) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.keysInForce == nil {
+		v.keysInForce = map[[32]byte][32]byte{}
+	}
+	v.keysInForce[account] = key
+}
+
+func (v *fakeValidator) LeaseSigner(ctx context.Context, leaseID uint64) (LeaseFacts, bool, [32]byte, error) {
+	if v.keyReadFails {
+		return LeaseFacts{}, false, [32]byte{}, ErrChainUnavailable
+	}
+	facts, exists, err := v.Lease(ctx, leaseID)
+	if err != nil || !exists {
+		return facts, exists, [32]byte{}, err
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	key, ok := v.keysInForce[facts.Consumer]
+	if !ok {
+		key = facts.Consumer
+	}
+	return facts, exists, key, nil
 }
 
 // FinalizedBlock returns the scripted finalized head (the test moves it with setHead).

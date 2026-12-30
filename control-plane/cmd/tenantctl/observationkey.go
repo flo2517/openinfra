@@ -17,8 +17,14 @@ import (
 // passphrase scheme as the wallet seed, and never derived from the wallet key. Its
 // public half is published in the lease's spec, so the Agent can seal batches to it.
 
-// runKeystoreObservation creates a fresh observation key in an encrypted keystore
-// and prints its public half.
+// observationKeyHelp says where the file of --log-observation-key and --observation-key comes from.
+const observationKeyHelp = "create the key once with `tenantctl keystore observation --out <keystore>`: it writes the public key to <keystore>.pub, and that .pub file is the one to give here"
+
+// observationPublicKeyPath is where the public half of the keystore at path is written.
+func observationPublicKeyPath(path string) string { return path + ".pub" }
+
+// runKeystoreObservation creates a fresh observation key in an encrypted keystore, and
+// prints its public half and writes it to <out>.pub, the file `submit --logs` and `logs-grant` take.
 func runKeystoreObservation(args []string) error {
 	flags := flag.NewFlagSet("tenantctl keystore observation", flag.ExitOnError)
 	out := flags.String("out", "", "path of the new observation keystore (must not exist)")
@@ -28,8 +34,11 @@ func runKeystoreObservation(args []string) error {
 	if *out == "" {
 		return errors.New("missing required flag: --out")
 	}
-	if _, err := os.Lstat(*out); err == nil {
-		return fmt.Errorf("%s already exists; refusing to overwrite it", *out)
+	publicPath := observationPublicKeyPath(*out)
+	for _, path := range []string{*out, publicPath} {
+		if _, err := os.Lstat(path); err == nil {
+			return fmt.Errorf("%s already exists; refusing to overwrite it", path)
+		}
 	}
 	seed := make([]byte, tenantkeystore.SeedLen)
 	defer zeroBytes(seed)
@@ -43,7 +52,12 @@ func runKeystoreObservation(args []string) error {
 	if err := sealAndWrite(seed, *out, false); err != nil {
 		return err
 	}
-	fmt.Printf("observation public key (publish it in the lease spec): %s\n", hex.EncodeToString(sk.PublicKey().Bytes()))
+	public := hex.EncodeToString(sk.PublicKey().Bytes())
+	fmt.Printf("observation public key (publish it in the lease spec): %s\n", public)
+	if err := writeAtomic(publicPath, []byte(public+"\n"), false); err != nil {
+		return fmt.Errorf("the keystore %s is ready, but its public key was not saved (save the hex above in a file yourself): %w", *out, err)
+	}
+	fmt.Printf("saved in %s: give that file to `submit --logs --log-observation-key` or `logs-grant --observation-key`\n", publicPath)
 	return nil
 }
 

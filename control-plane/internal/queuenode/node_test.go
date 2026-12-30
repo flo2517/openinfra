@@ -1,6 +1,7 @@
 package queuenode
 
 import (
+	"context"
 	"errors"
 
 	"crypto/ed25519"
@@ -54,32 +55,40 @@ func (f fakeAdmissions) Admitted(id []byte) (*queueregistry.Admitted, bool) {
 	return a, ok
 }
 
-// admitFor returns an admission for queueID listing the given producer and consumer.
+// admitFor returns an admission for queueID listing the given producer and consumer. The consumer is the owner
+// too: the owner's lease is the one a read names (the lease must belong to the queue's owner).
 func admitFor(queueID []byte, producer []byte, consumer [32]byte) fakeAdmissions {
 	return fakeAdmissions{string(queueID): &queueregistry.Admitted{
 		QueueID: queueID, AdmittedAt: 1000,
-		Policy: tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 14, MaxReceives: 3,
-			Owner: [32]byte{1}, Producers: [][]byte{producer}, Consumers: [][32]byte{consumer}},
+		Policy: tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 14, MaxReceives: 3, MaxBytes: 16 << 20,
+			Owner: consumer, Producers: [][]byte{producer}, Consumers: [][32]byte{consumer}},
 	}}
 }
 
 type fixture struct {
-	signer     *queuereplica.NodeSigner
-	cert       *queuereplica.Certificate
-	node       *Node
-	conn       *grpc.ClientConn
-	genesis    [32]byte
-	provider   [32]byte
-	caller     ed25519.PrivateKey
-	account    [32]byte
-	producer   *compositesig.PrivateKey
-	queueID    []byte
-	now        time.Time
-	store      *queuestore.Store
-	replay     string
-	leases     fakeLeases
-	admissions fakeAdmissions
-	registry   queueregistry.Chain
+	signer       *queuereplica.NodeSigner
+	cert         *queuereplica.Certificate
+	node         *Node
+	presentReads int               // chain reads of a member's present key (the repair cache test counts them)
+	retired      map[[32]byte]bool // producer classic keys the chain says are no longer in force (QG234)
+	keyErr       error             // a failing read of those keys
+	keyReads     int               // reads of the producer keys (QG234)
+	conn         *grpc.ClientConn
+	genesis      [32]byte
+	provider     [32]byte
+	caller       ed25519.PrivateKey
+	account      [32]byte
+	producer     *compositesig.PrivateKey
+	queueID      []byte
+	now          time.Time
+	store        *queuestore.Store
+	replay       string
+	leases       fakeLeases
+	admissions   fakeAdmissions
+	registry     queueregistry.Chain
+	// repairKey signs repair requests; repairCert is its provider-signed replica certificate.
+	repairKey  ed25519.PrivateKey
+	repairCert []byte
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -121,10 +130,19 @@ func newFixture(t *testing.T) *fixture {
 func (f *fixture) start(t *testing.T) {
 	t.Helper()
 	n, err := New(Config{
+		MaxQueueBytes: 1 << 30, MaxTotalBytes: 8 << 30,
 		Enabled: true, ListenAddr: "127.0.0.1:0", Store: f.store, Leases: f.leases,
 		Genesis: f.genesis, Provider: f.provider, Now: func() time.Time { return f.now },
 		ReplayDir: f.replay, Admissions: f.admissions, Registry: f.registry,
 		Signer: f.signer, Certificate: f.cert,
+		PresentKey: func(_ context.Context, a [32]byte) ([32]byte, error) { f.presentReads++; return a, nil },
+		ProducerKeyRetired: func(_ context.Context, k [32]byte) (bool, error) {
+			f.keyReads++
+			if f.keyErr != nil {
+				return false, f.keyErr
+			}
+			return f.retired[k], nil
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -214,14 +232,14 @@ func wantCode(t *testing.T, err error, want codes.Code, what string) {
 }
 
 func TestDisabledNodeNeverBinds(t *testing.T) { // E6
-	if _, err := New(Config{Enabled: false, ListenAddr: "127.0.0.1:0"}); err != ErrDisabled {
+	if _, err := New(Config{Enabled: false, MaxQueueBytes: 1 << 30, MaxTotalBytes: 8 << 30, ListenAddr: "127.0.0.1:0"}); err != ErrDisabled {
 		t.Fatalf("want ErrDisabled, got %v", err)
 	}
 }
 
 func TestNonLoopbackAddressRefused(t *testing.T) {
 	f := newFixture(t)
-	_, err := New(Config{Enabled: true, ListenAddr: "0.0.0.0:0", Store: f.store, Leases: fakeLeases{}, ReplayDir: t.TempDir()})
+	_, err := New(Config{Enabled: true, MaxQueueBytes: 1 << 30, MaxTotalBytes: 8 << 30, ListenAddr: "0.0.0.0:0", Store: f.store, Leases: fakeLeases{}, ReplayDir: t.TempDir()})
 	if err != ErrNotLoopback {
 		t.Fatalf("want ErrNotLoopback, got %v", err)
 	}

@@ -199,6 +199,8 @@ var (
 type Store struct {
 	mu        sync.Mutex
 	envelopes map[uint64][]byte
+	// signers is the key each held envelope was put under (ADR-045 Amendment 12).
+	signers   map[uint64][32]byte
 	maxLeases int
 }
 
@@ -207,24 +209,32 @@ func NewStore(maxLeases int) *Store {
 	if maxLeases < 1 {
 		maxLeases = 1
 	}
-	return &Store{envelopes: map[uint64][]byte{}, maxLeases: maxLeases}
+	return &Store{envelopes: map[uint64][]byte{}, signers: map[uint64][32]byte{}, maxLeases: maxLeases}
 }
 
 // Put stores the envelope for leaseID. Refusals: a second envelope for a
 // lease already held (ErrAlreadyHeld), the held-lease bound (ErrStoreFull).
 // Size validation is the Server's (it owns the HTTP body limits).
 func (s *Store) Put(leaseID uint64, envelope []byte) error {
+	return s.PutFor(leaseID, envelope, [32]byte{})
+}
+
+// PutFor stores the envelope under the key that signed it (ADR-045 Amendment 12). A held envelope put under the same key
+// is ErrAlreadyHeld. A held envelope put under another key, that the account has since replaced, is replaced whatever
+// its order, so that the old key cannot block the new one; an envelope nobody replaces stays.
+func (s *Store) PutFor(leaseID uint64, envelope []byte, signer [32]byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, exists := s.envelopes[leaseID]; exists {
+	if held, exists := s.signers[leaseID]; exists && held == signer {
 		return ErrAlreadyHeld
 	}
-	if len(s.envelopes) >= s.maxLeases {
+	if _, exists := s.envelopes[leaseID]; !exists && len(s.envelopes) >= s.maxLeases {
 		return ErrStoreFull
 	}
 	stored := make([]byte, len(envelope))
 	copy(stored, envelope)
 	s.envelopes[leaseID] = stored
+	s.signers[leaseID] = signer
 	return nil
 }
 
@@ -246,6 +256,7 @@ func (s *Store) Delete(leaseID uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.envelopes, leaseID)
+	delete(s.signers, leaseID)
 }
 
 // LeaseIDs returns every held lease id, sorted (the sweep's walk order).
@@ -326,6 +337,30 @@ type ChainValidator interface {
 	// stamped with it on receipt and dropped once an order could no longer be
 	// live (see SnapshotOrderStore.Put).
 	FinalizedBlock(ctx context.Context) (uint64, error)
+	// LeaseSigner is Lease and the key in force for the lease's consumer
+	// (ADR-045 Amendment 12), read at the SAME finalized head. The key is the
+	// account itself while the account has never changed its key. A failed read
+	// or a malformed entry is an error: never the account's key by default.
+	LeaseSigner(ctx context.Context, leaseID uint64) (LeaseFacts, bool, [32]byte, error)
+}
+
+// keyInForceAt is the key that signs for account at head: Keys.CurrentKey[account] when the account has
+// changed its key, the account itself when the entry is absent (ADR-045 Amendment 12). A read that fails, or an
+// entry that is not 32 bytes, is an error, never a fallback.
+func keyInForceAt(ctx context.Context, rpc *blockchainbridge.RPCClient, head string, account [32]byte) ([32]byte, error) {
+	value, found, err := rpc.Storage(ctx, blockchainbridge.MapStorageKey("Keys", "CurrentKey", account[:]), head)
+	if err != nil {
+		return [32]byte{}, fmt.Errorf("%w: Keys.CurrentKey read: %v", ErrChainUnavailable, err)
+	}
+	if !found {
+		return account, nil
+	}
+	if len(value) != 32 {
+		return [32]byte{}, fmt.Errorf("%w: Keys.CurrentKey is %d bytes, expected 32", ErrChainUnavailable, len(value))
+	}
+	var key [32]byte
+	copy(key[:], value)
+	return key, nil
 }
 
 // RPCValidator validates against a real chain over JSON-RPC (the same
@@ -351,6 +386,24 @@ func (v *RPCValidator) Lease(ctx context.Context, leaseID uint64) (LeaseFacts, b
 		return LeaseFacts{}, false, fmt.Errorf("%w: finalized head: %v", ErrChainUnavailable, err)
 	}
 	return leaseAt(ctx, v.rpc, head, leaseID)
+}
+
+// LeaseSigner reads the lease and the key in force for its consumer at one finalized head (ADR-045 Amendment 12).
+// The key starts from the lease's consumer, never from the request.
+func (v *RPCValidator) LeaseSigner(ctx context.Context, leaseID uint64) (LeaseFacts, bool, [32]byte, error) {
+	head, err := v.rpc.FinalizedHead(ctx)
+	if err != nil {
+		return LeaseFacts{}, false, [32]byte{}, fmt.Errorf("%w: finalized head: %v", ErrChainUnavailable, err)
+	}
+	facts, found, err := leaseAt(ctx, v.rpc, head, leaseID)
+	if err != nil || !found {
+		return facts, found, [32]byte{}, err
+	}
+	key, err := keyInForceAt(ctx, v.rpc, head, facts.Consumer)
+	if err != nil {
+		return facts, true, [32]byte{}, err
+	}
+	return facts, true, key, nil
 }
 
 func leaseAt(ctx context.Context, rpc *blockchainbridge.RPCClient, head string, leaseID uint64) (LeaseFacts, bool, error) {
@@ -467,6 +520,8 @@ type Server struct {
 	returns *snapshotReturnRoute
 	// endpoints is nil unless EnableEndpointRecords was called (ADR-013 §2).
 	endpoints *EndpointRecordStore
+	// signerStatements is nil unless EnableSignerStatements was called (ADR-052 amendment 2).
+	signerStatements *SignerStatementStore
 	// storage is nil unless EnableStorageRecords was called (ADR-068 Amendment 3).
 	storage *StorageRecordStore
 	// leaseRecords and leaseMesh are nil unless EnableLeaseEndpointRecords was
@@ -522,6 +577,9 @@ func (s *Server) Handler() http.Handler {
 	}
 	if s.endpoints != nil {
 		mux.HandleFunc(endpointRecordsPathBase, s.endpointRecordsHandler)
+		if s.signerStatements != nil {
+			mux.HandleFunc(signerStatementsPathBase, s.signerStatementsHandler)
+		}
 	}
 	if s.storage != nil {
 		mux.HandleFunc(storageRecordsPath, s.storageListHandler)
@@ -626,7 +684,7 @@ func (s *Server) putEnvelope(w http.ResponseWriter, r *http.Request, leaseID uin
 		writeError(w, http.StatusBadRequest, ErrTooSmall.Error())
 		return
 	}
-	facts, exists, err := s.validator.Lease(r.Context(), leaseID)
+	facts, exists, signer, err := s.validator.LeaseSigner(r.Context(), leaseID)
 	if err != nil {
 		s.log.Warn("PutEnvelope validation failed (chain unavailable); refusing",
 			"lease_id", leaseID, "err", err)
@@ -665,13 +723,13 @@ func (s *Server) putEnvelope(w http.ResponseWriter, r *http.Request, leaseID uin
 		writeError(w, http.StatusServiceUnavailable, ErrChainUnavailable.Error())
 		return
 	}
-	if !envelopesig.Verify(genesis, leaseID, body, facts.Consumer, signature) {
+	if !envelopesig.Verify(genesis, leaseID, body, signer, signature) {
 		s.log.Warn("PutEnvelope refused: the signature does not verify against the lease's consumer",
 			"lease_id", leaseID)
 		writeError(w, http.StatusForbidden, ErrSignatureInvalid.Error())
 		return
 	}
-	if err := s.admit(len(body), func() error { return s.store.Put(leaseID, body) }); err != nil {
+	if err := s.admit(len(body), func() error { return s.store.PutFor(leaseID, body, signer) }); err != nil {
 		status := http.StatusConflict
 		if errors.Is(err, ErrStoreFull) || errors.Is(err, ErrByteBudget) {
 			status = http.StatusServiceUnavailable

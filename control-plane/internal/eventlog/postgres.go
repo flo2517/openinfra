@@ -504,6 +504,9 @@ func (r *PostgresRepository) RecordWitnessAck(ctx context.Context, eventID [32]b
 // on the same schedule -- it is the audit trail of disagreement").
 // Returns 0 rows deleted (not an error) whenever no eligible witnessed
 // snapshot exists yet.
+//
+// Metering reads a workload's RUNNING entries to limit what it bills (ADR-078):
+// pruning them lowers that limit for a workload that ran, failed and runs again.
 func (r *PostgresRepository) Prune(ctx context.Context, subjectType SubjectType, subjectID []byte, retentionWindow time.Duration) (int64, error) {
 	// Blocked in code until the external-witness ack path (EW1) exists, not
 	// only in the ADR text.
@@ -573,22 +576,22 @@ func nilIfEmpty(b []byte) []byte {
 }
 
 // ErrNotSubjectOwner is the rejection reason SubmitProviderSigned records
-// when a provider signs an entry for a subject it does not hold (for a
-// WORKLOAD_LIFECYCLE subject: a workload whose provider_id is not the
-// submitting provider's).
+// when a provider signs an entry for a subject it does not hold: another
+// provider's chain, or a workload whose provider_id is not the submitting
+// provider's.
 var ErrNotSubjectOwner = errors.New("eventlog: provider does not hold this subject")
 
 // ErrSubjectTypeNotProviderSignable is the rejection reason
 // SubmitProviderSigned records for a subject class that providers may not
-// yet append to. Only WORKLOAD_LIFECYCLE is accepted from a provider in
-// this slice (ADR-039 §3); LEASE_CORRELATION and METERING_EVIDENCE keep
-// their own write paths.
+// append to. Only PROVIDER_ATTESTED is accepted from a provider (ADR-039
+// Amendment 1): WORKLOAD_LIFECYCLE is the Control Plane's own chain, and
+// LEASE_CORRELATION and METERING_EVIDENCE keep their own write paths.
 var ErrSubjectTypeNotProviderSignable = errors.New("eventlog: this subject type does not accept provider-signed entries")
 
 // SubmitProviderSigned is the Control Plane's ingest path for a Provider
 // Agent's signed entry (ADR-039 §3, issue #339). Within one transaction
-// it checks that the subject is a WORKLOAD_LIFECYCLE workload held by
-// providerID, then delegates the signature, signer, and hash-chain checks
+// it checks that the subject is a PROVIDER_ATTESTED chain of providerID, about
+// a workload it holds, then delegates the signature, signer, and hash-chain checks
 // to AppendProviderSigned. Rejections are quarantined in
 // event_log_rejections and returned as *ErrRejected, and nothing is
 // committed. The Control Plane never signs the entry itself. A replay of an
@@ -603,7 +606,6 @@ func (r *PostgresRepository) SubmitProviderSigned(ctx context.Context, providerI
 	}
 	workloadID := string(entry.SubjectID)
 	switch entry.SubjectType {
-	case SubjectWorkloadLifecycle:
 	case SubjectProviderAttested:
 		// subject_id is "<provider_id>:<workload_id>". Only the submitting
 		// provider may write its own chain, whatever workload it names.

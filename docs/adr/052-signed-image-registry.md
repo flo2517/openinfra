@@ -401,14 +401,35 @@ that hung (a registry that accepts the connection and never answers) held the lo
 pull timeout, so a Stop of another workload on the same Agent waited behind it and could miss its
 deadline.
 
+CP2b (the Agent's pull limits, as they stand now): a deploy whose image must be pulled is answered at once
+with the pulling message while its pull runs in the background, and the Control Plane reads that answer as its own
+busy kind. A failed background pull is kept for the next ask as a counted failure. A background pull that no ask
+comes for in 90 s is cancelled, and its record is withdrawn when this deployment created it; a pull awaited inline
+(the chain path) is never cancelled for lack of asks. A tenant refused a place waits in a bounded line, and keeps its
+turn while it asks again within 90 s of its last ask. When others wait, a pull that moves too few bytes while it
+downloads gives its place up. One of the places is kept for a tenant proven on this Agent: one whose workload has
+been Running for ten minutes on a lease confirmed on chain, read from the stored records, so a workload started and
+stopped at once proves nothing. A proven tenant holds one pull of that place at a time. A tenant that is not proven,
+or has no tenant (the gRPC path), may take the other places.
+No pull has a total time limit while it moves bytes and nobody waits for its place. A pull that someone waits for
+is ended busy, not counted, after 10 minutes (the Control Plane gives up its own wait at 30). Only one such cut, or
+one slow cut, is taken per 30 seconds across all pulls, the oldest first, so one waiter ends one pull. No pull may run
+longer than 90 minutes: the chain drops an unstarted lease 4096 blocks after scheduling, which is at least 102
+minutes at the fastest legal block cadence. Each pull is bounded in size: it is refused once its layers announce, or it has moved, more than 10 GiB,
+compressed; that refusal is final, since the same image is never smaller. A provider may set the bound with
+OPENINFRA_AGENT_MAX_IMAGE_PULL_BYTES (a positive number of bytes; any other value keeps 10 GiB). The Docker disk keeps a floor of the larger
+of 10 GiB and 10 percent of the disk: a pull does not start unless the disk keeps that floor plus 10 GiB, and a pull
+that brings the disk under the floor is ended busy, the newest first. An Agent that cannot see the disk keeps the
+180 s limit on each pull. The give-up texts are one shared vector (protocol/testvectors/pull_given_up.json).
+
 The order of operations for a deploy is now:
 
 1. Under the lock: the request checks, the tenant grant, the volume checks, and the reservation of
    the workload's record. The reservation holds the workload's place while its image comes in. A
    workload that cannot pull now, or whose pull is already in flight, is refused as busy before
    anything is reserved or written (see 3).
-2. Outside the lock: the image pull (`prepare_image`), bounded by a deadline (240 s; the pull's own
-   180 s timeout sits inside it). A Stop of the workload cancels this pull.
+2. Outside the lock: the image pull (`prepare_image`), with no total deadline while it moves bytes (see the
+   limits above). A Stop of the workload cancels this pull.
 3. Limits: at most 4 pulls in flight on an Agent, and at most 2 of them for one tenant (the tenant
    key is the tenant account, or none for a workload without a tenant). A workload refused by a
    limit is refused as busy (`BusyRefusal`, sent to the Control Plane as `ResourceExhausted`). Nothing
@@ -438,9 +459,15 @@ Clarifications the limits do not cover:
 
 - A pull that makes no progress is given up. Progress is a rise of the downloaded bytes of the layers
   while any layer downloads: 30 s without one is the limit (PQ3b, PQ11). After the last layer has
-  left the download phase, Docker's verify and extract get 120 s of silence. The 240 s deadline still
-  bounds the whole pull. The 30 s rule was read in Docker's source for the containerd image store and
+  left the download phase, Docker's verify and extract get 120 s of silence. The total limits are those
+  above: 10 minutes with a waiter, 90 minutes without one. The 30 s rule was read in Docker's source for the containerd image store and
   in the classic store's event rule; it is not yet measured on every image store (open point below).
+  The same 30 s limit covers the wait for the first event: a registry that sends no
+  status within 30 s of the request is given up at 30 s, before Docker's own timeout (about 70 s on a
+  registry that never answers). A healthy registry that takes more than 30 s to answer is given up the
+  same way. That attempt ends as an Agent refusal (AGENT_DEPLOY_FAILED), and the Control Plane retries
+  the deploy after 5 s. The workload ends FAILED for the tenant only when the Control Plane's attempt cap
+  is reached (default 10, issue #138), not on the first slow answer.
 - When all 4 slots are taken, a newcomer may take the place of the oldest pull older than 60 s of the
   tenant holding the most pulls, if that tenant holds at least two and more than the newcomer does
   (PQ3c, PQ10). A tenant's only pull is never evicted. The place is given only once the newcomer holds
@@ -481,3 +508,115 @@ slot is free.
 Not done here: a queue of pulls waiting for a slot. A pull refused by a limit is waited for by the
 Control Plane through the busy wait this amendment adds (`AGENT_BUSY`, bounded by the same limit as
 the registrar's busy wait).
+
+Measured on the CI runner (run 51586973088, Docker on ubuntu-24.04, a 1 GiB data root): a pull cut after
+some layers finished does not keep them. The next try downloads and extracts those layers again, and the disk is
+given back in full at each cut. The measurement test measure_a_cut_pull_does_not_keep_its_finished_layers asserts
+this fact, and turns red if Docker starts to keep finished layers.
+
+The rule for a pull that someone waits for:
+
+- At 10 minutes, the pull is cut busy, as before, unless it may take the ten more minutes. It may when no other
+  pull holds them (one per Agent), when no other running pull was first cut earlier, and when its account did not
+  have the last ten more minutes while another account is pulling. A gRPC pull with no tenant counts as its own
+  account. The first cut of a deployment is kept until it has had the ten more minutes, finishes or stops, at most
+  90 minutes after its last ask.
+- A pull that still runs at 20 minutes while someone waits ends at once, counted as given up, with the text "did not
+  finish within 20 minutes while others waited; this provider is too busy or too slow for this image now; try
+  another provider; the place is given up". It does not wait for the cut gap.
+- A pull that nobody waits for is not ended. A waiter that comes after 20 minutes gets a busy answer, not a count, unless its pull is the one that had the ten more minutes: that pull's end at 20 minutes is counted.
+
+The rule for a waiter: a waiter counts for a pull when a cut of that pull could let it in, that is, when its own account's share of pulls is not full, or when the waiter and the pull are both gRPC pulls (no tenant). A pull with less than half the disk floor free ends at its next tick, with no cut gap. An Agent that cannot read the free space of Docker's root folder logs one warning and checks no disk for pulls; in Compose the provider container does not mount that folder, so this is the case there. An Agent that refuses a pull for lack of free space logs one line when the refusal starts, and logs again only after a pull has been admitted.
+
+The accepted limit: from five accounts that each keep a long image running, no rule of this kind keeps the wait of an honest image short. The answer there is the cost of a lease and of kept layers (ADR-077), and it is accepted as the limit.
+
+## Amendment 2: signer policy, unsigned images, and the proof on the test stack (Accepted 2026-12-25)
+
+Status: Accepted 2026-12-25 by the repository owner (Florian, via the decision card). Text only. No code depends on it. Florian accepts or rejects it; nothing in this amendment
+turns enforcement on for any provider.
+
+**What changes in the accepted decisions.** Q3 (trust roots) stays as accepted: the tenant signs, and no third-party
+publisher is named. This amendment does not change Q3. Named third-party publishers are left to a later decision
+under ADR-049, and are not part of this amendment.
+
+**The key that signs.** By default the signing key is the separate image key that `tenantctl image-key new`
+creates. It is not the wallet key. A signature by a key that lives in the wallet would let a leaked wallet forge
+image signatures, which is why the image key is separate. A spec with no signer policy requires nothing and
+refuses nothing, so every image signed by today's tool keeps working.
+
+**The signer policy (the field).** A spec may carry a signer policy, a new field of the workload spec inside the
+envelope of ADR-045 §3. It is field 14 of `DeployRequest`, one message with two parts: the mode (`any` or `all`)
+and the list of accepted signers, one to four, each named by its 32-byte key id (the BLAKE2b-256 of the composite
+public key, ADR-050 §1). Field 15 stays reserved. A policy that is present always requires a signature: there is no
+policy that only reports. An empty list, a repeated signer, more than four signers or an unknown mode is refused.
+The policy is committed by `spec_hash`. The field is MUST-UNDERSTAND: the same change adds 14 to the
+must-understand list in Rust and in Go (17 to 20 today), so a spec that carries it commits under spec v3, and an
+Agent that does not know the field refuses the spec. An older Agent therefore never runs a spec that asks for a
+check it cannot make, and never runs it unchecked while the customer believes it is checked.
+
+**What a provider that does not check yet does.** Stage 1 (report-only) checks the signature set and logs the
+result. It never refuses or delays a deployment. Report-only does not satisfy a policy that requires a signature:
+a spec with a policy is refused before any pull by every provider that does not enforce, whether its report-only
+switch is on or off, with the reason "this provider does not check image signatures". The Agent decides on the
+policy before it looks at the payment, so a customer who has not funded the escrow yet never does so for a refused
+spec. Without a policy, the spec runs as today.
+
+**Before the payment.** The tenant's tool (`tenantctl submit`) refuses by itself a submit whose policy requires a
+signature and has none, or whose signatures do not satisfy the policy by the rules below. It also asks the chosen
+provider whether it enforces. If the provider answers no, or does not answer, the tool refuses and pays nothing.
+
+**The money, exactly.** A lease that a provider refuses stays pending. `tenantctl stop` ends it at any time and
+returns the escrow in the same call. From 200 blocks after the lease was scheduled (about 10 minutes) it returns the
+whole deposit too; earlier, the base deposit is burned. An abandon returns the deposit but does not close a funded
+escrow: the customer then asks for it with `tenantctl escrow refund`. The transaction fees are never returned. The
+tool prints this with the refusal.
+
+**Several signatures and several keys.**
+- The policy states whether one valid signature is enough (`any`) or every named key must sign (`all`).
+- Without a policy, report-only checks the first four signatures and its log line gives the number carried. With a
+  policy, a spec that carries more than four signatures is refused.
+- A key or a signature that does not have the exact size of the composite scheme (Ed25519 plus ML-DSA-65) counts
+  as one that does not verify.
+- A signature by a key that the policy does not name is ignored in both modes. `any` passes when one named signer
+  has a signature that verifies. `all` passes when every named signer has one. A bad signature never hides a good
+  one.
+
+**Which images the check covers.**
+- Covered: ordinary image pulls, layer images (the same manifest digest, through the local mirror), and function
+  images.
+- Not covered by this amendment: managed database images (field 19), VM images and the gRPC push path. A request with
+  a policy is refused there, with the reason "image signatures are not checked for this kind of workload".
+- On every start, and on every redeploy or restart, the digest in the spec is the one verified. A spec's digest
+  cannot change after it is signed without changing `spec_hash`.
+
+**Refusal reasons the Agent can tell apart.** With a policy, an enforcing Agent refuses with the first that applies:
+1. "the spec requires an image signature and carries none";
+2. "no signature is by a signer the spec names" (every signature carried is by another key);
+3. "the signature of a named signer is missing or does not verify for this digest" (this covers an image changed
+   after signing: the Agent sees a digest and a signature that do not match, not why).
+
+Without a policy, a report-only log line says "valid for the key it carries", "does not verify", "unsupported key" or
+"unsigned". It is never a check of who signed.
+
+**Limits of the protection.**
+- The digest already pins the image. The customer writes that digest into the spec, so a signature adds nothing
+  against a provider or a registry that serves the wrong bytes under a correct digest, which the digest already
+  catches.
+- The policy travels in the spec, and the spec is written with the wallet. Whoever holds the wallet can write a spec
+  with no policy, or with their own key in it. The check therefore does not protect against a stolen wallet. A policy
+  tied to the account on the chain would, and that is a later decision.
+- What it does protect: a customer who gets the digest from somewhere else, for example a build machine that holds
+  the image key. A digest that was swapped on the way to the person or script that submits is refused, first by the
+  customer's own tool, then by the Agent.
+- There is no revocation of an image key. Revocation is an open question (Q4). Until it is decided, a stolen image
+  key can sign images that a policy accepts. The customer must rotate the key and change the policy.
+
+**Enforcement and the test stack.** Enforcement (stage 2) is a code path behind its own switch. Nothing in the code
+stops a real provider from turning that switch on. For v4.0 the proof of enforcement is a test-stack suite only:
+with enforcement on, a correctly signed image runs, and each of these is refused with its own reason, each with its
+control (the same spec signed by the right key runs): no signature, a signer the spec does not name, and a signature
+made for another digest. The suite reads the Agent's reason, not only that nothing ran. It also shows that a provider
+that does not enforce refuses the policy, and that a stop gives the money back as written above. Turning enforcement
+on for a real provider needs its own decision. This amendment changes the stage 2 gate in §7 for the test stack only:
+the test-stack proof does not wait for stage 1 data. Real providers stay report-only until stage 1 has data on a
+three-provider network.

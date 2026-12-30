@@ -39,6 +39,9 @@ import (
 // verifies them, and prints the records of one stream. It reports the verified
 // coverage and never claims the log is complete (ADR-053 Amendment 4).
 func runLogs(args []string) error {
+	if hasLeaseFlag(args) {
+		return runLogsLease(args)
+	}
 	flags := flag.NewFlagSet("tenantctl logs", flag.ContinueOnError)
 	chainRPC := flags.String("chain", "", "the chain's JSON-RPC endpoint, or a comma-separated list tried in order")
 	trustRPC := flags.Bool("trust-rpc", false, "accept an RPC endpoint that is not HTTPS (see checkChainTrust)")
@@ -47,18 +50,19 @@ func runLogs(args []string) error {
 	statementPath := flags.String("statement", "", "the provider's key statement file")
 	pinPath := flags.String("pin", "", "the file that pins each provider's composite key per chain, on first use")
 	keystorePath := flags.String("observation-keystore", "", "the tenant's observation keystore (tenantctl keystore observation)")
-	streamName := flags.String("stream", "stdout", "stdout or stderr")
-	acceptChangedKey := flags.Bool("accept-changed-key", false, "accept a provider key that differs from the pinned one (only after a rotation you expect)")
+	streamName := flags.String("stream", "stdout", "stdout, stderr or metrics")
+	acceptChangedKey := flags.Bool("accept-changed-key", false, "accept a provider key that differs from the one pinned for its counter (only if you expect it)")
+	oldStatements := flags.String("old-statement", "", "key statements the provider signed under earlier key counters, comma-separated (kept at submit); each is checked against the key pinned for its counter on this machine")
 	fromStorage := flags.Bool("from-storage", false, "read the batches from the tenant's decentralized object store instead of --batches")
 	index := flags.String("index", "", "the tenant's object index (with --from-storage)")
 	root := flags.String("root", "", "the tenant's secrets root file (with --from-storage)")
 	key := flags.String("key", "", "the wallet seed file, for the storage client key (with --from-storage)")
 	acceptLaterStart := flags.Bool("accept-later-start", false, "accept that the stream now starts later, e.g. after retention removed its old batches (shorter or re-sealed streams still alert). For a single read by a person, not for scripts: it moves the remembered start")
 	oldHeads := flags.Bool("old-heads", false, "list the head objects the tenant could remove: all but the newest three verified per segment, never the head the saved progress relies on. Read-only: nothing is deleted (deletion waits for the storage listing)")
-	deleteOldHeads := flags.Bool("delete-old-heads", false, "delete the old heads --old-heads lists, from the storage nodes in --nodes (SG17); needs --yes")
+	deleteOldHeads := flags.Bool("delete-old-heads", false, "delete the old heads --old-heads lists, from the storage nodes in --nodes; needs --yes")
 	yes := flags.Bool("yes", false, "confirm the deletion (with --delete-old-heads)")
 	nodesFlag := flags.String("nodes", "", "the storage nodes, <account>@<host>:<port>,... (with --delete-old-heads)")
-	acceptFork := flags.String("accept-fork", "", "accept named forks, comma-separated, each <sequence>:<segment>:<segment> (SG6). A named fork is reported with both branches; its records are not printed yet")
+	acceptFork := flags.String("accept-fork", "", "accept named forks, comma-separated, each <sequence>:<segment>:<segment>. A named fork is reported with both branches; its records are not printed yet")
 	raw := flags.Bool("raw", false, "print payload control bytes as they are (default: escaped, so a payload cannot forge or hide a report line)")
 	strict := flags.Bool("strict", false, "exit 3 when a gap is declared, 4 when the stream has no closing record (for scripts)")
 	if err := flags.Parse(args); err != nil {
@@ -103,30 +107,17 @@ func runLogs(args []string) error {
 	if !found {
 		return fmt.Errorf("lease %d is not on this chain", *leaseID)
 	}
-	chainKey, found, err := client.ProviderEd25519(ctx, lease.Provider)
+	_, found, err = client.ProviderEd25519(ctx, lease.Provider)
 	if err != nil {
 		return fmt.Errorf("read the provider's key: %w", err)
 	}
 	if !found {
 		return fmt.Errorf("provider of lease %d is not registered on this chain", *leaseID)
 	}
-
-	statementBlob, err := os.ReadFile(*statementPath)
-	if err != nil {
-		return fmt.Errorf("read the key statement: %w", err)
-	}
-	statement, err := providerkey.Decode(statementBlob)
+	signers, counter, err := readBatchSigners(ctx, client, lease.Provider, genesis, *statementPath, *pinPath, *oldStatements, *acceptChangedKey)
 	if err != nil {
 		return err
 	}
-	composite, err := providerkey.Verify(statement, chainKey, genesis)
-	if err != nil {
-		return fmt.Errorf("key statement: %w", err)
-	}
-	if err := providerkey.CheckPin(*pinPath, genesis, lease.Provider[:], composite, *acceptChangedKey); err != nil {
-		return err
-	}
-
 	observationKey, err := loadObservationKey(*keystorePath)
 	if err != nil {
 		return err
@@ -151,7 +142,7 @@ func runLogs(args []string) error {
 		}
 		consents = append(consents, c)
 	}
-	batches, forks, err := readSealedBatchesConsent(dir, *leaseID, stream, composite, consents)
+	batches, forks, err := readSealedBatchesConsent(dir, *leaseID, stream, signers, consents)
 	if err != nil {
 		return err
 	}
@@ -159,11 +150,15 @@ func runLogs(args []string) error {
 		reportForks(os.Stderr, forks)
 		return errors.New("the stream forks, and the records of a forked stream are not printed yet: nothing is shown as complete")
 	}
-	report, err := reportVerifiedLogs(os.Stdout, os.Stderr, observationKey, genesis, composite, batches, time.Now(), *raw)
+	report, err := reportSignedLogs(os.Stdout, os.Stderr, observationKey, genesis, batches, counter, time.Now(), *raw)
 	if err != nil {
 		return err
 	}
-	heads, refusedHeads, err := readHeads(dir, *leaseID, stream, composite, genesis)
+	if stream == observationbatch.StreamMetrics && len(batches) == 0 {
+		metricsReport(os.Stderr, false, time.Time{}, time.Time{})
+	}
+	// A head under an earlier counter is counted as retired, not refused.
+	heads, refusedHeads, retiredHeads, err := readHeadsKeyed(dir, *leaseID, stream, signers[0].composite, genesis, signers[1:])
 	if err != nil {
 		return err
 	}
@@ -179,7 +174,12 @@ func runLogs(args []string) error {
 	if unchecked > 0 {
 		fmt.Fprintf(os.Stderr, "%d head(s) are newer than the reader's finalized height and cannot be checked yet; the age shown is from the newest checked head\n", unchecked)
 	}
-	reportHeads(os.Stderr, heads, refusedHeads+offChain, report, finalized)
+	if retiredHeads > 0 {
+		fmt.Fprintf(os.Stderr, "%d signed head(s) under a key that is no longer in force are not used: no later key confirms the batches they cover\n", retiredHeads)
+	}
+	if len(heads) > 0 || retiredHeads == 0 {
+		reportHeads(os.Stderr, heads, refusedHeads+offChain, report, finalized)
+	}
 	report.HeadHeight = newestHeight(heads)
 	var deleteNames []string
 	if *oldHeads || *deleteOldHeads {
@@ -191,7 +191,7 @@ func runLogs(args []string) error {
 		if point := findPoint(file, hex.EncodeToString(genesis[:]), *leaseID, *streamName); point != nil {
 			mustKeep = point.HeadHeight
 		}
-		names, err := oldHeadNames(dir, *leaseID, stream, composite, genesis, rpc, finalized, headsKept, mustKeep)
+		names, err := oldHeadNames(dir, *leaseID, stream, signers[0].composite, genesis, rpc, finalized, headsKept, mustKeep)
 		if err != nil {
 			return err
 		}
@@ -201,13 +201,18 @@ func runLogs(args []string) error {
 		}
 		fmt.Fprintf(os.Stderr, "%d old head(s) listed; add --delete-old-heads --yes with --nodes and --key to delete them\n", len(names))
 	}
+	// The batch reader checks the batches only. The heads of the progress file belong to logs --lease, which sees
+	// every node's head and the retired keys; this reader's own head view would lower or rewrite them.
+	if err := leaveSavedHeads(&report, progressPath(*pinPath), genesis, *leaseID, *streamName); err != nil {
+		return err
+	}
 	if err := applyProgress(progressPath(*pinPath), genesis, *leaseID, *streamName, report, *acceptLaterStart, os.Stderr); err != nil {
 		return err
 	}
-	// SG25: the deletion runs only after the progress check passed and was saved, so the alert of
+	// the deletion runs only after the progress check passed and was saved, so the alert of
 	// a changed stream is printed before the evidence is removed.
 	if *deleteOldHeads {
-		if err := deleteListedHeads(dir, *leaseID, stream, composite, genesis, deleteNames, *key, *nodesFlag, *chainRPC, *trustRPC, *yes, os.Stdout, os.Stderr); err != nil {
+		if err := deleteListedHeads(dir, *leaseID, stream, signers[0].composite, genesis, deleteNames, *key, *nodesFlag, *chainRPC, *trustRPC, *yes, os.Stdout, os.Stderr); err != nil {
 			return err
 		}
 	}
@@ -219,16 +224,34 @@ func runLogs(args []string) error {
 
 // logReport is what the reader knows about a stream after reading it.
 type logReport struct {
+	// SilentNodes are the nodes that did not serve their heads in this read: unanswered, or listed
+	// a head and did not give it.
+	SilentNodes []string
+	// NodeHeight is the highest head of this stream each node served and the chain confirms in this read.
+	NodeHeight map[string]uint64
+	// HeadExplained is set by the progress check when the head regression is explained by silent holders.
+	HeadExplained bool
+	// HeadKept is set when a holder still serves the saved head under a retired key.
+	HeadKept bool
+	// NodeRetired is every head each node served under a retired key, confirmed by the chain. The saved head
+	// may be any of them: keeping only the highest one lost the saved head once a newer one was written.
+	NodeRetired map[string][]retiredHead
+	// HeadBlockHex is the block hash of the newest checked head, hex.
+	HeadBlockHex string
 	// Gaps are the ranges every verified batch declared as not recorded, in order.
 	Gaps []observationbatch.Gap
 	// Spans are the verified batches, with their links, for the progress check.
 	Spans []linkSpan
 	// Started, From and Last are the verified range: the first and last verified sequence.
 	Started bool
-	// HeadHeight is the highest checked head height of this read (0 when none; SG18).
+	// HeadHeight is the highest checked head height of this read (0 when none; ).
 	HeadHeight uint64
 	From       uint64
 	Last       uint64
+	// Unconfirmed is set when the newest verified batches were signed under a key no longer in force; the tail
+	// from UnconfirmedFrom is then vouched for by a retired key alone.
+	Unconfirmed     bool
+	UnconfirmedFrom uint64
 	// ClosingRecord is whether the stream says it ended. The batch format has no
 	// closing record yet (ADR-053 Amendment 4), so it is always false.
 	ClosingRecord bool
@@ -251,6 +274,9 @@ func (r logReport) strictError() error {
 	if !r.ClosingRecord {
 		return exitCodeError{code: 4, msg: "the stream has no closing record, so it is not complete"}
 	}
+	if r.Unconfirmed {
+		return exitCodeError{code: 6, msg: fmt.Sprintf("the batches from sequence %d are signed under a key no longer in force, and no later key confirms them", r.UnconfirmedFrom)}
+	}
 	return nil
 }
 
@@ -265,11 +291,59 @@ func printVerifiedLogs(out io.Writer, key *hybridkem.PrivateKey, genesis [32]byt
 // CLI, so a payload's own text cannot pose as a report line). Payload control bytes are
 // escaped unless raw is set. It returns what it found about the stream: its declared gaps
 // and whether it has a closing record.
+// keyedSigner is a provider key that signs batches, with the key counter it was in force under.
+type keyedSigner struct {
+	composite []byte
+	counter   uint64
+}
+
+// signedBatch is a sealed batch with the key that verified its signature.
+type signedBatch struct {
+	sealed observationbatch.Sealed
+	signer keyedSigner
+}
+
+// reportVerifiedLogs is reportSignedLogs for batches that one key signed.
 func reportVerifiedLogs(out, report io.Writer, key *hybridkem.PrivateKey, genesis [32]byte, signer []byte, batches []observationbatch.Sealed, now time.Time, raw bool) (logReport, error) {
+	signed := make([]signedBatch, len(batches))
+	for i, sealed := range batches {
+		signed[i] = signedBatch{sealed: sealed, signer: keyedSigner{composite: signer}}
+	}
+	var newest uint64
+	for _, b := range signed {
+		if b.signer.counter > newest {
+			newest = b.signer.counter
+		}
+	}
+	return reportSignedLogs(out, report, key, genesis, signed, newest, now, raw)
+}
+
+// reportSignedLogs verifies and prints the batches, each under the key that signed it. A batch under an
+// older key counter may not come after one under a newer counter: an older key signs nothing after a rotation.
+// When the batches span more than one counter, the report says which counter each run of batches was signed under.
+func reportSignedLogs(out, report io.Writer, key *hybridkem.PrivateKey, genesis [32]byte, batches []signedBatch, inForce uint64, now time.Time, raw bool) (logReport, error) {
 	var chain observationbatch.Chain
 	var breakErr error
 	var found logReport
-	for _, sealed := range batches {
+	var timeline []timedRecord
+	var unknownGaps []observationbatch.Gap
+	multi := spansCounters(batches)
+	var lastCounter, runFrom uint64
+	var counters metricCounters
+	for i, batch := range batches {
+		sealed, signer := batch.sealed, batch.signer.composite
+		if i > 0 && batch.signer.counter < lastCounter {
+			breakErr = fmt.Errorf("batch starting at sequence %d is signed under key counter %d, after a batch under counter %d: an older key signs nothing after a rotation", sealed.Header.FirstSequence, batch.signer.counter, lastCounter)
+			break
+		}
+		// A batch under a key that is no longer in force is always named with its counter.
+		if (multi || batch.signer.counter < inForce) && (i == 0 || batch.signer.counter != lastCounter) {
+			fmt.Fprintf(report, "batches from sequence %d are signed under key counter %d\n", sealed.Header.FirstSequence, batch.signer.counter)
+		}
+		if i == 0 || batch.signer.counter != lastCounter {
+			runFrom = sealed.Header.FirstSequence
+		}
+		lastCounter = batch.signer.counter
 		// Advance a copy, and keep it only when the batch also covers its range exactly.
 		trial := chain
 		opened, err := trial.Accept(key, genesis, signer, sealed)
@@ -281,16 +355,47 @@ func reportVerifiedLogs(out, report io.Writer, key *hybridkem.PrivateKey, genesi
 			breakErr = fmt.Errorf("batch starting at sequence %d: %w", sealed.Header.FirstSequence, err)
 			break
 		}
+		// A metrics batch is decoded whole before any of its records is printed: a malformed sample stops the read.
+		var metricText []string
+		if sealed.Header.Stream == observationbatch.StreamMetrics {
+			lines, err := metricLines(opened.Records, &counters)
+			if err != nil {
+				breakErr = fmt.Errorf("batch starting at sequence %d: %w", sealed.Header.FirstSequence, err)
+				break
+			}
+			metricText = lines
+		}
 		chain = trial
 		found.Spans = append(found.Spans, linkSpan{First: opened.Header.FirstSequence, Last: opened.Header.LastSequence, Link: observationbatch.Link(sealed)})
-		for _, record := range opened.Records {
-			fmt.Fprintf(out, "%d\t%s\n", record.Sequence, payloadText(record.Payload, raw))
+		for i, record := range opened.Records {
+			timeline = append(timeline, timedRecord{Sequence: record.Sequence, AtMs: record.ReceivedAtMs})
+			text := payloadText(record.Payload, raw)
+			if metricText != nil {
+				text = metricText[i]
+			}
+			fmt.Fprintf(out, "%d\t%s\n", record.Sequence, text)
 		}
 		for _, gap := range opened.Gaps {
 			found.Gaps = append(found.Gaps, gap)
+			if gap.Unknown() {
+				// Shown once every batch is read, so the times on both sides are known.
+				unknownGaps = append(unknownGaps, gap)
+				continue
+			}
 			fmt.Fprintf(report, "declared gap: sequences %d through %d were not recorded (%d records, %d bytes dropped)\n",
 				gap.FirstSequence, gap.LastSequence, gap.DroppedRecords, gap.DroppedBytes)
 		}
+	}
+	for _, gap := range unknownGaps {
+		fmt.Fprintf(report, "declared gap: sequences %d through %d: %s\n",
+			gap.FirstSequence, gap.LastSequence, unknownGapWording(timeline, gap))
+	}
+	// The newest batches are signed under a key that is no longer in force, and no later key confirms them: a
+	// retired key can extend the tail, so the tail is not shown as confirmed.
+	if breakErr == nil && len(batches) > 0 && lastCounter < inForce {
+		found.Unconfirmed = true
+		found.UnconfirmedFrom = runFrom
+		fmt.Fprintf(report, "batches from sequence %d are signed under key counter %d, which is no longer in force; no later key confirms them\n", runFrom, lastCounter)
 	}
 	from, fromStart, started := chain.Coverage()
 	last, receivedAtMs, hasRecords := chain.Verified()
@@ -307,12 +412,61 @@ func reportVerifiedLogs(out, report io.Writer, key *hybridkem.PrivateKey, genesi
 		age := now.Sub(time.UnixMilli(int64(receivedAtMs))).Round(time.Second)
 		fmt.Fprintf(report, "last verified record was received %s ago; the log is not claimed to be complete\n", age)
 	}
+	if len(batches) > 0 && batches[0].sealed.Header.Stream == observationbatch.StreamMetrics {
+		metricsReport(report, hasRecords, now, time.UnixMilli(int64(receivedAtMs)))
+	}
 	if breakErr == nil {
 		// The format has no closing record yet: the stream ends without one, and
 		// the reader does not show it as complete.
 		fmt.Fprintln(report, "no closing record: the stream ends without one, so it is not shown as complete")
 	}
 	return found, breakErr
+}
+
+// spansCounters reports whether the batches were signed under more than one key counter.
+func spansCounters(batches []signedBatch) bool {
+	for _, b := range batches {
+		if b.signer.counter != batches[0].signer.counter {
+			return true
+		}
+	}
+	return false
+}
+
+// olderSigner loads a key statement the provider signed under an earlier key counter, kept at submit, and returns
+// the key pinned for that counter. The chain keeps only the key in force, and the post-quantum half of an older
+// key is not on chain, so the pin on this machine is the record the statement is checked against. A counter that
+// was never pinned here while it was in force cannot be checked here.
+func olderSigner(path string, genesis [32]byte, account [32]byte, pinPath string, current uint64) (keyedSigner, error) {
+	blob, err := os.ReadFile(path)
+	if err != nil {
+		return keyedSigner{}, fmt.Errorf("read the older key statement: %w", err)
+	}
+	statement, err := providerkey.DecodeV2(blob)
+	if err != nil {
+		return keyedSigner{}, fmt.Errorf("%s: %w", path, err)
+	}
+	counter := statement.Rotations
+	if counter >= current {
+		return keyedSigner{}, fmt.Errorf("%s is from key counter %d, not earlier than the key in force (counter %d); give the current statement with --statement", path, counter, current)
+	}
+	pinned, found, err := providerkey.PinnedKey(pinPath, genesis, account[:], counter)
+	if err != nil {
+		return keyedSigner{}, err
+	}
+	if !found || len(pinned) < 32 {
+		return keyedSigner{}, fmt.Errorf("key counter %d was not pinned on this machine while it was in force, so the logs written under it cannot be read here", counter)
+	}
+	var ed [32]byte
+	copy(ed[:], pinned[:32])
+	composite, err := providerkey.VerifyV2(statement, providerkey.ChainKey{Present: ed, Rotations: counter}, genesis, account)
+	if err != nil {
+		return keyedSigner{}, fmt.Errorf("%s: %w", path, err)
+	}
+	if !bytes.Equal(composite, pinned) {
+		return keyedSigner{}, fmt.Errorf("%s does not match the key pinned for its counter %d", path, counter)
+	}
+	return keyedSigner{composite: composite, counter: counter}, nil
 }
 
 // payloadText returns the payload with control characters escaped (raw leaves it as is):
@@ -376,23 +530,31 @@ const maxHeadFileBytes = 64 * 1024
 
 const maxSealedFileBytes = observationbatch.MaxEnvelopeBytes + observationbatch.MaxSignatureBytes + 1024
 
-// headTriesPerSegment bounds how many head files of one segment the reader opens, so that junk
-// names cannot make it read the whole folder (SG19).
-const headTriesPerSegment = 12
-
 // headsKept is how many heads per segment the reader fetches and verifies: the newest few. Older
-// heads stay in the store (SG17); the reader does not download or verify all of them.
+// heads stay in the store; the reader does not download or verify all of them.
 const headsKept = 3
 
 var headHeightInName = regexp.MustCompile(`head-(\d{20})-`)
 
 // readHeads reads the stream's newest signed heads from dir, per segment, and verifies each under
-// the head domain with the provider's key and against the chain's genesis (SG15). A head that
+// the head domain with the provider's key and against the chain's genesis. A head that
 // fails is counted, never used, and the reader says so.
 func readHeads(dir string, leaseID uint64, stream observationbatch.Stream, signer []byte, genesis [32]byte) ([]observationbatch.Head, int, error) {
+	heads, refused, _, err := readHeadsKeyed(dir, leaseID, stream, signer, genesis, nil)
+	return heads, refused, err
+}
+
+// readHeadsKeyed is readHeads with the keys of earlier counters. A head that does not verify under the key in
+// force but verifies under one of them is counted as retired and not used: nothing here says where that key was
+// retired, so the head proves nothing about the tail, and it is not a head that was changed.
+func readHeadsKeyed(dir string, leaseID uint64, stream observationbatch.Stream, signer []byte, genesis [32]byte, retired []keyedSigner) ([]observationbatch.Head, int, int, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, 0, fmt.Errorf("read the batches directory: %w", err)
+		return nil, 0, 0, fmt.Errorf("read the batches directory: %w", err)
+	}
+	label, err := streamLabel(stream)
+	if err != nil {
+		return nil, 0, 0, err
 	}
 	type candidate struct {
 		name   string
@@ -404,6 +566,10 @@ func readHeads(dir string, leaseID uint64, stream observationbatch.Stream, signe
 			continue
 		}
 		name := entry.Name()
+		// the folder holds both streams; a head of the other stream is not this stream's.
+		if !strings.HasPrefix(name, streamFlatPrefix(leaseID, label)) {
+			continue
+		}
 		var height uint64
 		group := name
 		if m := headHeightInName.FindStringSubmatchIndex(name); m != nil {
@@ -413,34 +579,60 @@ func readHeads(dir string, leaseID uint64, stream observationbatch.Stream, signe
 		bySegment[group] = append(bySegment[group], candidate{name: name, height: height})
 	}
 	var heads []observationbatch.Head
-	refused := 0
+	refused, retiredCount := 0, 0
 	for _, list := range bySegment {
 		heightsDone := map[uint64]bool{}
-		// The height in a name is a hint: nobody signed it (SG19). Go down the list, newest name
+		// The height in a name is a hint: nobody signed it. Go down the list, newest name
 		// first, until headsKept heads verify, with a bound on the tries.
 		sort.Slice(list, func(i, j int) bool { return list[i].height > list[j].height })
 		kept := 0
-		for tries, c := range list {
-			if kept == headsKept || tries == headTriesPerSegment {
+		// No bound on the tries: the download is bounded per node by selectHeadCopies, and a name
+		// that does not verify does not use up the heads after it. Only the heads kept are capped.
+		for _, c := range list {
+			if kept == headsKept {
 				break
 			}
 			head, ok, err := readVerifiedHead(dir, c.name, signer, genesis, leaseID, stream)
 			if err != nil {
-				return nil, 0, err
+				return nil, 0, 0, err
+			}
+			if !ok {
+				under, err := headUnderRetiredKey(dir, c.name, retired, genesis, leaseID, stream)
+				if err != nil {
+					return nil, 0, 0, err
+				}
+				if under {
+					retiredCount++
+					continue
+				}
 			}
 			if !ok || !headNameMatches(c.name, head, stream) {
 				refused++
 				continue
 			}
 			if heightsDone[head.Height] {
-				continue // one head per height (SG24)
+				continue // one head per height
 			}
 			heightsDone[head.Height] = true
 			heads = append(heads, head)
 			kept++
 		}
 	}
-	return heads, refused, nil
+	return heads, refused, retiredCount, nil
+}
+
+// headUnderRetiredKey reports whether a head verifies under one of the keys of earlier counters.
+func headUnderRetiredKey(dir, name string, retired []keyedSigner, genesis [32]byte, leaseID uint64, stream observationbatch.Stream) (bool, error) {
+	for _, r := range retired {
+		_, ok, err := readVerifiedHead(dir, name, r.composite, genesis, leaseID, stream)
+		if err != nil {
+			return false, err
+		}
+		if ok {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // readVerifiedHead reads one head file and reports whether it verifies for this stream and chain.
@@ -468,7 +660,7 @@ func readVerifiedHead(dir, name string, signer []byte, genesis [32]byte, leaseID
 
 // headAheadSlack is how many finalized blocks above the reader's own finalized height a head may
 // be and still be read: the reader's view can lag by a few blocks. Further ahead it is refused
-// (SG20): a head that cannot be checked must not become the newest one.
+// a head that cannot be checked must not become the newest one.
 const headAheadSlack = 3
 
 // newestHeight is the highest height among the checked heads, 0 when there are none.
@@ -482,7 +674,7 @@ func newestHeight(heads []observationbatch.Head) uint64 {
 	return highest
 }
 
-// oldHeadNames lists the head objects of a stream that could be removed (SG23, SG21). Only a head
+// oldHeadNames lists the head objects of a stream that could be removed. Only a head
 // that verifies, whose name matches its signed height and cover, and whose block hash is the
 // finalized block at its height can count. Per segment, all but the newest `keep` checked heads are
 // listed, never the head at mustKeepHeight (the progress head). A head that is unchecked, far ahead,
@@ -513,8 +705,8 @@ func oldHeadNames(dir string, leaseID uint64, stream observationbatch.Stream, si
 		if head.Height > finalized {
 			continue // within the slack: not checkable yet, so never listed
 		}
-		// One chain call per height, not per file (SG24), and each head is compared with that
-		// height's hash, never with another head's verdict (SG27).
+		// One chain call per height, not per file, and each head is compared with that
+		// height's hash, never with another head's verdict.
 		want, seen := hashAt[head.Height]
 		if !seen {
 			want, err = chainBlockHash(rpc, head.Height)
@@ -531,7 +723,7 @@ func oldHeadNames(dir string, leaseID uint64, stream observationbatch.Stream, si
 	var names []string
 	for segment, list := range bySegment {
 		// Two checked heads that disagree at one sequence: grouped by sequence, so the check is
-		// linear in the number of heads, not every pair (SG24).
+		// linear in the number of heads, not every pair.
 		links := map[uint64][32]byte{}
 		for _, c := range list {
 			if c.head.Covered == nil {
@@ -543,7 +735,7 @@ func oldHeadNames(dir string, leaseID uint64, stream observationbatch.Stream, si
 			}
 			links[seq] = c.head.Covered.Link
 		}
-		// Count one height once (SG24): the newest `keep` distinct heights are kept, with every
+		// Count one height once: the newest `keep` distinct heights are kept, with every
 		// name at those heights; a second name at a height is never a second "newest" head.
 		var heights []uint64
 		seen := map[uint64]bool{}
@@ -573,9 +765,9 @@ func oldHeadNames(dir string, leaseID uint64, stream observationbatch.Stream, si
 }
 
 // headNameMatches reports whether a head file's name carries the head's own signed height and
-// cover (SG21): a copy of a head under another name is not counted.
+// cover: a copy of a head under another name is not counted.
 //
-// The whole name is compared, segment included (SG24): the name the writer makes for the head,
+// The whole name is compared, segment included: the name the writer makes for the head,
 // with "/" written as "_" as the local copy has it. A copy under another segment's prefix is not
 // the head's own name.
 func headNameMatches(name string, h observationbatch.Head, stream observationbatch.Stream) bool {
@@ -598,6 +790,8 @@ func streamLabel(stream observationbatch.Stream) (string, error) {
 		return "stdout", nil
 	case observationbatch.StreamStderr:
 		return "stderr", nil
+	case observationbatch.StreamMetrics:
+		return "metrics", nil
 	default:
 		return "", fmt.Errorf("no name for stream %d", stream)
 	}
@@ -629,7 +823,7 @@ func headOnChain(rpc queueregistry.RPC, h observationbatch.Head) (bool, error) {
 }
 
 // headsOnChain keeps the heads whose block hash is the hash of the finalized block at their height
-// (SG15). A head at a height above the reader's finalized height cannot be checked yet and is kept
+// . A head at a height above the reader's finalized height cannot be checked yet and is kept
 // with "age unknown" from reportHeads. Returns the kept heads and how many were refused.
 func headsOnChain(rpc queueregistry.RPC, heads []observationbatch.Head, finalized uint64) (checked []observationbatch.Head, unchecked, refused int, err error) {
 	var kept []observationbatch.Head
@@ -661,25 +855,50 @@ func headsOnChain(rpc queueregistry.RPC, heads []observationbatch.Head, finalize
 	return kept, unchecked, refused, nil
 }
 
-// reportHeads says what the newest verified head shows (SG4). It never says the stream is
+// reportHeads says what the newest verified head shows. It never says the stream is
 // complete: a head shows the Agent was alive and what it had recorded, and nothing more.
 func reportHeads(report io.Writer, heads []observationbatch.Head, refused int, found logReport, finalized uint64) {
+	lines, _, _ := headFindings(heads, refused, 0, found, finalized)
+	for _, line := range lines {
+		fmt.Fprintln(report, line)
+	}
+}
+
+// headFindings says what the heads show, and returns the findings the read must act on: reasons that
+// keep the read from being complete, and hard errors where the provider's own signatures contradict
+// each other. The off-chain heads are counted apart from the ones that did not verify: their
+// signature is good, the chain they disagree with is read through one endpoint.
+func headFindings(heads []observationbatch.Head, refused, offChain int, found logReport, finalized uint64) (lines, reasons, hard []string) {
+	say := func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+	reason := func(format string, args ...any) {
+		text := fmt.Sprintf(format, args...)
+		lines = append(lines, text)
+		reasons = append(reasons, text)
+	}
 	if refused > 0 {
-		fmt.Fprintf(report, "%d signed head(s) did not verify and are not used\n", refused)
+		say("%d signed head(s) did not verify and are not used", refused)
+	}
+	if offChain > 0 {
+		reason("%d signed head(s) are signed but not the block of the chain at their height: refused, and their bytes are kept as evidence", offChain)
 	}
 	if len(heads) == 0 {
-		fmt.Fprintln(report, "no signed head is readable: a stream writes its start head when it starts (SG18), so this is a stream that never started, or a head that is withheld; nothing is shown as current")
-		return
+		if found.Started {
+			reason("no signed head is readable although batches verified: the head is withheld or missing")
+		} else {
+			say("no signed head is readable: a stream writes its start head when it starts, so this is a stream that never started, or a head that is withheld; nothing is shown as current")
+		}
+		return lines, reasons, hard
 	}
-	// SG18: two verified heads of one segment that disagree at one sequence are proof, whatever
-	// the newest one says.
+	// two verified heads of one segment that disagree at one sequence are proof, whatever the newest says.
 	for i := range heads {
 		for j := i + 1; j < len(heads); j++ {
 			a, b := heads[i], heads[j]
 			if a.Segment == b.Segment && a.Covered != nil && b.Covered != nil &&
 				a.Covered.LastSequence == b.Covered.LastSequence && a.Covered.Link != b.Covered.Link {
-				fmt.Fprintf(report, "two signed heads of segment %x disagree at sequence %d (heights %d and %d): the provider's record was changed\n",
+				text := fmt.Sprintf("two signed heads of segment %x disagree at sequence %d (heights %d and %d): the provider's record was changed",
 					a.Segment, a.Covered.LastSequence, a.Height, b.Height)
+				hard = append(hard, text)
+				lines = append(lines, text)
 			}
 		}
 	}
@@ -690,34 +909,37 @@ func reportHeads(report io.Writer, heads []observationbatch.Head, refused int, f
 		}
 	}
 	if newest.Height > finalized {
-		fmt.Fprintf(report, "the newest head is at finalized height %d, ahead of the reader's %d: its age is unknown\n", newest.Height, finalized)
+		say("the newest head is at finalized height %d, ahead of the reader's %d: its age is unknown", newest.Height, finalized)
 	} else if age := finalized - newest.Height; age > observationbatch.HeadMaxAgeBlocks {
-		fmt.Fprintf(report, "the newest head is %d finalized blocks old (limit %d): the Agent may have stopped or the head is withheld\n", age, observationbatch.HeadMaxAgeBlocks)
+		reason("the newest head is %d finalized blocks old (limit %d): the Agent may have stopped or the head is withheld", age, observationbatch.HeadMaxAgeBlocks)
 	} else {
-		fmt.Fprintf(report, "the newest head is %d finalized blocks old\n", age)
+		say("the newest head is %d finalized blocks old", age)
 	}
 	if newest.Covered == nil {
-		fmt.Fprintf(report, "the stream started at height %d and has recorded no batch: silent, which is not the same as no head\n", newest.Height)
-		return
+		say("the stream started at height %d and has recorded no batch: silent, which is not the same as no head", newest.Height)
+		return lines, reasons, hard
 	}
 	if len(found.Spans) == 0 {
-		fmt.Fprintf(report, "a signed head covers sequence %d, but no batch verified: records are missing from the reader's view\n", newest.Covered.LastSequence)
-		return
+		reason("a signed head covers sequence %d, but no batch verified: records are missing from the reader's view", newest.Covered.LastSequence)
+		return lines, reasons, hard
 	}
 	last := found.Spans[len(found.Spans)-1]
 	switch {
 	case newest.Covered.LastSequence > found.Last:
-		fmt.Fprintf(report, "a signed head covers sequence %d, the reader verified only through %d: the tail is not verified\n", newest.Covered.LastSequence, found.Last)
+		reason("a signed head covers sequence %d, the reader verified only through %d: the tail is not verified", newest.Covered.LastSequence, found.Last)
 	case newest.Covered.LastSequence == found.Last && newest.Covered.Link != last.Link:
-		fmt.Fprintf(report, "a signed head covers sequence %d with a different link than the verified batch: the batches and the head disagree\n", found.Last)
+		text := fmt.Sprintf("a signed head covers sequence %d with a different link than the verified batch: the batches and the head disagree", found.Last)
+		hard = append(hard, text)
+		lines = append(lines, text)
 	case newest.Covered.LastSequence == found.Last:
-		fmt.Fprintf(report, "the newest head covers the newest verified batch (sequence %d)\n", found.Last)
+		say("the newest head covers the newest verified batch (sequence %d)", found.Last)
 	default:
-		fmt.Fprintf(report, "the newest head covers sequence %d, older than the newest verified batch (%d)\n", newest.Covered.LastSequence, found.Last)
+		say("the newest head covers sequence %d, older than the newest verified batch (%d)", newest.Covered.LastSequence, found.Last)
 	}
+	return lines, reasons, hard
 }
 
-// ForkConsent names one fork the operator accepts (SG6): the sequence two batches start at and
+// ForkConsent names one fork the operator accepts: the sequence two batches start at and
 // the two segments they start in. It never covers a whole lease: a new fork needs a new consent.
 type ForkConsent struct {
 	Sequence uint64
@@ -773,7 +995,7 @@ type fork struct {
 	A, B     observationbatch.Sealed
 }
 
-// findForks lists the forks in a listing sorted by first sequence (SG13). A fork not named by a
+// findForks lists the forks in a listing sorted by first sequence. A fork not named by a
 // consent is refused by name, before anything is printed; a named one is returned for the
 // report. Identical batches (the same link) are not a fork.
 func findForks(sorted []observationbatch.Sealed, consents []ForkConsent) ([]fork, error) {
@@ -813,23 +1035,38 @@ func readSealedBatches(dir string, leaseID uint64, stream observationbatch.Strea
 }
 
 // readSealedBatchesConsent lists a lease's batches, verifies each signature with the provider's key
-// before anything else (SG14), and then looks for forks (SG13, SG6). An unsigned or forged file is an
+// before anything else, and then looks for forks. An unsigned or forged file is an
 // error that names the file, never a fork.
-func readSealedBatchesConsent(dir string, leaseID uint64, stream observationbatch.Stream, signer []byte, consents []ForkConsent) ([]observationbatch.Sealed, []fork, error) {
+func readSealedBatchesConsent(dir string, leaseID uint64, stream observationbatch.Stream, signers []keyedSigner, consents []ForkConsent) ([]signedBatch, []fork, error) {
 	batches, err := listSealedBatches(dir, leaseID, stream)
 	if err != nil {
 		return nil, nil, err
 	}
+	// Each batch must verify under one of the keys, and the key that verifies it is kept with it.
+	signed := make([]signedBatch, 0, len(batches))
 	for _, sealed := range batches {
-		if err := observationbatch.VerifySignature(signer, sealed); err != nil {
-			return nil, nil, fmt.Errorf("batch starting at sequence %d: %w; the listing is refused before any fork check", sealed.Header.FirstSequence, err)
+		var by *keyedSigner
+		var firstErr error
+		for i := range signers {
+			err := observationbatch.VerifySignature(signers[i].composite, sealed)
+			if err == nil {
+				by = &signers[i]
+				break
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
+		if by == nil {
+			return nil, nil, fmt.Errorf("batch starting at sequence %d: %w; the listing is refused before any fork check", sealed.Header.FirstSequence, firstErr)
+		}
+		signed = append(signed, signedBatch{sealed: sealed, signer: *by})
 	}
 	forks, err := findForks(batches, consents)
 	if err != nil {
 		return nil, nil, err
 	}
-	return batches, forks, nil
+	return signed, forks, nil
 }
 
 // listSealedBatches reads the lease's .sealed files from dir, sorted by first sequence. The order is
@@ -873,8 +1110,10 @@ func logStream(name string) (observationbatch.Stream, error) {
 		return observationbatch.StreamStdout, nil
 	case "stderr":
 		return observationbatch.StreamStderr, nil
+	case "metrics":
+		return observationbatch.StreamMetrics, nil
 	default:
-		return 0, fmt.Errorf("--stream must be stdout or stderr, got %q", name)
+		return 0, fmt.Errorf("--stream must be stdout, stderr or metrics, got %q", name)
 	}
 }
 
@@ -924,7 +1163,7 @@ func fetchObservationObjects(ctx context.Context, endpoint, index, rootPath, key
 }
 
 // deleteListedHeads deletes the old heads --old-heads listed, on the storage nodes, and nothing
-// else (SG17). It refuses when any head in the folder cannot be read or verified, when a listed
+// else. It refuses when any head in the folder cannot be read or verified, when a listed
 // name is the newest verified head of its segment, or when --yes is missing. The local name of a
 // head is its object name with "_" for "/", and no part of an object name has "_" in it.
 func deleteListedHeads(dir string, leaseID uint64, stream observationbatch.Stream, signer []byte, genesis [32]byte, names []string, keyPath, nodesValue, chainValue string, trustRPC, yes bool, stdout, stderr io.Writer) error {
@@ -945,7 +1184,7 @@ func deleteListedHeads(dir string, leaseID uint64, stream observationbatch.Strea
 	}
 	newest := map[[16]byte]uint64{}
 	for _, entry := range entries {
-		// Heads of the other stream are not this stream's to check (SG28).
+		// Heads of the other stream are not this stream's to check.
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), observationbatch.HeadSuffix) || !strings.Contains(entry.Name(), "_"+label+"_") {
 			continue
 		}
@@ -1019,7 +1258,7 @@ func deleteListedHeads(dir string, leaseID uint64, stream observationbatch.Strea
 		}
 		nodeList = append(nodeList, node)
 	}
-	// SG28: before anything is deleted, every node must hold the bytes the tenant has under each
+	// before anything is deleted, every node must hold the bytes the tenant has under each
 	// name: the blob id of the local file is what the node lists for it.
 	want := make(map[string]tenantobjects.Hash, len(names))
 	for _, name := range names {
@@ -1040,7 +1279,7 @@ func deleteListedHeads(dir string, leaseID uint64, stream observationbatch.Strea
 	}
 	var failures []error
 	for _, node := range nodeList {
-		// One call per segment (SG26): the node lists the common prefix of a call, so a segment's
+		// One call per segment: the node lists the common prefix of a call, so a segment's
 		// own prefix keeps each listing short. A stop names where it was, so a run can resume.
 		del := func(ctx context.Context, names []string) ([]string, error) {
 			return store.DeleteNamed(ctx, node, names)
@@ -1056,7 +1295,7 @@ func deleteListedHeads(dir string, leaseID uint64, stream observationbatch.Strea
 	return errors.Join(failures...)
 }
 
-// groupBySegment turns the local names into object names and groups them by segment (SG26): one
+// groupBySegment turns the local names into object names and groups them by segment: one
 // DeleteNamed call per segment, in the order the names were listed. The segment of an object is
 // its name up to "/head-".
 func groupBySegment(names []string) (objects, segments []string, bySegment map[string][]string) {
@@ -1084,7 +1323,7 @@ const deletePace = time.Minute
 const maxDeleteRuns = 100_000
 
 // maxOtherStops bounds the stops that are not the pace (the node is down or refuses): those end the
-// segment after this many, with no wait for a minute each (SG26c).
+// segment after this many, with no wait for a minute each.
 const maxOtherStops = 3
 
 // maxIdleRuns bounds the runs in a row that delete nothing, so a node that never progresses ends
@@ -1095,7 +1334,7 @@ const maxIdleRuns = 60
 type namedDelete func(ctx context.Context, names []string) ([]string, error)
 
 // deleteAllSegments deletes every segment's names on one node. A segment that fails does not stop
-// the others (SG26b): the pace is shared by the node's segments, so a segment that finds the pace
+// the others: the pace is shared by the node's segments, so a segment that finds the pace
 // used up waits, and the rest still run. The failures are joined.
 func deleteAllSegments(ctx context.Context, del namedDelete, segments []string, bySegment map[string][]string, wait func(time.Duration) error, node string, stdout, stderr io.Writer) error {
 	var failures []error
@@ -1149,7 +1388,7 @@ func deleteSegmentUntilDone(ctx context.Context, del namedDelete, names []string
 			}
 		}
 		// Only the pace is waited out. Any other stop (the node is down, or refuses) ends the segment
-		// after maxOtherStops tries (SG26c).
+		// after maxOtherStops tries.
 		pace := status.Code(stopped.Err) == codes.ResourceExhausted
 		if !pace {
 			otherStops++
@@ -1166,4 +1405,174 @@ func deleteSegmentUntilDone(ctx context.Context, del namedDelete, names []string
 		}
 	}
 	return nil
+}
+
+// timedRecord is a verified record's sequence and the time it was received, in Unix milliseconds.
+type timedRecord struct {
+	Sequence uint64
+	AtMs     uint64
+}
+
+// unknownGapWording says what is known about a gap of unknown size: it is shown by the times
+// of the verified records on either side of it, never by a number of lines.
+func unknownGapWording(timeline []timedRecord, gap observationbatch.Gap) string {
+	var before, after *timedRecord
+	for i := range timeline {
+		record := &timeline[i]
+		if record.Sequence < gap.FirstSequence {
+			before = record
+		}
+		if record.Sequence > gap.LastSequence && after == nil {
+			after = record
+		}
+	}
+	at := func(ms uint64) string {
+		return time.UnixMilli(int64(ms)).UTC().Format(time.RFC3339)
+	}
+	switch {
+	case before != nil && after != nil:
+		return fmt.Sprintf("an unknown number of lines may be missing between %s and %s", at(before.AtMs), at(after.AtMs))
+	case before != nil:
+		return fmt.Sprintf("an unknown number of lines may be missing after %s", at(before.AtMs))
+	case after != nil:
+		return fmt.Sprintf("an unknown number of lines may be missing before %s", at(after.AtMs))
+	default:
+		return "an unknown number of lines may be missing, with no verified record on either side"
+	}
+}
+
+// pinChangeError is the pin's refusal in words that say what changed. It matches providerkey.ErrPinChanged with
+// errors.Is, and its text is its own, so the sentinel's advice to pass the flag is not repeated where it does not apply.
+type pinChangeError struct {
+	why string
+}
+
+func (e *pinChangeError) Error() string { return e.why }
+
+func (e *pinChangeError) Unwrap() error { return providerkey.ErrPinChanged }
+
+// pinChangedError says why the pinned key for the statement's counter differs from the key in force. A changed
+// Ed25519 half is not a rotation (a rotation is a new counter with its own pin); a changed post-quantum
+// half under the same Ed25519 key is not a normal change either, and the accept flag is not suggested for it.
+func pinChangedError(pinned []byte, inForce providerkey.ChainKey) error {
+	if len(pinned) < 32 {
+		return providerkey.ErrPinChanged
+	}
+	if !bytes.Equal(pinned[:32], inForce.Present[:]) {
+		// A rotation is a new counter with its own pin, so the pin of this counter never differs from a rotation.
+		return &pinChangeError{why: fmt.Sprintf("the key pinned for counter %d differs from the key the chain has in force at that counter; do not accept it without checking with the provider", inForce.Rotations)}
+	}
+	return &pinChangeError{why: "the post-quantum half of the provider's key changed, but its Ed25519 key did not and the chain shows no rotation; this is not a normal change, so do not accept it without checking with the provider"}
+}
+
+// staleStatementError says what a refused key statement means for the tenant. A statement under a counter below the
+// one in force predates a rotation, and is named as such (a rotation is named only when the chain is past the
+// statement's counter). Its logs are read with --old-statement and the key pinned for its counter.
+func staleStatementError(err error, statementCounter uint64, inForce providerkey.ChainKey) error {
+	if !errors.Is(err, providerkey.ErrCounter) && !errors.Is(err, providerkey.ErrNotChainKey) {
+		return err
+	}
+	// A rotation is named only when the chain is past the statement's counter.
+	if inForce.Rotations > statementCounter {
+		return fmt.Errorf("the provider rotated its key after this statement was made (its counter %d, the key in force %d); give the current statement with --statement and this one with --old-statement: %w", statementCounter, inForce.Rotations, err)
+	}
+	return fmt.Errorf("this statement is not from this provider's key on this chain (its counter %d, the chain's %d): %w", statementCounter, inForce.Rotations, err)
+}
+
+// keyInForcer is the chain read the key path needs: the provider's key in force.
+type keyInForcer interface {
+	KeyInForce(ctx context.Context, account [32]byte) (providerkey.ChainKey, error)
+}
+
+// readBatchSigners is the key path the batch readers share: the provider's key statement is verified
+// against the key in force on the chain, pinned per counter, and each older statement the tenant names
+// is verified under its own pin. It returns the signers each batch is checked with.
+func readVerifiedStatement(ctx context.Context, client keyInForcer, provider, genesis [32]byte, statementPath, pinPath, oldStatements string, acceptChangedKey bool) ([]keyedSigner, uint64, verifiedStatement, error) {
+	inForce, err := client.KeyInForce(ctx, provider)
+	if err != nil {
+		return nil, 0, verifiedStatement{}, fmt.Errorf("read the provider's key in force: %w", err)
+	}
+
+	statementBlob, err := os.ReadFile(statementPath)
+	if err != nil {
+		return nil, 0, verifiedStatement{}, fmt.Errorf("read the key statement: %w", err)
+	}
+	statement, err := providerkey.DecodeV2(statementBlob)
+	if err != nil {
+		return nil, 0, verifiedStatement{}, err
+	}
+	composite, err := providerkey.VerifyV2(statement, inForce, genesis, provider)
+	if err != nil {
+		return nil, 0, verifiedStatement{}, fmt.Errorf("key statement: %w", staleStatementError(err, statement.Rotations, inForce))
+	}
+	highest, hadPin, err := providerkey.HighestPinnedCounter(pinPath, genesis, provider[:])
+	if err != nil {
+		return nil, 0, verifiedStatement{}, err
+	}
+	if err := providerkey.CheckPin(pinPath, genesis, provider[:], statement.Rotations, composite, acceptChangedKey); err != nil {
+		if errors.Is(err, providerkey.ErrPinChanged) {
+			pinned, _, perr := providerkey.PinnedKey(pinPath, genesis, provider[:], statement.Rotations)
+			if perr != nil {
+				return nil, 0, verifiedStatement{}, perr
+			}
+			return nil, 0, verifiedStatement{}, pinChangedError(pinned, inForce)
+		}
+		return nil, 0, verifiedStatement{}, err
+	}
+	// A counter pinned after an earlier one is a rotation, and the tenant is told so.
+	if hadPin && statement.Rotations > highest {
+		fmt.Fprintf(os.Stderr, "the provider rotated its key: counter %d, now pinned\n", statement.Rotations)
+	}
+	// The batches each key counter signed are checked under that counter's pin.
+	signers := []keyedSigner{{composite: composite, counter: statement.Rotations}}
+	for _, text := range strings.Split(oldStatements, ",") {
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		older, err := olderSigner(strings.TrimSpace(text), genesis, provider, pinPath, statement.Rotations)
+		if err != nil {
+			return nil, 0, verifiedStatement{}, err
+		}
+		signers = append(signers, older)
+	}
+	return signers, statement.Rotations, verifiedStatement{Raw: statementBlob, Counter: statement.Rotations, Key: composite}, nil
+}
+
+// verifiedStatement is a provider key statement as the check verified it: its bytes as read, its counter, and the
+// composite key it verified to. The record keeps these, so a later read compares them and never the file again.
+type verifiedStatement struct {
+	Raw     []byte
+	Counter uint64
+	Key     []byte
+}
+
+// readBatchSigners is readVerifiedStatement without the verified statement.
+func readBatchSigners(ctx context.Context, client keyInForcer, provider, genesis [32]byte, statementPath, pinPath, oldStatements string, acceptChangedKey bool) ([]keyedSigner, uint64, error) {
+	signers, counter, _, err := readVerifiedStatement(ctx, client, provider, genesis, statementPath, pinPath, oldStatements, acceptChangedKey)
+	return signers, counter, err
+}
+
+// retiredHead is a head under a retired key that the chain confirms: its height and block hash.
+type retiredHead struct {
+	Height uint64
+	Hash   [32]byte
+}
+
+// newestBlockHex is the block hash of the newest of the heads, hex, or empty when there is none.
+func newestBlockHex(heads []observationbatch.Head) string {
+	var best *observationbatch.Head
+	for i := range heads {
+		if best == nil || heads[i].Height > best.Height {
+			best = &heads[i]
+		}
+	}
+	if best == nil {
+		return ""
+	}
+	return hex.EncodeToString(best.BlockHash[:])
+}
+
+// streamFlatPrefix is the start of the flat name of a stream's files in the reader's folder.
+func streamFlatPrefix(leaseID uint64, label string) string {
+	return fmt.Sprintf("observation_%d_%s_", leaseID, label)
 }

@@ -45,6 +45,7 @@ pub mod queue_replica_cert;
 pub mod secret_pull;
 pub mod secret_rotation;
 pub mod secret_update;
+pub mod signer_statement;
 pub mod storage_record;
 pub mod tenant_metrics;
 pub mod trusted_file;
@@ -52,7 +53,7 @@ pub mod trusted_file;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-pub use portal_keys::{PortalKeyError, PortalKeys};
+pub use portal_keys::{PortalGroup, PortalKeyError, PortalKeys, PortalRight};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AgentConfig {
@@ -202,6 +203,20 @@ pub struct StorageSettings {
     /// Publish an `advertised_address` that is private or loopback: for a test
     /// network only. Off by default.
     pub allow_private_address: bool,
+    /// Answer the storage challenges of the validators (ADR-080): off by
+    /// default, and it needs a `chain_mode` other than `off`. Each tenant to
+    /// answer for needs its `account`.
+    pub challenges: bool,
+    /// The runtime's round length in blocks, which the challenge windows
+    /// count in.
+    pub challenge_round_blocks: u64,
+    /// The smallest commitment the node accepts, in bytes of challenge leaves.
+    /// It has no default: with `challenges` on it has to be set.
+    pub commitment_min_bytes: Option<u64>,
+    /// The most bytes the recorded leaves of answered challenges take, outside
+    /// `quota_bytes`: 2 GiB by default. Each validator has the same share of
+    /// it, at most a fifth, and its oldest leaves make room.
+    pub answers_max_bytes: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -216,6 +231,10 @@ pub struct StorageTenant {
     /// accepted (ADR-068 Amendment 1).
     #[serde(default)]
     pub grant_key_id: Option<String>,
+    /// The tenant's chain account, 64 hex digits, whose commitments on this
+    /// node are challenged.
+    #[serde(default)]
+    pub account: Option<String>,
 }
 
 impl Default for StorageSettings {
@@ -230,6 +249,10 @@ impl Default for StorageSettings {
             write_grants: false,
             advertised_address: None,
             allow_private_address: false,
+            challenges: false,
+            challenge_round_blocks: 100,
+            commitment_min_bytes: None,
+            answers_max_bytes: 2 << 30,
         }
     }
 }
@@ -523,12 +546,22 @@ pub struct ControlPlaneSettings {
     /// An optional file with one more such key per line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub portal_keys_file: Option<PathBuf>,
+    /// ADR-064 Amendment 2: several Portals of different owners, each with its
+    /// keys and the chain account that signs its leases. Set this instead of
+    /// `portal_keys` and `portal_keys_file`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub portals: Vec<PortalGroup>,
 }
 
 impl ControlPlaneSettings {
-    /// The pinned Portal keys from `portal_keys` and `portal_keys_file`.
+    /// The pinned Portal keys from `portals`, or else from `portal_keys` and
+    /// `portal_keys_file`.
     pub fn load_portal_keys(&self) -> Result<PortalKeys, PortalKeyError> {
-        PortalKeys::load(&self.portal_keys, self.portal_keys_file.as_deref())
+        PortalKeys::load_with_groups(
+            &self.portal_keys,
+            self.portal_keys_file.as_deref(),
+            &self.portals,
+        )
     }
 
     /// The ordered endpoint list the Agent tries. `endpoints` wins when set;
@@ -541,8 +574,129 @@ impl ControlPlaneSettings {
         }
     }
 
+    /// What one of the endpoints may be told about.
+    pub fn endpoint_scope(&self, url: &str) -> EndpointScope {
+        if self.portals.is_empty() {
+            return EndpointScope::Everything;
+        }
+        self.portals
+            .iter()
+            .find(|group| group.endpoints.iter().any(|named| named == url))
+            .and_then(|group| portal_keys::parse_account(&group.account))
+            .map_or(EndpointScope::Nothing, EndpointScope::Account)
+    }
+
+    /// The Portals the Agent joins and heartbeats: each group with endpoints,
+    /// or `None` for the single Portal of a configuration without groups.
+    pub fn contacted_portals(&self) -> Vec<Option<[u8; 32]>> {
+        if self.portals.is_empty() {
+            return vec![None];
+        }
+        self.portals
+            .iter()
+            .filter(|group| !group.endpoints.is_empty())
+            .filter_map(|group| portal_keys::parse_account(&group.account))
+            .map(Some)
+            .collect()
+    }
+
+    /// These settings as one of [`Self::contacted_portals`] sees them: its
+    /// endpoints, its CA and name, and no other Portal's.
+    pub fn for_portal(&self, portal: Option<[u8; 32]>) -> Self {
+        let Some(account) = portal else {
+            return self.clone();
+        };
+        let group = self
+            .portals
+            .iter()
+            .find(|group| portal_keys::parse_account(&group.account) == Some(account))
+            .cloned();
+        Self {
+            endpoint: String::new(),
+            endpoints: group
+                .as_ref()
+                .map(|group| group.endpoints.clone())
+                .unwrap_or_default(),
+            portal_keys: self.portal_keys.clone(),
+            portal_keys_file: self.portal_keys_file.clone(),
+            portals: group.into_iter().collect(),
+        }
+    }
+
+    /// The account of the only group, as after [`Self::for_portal`]. It names
+    /// the certificate this connection presents.
+    pub fn sole_portal(&self) -> Option<[u8; 32]> {
+        match self.portals.as_slice() {
+            [group] => portal_keys::parse_account(&group.account),
+            _ => None,
+        }
+    }
+
+    /// The server name and CA file of the Portal an endpoint belongs to.
+    /// `None` without `portals`, or for an endpoint of none.
+    pub fn portal_trust(&self, url: &str) -> Option<(&str, Option<&std::path::Path>)> {
+        let group = self
+            .portals
+            .iter()
+            .find(|group| group.endpoints.iter().any(|named| named == url))?;
+        Some((group.server_name.as_deref()?, group.ca_file.as_deref()))
+    }
+
+    /// With `portals`, each endpoint belongs to exactly one of them, and each
+    /// Portal's certificate carries a name of its own: one that is valid for
+    /// its Portal is then refused on another's address.
+    fn validate_ties(&self) -> Result<(), String> {
+        if self.portals.is_empty() {
+            return Ok(());
+        }
+        let endpoints = self.endpoint_list();
+        let mut names: Vec<String> = Vec::new();
+        for group in self
+            .portals
+            .iter()
+            .filter(|group| !group.endpoints.is_empty())
+        {
+            let name = group.server_name.as_deref().unwrap_or_default().trim();
+            if name.is_empty() {
+                return Err(
+                    "control_plane.portals: a group with endpoints needs server_name".into(),
+                );
+            }
+            let name = name.to_ascii_lowercase();
+            if names.contains(&name) {
+                return Err(format!(
+                    "control_plane.portals: two groups have the server_name {name}"
+                ));
+            }
+            names.push(name);
+        }
+        let mut tied: Vec<&String> = Vec::new();
+        for url in self.portals.iter().flat_map(|group| &group.endpoints) {
+            if !endpoints.contains(url) {
+                return Err(format!(
+                    "control_plane.portals names {url}, which is not one of control_plane.endpoints"
+                ));
+            }
+            if tied.contains(&url) {
+                return Err(format!("control_plane.portals names {url} twice"));
+            }
+            tied.push(url);
+        }
+        match endpoints.iter().find(|url| !tied.contains(url)) {
+            Some(url) => Err(format!(
+                "name {url} under the endpoints of the Portal it belongs to in control_plane.portals"
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// Rejects an ambiguous or unbounded endpoint configuration at load time.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_list()?;
+        self.validate_ties()
+    }
+
+    fn validate_list(&self) -> Result<(), String> {
         if self.endpoints.is_empty() {
             if self.endpoint.trim().is_empty() {
                 return Err("control_plane.endpoint or control_plane.endpoints must be set".into());
@@ -576,8 +730,20 @@ impl ControlPlaneSettings {
     }
 }
 
+/// ADR-064 Amendment 2: what the Agent may tell one Control Plane endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndpointScope {
+    /// One Portal: everything, as before the amendment.
+    Everything,
+    /// Only the workloads of leases whose consumer is this account.
+    Account([u8; 32]),
+    /// No workload: the endpoint belongs to no Portal.
+    Nothing,
+}
+
 /// Issue #228 Phase A (ADR-044 §8, design §3.5): the Agent's chain access
-/// mode. `off` is today's behaviour and the default; `verify` is Phase A's
+/// mode. `off` is the default: no offer and no new workload (ADR-044 Amendment
+/// 8), while storage, the join and the one-shot commands work; `verify` is Phase A's
 /// verified-push mode (slice 2 wires it into the deploy path); `pull` is
 /// Phase B (ADR-044 §4, issue #228): verify's checks and confirmations PLUS
 /// the finalized-chain watch loop and the fail-closed abandon path
@@ -1011,6 +1177,13 @@ pub struct ExecutorSettings {
     /// ADR-079 §4: the size of each volume the Agent creates, MB.
     #[serde(default = "default_max_disk_mb")]
     pub max_volume_disk_mb: i64,
+    /// The most volumes one deployment may name.
+    #[serde(default = "default_max_volumes_per_deployment")]
+    pub max_volumes_per_deployment: usize,
+    /// The most volumes one consumer account may keep on this Agent. An
+    /// existing volume is still mounted when the account holds more.
+    #[serde(default = "default_max_volumes_per_account")]
+    pub max_volumes_per_account: usize,
     /// ADR-079 §5: **development only.** Runs workloads on a host that
     /// cannot enforce a disk quota. `agent-cli` clears it unless every
     /// Control Plane endpoint is a loopback or private address.
@@ -1068,7 +1241,7 @@ pub struct ExecutorSettings {
     /// socket -- one file per VM, named after its workload_id.
     #[serde(default = "default_vm_sockets_dir")]
     pub vm_sockets_dir: PathBuf,
-    /// VH4: the largest virtual disk a VM may have, in bytes. Each VM is reserved this
+    /// the largest virtual disk a VM may have, in bytes. Each VM is reserved this
     /// much against the free disk before its image is fetched, since a running copy can
     /// grow up to its virtual size. Default 20 GiB; the VM executor refuses a value above
     /// its own hard ceiling.
@@ -1107,6 +1280,17 @@ pub struct ExecutorSettings {
     /// refuses to start unless the operator names a file that exists.
     #[serde(default)]
     pub vm_firmware: Option<PathBuf>,
+    /// write the guest's serial console to `api.serial.log` in its folder. Off by default:
+    /// the file has no size limit. The Agent-path proof turns it on.
+    #[serde(default)]
+    pub vm_serial_log: bool,
+    /// A PEM file of extra trust roots for the VM image client only, such as a provider's own
+    /// image mirror. None by default: the image client trusts the built-in roots alone. The file
+    /// must be a plain file, owned by root or by the Agent's user and not writable by others, in a
+    /// folder that root owns up to `/`. The mirror must have a public address: the rule against the
+    /// host's own networks stays. The ADR-048 §2 rule (Ed25519) still applies to every chain.
+    #[serde(default)]
+    pub vm_image_trust_root: Option<PathBuf>,
     /// The supplementary group granting `/dev/kvm` access (conventionally
     /// `kvm` on most distributions' udev rules).
     #[serde(default = "default_vmm_kvm_group")]
@@ -1130,7 +1314,7 @@ fn default_cloud_hypervisor_binary() -> PathBuf {
 }
 
 fn default_vm_sockets_dir() -> PathBuf {
-    // VH2: outside the Agent's state directory, which is root-only, so the VMM account can
+    // outside the Agent's state directory, which is root-only, so the VMM account can
     // reach its own folder.
     PathBuf::from("/var/lib/openinfra-vm")
 }
@@ -1145,6 +1329,14 @@ fn default_setpriv_binary() -> PathBuf {
 
 fn default_max_disk_mb() -> i64 {
     10 * 1024
+}
+
+fn default_max_volumes_per_deployment() -> usize {
+    8
+}
+
+fn default_max_volumes_per_account() -> usize {
+    16
 }
 
 /// busybox 1.37.0 (musl), the multi-platform index digest.
@@ -1173,6 +1365,8 @@ impl Default for ExecutorSettings {
             isolation_probe_image: default_isolation_probe_image(),
             max_container_disk_mb: default_max_disk_mb(),
             max_volume_disk_mb: default_max_disk_mb(),
+            max_volumes_per_deployment: default_max_volumes_per_deployment(),
+            max_volumes_per_account: default_max_volumes_per_account(),
             allow_unenforced_disk_quota_dev: false,
             tenant_networks: false,
             tenant_network_denied_accounts: None,
@@ -1193,6 +1387,8 @@ impl Default for ExecutorSettings {
             setpriv_binary: default_setpriv_binary(),
             vm_id_range: None,
             vm_firmware: None,
+            vm_serial_log: false,
+            vm_image_trust_root: None,
             vmm_kvm_group: default_vmm_kvm_group(),
         }
     }
@@ -1248,6 +1444,7 @@ impl Default for AgentConfig {
                 endpoints: Vec::new(),
                 portal_keys: Vec::new(),
                 portal_keys_file: None,
+                portals: Vec::new(),
             },
             executor: ExecutorSettings::default(),
             chain: ChainSettings::default(),
@@ -1311,6 +1508,7 @@ mod control_plane_settings_tests {
             endpoints: endpoints.iter().map(|e| e.to_string()).collect(),
             portal_keys: Vec::new(),
             portal_keys_file: None,
+            portals: Vec::new(),
         }
     }
 
@@ -1359,6 +1557,81 @@ mod control_plane_settings_tests {
         assert!(settings("", &["https://cp-a:50051", " "])
             .validate()
             .is_err());
+    }
+
+    #[test]
+    fn with_portals_each_endpoint_belongs_to_one() {
+        use super::{portal_keys::PortalGroup, EndpointScope};
+        let (a, b) = ("https://cp-a:50051", "https://cp-b:50051");
+        let group = |account: u8, endpoints: &[&str]| PortalGroup {
+            account: hex::encode([account; 32]),
+            keys: vec![hex::encode([account + 10; 32])],
+            endpoints: endpoints.iter().map(|url| url.to_string()).collect(),
+            server_name: Some(format!("cp-{account}")),
+            ca_file: None,
+        };
+        let mut s = settings("", &[a, b]);
+        assert_eq!(s.endpoint_scope(a), EndpointScope::Everything);
+
+        s.portals = vec![group(1, &[a]), group(2, &[b])];
+        assert!(s.validate().is_ok());
+        assert_eq!(s.endpoint_scope(a), EndpointScope::Account([1; 32]));
+        assert_eq!(s.endpoint_scope(b), EndpointScope::Account([2; 32]));
+        assert_eq!(s.endpoint_scope("https://x:1"), EndpointScope::Nothing);
+
+        assert_eq!(s.portal_trust(a), Some(("cp-1", None)));
+        assert_eq!(s.portal_trust(b), Some(("cp-2", None)));
+        assert_eq!(s.portal_trust("https://x:1"), None);
+
+        // Each group with endpoints has a server name of its own.
+        let mut unnamed = group(2, &[b]);
+        unnamed.server_name = None;
+        let mut same = group(2, &[b]);
+        same.server_name = Some("CP-1".to_string());
+        for second in [unnamed, same] {
+            s.portals = vec![group(1, &[a]), second];
+            assert!(s.validate().is_err(), "{:?}", s.portals);
+        }
+
+        // A Portal the Agent never contacts names no endpoint.
+        s.portals = vec![group(1, &[a, b]), group(2, &[])];
+        assert!(s.validate().is_ok());
+
+        for portals in [
+            vec![group(1, &[a]), group(2, &[])],
+            vec![group(1, &[a]), group(2, &[a, b])],
+            vec![group(1, &[a, a, b])],
+            vec![group(1, &[a, b, "https://x:1"])],
+        ] {
+            s.portals = portals;
+            assert!(s.validate().is_err(), "{:?}", s.portals);
+        }
+    }
+
+    #[test]
+    fn each_contacted_portal_sees_its_own_settings() {
+        use super::portal_keys::PortalGroup;
+        let (a, b) = ("https://cp-a:50051", "https://cp-b:50051");
+        let group = |account: u8, endpoints: &[&str]| PortalGroup {
+            account: hex::encode([account; 32]),
+            keys: vec![hex::encode([account + 10; 32])],
+            endpoints: endpoints.iter().map(|url| url.to_string()).collect(),
+            server_name: Some(format!("cp-{account}")),
+            ca_file: None,
+        };
+        let mut s = settings("", &[a, b]);
+        assert_eq!(s.contacted_portals(), vec![None]);
+        assert_eq!(s.for_portal(None).endpoint_list(), s.endpoint_list());
+        assert_eq!(s.sole_portal(), None);
+
+        s.portals = vec![group(1, &[a]), group(2, &[b]), group(3, &[])];
+        assert_eq!(s.contacted_portals(), vec![Some([1; 32]), Some([2; 32])]);
+        let second = s.for_portal(Some([2; 32]));
+        assert!(second.validate().is_ok());
+        assert_eq!(second.endpoint_list(), vec![b.to_string()]);
+        assert_eq!(second.sole_portal(), Some([2; 32]));
+        assert_eq!(second.portal_trust(b), Some(("cp-2", None)));
+        assert_eq!(second.portal_trust(a), None);
     }
 
     #[test]

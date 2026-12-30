@@ -47,7 +47,7 @@ func (l Leases) LeaseFacts(ctx context.Context, lease uint64) (gateway.LeaseFact
 		return gateway.LeaseFacts{}, found, err
 	}
 	live := f.Active && f.BlockNumber < uint64(f.End)
-	return gateway.LeaseFacts{Active: live, Consumer: f.Consumer}, true, nil
+	return gateway.LeaseFacts{Active: live, Consumer: f.Consumer, Over: f.Over}, true, nil
 }
 
 // Replicas is a gateway.ReplicaSource over the chain. It reads at the pinned head.

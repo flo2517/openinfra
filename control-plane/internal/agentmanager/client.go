@@ -110,12 +110,31 @@ func (c *Client) ConnectVerified(ctx context.Context, provider RegisteredProvide
 		connection.Close()
 		return nil, nil, errors.New("provider Agent returned an invalid public key")
 	}
-	digest := sha256.Sum256(publicKey)
+	// The provider id is the SHA-256 of the account, and the Agent must present the key in force, which may differ
+	// from the account after a rotation (ADR-045 Amendment 9 §1).
+	if len(provider.Account) != 32 {
+		connection.Close()
+		return nil, nil, errors.New("provider registration has no account")
+	}
+	digest := sha256.Sum256(provider.Account)
 	if info.NodeId != provider.ProviderID || hex.EncodeToString(digest[:]) != provider.ProviderID || !bytes.Equal(publicKey, provider.PublicKey) {
 		connection.Close()
 		return nil, nil, errors.New("provider Agent identity does not match authoritative registration")
 	}
 	return connection, client, nil
+}
+
+// ErrAgentGaveUp reports that the Agent gave the image pull of this deployment up for good on this provider. The
+// deployment is not tried again here.
+var ErrAgentGaveUp = errors.New("the Agent gave the image pull up for this provider")
+
+// deployRefusal turns an Agent's refusal into the error the Control Plane acts on. CP28 (c): an Agent that gave
+// the image pull up for good sets GaveUp; that refusal is ErrAgentGaveUp and ends the attempt there.
+func deployRefusal(response *agentv1.DeployResponse) error {
+	if response.GaveUp {
+		return fmt.Errorf("%w: %s", ErrAgentGaveUp, response.Error)
+	}
+	return fmt.Errorf("Agent rejected deployment: %s", response.Error)
 }
 
 func (c *Client) DeployAndConfirm(ctx context.Context, provider RegisteredProvider, request *agentv1.DeployRequest) (string, error) {
@@ -131,7 +150,7 @@ func (c *Client) DeployAndConfirm(ctx context.Context, provider RegisteredProvid
 		return "", fmt.Errorf("deploy workload on Agent: %w", err)
 	}
 	if !response.Success {
-		return "", fmt.Errorf("Agent rejected deployment: %s", response.Error)
+		return "", deployRefusal(response)
 	}
 	if response.ContainerId == "" {
 		return "", errors.New("Agent reported deployment success without container id")
@@ -238,26 +257,26 @@ var ErrStopKeepingDataUnknown = errors.New("the Agent does not know the stop tha
 // StopKeepingData stops a workload for good and leaves its volumes on the
 // provider. It is safe to send twice. A workload the Agent does not know is
 // stopped.
-func (c *Client) StopKeepingData(ctx context.Context, provider RegisteredProvider, workloadID string) error {
+func (c *Client) StopKeepingData(ctx context.Context, provider RegisteredProvider, workloadID, leaseID string) error {
 	connection, client, err := c.ConnectVerified(ctx, provider)
 	if err != nil {
 		return err
 	}
 	defer connection.Close()
-	response, err := client.StopKeepingData(ctx, &agentv1.StopKeepingDataRequest{WorkloadId: workloadID})
+	response, err := client.StopKeepingData(ctx, &agentv1.StopKeepingDataRequest{WorkloadId: workloadID, LeaseId: leaseID})
 	return stopKeepingDataResult(response, err)
 }
 
 // StopAndDelete stops a workload for good, and the Agent deletes its volumes:
 // only for a stop its tenant asked for. It is safe to send twice, and a workload
 // the Agent does not know is stopped.
-func (c *Client) StopAndDelete(ctx context.Context, provider RegisteredProvider, workloadID string) error {
+func (c *Client) StopAndDelete(ctx context.Context, provider RegisteredProvider, workloadID, leaseID string) error {
 	connection, client, err := c.ConnectVerified(ctx, provider)
 	if err != nil {
 		return err
 	}
 	defer connection.Close()
-	response, err := client.Stop(ctx, &agentv1.StopRequest{WorkloadId: workloadID})
+	response, err := client.Stop(ctx, &agentv1.StopRequest{WorkloadId: workloadID, LeaseId: leaseID})
 	if err != nil {
 		return fmt.Errorf("stop workload on Agent: %w", err)
 	}
@@ -286,15 +305,24 @@ func stopKeepingDataResult(response *agentv1.StopKeepingDataResponse, err error)
 }
 
 // StopAndConfirm is idempotent at the Agent boundary and returns only after
-// inspection reports the exact persisted workload container as completed.
-func (c *Client) StopAndConfirm(ctx context.Context, provider RegisteredProvider, workloadID string) error {
+// inspection reports the exact persisted workload container as completed, or
+// after an Agent that accepted the stop says it has no record of the workload.
+func (c *Client) StopAndConfirm(ctx context.Context, provider RegisteredProvider, workloadID, leaseID string) error {
 	connection, client, err := c.ConnectVerified(ctx, provider)
 	if err != nil {
 		return err
 	}
 	defer connection.Close()
+	return stopAndConfirm(ctx, client, workloadID, leaseID)
+}
+
+// stopAndConfirm stops and then reads the status on one connection. NotFound
+// means stopped only there: the Agent answers a Stop for a workload it has no
+// record of with success once no container of that workload runs. NotFound
+// alone says nothing, since a rebuilt Agent may have forgotten a container.
+func stopAndConfirm(ctx context.Context, client agentv1.ProviderAgentServiceClient, workloadID, leaseID string) error {
 	stopCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	response, err := client.Stop(stopCtx, &agentv1.StopRequest{WorkloadId: workloadID})
+	response, err := client.Stop(stopCtx, &agentv1.StopRequest{WorkloadId: workloadID, LeaseId: leaseID})
 	cancel()
 	if err != nil {
 		return fmt.Errorf("stop workload on Agent: %w", err)
@@ -305,6 +333,9 @@ func (c *Client) StopAndConfirm(ctx context.Context, provider RegisteredProvider
 	statusCtx, statusCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer statusCancel()
 	workloadStatus, err := client.GetWorkloadStatus(statusCtx, &agentv1.GetWorkloadStatusRequest{WorkloadId: workloadID})
+	if status.Code(err) == codes.NotFound {
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("confirm stopped workload status: %w", err)
 	}

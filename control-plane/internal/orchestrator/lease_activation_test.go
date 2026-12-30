@@ -69,7 +69,7 @@ func (l *activationLeases) WaitLeaseActive(_ context.Context, leaseID uint64, pr
 	return blockchainbridge.FinalizedLease{LeaseID: leaseID, Provider: provider, ResourceHash: resourceHash, State: 1}, nil
 }
 
-func (l *activationLeases) EnsureLeaseCompleted(_ context.Context, leaseID uint64) (blockchainbridge.FinalizedLease, error) {
+func (l *activationLeases) EnsureLeaseCompleted(_ context.Context, leaseID uint64, _ [32]byte) (blockchainbridge.FinalizedLease, error) {
 	return blockchainbridge.FinalizedLease{LeaseID: leaseID, State: 2}, nil
 }
 
@@ -95,7 +95,7 @@ func (d *orderedDispatcher) DeployAndConfirm(context.Context, agentmanager.Regis
 	}
 	return "container", nil
 }
-func (d *orderedDispatcher) StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string) error {
+func (d *orderedDispatcher) StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string, string) error {
 	return nil
 }
 
@@ -108,7 +108,7 @@ func deployingFixture(t *testing.T, attempts int) (workloadapi.Workload, agentma
 	if err != nil {
 		t.Fatal(err)
 	}
-	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", PublicKey: make([]byte, 32)}}
+	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", Account: make([]byte, 32), PublicKey: make([]byte, 32)}}
 	item := workloadapi.Workload{WorkloadID: "workload", State: "DEPLOYING", Definition: definition, Image: "image@sha256:digest", ProviderID: "provider", LeaseID: "42", Version: 4, AttemptCount: attempts}
 	return item, provider
 }

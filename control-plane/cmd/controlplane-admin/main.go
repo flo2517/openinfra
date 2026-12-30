@@ -451,12 +451,12 @@ func setQuota(ctx context.Context, repository *projects.PostgresRepository, proj
 // governance with the dev validators' keys (ADR-049 §5). A DEV tool: it refuses
 // any chain that is not a dev spec.
 func runResolveDispute(ctx context.Context, args []string) error {
-	const usage = "usage: controlplane-admin resolve-dispute <provider-hex> <round> <dimension> <uphold|reject> --validator-key <pem-file> [--validator-key <pem-file> ...]"
+	const usage = "usage: controlplane-admin resolve-dispute <provider-hex> <round> <dimension> (uphold <corrected-score-bps> | reject) --validator-key <pem-file> [--validator-key <pem-file> ...]"
 	rest, keyFiles, err := splitValidatorKeys(args[1:])
 	if err != nil {
 		return fmt.Errorf("%w -- %s", err, usage)
 	}
-	if len(rest) != 4 || len(keyFiles) == 0 {
+	if len(rest) < 4 || len(keyFiles) == 0 {
 		return errors.New(usage)
 	}
 	provider, err := parseAccountHex(rest[0])
@@ -471,9 +471,9 @@ func runResolveDispute(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	uphold, err := parseUpholdOrReject(rest[3])
+	uphold, correctedScoreBps, err := parseRuling(rest[3:])
 	if err != nil {
-		return err
+		return fmt.Errorf("%w -- %s", err, usage)
 	}
 	rpcURL := os.Getenv("SUBSTRATE_RPC_URL")
 	if rpcURL == "" {
@@ -499,7 +499,7 @@ func runResolveDispute(ctx context.Context, args []string) error {
 	proposal, err := blockchainbridge.ResolveDispute(ctx, chain, blockchainbridge.GovernanceRun{
 		Validators: signers,
 		Progress:   governanceProgress("resolve-dispute"),
-	}, provider, round, dimension, uphold)
+	}, provider, round, dimension, uphold, correctedScoreBps)
 	if err != nil {
 		return fmt.Errorf("resolve_dispute: %w", err)
 	}
@@ -869,8 +869,31 @@ func parseUpholdOrReject(value string) (bool, error) {
 	}
 }
 
+// parseRuling reads "uphold <corrected-score-bps>" or "reject".
+func parseRuling(args []string) (bool, *uint16, error) {
+	uphold, err := parseUpholdOrReject(args[0])
+	if err != nil {
+		return false, nil, err
+	}
+	if !uphold {
+		if len(args) != 1 {
+			return false, nil, errors.New("reject takes no score")
+		}
+		return false, nil, nil
+	}
+	if len(args) != 2 {
+		return false, nil, errors.New("uphold needs the score the round should have had, in basis points")
+	}
+	score, err := strconv.ParseUint(args[1], 10, 16)
+	if err != nil || score > 10_000 {
+		return false, nil, fmt.Errorf("corrected score %q must be between 0 and 10000", args[1])
+	}
+	corrected := uint16(score)
+	return true, &corrected, nil
+}
+
 func usageError() error {
-	return errors.New("usage: controlplane-admin <create-user <display-name> | issue-key <user-id> | revoke-key <key-id> | grant-role <user-id> <tenant|operator_readonly|operator_admin> | create-project <name> <owner-user-id> | set-quota <project-id> <max-cpu-millicores> <max-ram-mb> <max-storage-gb> <max-workloads> | revoke-provider <provider-id> | resolve-dispute <provider-hex> <round> <dimension> <uphold|reject> --validator-key <pem-file> ... | fund-account <account-hex> <amount> | set-on-chain-scheduling --enable|--disable --validator-key <pem-file> ... [--i-know-this-is-not-dev] | set-escrow-pause --pause [--finality-stalled] | --resume | verify-provider <provider-hex> --validator-key <pem-file> [--validator-key <pem-file> ...] [--timeout <duration>] [--timelock-wait <duration>] | portal-key [agent-client-certificate.pem]>")
+	return errors.New("usage: controlplane-admin <create-user <display-name> | issue-key <user-id> | revoke-key <key-id> | grant-role <user-id> <tenant|operator_readonly|operator_admin> | create-project <name> <owner-user-id> | set-quota <project-id> <max-cpu-millicores> <max-ram-mb> <max-storage-gb> <max-workloads> | revoke-provider <provider-id> | resolve-dispute <provider-hex> <round> <dimension> (uphold <corrected-score-bps> | reject) --validator-key <pem-file> ... | fund-account <account-hex> <amount> | set-on-chain-scheduling --enable|--disable --validator-key <pem-file> ... [--i-know-this-is-not-dev] | set-escrow-pause --pause [--finality-stalled] | --resume | verify-provider <provider-hex> --validator-key <pem-file> [--validator-key <pem-file> ...] [--timeout <duration>] [--timelock-wait <duration>] | portal-key [agent-client-certificate.pem]>")
 }
 
 // runExportAttestedLog writes one provider's Agent-signed log for one workload

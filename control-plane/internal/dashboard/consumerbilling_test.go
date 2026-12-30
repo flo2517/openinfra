@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -102,6 +103,92 @@ func TestMyInvoiceLinesAreVisibleOnlyToTheirConsumer(t *testing.T) {
 	}
 	if view["total_amount"] != float64(4) || view["sequence"] != float64(1) {
 		t.Fatalf("alice's line = %v, want total 4 and sequence 1", view)
+	}
+}
+
+func TestTenantsAndProvidersSeeTheBillingDate(t *testing.T) {
+	ctx, server, pool := newAuthTestServer(t)
+	repository := metering.NewPostgresRepository(pool)
+	server.WithMetering(repository)
+	_, key := issueSessionKeyForUser(t, server, userauth.RoleTenant)
+	if _, err := pool.Exec(ctx, `DELETE FROM metering_epoch`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), `DELETE FROM metering_epoch`) })
+
+	shown := func(path, apiKey string) any {
+		t.Helper()
+		response := doAuthedGet(t, server.Handler(), path, apiKey)
+		if response.Code != http.StatusOK {
+			t.Fatalf("%s: status %d body %s", path, response.Code, response.Body.String())
+		}
+		var body map[string]any
+		if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		date, ok := body["metering_epoch"]
+		if !ok {
+			t.Fatalf("%s: no metering_epoch in %s", path, response.Body.String())
+		}
+		return date
+	}
+	for _, want := range []any{nil, "2999-01-02T03:04:05Z"} {
+		if want != nil {
+			if _, err := repository.StoreEpoch(ctx, time.Date(2999, 1, 2, 3, 4, 5, 0, time.UTC)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Without a key: a provider has no account here.
+		if got := shown("/api/v1/metering/epoch", ""); got != want {
+			t.Fatalf("public date = %v, want %v", got, want)
+		}
+		if got := shown("/api/v1/my/invoice-lines", key); got != want {
+			t.Fatalf("date with invoice lines = %v, want %v", got, want)
+		}
+	}
+}
+
+func TestWorkloadUsageIsShownToItsOwnerOnly(t *testing.T) {
+	ctx, server, pool := newAuthTestServer(t)
+	server.WithMetering(metering.NewPostgresRepository(pool))
+	aliceID, aliceKey := issueSessionKeyForUser(t, server, userauth.RoleTenant)
+	_, bobKey := issueSessionKeyForUser(t, server, userauth.RoleTenant)
+	line := insertInvoiceLineFor(t, ctx, pool, aliceID)
+	var workloadID string
+	if err := pool.QueryRow(ctx, `SELECT workload_id FROM invoice_lines WHERE invoice_line_id=$1`, line).Scan(&workloadID); err != nil {
+		t.Fatal(err)
+	}
+	// The workload was created a while before its statement.
+	if _, err := pool.Exec(ctx, `UPDATE workloads SET created_at = now() - interval '2 minutes' WHERE workload_id=$1`, workloadID); err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/v1/my/workloads/" + workloadID + "/usage"
+
+	if other := doAuthedGet(t, server.Handler(), path, bobKey); other.Code != http.StatusNotFound {
+		t.Fatalf("another tenant: status %d body %s, want 404", other.Code, other.Body.String())
+	}
+	read := func(query string) (periods []metering.UsagePeriod, next string) {
+		t.Helper()
+		response := doAuthedGet(t, server.Handler(), path+query, aliceKey)
+		if response.Code != http.StatusOK {
+			t.Fatalf("status %d body %s", response.Code, response.Body.String())
+		}
+		var body struct {
+			Periods []metering.UsagePeriod `json:"periods"`
+			Next    string                 `json:"next_cursor"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		return body.Periods, body.Next
+	}
+	periods, next := read("")
+	if next != "" || len(periods) != 1 || periods[0].Status != metering.StatusMeasured ||
+		periods[0].InvoiceLineID != line || periods[0].RAMMBSeconds == nil || *periods[0].RAMMBSeconds != 20 {
+		t.Fatalf("periods = %+v, next %q", periods, next)
+	}
+	if after, _ := read("?cursor=1"); len(after) != 0 {
+		t.Fatalf("after the only statement: %+v", after)
 	}
 }
 

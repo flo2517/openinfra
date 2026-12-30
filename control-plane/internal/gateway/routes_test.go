@@ -245,3 +245,25 @@ func TestProbesRunTogether(t *testing.T) {
 		t.Fatalf("routed %d leases, want 5", len(b.Routed()))
 	}
 }
+
+// LeaseOver runs on the own-domain sweep's goroutine while the builder refreshes on its own, and
+// Routed is read from others: none of them may touch the route maps unlocked. Run with
+// -race, which fails on the unlocked version.
+func TestLeaseOverAndRoutedRaceNoRefresh(t *testing.T) {
+	src := &fakeView{found: true, view: viewWith(10, map[uint64]Target{1: target("127.0.0.1:9001", 2)})}
+	_, b := builderFor(t, src, &fakeProber{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 200; i++ {
+			b.LeaseOver(uint64(i % 4))
+			_ = b.Routed()
+		}
+	}()
+	for i := 0; i < 50; i++ {
+		if err := b.Refresh(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	<-done
+}

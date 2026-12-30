@@ -172,8 +172,7 @@ impl PauseRecord {
 }
 
 fn sync_parent(path: &Path) -> io::Result<()> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    File::open(dir)?.sync_all()
+    File::open(agent_core::keyfile::folder_of(path))?.sync_all()
 }
 
 /// Resumes the named containers that are paused. A container that is not paused is
@@ -1589,5 +1588,16 @@ mod tests {
             released_while_reading.load(Ordering::SeqCst),
             "a stuck read held the volume after the ceiling"
         );
+    }
+}
+
+/// A path with a bare file name has an empty parent. Its folder sync must use the current folder.
+#[cfg(test)]
+mod bare_name_tests {
+    use super::*;
+
+    #[test]
+    fn the_folder_of_a_bare_file_name_is_synced() {
+        sync_parent(Path::new("pause-bare-name.json")).expect("synced");
     }
 }

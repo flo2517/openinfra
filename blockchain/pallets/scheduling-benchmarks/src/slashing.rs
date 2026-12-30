@@ -17,7 +17,8 @@ mod suite {
 
     use super::SlashingBench as Pallet;
 
-    const DIMENSION: ScoreDimension = ScoreDimension::Compute;
+    /// The dimension whose rounds may be challenge rounds (ADR-080 §6).
+    const DIMENSION: ScoreDimension = ScoreDimension::Storage;
     const FIRST_ROUND: u64 = 2;
 
     /// A provider in the full mirror whose bond is just the minimum, so that
@@ -67,13 +68,25 @@ mod suite {
         let provider: T::AccountId = account("provider", 0, 0);
         seed_candidate::<T>(&provider);
         pallet_provider_slashing::LastSlashedRound::<T>::insert((&provider, DIMENSION), 1);
+        // The day has challenge windows, but none of the streak's rounds.
+        pallet_storage::Days::<T>::insert(
+            &provider,
+            0,
+            pallet_storage::DayRecord {
+                passed: [0; 36],
+                failed: [0; 36],
+                disputed: [0; 36],
+                // The day's last window.
+                challenged: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128],
+            },
+        );
         let committee = <T as pallet_network_validator::Config>::TargetCommitteeSize::get();
         for offset in 0..<T as pallet_provider_slashing::Config>::BreachRounds::get() {
             pallet_network_validator::Rounds::<T>::insert(
                 (
                     &provider,
                     FIRST_ROUND + u64::from(offset),
-                    pallet_network_validator::ScoreDimension::Compute,
+                    pallet_network_validator::ScoreDimension::Storage,
                 ),
                 pallet_network_validator::RoundResult {
                     score_bps: 0,

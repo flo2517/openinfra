@@ -48,14 +48,14 @@ func u64(v uint64) []byte {
 	return b
 }
 
-// listOf is a provider source that reports each listed key as Active.
+// listOf is a provider source that reports each listed key as Active, an account of its own, at counter 0.
 func listOf(known ...[32]byte) ProviderSource {
-	return func() (map[[32]byte]uint8, error) {
-		m := map[[32]byte]uint8{}
+	return func() (ProviderList, error) {
+		m := map[[32]byte]ProviderEntry{}
 		for _, k := range known {
-			m[k] = ProviderStatusActive
+			m[k] = ProviderEntry{Present: k, Status: ProviderStatusActive}
 		}
-		return m, nil
+		return ProviderList{Entries: m}, nil
 	}
 }
 
@@ -112,7 +112,7 @@ func TestAFailingFirstReadLeavesTheStoreRefusing(t *testing.T) {
 	s := NewEndpointRecordStore(epGenesis)
 	s.now = func() uint64 { return epNow }
 	s.clock = func() time.Time { return time.Unix(int64(epNow), 0) }
-	failing := func() (map[[32]byte]uint8, error) { return nil, errors.New("chain down") }
+	failing := func() (ProviderList, error) { return ProviderList{}, errors.New("chain down") }
 	if err := s.RefreshProviders(failing); err == nil {
 		t.Fatal("a failed read must be reported")
 	}
@@ -225,7 +225,9 @@ func TestOnlyVerifiedAndActiveProvidersAreAdmitted(t *testing.T) {
 	s.clock = func() time.Time { return time.Unix(int64(epNow), 0) }
 	for status, wantErr := range map[uint8]error{0: ErrProviderNotLive, 3: ErrProviderNotLive, 4: ErrProviderNotLive, 1: nil, 2: nil} {
 		st := status
-		_ = s.RefreshProviders(func() (map[[32]byte]uint8, error) { return map[[32]byte]uint8{key: st}, nil })
+		_ = s.RefreshProviders(func() (ProviderList, error) {
+			return ProviderList{Entries: map[[32]byte]ProviderEntry{key: {Present: key, Status: st}}}, nil
+		})
 		_, err := s.Put(wire, nil)
 		if wantErr == nil && err != nil {
 			t.Fatalf("status %d must be admitted, got %v", st, err)
@@ -246,13 +248,13 @@ func TestAdmissionReadsNoChainPerRequest(t *testing.T) {
 		keys = append(keys, k)
 	}
 	reads := 0
-	src := func() (map[[32]byte]uint8, error) {
+	src := func() (ProviderList, error) {
 		reads++
-		m := map[[32]byte]uint8{}
+		m := map[[32]byte]ProviderEntry{}
 		for _, k := range keys {
-			m[k] = ProviderStatusActive
+			m[k] = ProviderEntry{Present: k, Status: ProviderStatusActive}
 		}
-		return m, nil
+		return ProviderList{Entries: m}, nil
 	}
 	s := storeAt(src)
 	for _, w := range wires {
@@ -273,7 +275,7 @@ func TestAKeptListExpiresAfterFiveMinutes(t *testing.T) {
 	s.now = func() uint64 { return epNow }
 	s.clock = func() time.Time { return now }
 	_ = s.RefreshProviders(listOf(key))
-	failing := func() (map[[32]byte]uint8, error) { return nil, errors.New("chain down") }
+	failing := func() (ProviderList, error) { return ProviderList{}, errors.New("chain down") }
 	_ = s.RefreshProviders(failing) // keeps the last list
 	now = now.Add(4 * time.Minute)
 	if _, err := s.Put(wire, nil); err != nil {
@@ -306,14 +308,13 @@ func TestAFullStoreEvictsExpiredRecordsBeforeRefusing(t *testing.T) {
 		var k [32]byte
 		k[0], k[1] = byte(i), byte(i>>8)
 		k[2] = 0xee
-		s.records[k] = []byte{1}
-		s.signedAt[k] = epNow - 90000
+		s.held[k] = heldRecord{wire: []byte{1}, signedAt: epNow - 90000, signer: k}
 	}
 	if _, err := s.Put(wire, nil); err != nil {
 		t.Fatalf("expired records must make room, got %v", err)
 	}
-	if len(s.records) != 1 {
-		t.Fatalf("the expired records must be removed, %d left", len(s.records))
+	if len(s.held) != 1 {
+		t.Fatalf("the expired records must be removed, %d left", len(s.held))
 	}
 }
 
@@ -325,8 +326,7 @@ func TestAFullStoreOfLiveRecordsStillRefuses(t *testing.T) {
 		var k [32]byte
 		k[0], k[1] = byte(i), byte(i>>8)
 		k[2] = 0xdd
-		s.records[k] = []byte{1}
-		s.signedAt[k] = epNow - 5
+		s.held[k] = heldRecord{wire: []byte{1}, signedAt: epNow - 5, signer: k}
 	}
 	if _, err := s.Put(wire, nil); !errors.Is(err, ErrTooManyRecords) {
 		t.Fatalf("want ErrTooManyRecords, got %v", err)
@@ -389,7 +389,7 @@ func TestAnUnknownProviderIs404OnlyAfterAWholeWindowOfAcceptingRecords(t *testin
 		clock = clock.Add(after)
 		_ = store.RefreshProviders(src)
 	}
-	down := func() (map[[32]byte]uint8, error) { return nil, errors.New("chain down") }
+	down := func() (ProviderList, error) { return ProviderList{}, errors.New("chain down") }
 	up := listOf(key)
 
 	refresh(0, down)
@@ -459,9 +459,90 @@ func TestAMissingRecordCountsOnlyForAKeyTheStoreCouldTakeForTheWholeWindow(t *te
 
 	for i := range MaxEndpointRecords {
 		key := [32]byte{0xee, byte(i), byte(i >> 8)}
-		store.records[key], store.signedAt[key] = []byte{1}, epNow
+		store.held[key] = heldRecord{wire: []byte{1}, signedAt: epNow, signer: key}
 	}
 	want("a full store", fresh, false)
 	store.now = func() uint64 { return epNow + 3*86400 }
 	want("a full store of expired records", fresh, true)
+}
+
+// A record is filed by account and kept only while its key is the account's key in force. After the account
+// rotates, the replaced key's record is refused, even dated later; the new key's record is accepted and served.
+func TestARotatedAccountServesOnlyTheKeyInForce(t *testing.T) {
+	account := [32]byte{0xaa}
+	oldWire, oldKey := epRecord(t, 21, epNow-100, "a:1")
+	newWire, newKey := epRecord(t, 22, epNow-200, "b:2")
+	list := func(present [32]byte, counter uint64) ProviderSource {
+		return func() (ProviderList, error) {
+			return ProviderList{Entries: map[[32]byte]ProviderEntry{account: {Present: present, Rotations: counter, Status: ProviderStatusActive}}}, nil
+		}
+	}
+	s := storeAt(list(oldKey, 0))
+	if _, err := s.Put(oldWire, nil); err != nil {
+		t.Fatalf("the key in force is admitted, got %v", err)
+	}
+	if err := s.RefreshProviders(list(newKey, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.Get(oldKey); ok {
+		t.Fatal("a record whose key is no longer in force must not be served")
+	}
+	// The holder of the replaced key signs one more record, dated a minute ahead of the held one.
+	late, _ := epRecord(t, 21, epNow+60, "a:2")
+	if _, err := s.Put(late, nil); !errors.Is(err, ErrProviderUnknown) {
+		t.Fatalf("a record from the replaced key must be refused whatever its signed_at, got %v", err)
+	}
+	// The new key's record is older in signed_at, and is still the one held: its counter is the greater.
+	if _, err := s.Put(newWire, nil); err != nil {
+		t.Fatalf("the new key's record is admitted, got %v", err)
+	}
+	if got, ok := s.Get(newKey); !ok || !bytes.Equal(got, newWire) {
+		t.Fatal("the new key's record must be served under its key in force")
+	}
+	if _, ok := s.Get(oldKey); ok {
+		t.Fatal("the replaced key must not be served")
+	}
+}
+
+// A list read at a lower head than the one held is refused, and the held list keeps serving.
+func TestAListFromAnOlderHeadIsRefused(t *testing.T) {
+	account := [32]byte{0xbb}
+	wire, key := epRecord(t, 41, epNow-100, "a:1")
+	at := func(head uint64, present [32]byte) ProviderSource {
+		return func() (ProviderList, error) {
+			return ProviderList{Head: head, Entries: map[[32]byte]ProviderEntry{account: {Present: present, Status: ProviderStatusActive}}}, nil
+		}
+	}
+	s := storeAt(at(5, key))
+	if _, err := s.Put(wire, nil); err != nil {
+		t.Fatal(err)
+	}
+	other := [32]byte{0xcc}
+	if err := s.RefreshProviders(at(4, other)); !errors.Is(err, ErrListBehind) {
+		t.Fatalf("a list from an older head must be refused, got %v", err)
+	}
+	if _, ok := s.Get(key); !ok {
+		t.Fatal("the held list must keep serving after a refused refresh")
+	}
+}
+
+// A list in which an account's counter goes down is refused, and the held list keeps serving.
+func TestACounterThatGoesDownIsRefused(t *testing.T) {
+	account := [32]byte{0xbb}
+	wire, key := epRecord(t, 42, epNow-100, "a:1")
+	at := func(head uint64, counter uint64) ProviderSource {
+		return func() (ProviderList, error) {
+			return ProviderList{Head: head, Entries: map[[32]byte]ProviderEntry{account: {Present: key, Rotations: counter, Status: ProviderStatusActive}}}, nil
+		}
+	}
+	s := storeAt(at(1, 1))
+	if _, err := s.Put(wire, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RefreshProviders(at(2, 0)); !errors.Is(err, ErrListBehind) {
+		t.Fatalf("a counter that goes down must be refused, got %v", err)
+	}
+	if _, ok := s.Get(key); !ok {
+		t.Fatal("the held list must keep serving after a refused refresh")
+	}
 }

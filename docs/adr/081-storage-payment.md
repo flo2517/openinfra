@@ -57,6 +57,9 @@ this includes a day on which no window fell (about 1 day in 4000), a day on whic
 answered, and a day on which validators abstained because their listener had no room for the node (such a
 round is neither passed nor failed). The node bears that risk.
 
+The owner decided on 2026-12-24 (ADR-080): a node has **90 days** to claim a day, after which the money
+returns to the tenant, and nothing is paid before **at least 5 validators run by 5 different people**.
+
 ### 3. Terms (Proposed)
 
 - **What is billed is reserved space**, not bytes used: "20 GB on this node". Constant small writes, such as
@@ -86,6 +89,29 @@ If node 2 loses the files on day 10 and the tenant moves the copy on day 11: nod
 has only two good copies until the move.
 
 Logs on top, 1 GB reserved in 3 copies for 30 days: 90 more, 990 in all.
+
+## Conditions before any storage pay
+
+Decided by the repository owner on 2026-12-24:
+
+1. **A node has 90 days to claim a proven day.** After that it loses the pay and the money returns to the
+   tenant.
+2. **No storage is paid before there are at least 5 validators held by 5 different people.**
+
+Neither is enforced today: nothing is paid, and the claim and the refund are not built. **The chain cannot
+check that validators belong to different people**: an account that bonds can register a validator, and one
+person can hold several. A count alone does not meet the second condition.
+
+**Proposed, not decided:** storage pay counts only the ratings of validators that have been admitted to
+governance (ADR-049), needs at least 5 of them, and stays off until a governance vote turns it on, after the
+people behind those 5 have been checked.
+
+**If one person holds all five,** the count is met and the chain sees nothing wrong. What the proposal puts
+in the way is that pay is off: it is asked for only once the repository owner has checked that five different
+people hold the seats. A seat is given only to a person checked the same way, because whoever holds most of
+the seats also wins that vote.
+
+This has to be settled before any storage pay (issue #1355).
 
 ## Consequences
 

@@ -2042,30 +2042,6 @@ mod tests {
 
     // --- owner directive 2026-12-09: no re-bond after operator release -----
 
-    /// Reopens the sled-backed LocalState at `path`, waiting bounded on
-    /// sled's ASYNCHRONOUS release of the db-file lock -- the #283 flake
-    /// class (agent-core's test twin, reproduced here because `cfg(test)`
-    /// items do not cross crate boundaries). The restart-shaped tests below
-    /// drop one LocalState and immediately reopen the same directory, which
-    /// is exactly the shape that can meet `WouldBlock` under CI load.
-    fn open_local_state_bounded(path: &std::path::Path) -> agent_core::local_state::LocalState {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            match agent_core::local_state::LocalState::open(path) {
-                Ok(state) => return state,
-                Err(error) if error.to_string().contains("could not acquire lock") => {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "sled db lock at {} still held after 10s: {error}",
-                        path.display()
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                Err(error) => panic!("open local state at {}: {error}", path.display()),
-            }
-        }
-    }
-
     /// Test (a): a simulated OPERATOR UNBOND (mock chain: the bond was
     /// satisfied, then the record was released) -- the automatic path NEVER
     /// re-submits, and the named degraded state is the verdict.
@@ -2152,7 +2128,8 @@ mod tests {
             // The first daemon generation ends here (its LocalState drops).
         }
         // The RESTARTED daemon: a fresh LocalState over the same directory.
-        let local_state = open_local_state_bounded(state_dir.path());
+        let local_state =
+            agent_core::local_state::LocalState::open(state_dir.path()).expect("reopen state");
         assert!(
             local_state
                 .bond_satisfied_observed(&TEST_GENESIS)

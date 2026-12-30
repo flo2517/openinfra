@@ -1,7 +1,8 @@
 # Public testnet, Docker layout (issue #340)
 
 This directory holds the Compose layout for a public multi-operator testnet: one
-boot node and three authorities. It is **not launched by the repository**. Starting
+boot node, three authorities and a faucet. The control plane and its databases are in
+`control-plane.yml`, an overlay (see "Control plane and data tier" below). It is **not launched by the repository**. Starting
 it is a separate step that needs the project owner's go-ahead.
 
 Nothing in this directory carries secrets. Keys and the raw chain spec go under
@@ -11,9 +12,8 @@ Nothing in this directory carries secrets. Keys and the raw chain spec go under
 
 0. Create the faucet's own Ed25519 account, which holds the reserve:
    ```bash
-   mkdir -p material/faucet
-   openssl genpkey -algorithm ed25519 -out material/faucet/signer.pem
-   openssl pkey -in material/faucet/signer.pem -pubout -outform DER | tail -c 32 | xxd -p -c 64
+   scripts/make-material.sh   # first: it refuses a material/ that is not empty
+   cat material/faucet/signer-public.hex
    ```
    Put the printed hex in `material/allocation.txt` as `<hex> 1000000`, and set
    `OPENINFRA_PUBLIC_TESTNET_ALLOCATION_FILE` and `OPENINFRA_PUBLIC_TESTNET_ALLOCATION_CAP=1000000`
@@ -32,34 +32,35 @@ Nothing in this directory carries secrets. Keys and the raw chain spec go under
    spec only refuses fewer than three). Choose operators you can reach: with no
    sudo key, only two thirds of them can admit anyone else. Six members tolerate
    two lost keys or suspensions.
-2. Build the node and export the raw spec:
+2. Build the node, read the boot node's peer id, write the mailbox list and export the spec:
    ```bash
-   cd blockchain
-   OPENINFRA_PUBLIC_TESTNET_AUTHORITIES_FILE=../deployments/testnet/material/authorities.txt \
-   OPENINFRA_PUBLIC_TESTNET_GOVERNANCE_MEMBERS_FILE=../deployments/testnet/material/governance-members.txt \
-   OPENINFRA_PUBLIC_TESTNET_ALLOCATION_FILE=../deployments/testnet/material/allocation.txt \
-   OPENINFRA_PUBLIC_TESTNET_ALLOCATION_CAP=1000001 \
-   OPENINFRA_PUBLIC_TESTNET_TREASURY=<32-byte hex> \
-     cargo run -p openinfra-node -- export-chain-spec --chain public-testnet --raw \
-     > ../deployments/testnet/material/chain-spec.json
+   (cd blockchain && cargo build --release -p openinfra-node)
+   blockchain/target/release/openinfra-node key inspect-node-key --file deployments/testnet/material/bootnode.key
+   BOOTNODES=/dns4/bootnode/tcp/30333/ws/p2p/<peer id> \
+   TREASURY=<32-byte hex> ALLOCATION_CAP=1000001 \
+     deployments/testnet/scripts/export-spec.sh
    ```
-   Add the network's mailbox list to the spec, at least two mailboxes of different
-   operators, as described in "The published mailbox list" of
-   `docs/provider-agent/endpoint-records.md`. Without it, each operator has to
-   configure the mailboxes, and a provider that picks others than the validators
-   is scored zero.
+   `material/mailboxes.json` holds the network's mailbox list, at least two mailboxes of
+   different operators, as described in "The published mailbox list" of
+   `docs/provider-agent/endpoint-records.md`. The script refuses to export without it.
+   It also puts a random value in the genesis state (`mark-new-chain.py`), so each export is a
+   chain of its own with its own genesis hash, and it refuses to replace a spec. To reset the
+   testnet, remove the old spec and export a new one. Never restart one from the old file:
+   signed messages and the Agents' records of the old chain would still fit the new one.
    Publish the spec's hash and the list's hash so operators can check them before
    they join.
-3. Create the boot node key and each authority's node key and keystore under
-   `material/`. The keystore needs the authority's aura and grandpa keys, inserted
+3. The node keys are already there. Create each authority's keystore under
+   `material/authority-N/keystore`. It needs the authority's aura and grandpa keys, inserted
    with `openinfra-node key insert` (`--key-type aura` and `--key-type gran`).
-4. Start the boot node first, then read its multiaddr from its log. Set it as
-   `OPENINFRA_TESTNET_BOOTNODE` and start the authorities:
+4. On a single VM the authorities reach the boot node by its service name, with the peer
+   id of step 2. Keep `/ws`: without it they find no peer.
    ```bash
    cd deployments/testnet
-   OPENINFRA_TESTNET_BOOTNODE=/ip4/<host>/tcp/30333/p2p/<peer id> \
+   OPENINFRA_TESTNET_BOOTNODE=/dns4/bootnode/tcp/30333/ws/p2p/<peer id> \
      docker compose up -d --build --wait
    ```
+   Keep the peer port unpublished for this first level. A multiaddr with a
+   public `/ip4/<host>` address is for level (b), when other operators join.
 
 ## Notes
 
@@ -67,11 +68,46 @@ Nothing in this directory carries secrets. Keys and the raw chain spec go under
   allocation file lists.
 - Each governance member also registers as a Network Validator once the chain
   runs, which needs a funded account.
-- The boot node publishes its peer port (30333) and JSON-RPC (9944), both on the host.
-  The RPC is on loopback only. Authorities expose no port.
+- The boot node publishes no peer port: nothing on the host listens on 30333. Its
+  JSON-RPC (9944) is on loopback only. Authorities expose no port.
+  (Before this change the peer port was published on every address, and Docker
+  bypasses the host firewall for published ports.)
 - The faucet serves a page on http://127.0.0.1:8090 and grants 1 000 per address per UTC
   day, with 100 000 per day in total. Its account is the genesis allocation below.
   It answers once the transfer is finalized, one transfer at a time. A 504 answer means the
   transfer could not be confirmed: check the balance, since the quota stays charged.
 - The existing `deployments/local/blockchain-testnet/` stack uses dev seeds and is
   for local use only. Do not reuse its keys here.
+
+## Control plane and data tier
+
+`control-plane.yml` adds the Control Plane, PostgreSQL and Redis, and IPFS with `--profile ipfs`. Run it with the
+base file, and keep its secrets in `deployments/testnet/.env` and `material/control-plane/`
+(both git-ignored; `.env.example` lists the variables):
+
+```bash
+docker compose -f docker-compose.yml -f control-plane.yml up -d --build --wait
+```
+
+- `data` is an internal network: PostgreSQL, Redis and IPFS are on it and nothing else
+  is. It has no route out and nothing on it is published to the host. Only the Control
+  Plane joins it (and `testnet`, to reach the boot node's RPC).
+- Published on loopback only: the Control Plane's gRPC (50051) and the faucet and RPC as above.
+  The dashboard (HTTP) stays on loopback inside its container, without a published port,
+  so a plain SSH tunnel does not reach it. To read it from your own browser, on the VM
+  (install `socat` first; `nc` comes from the Redis image that already runs there):
+
+  ```bash
+  # on the VM, in a terminal of its own (or with nohup), the forwarder:
+  socat TCP-LISTEN:18080,bind=127.0.0.1,fork,reuseaddr \
+    "EXEC:'docker run --rm -i --pull never --user 65534 --cap-drop ALL --read-only --security-opt no-new-privileges --network container:openinfra-public-testnet-control-plane-1 --entrypoint nc redis:8.2.1-alpine3.22@sha256:987c376c727652f99625c7d205a1cba3cb2c53b92b0b62aade2bd48ee1593232 127.0.0.1 8080'"
+  # on your laptop, the tunnel:
+  ssh -L 8080:127.0.0.1:18080 <operator>@<vm>
+  # then open http://127.0.0.1:8080/dashboard/ on the laptop
+  ```
+
+  The forwarder runs in the Control Plane container's network namespace, so the dashboard
+  stays on that container's loopback. Stop it with `pkill -f 'TCP-LISTEN:18080'`.
+  Never publish its port.
+- Redis requires a password; the Control Plane refuses an unauthenticated Redis off loopback.
+- The full plan (keys, backups, updates, removal) is `docs/testnet/install-plan.md`.

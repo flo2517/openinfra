@@ -210,7 +210,7 @@ func TestReportHeartbeatPersistsWorkloadBandwidthAfterSignatureVerification(t *t
 	}})
 
 	store := &memoryBandwidthUsageStore{}
-	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return now }
 	service.SetBandwidthUsageStore(store)
 
@@ -235,7 +235,7 @@ func TestReportHeartbeatSucceedsWhenBandwidthStoreFails(t *testing.T) {
 	}})
 
 	store := &memoryBandwidthUsageStore{err: errors.New("connection refused")}
-	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return now }
 	service.SetBandwidthUsageStore(store)
 
@@ -261,7 +261,7 @@ func TestReportHeartbeatWithoutBandwidthStoreConfiguredStillSucceeds(t *testing.
 		WorkloadId: uuid.NewString(), WindowStartedAt: timestamppb.New(bandwidthFixtureNow),
 	}})
 
-	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return now }
 
 	if _, err := service.ReportHeartbeat(context.Background(), request); err != nil {
@@ -277,7 +277,7 @@ func TestReportHeartbeatRejectsMalformedWorkloadBandwidth(t *testing.T) {
 	repository, request, now := bandwidthHeartbeatFixture(t, []*controlplanev1.WorkloadBandwidthUsage{{
 		WorkloadId: "not-a-uuid", WindowStartedAt: timestamppb.New(bandwidthFixtureNow),
 	}})
-	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return now }
 
 	_, err := service.ReportHeartbeat(context.Background(), request)

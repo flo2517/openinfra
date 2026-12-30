@@ -19,7 +19,10 @@ import (
 type RouteChain interface {
 	LeaseChain
 	PresentKeyAt(ctx context.Context, head string, account [32]byte) ([32]byte, error)
+	RotationsAt(ctx context.Context, head string, account [32]byte) (uint64, error)
 	HeaderNumberAt(ctx context.Context, head string) (uint64, error)
+	// ChainTimeAt reads the chain's clock at the head.
+	ChainTimeAt(ctx context.Context, head string) (time.Time, error)
 }
 
 // RecordFetcher reads a lease's signed endpoint record at a block (gateway.LeaseRecordClient).
@@ -84,6 +87,11 @@ func (s *RouteSource) FinalizedView(ctx context.Context, consumer, commitment [3
 		return gateway.FinalizedView{}, false, err
 	}
 	view := gateway.FinalizedView{Number: number, Hash: hash, Targets: map[uint64]gateway.Target{}}
+	chainTime, err := s.Chain.ChainTimeAt(ctx, head)
+	if err != nil {
+		return gateway.FinalizedView{}, false, err
+	}
+	view.ChainTime = chainTime
 	now := time.Now
 	if s.Now != nil {
 		now = s.Now
@@ -110,18 +118,22 @@ func (s *RouteSource) FinalizedView(ctx context.Context, consumer, commitment [3
 		if err != nil {
 			return gateway.FinalizedView{}, false, err
 		}
+		rotations, err := s.Chain.RotationsAt(ctx, head, facts.Provider)
+		if err != nil {
+			return gateway.FinalizedView{}, false, err
+		}
 		wg.Add(1)
 		sem <- struct{}{}
-		go func(lease uint64, facts blockchainbridge.LeaseFacts, present [32]byte) {
+		go func(lease uint64, facts blockchainbridge.LeaseFacts, present [32]byte, rotations uint64) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			t, ok := s.resolve(fctx, lease, number, facts.Provider, present, now())
+			t, ok := s.resolve(fctx, lease, number, facts.Provider, present, rotations, now())
 			vmu.Lock()
 			defer vmu.Unlock()
 			if ok {
 				view.Targets[lease] = t
 			}
-		}(lease, facts, present)
+		}(lease, facts, present, rotations)
 	}
 	wg.Wait()
 	return view, true, nil
@@ -142,7 +154,7 @@ var _ RouteChain = (*blockchainbridge.Registrar)(nil)
 
 // resolve returns the lease's target from a verified record, or from the last verified
 // record while that record's own lifetime runs and its key is unchanged (GC14).
-func (s *RouteSource) resolve(ctx context.Context, lease, number uint64, provider, present [32]byte, now time.Time) (gateway.Target, bool) {
+func (s *RouteSource) resolve(ctx context.Context, lease, number uint64, provider, present [32]byte, rotations uint64, now time.Time) (gateway.Target, bool) {
 	accept := func(wire []byte) (uint64, bool) {
 		rec, err := gateway.VerifyLeaseRecord(wire, s.Genesis, provider, lease, ed25519.PublicKey(present[:]), now)
 		if err != nil || gateway.CheckLeaseAddress(rec, s.AllowLoopback) != nil {
@@ -158,6 +170,8 @@ func (s *RouteSource) resolve(ctx context.Context, lease, number uint64, provide
 			// comes from the chain, never from the record (GP4).
 			t := gateway.TargetOf(rec)
 			t.Key = append([]byte(nil), present[:]...)
+			t.Rotations = rotations
+			t.Fingerprint = rec.KeyFingerprint
 			// GC17: a record older than the one kept under the same key does not replace it,
 			// and the newer kept address is the one served.
 			s.mu.Lock()

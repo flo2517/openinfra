@@ -49,8 +49,16 @@ fn is_memory_backed(f_type: i64) -> bool {
 
 /// The keys a secret directory may be named by: a workload's UUID, or a database's key, which is
 /// the prefix `pgdb-` and a UUID. A tenant's workload id is always a plain UUID, so no tenant can
-/// name a database's directory (DP10).
+/// name a database's directory.
 pub fn is_secret_key(id: &str) -> bool {
+    // `pgdb-init-<uuid>` is a database's init folder; it cannot meet a `pgdb-<uuid>` key.
+    if let Some(rest) = id.strip_prefix("pgdb-init-") {
+        return Uuid::parse_str(rest).is_ok();
+    }
+    // `pgdb-marker-<uuid>` holds the expected marker bytes of a database's helper (first-start design).
+    if let Some(rest) = id.strip_prefix("pgdb-marker-") {
+        return Uuid::parse_str(rest).is_ok();
+    }
     if let Some(rest) = id.strip_prefix("pgdb-") {
         return Uuid::parse_str(rest).is_ok();
     }
@@ -98,7 +106,7 @@ impl SecretStore {
     }
 
     /// Like `materialize`, with an owner and a mode for the files named in `modes`. A file not named
-    /// keeps the default (mode 0444, owned by the Agent). BR15: a database's key must be 0400 and owned by
+    /// keeps the default (mode 0444, owned by the Agent).: a database's key must be 0400 and owned by
     /// the user that reads it in its image; the owner is set only when given, and a failed chown refuses.
     pub fn materialize_with(
         &self,
@@ -160,7 +168,7 @@ impl SecretStore {
                 )));
             }
         }
-        // BR20: a mode entry that names no secret of this request is refused, never ignored: a typo would
+        // a mode entry that names no secret of this request is refused, never ignored: a typo would
         // leave a key at the default mode.
         for (name, _) in modes {
             if !secrets.iter().any(|secret| secret.name == *name) {
@@ -235,7 +243,7 @@ impl SecretStore {
         // A temp file left by a crashed earlier rotation would make create_new
         // fail for every later attempt, so it is removed first.
         let _ = fs::remove_file(dir.join(format!(".{name}.tmp")));
-        // A rotated file keeps its mode and its owner (BR15, BR19). A file whose mode cannot be read is
+        // A rotated file keeps its mode and its owner. A file whose mode cannot be read is
         // refused, never rewritten with the default: a 0400 key must not turn into a 0444 one.
         let current =
             fs::metadata(dir.join(name)).map_err(|e| io_error("read the secret's mode", &e))?;
@@ -340,11 +348,22 @@ fn write_atomic(dir: &Path, name: &str, value: &[u8], file_mode: FileMode) -> st
     fs::rename(&tmp, dir.join(name))
 }
 
+/// A file the Agent handed to a database's server user is owned by that user, mode 0400 or 0444. Only its
+/// owner can change it, so the Agent takes it back first: the owner becomes the directory's owner (the
+/// Agent's own uid), and the mode 0600. This needs the same chown right the hand-over needed (agent-cli
+/// refuses without it), and it fails, rather than skipping, when that right is missing.
+fn take_back_for_erase(path: &Path) -> std::io::Result<()> {
+    let agent_uid = fs::metadata(path.parent().unwrap_or(path))?.uid();
+    if fs::metadata(path)?.uid() != agent_uid {
+        std::os::unix::fs::chown(path, Some(agent_uid), None)?;
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
 fn zero_and_remove(path: &Path) -> std::io::Result<()> {
     let len = fs::metadata(path)?.len();
     if len > 0 {
-        // Files are 0444: take write permission back before zeroing.
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        take_back_for_erase(path)?;
         let mut file: File = OpenOptions::new().write(true).open(path)?;
         let zeros = [0u8; 4096];
         let mut remaining = len;
@@ -374,6 +393,28 @@ fn filesystem_type(path: &Path) -> std::io::Result<i64> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A server-owned file is erased by the Agent, which takes it back first. Needs CAP_CHOWN, as the
+    /// hand-over does: this is the case the suite hit, a 0400 file owned by the server's uid.
+    #[test]
+    fn erasing_a_file_the_server_user_owns_takes_it_back_first() {
+        let dir = private_tempdir();
+        let path = dir.path().join("server.key");
+        fs::write(&path, b"key-bytes").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        let agent_uid = fs::metadata(dir.path()).unwrap().uid();
+        // Only a process with CAP_CHOWN can hand a file over. Without it the file stays the Agent's own, and
+        // the erase of a 0400 file is still checked; suite 93 covers the hand-over on a real daemon.
+        match std::os::unix::fs::chown(&path, Some(999), None) {
+            Err(error) if error.kind() != std::io::ErrorKind::PermissionDenied => {
+                panic!("chown: {error}")
+            }
+            _ => {}
+        }
+        zero_and_remove(&path).expect("erase");
+        assert!(!path.exists());
+        assert_eq!(agent_uid, fs::metadata(dir.path()).unwrap().uid());
+    }
     /// A temporary base with owner-only mode, as a real secrets base must be.
     fn private_tempdir() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -686,7 +727,7 @@ mod file_mode_tests {
         let mode = |n: &str| std::fs::metadata(dir.join(n)).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode("server.key"), 0o400);
         assert_eq!(mode("pg_hba.conf"), 0o444);
-        // A rotation keeps the mode the file was written with, and its owner (BR19).
+        // A rotation keeps the mode the file was written with, and its owner.
         let owner_before = std::fs::metadata(dir.join("server.key")).unwrap().uid();
         store.rotate(&id, "server.key", b"key-2").expect("rotate");
         assert_eq!(mode("server.key"), 0o400);
@@ -694,7 +735,7 @@ mod file_mode_tests {
             std::fs::metadata(dir.join("server.key")).unwrap().uid(),
             owner_before
         );
-        // BR20: a mode entry that names no secret of the request is refused, and nothing is written.
+        // a mode entry that names no secret of the request is refused, and nothing is written.
         let other = format!("pgdb-{}", Uuid::new_v4());
         let typo = store.materialize_with(
             &other,

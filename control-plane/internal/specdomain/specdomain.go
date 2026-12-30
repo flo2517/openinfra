@@ -24,7 +24,7 @@ const (
 )
 
 // MustUnderstandFields switch a spec to v3. Keep equal to MUST_UNDERSTAND_FIELDS in agent-chain.
-var MustUnderstandFields = []protowire.Number{17, 18, 19, 20}
+var MustUnderstandFields = []protowire.Number{14, 17, 18, 19, 20}
 
 // NeedsV3 reports whether any present top-level field is a must-understand field.
 func NeedsV3(presentFields []protowire.Number) bool {
@@ -58,6 +58,39 @@ func TopLevelFields(payload []byte) ([]protowire.Number, error) {
 			return nil, protowire.ParseError(m)
 		}
 		out = append(out, num)
+		payload = payload[m:]
+	}
+	return out, nil
+}
+
+// NestedFields lists the field numbers inside every occurrence of the length-delimited field
+// outer of a proto3 payload, in order. Malformed bytes, nested or not, are an error.
+func NestedFields(payload []byte, outer protowire.Number) ([]protowire.Number, error) {
+	var out []protowire.Number
+	for len(payload) > 0 {
+		num, typ, n := protowire.ConsumeTag(payload)
+		if n < 0 {
+			return nil, protowire.ParseError(n)
+		}
+		if typ == protowire.StartGroupType || typ == protowire.EndGroupType {
+			return nil, fmt.Errorf("specdomain: group-typed field %d refused", num)
+		}
+		payload = payload[n:]
+		if num == outer && typ == protowire.BytesType {
+			body, k := protowire.ConsumeBytes(payload)
+			if k < 0 {
+				return nil, protowire.ParseError(k)
+			}
+			inner, err := TopLevelFields(body)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, inner...)
+		}
+		m := protowire.ConsumeFieldValue(num, typ, payload)
+		if m < 0 {
+			return nil, protowire.ParseError(m)
+		}
 		payload = payload[m:]
 	}
 	return out, nil

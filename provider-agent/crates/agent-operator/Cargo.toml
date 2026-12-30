@@ -1,0 +1,20 @@
+[package]
+name = "agent-operator"
+version = "0.1.0"
+edition = "2021"
+description = "ADR-036 §1 operator tool: a provider takes its bond back. Run by hand on the provider's machine. Not a dependency of the Agent, and the Agent never starts it."
+
+[[bin]]
+name = "agent-operator"
+path = "src/main.rs"
+
+[dependencies]
+agent-core = { path = "../agent-core" }
+agent-chain = { path = "../agent-chain" }
+anyhow = "1.0"
+clap = { version = "4.0", features = ["derive"] }
+serde_yaml = "0.9"
+thiserror = "1.0"
+tokio = { version = "1.0", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"

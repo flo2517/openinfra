@@ -11,8 +11,8 @@ import (
 func TestSubmitProviderSignedFailsClosedWithoutAnchorChecker(t *testing.T) {
 	repository := NewPostgresRepository(nil)
 	entry := Entry{
-		SubjectType: SubjectWorkloadLifecycle,
-		SubjectID:   []byte("11111111-1111-1111-1111-111111111111"),
+		SubjectType: SubjectProviderAttested,
+		SubjectID:   []byte("provider-a:11111111-1111-1111-1111-111111111111"),
 		Sequence:    2,
 		ChainAnchor: &ChainAnchor{LeaseID: 7},
 	}

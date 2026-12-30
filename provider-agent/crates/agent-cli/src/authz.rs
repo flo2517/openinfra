@@ -13,7 +13,7 @@ use agent_core::callerauth::{
     CallerVerifier, FailureLimiter, FinalizedLeases, PolicyError, SourceKey, NONCE_LEN,
 };
 use agent_core::invocation_service::VerifiedTenant;
-use agent_core::{AgentConfig, ChainMode, PortalKeys};
+use agent_core::{AgentConfig, ChainMode, EndpointScope, PortalKeys, PortalRight};
 use anyhow::{Context as _, Result};
 use http_body::{Body, Frame};
 #[cfg(test)]
@@ -57,6 +57,59 @@ const VALIDATOR_RPCS: [&str; 3] = [
     "/openinfra.agent.v1.ProviderAgentService/SolveChallenge",
 ];
 
+/// What the handlers are told about the pinned keys. `None` with `--dev`: its
+/// loopback plaintext listener identifies no caller, so no key decides there.
+pub fn keys_view(
+    dev: bool,
+    portals: &LivePortalKeys,
+) -> Option<Arc<dyn Fn() -> PortalKeys + Send + Sync>> {
+    (!dev).then(|| {
+        let portals = portals.clone();
+        Arc::new(move || portals.snapshot()) as Arc<dyn Fn() -> PortalKeys + Send + Sync>
+    })
+}
+
+/// What key groups need from the configuration the Agent runs with.
+fn check_portal_groups(config: &AgentConfig, portals: &PortalKeys) -> Result<()> {
+    if !portals.is_grouped() {
+        return Ok(());
+    }
+    if config.chain.chain_mode == ChainMode::Off {
+        anyhow::bail!(
+            "control_plane.portals needs chain.chain_mode verify or pull: the account of a \
+             lease is read from the chain"
+        );
+    }
+    if config.executor.vm_enabled {
+        anyhow::bail!(
+            "control_plane.portals cannot be used with VM workloads yet: turn \
+             executor.vm_enabled off"
+        );
+    }
+    Ok(())
+}
+
+/// The keys of a configuration read again, held to what the running Agent
+/// started with: the chain mode, the VM switch and the Portal of each endpoint
+/// apply only at a restart.
+pub fn reread_portal_keys(running: &AgentConfig, reread: &AgentConfig) -> Result<PortalKeys> {
+    let portals = reread
+        .control_plane
+        .load_portal_keys()
+        .context("load the pinned Portal keys")?;
+    if running.control_plane.portals.is_empty() == portals.is_grouped() {
+        anyhow::bail!("restart the Agent to change between portal_keys and portals");
+    }
+    check_portal_groups(running, &portals)?;
+    for url in running.control_plane.endpoint_list() {
+        let scope = reread.control_plane.endpoint_scope(&url);
+        if scope != EndpointScope::Nothing && scope != running.control_plane.endpoint_scope(&url) {
+            anyhow::bail!("restart the Agent to give {url} to another Portal");
+        }
+    }
+    Ok(portals)
+}
+
 /// Loads the pinned Portal keys at start-up, failing closed.
 ///
 /// Without a key no Portal can reach the Agent. In `off` and `verify` modes
@@ -78,8 +131,16 @@ pub fn startup_portal_keys(config: &AgentConfig) -> Result<PortalKeys> {
         }
         warn!("no Portal key is configured: every Portal RPC will be refused. To accept a Portal, {HOW}");
     }
+    check_portal_groups(config, &portals)?;
     for key in portals.iter() {
-        info!(portal_key = %fingerprint(key), "Portal key pinned");
+        match portals.right_of(key) {
+            PortalRight::Account(account) => info!(
+                portal_key = %fingerprint(key),
+                account = %hex::encode(account),
+                "Portal key pinned"
+            ),
+            _ => info!(portal_key = %fingerprint(key), "Portal key pinned"),
+        }
     }
     Ok(portals)
 }
@@ -367,8 +428,9 @@ pub async fn build_tenant_gate(
         started_at,
     );
     let limiter = FailureLimiter::new(20, 60, 10_000);
-    let leases: Arc<dyn FinalizedLeases> =
-        Arc::new(agent_chain::callerauth_leases::CachedLeases::new(chain));
+    let leases: Arc<dyn FinalizedLeases> = Arc::new(
+        agent_chain::callerauth_leases::CachedLeases::new(chain, provider),
+    );
     TenantGate::new(verifier, limiter, leases, genesis, TENANT_RPCS)
         .map_err(|error| anyhow::anyhow!("tenant RPC table is invalid: {error}"))
 }
@@ -460,8 +522,8 @@ pub async fn authorize_tenant_rpc(
         gate.leases.as_ref(),
     )
     .await
-    .map(|()| VerifiedTenant {
-        account: req.account,
+    .map(|consumer| VerifiedTenant {
+        account: consumer,
         lease_id: req.lease_id,
     })
 }
@@ -613,7 +675,12 @@ where
                     }
                     Err(error) => {
                         warn!(path = path.as_str(), ?error, "tenant RPC refused");
-                        Ok(refused())
+                        if matches!(error, CallerAuthError::ChainRead(_)) {
+                            // The chain view cannot be read or is not current: a named, temporary refusal.
+                            Ok(unavailable_chain_view())
+                        } else {
+                            Ok(refused())
+                        }
                     }
                 }
             });
@@ -699,6 +766,12 @@ impl<S> tower::Layer<S> for GateLayer {
 
 fn refused() -> http::Response<BoxBody> {
     Status::permission_denied(TENANT_REFUSED).into_http()
+}
+
+/// The answer while the chain view is stale or unreadable: a temporary refusal that names the cause,
+/// so the caller retries instead of treating the key or lease as refused.
+fn unavailable_chain_view() -> http::Response<BoxBody> {
+    Status::unavailable("the chain view is not current; retry shortly").into_http()
 }
 
 fn now_secs() -> u64 {
@@ -1015,6 +1088,73 @@ mod tests {
     }
 
     #[test]
+    fn key_groups_need_a_chain_and_no_vm_workloads() {
+        let grouped = |mode| {
+            let mut config = config(mode, &[]);
+            config.control_plane.portals = vec![agent_core::PortalGroup {
+                account: hex::encode([1; 32]),
+                keys: vec![hex::encode([2; 32])],
+                endpoints: Vec::new(),
+                server_name: None,
+                ca_file: None,
+            }];
+            config
+        };
+        assert!(startup_portal_keys(&grouped(ChainMode::Off)).is_err());
+        assert!(startup_portal_keys(&grouped(ChainMode::Verify))
+            .unwrap()
+            .is_grouped());
+        let mut with_vms = grouped(ChainMode::Pull);
+        with_vms.executor.vm_enabled = true;
+        assert!(startup_portal_keys(&with_vms).is_err());
+    }
+
+    #[test]
+    fn the_dev_listener_is_not_held_to_pinned_keys() {
+        let portals = LivePortalKeys::from(PortalKeys::default());
+        assert!(keys_view(true, &portals).is_none());
+        // Elsewhere the handlers see the set as it is, an empty one included.
+        let view = keys_view(false, &portals).expect("keys");
+        assert!(view().is_empty());
+        portals.replace([[1; 32]].into_iter().collect());
+        assert_eq!(view().len(), 1);
+    }
+
+    #[test]
+    fn a_reread_is_held_to_what_the_agent_started_with() {
+        let (a, b) = ("https://cp-a:50051", "https://cp-b:50051");
+        let group = |account: u8, url: &str| agent_core::PortalGroup {
+            account: hex::encode([account; 32]),
+            keys: vec![hex::encode([account + 10; 32])],
+            endpoints: vec![url.to_string()],
+            server_name: Some(format!("cp-{account}")),
+            ca_file: None,
+        };
+        let grouped = |portals| {
+            let mut config = config(ChainMode::Verify, &[]);
+            config.control_plane.endpoint = String::new();
+            config.control_plane.endpoints = vec![a.to_string(), b.to_string()];
+            config.control_plane.portals = portals;
+            config
+        };
+        let running = grouped(vec![group(1, a), group(2, b)]);
+        let reread = |next: &AgentConfig| reread_portal_keys(&running, next);
+
+        assert_eq!(reread(&running).unwrap().len(), 2);
+        // A Portal is removed without a restart.
+        assert_eq!(reread(&grouped(vec![group(1, a)])).unwrap().len(), 1);
+        // An address changes hands only at a restart.
+        assert!(reread(&grouped(vec![group(1, b), group(2, a)])).is_err());
+        assert!(reread(&grouped(vec![group(3, a), group(2, b)])).is_err());
+
+        let key = "11".repeat(32);
+        let flat = config(ChainMode::Verify, &[&key]);
+        assert!(reread(&flat).is_err());
+        assert!(reread_portal_keys(&flat, &running).is_err());
+        assert!(reread_portal_keys(&flat, &flat).is_ok());
+    }
+
+    #[test]
     fn an_agent_without_a_portal_key_fails_closed() {
         // A config written before the field existed.
         for mode in [ChainMode::Off, ChainMode::Verify] {
@@ -1196,14 +1336,17 @@ mod tests {
 #[cfg(test)]
 mod tenant_tests {
     use super::*;
-    use agent_core::callerauth::{CallerAuthConfig, LeaseView};
+    use agent_core::callerauth::CallerAuthConfig;
 
     const PATH: &str = "/openinfra.tenant.v1.Invoke/Call";
 
     struct NoLeases;
     #[async_trait::async_trait]
     impl FinalizedLeases for NoLeases {
-        async fn lease(&self, _: u64) -> Result<Option<LeaseView>, CallerAuthError> {
+        async fn authority(
+            &self,
+            _: u64,
+        ) -> Result<Option<agent_core::callerauth::Authority>, CallerAuthError> {
             Ok(None)
         }
     }
@@ -1628,11 +1771,19 @@ mod transport_tests {
     }
 
     /// One lease: provider `AGENT`, consumer the test caller, active.
-    struct OneLease(LeaseView);
+    struct OneLease(LeaseView, [u8; 32]);
     #[async_trait::async_trait]
     impl FinalizedLeases for OneLease {
-        async fn lease(&self, lease_id: u64) -> Result<Option<LeaseView>, CallerAuthError> {
-            Ok((lease_id == 7).then_some(self.0))
+        async fn authority(
+            &self,
+            lease_id: u64,
+        ) -> Result<Option<agent_core::callerauth::Authority>, CallerAuthError> {
+            Ok(
+                (lease_id == 7).then_some(agent_core::callerauth::Authority {
+                    lease: self.0,
+                    key_in_force: Some(self.1),
+                }),
+            )
         }
     }
 
@@ -1660,7 +1811,12 @@ mod transport_tests {
     }
 
     fn serving_gate() -> TenantGate {
-        let consumer = caller().verifying_key().to_bytes();
+        gate_for(caller().verifying_key().to_bytes())
+    }
+
+    /// A gate whose lease belongs to `consumer`; the test caller's key is the one in force for it.
+    fn gate_for(consumer: [u8; 32]) -> TenantGate {
+        let key_in_force = caller().verifying_key().to_bytes();
         TenantGate::new(
             CallerVerifier::new(
                 CallerAuthConfig {
@@ -1671,15 +1827,41 @@ mod transport_tests {
                 0,
             ),
             FailureLimiter::new(100, 60, 64),
-            Arc::new(OneLease(LeaseView::new(
-                AGENT,
-                consumer,
-                LeaseViewState::Active,
-            ))),
+            Arc::new(OneLease(
+                LeaseView::new(AGENT, consumer, LeaseViewState::Active),
+                key_in_force,
+            )),
             GENESIS,
             &[PATH],
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_handler_of_a_rotated_customer_gets_the_lease_consumer_not_the_signing_key() {
+        let (consumer, nonce, expires) = ([0x77; 32], [9; 16], now_secs() + 60);
+        let mut headers = http::HeaderMap::new();
+        for (name, value) in [
+            (
+                CALLER_ACCOUNT,
+                hex::encode(caller().verifying_key().to_bytes()),
+            ),
+            (CALLER_PROVIDER, hex::encode(AGENT)),
+            (CALLER_LEASE_ID, "7".to_string()),
+            (CALLER_NONCE, hex::encode(nonce)),
+            (CALLER_EXPIRES_AT, expires.to_string()),
+            (CALLER_SIGNATURE, sign(&EMPTY_FRAME, nonce, expires)),
+        ] {
+            headers.insert(name, value.parse().unwrap());
+        }
+        let gate = gate_for(consumer);
+        let source = Some([1; 16]);
+        let verified =
+            authorize_tenant_rpc(&gate, source, &headers, PATH, &EMPTY_FRAME, now_secs())
+                .await
+                .expect("the key in force is accepted");
+        assert_eq!(verified.account, consumer);
+        assert_eq!(verified.lease_id, 7);
     }
 
     async fn serve_gate(gate: Arc<TenantGate>) -> SocketAddr {

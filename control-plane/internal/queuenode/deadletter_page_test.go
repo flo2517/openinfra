@@ -33,6 +33,7 @@ func signedOnce(t *testing.T, f *fixture, path string, msg proto.Message, resp p
 // dead letter once, in order.
 func TestDeadLetterReadPagesPastFourMiB(t *testing.T) {
 	f := newFixture(t)
+	// The page must run past 4 MiB: the fixture's policy states 16 MiB.
 	pk := f.producer.ShortID()
 	var calls uint32
 	nextNonce := func() uint32 { calls++; return calls }

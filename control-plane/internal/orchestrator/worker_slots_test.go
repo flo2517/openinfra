@@ -23,6 +23,7 @@ type slotStore struct {
 	works    []workloadapi.Workload
 	claimed  []string
 	released []string
+	scopes   []workloadapi.ClaimScope
 	retried  []string
 	running  []string
 	stopped  chan string
@@ -31,6 +32,7 @@ type slotStore struct {
 func (s *slotStore) ClaimWork(_ context.Context, workerID string, _ time.Duration, scope workloadapi.ClaimScope) (workloadapi.Workload, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.scopes = append(s.scopes, scope)
 	queue := &s.works
 	if scope.StopsOnly {
 		queue = &s.stops
@@ -86,7 +88,7 @@ func (d hangingDispatcher) DeployAndConfirm(ctx context.Context, _ agentmanager.
 	return "", ctx.Err()
 }
 
-func (hangingDispatcher) StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string) error {
+func (hangingDispatcher) StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string, string) error {
 	return nil
 }
 
@@ -100,7 +102,7 @@ func slotTestProvider(t *testing.T) (agentmanager.SchedulableProvider, []byte) {
 		t.Fatal(err)
 	}
 	provider := agentmanager.SchedulableProvider{
-		RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", PublicKey: make([]byte, 32)},
+		RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", Account: make([]byte, 32), PublicKey: make([]byte, 32)},
 		Capabilities:       &sharedv1.ResourceCapability{CpuAvailable: 2, RamAvailableMb: 1024},
 	}
 	return provider, definition

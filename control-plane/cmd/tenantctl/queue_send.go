@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -22,6 +23,7 @@ import (
 	"github.com/openinfra/network/internal/hybridkem"
 	"github.com/openinfra/network/internal/queueentry"
 	"github.com/openinfra/network/internal/queuepayload"
+	"github.com/openinfra/network/internal/queuequorum"
 	"github.com/openinfra/network/pkg/tenantwallet"
 	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
 )
@@ -56,6 +58,18 @@ type producerState struct {
 	// Abandoned keeps entries that no replica can accept any more (ADR-060
 	// Amendment 4), with their bytes, so the abandon can be checked later.
 	Abandoned []pendingSend `json:"abandoned,omitempty"`
+	// Version is the queue's policy version of the last entry a quorum accepted from this producer. It is saved
+	// with that entry's sequence. 0 is a state from before this field, or one that never sent to a quorum: it is
+	// read as version 1. Pins are per version, so an earlier version's entries never count for a new one.
+	Version uint32 `json:"version,omitempty"`
+}
+
+// queueVersion is the policy version the producer's entries were sent under.
+func (st producerState) queueVersion() uint32 {
+	if st.Version == 0 {
+		return 1
+	}
+	return st.Version
 }
 
 type pendingSend struct {
@@ -174,9 +188,16 @@ func buildEntry(ck *compositesig.PrivateKey, queueID, group []byte, prev [32]byt
 	return req, eh, nil
 }
 
-// sendEntry advances the producer chain by one entry. A pending entry is always
-// finished first, from its stored bytes; seal is called only for a new entry.
+// sendEntry is sendEntryAt for a send to one copy, which has no queue version and no pins.
 func sendEntry(ctx context.Context, statePath string, ck *compositesig.PrivateKey, queueID, group []byte, deadline uint64,
+	seal sealFunc, transport func(context.Context, *queuev1.AppendRequest) (string, error)) (uint64, string, error) {
+	return sendEntryAt(ctx, 0, statePath, ck, queueID, group, deadline, seal, transport)
+}
+
+// sendEntryAt advances the producer chain by one entry. A pending entry is always
+// finished first, from its stored bytes; seal is called only for a new entry. An accepted
+// entry's sequence and the queue version it was sent at are saved in one write.
+func sendEntryAt(ctx context.Context, version uint32, statePath string, ck *compositesig.PrivateKey, queueID, group []byte, deadline uint64,
 	seal sealFunc, transport func(context.Context, *queuev1.AppendRequest) (string, error)) (uint64, string, error) {
 	st, err := loadProducerState(statePath)
 	if err != nil {
@@ -242,6 +263,9 @@ func sendEntry(ctx context.Context, statePath string, ck *compositesig.PrivateKe
 	st.Sequence = seq
 	st.PrevEntryHash = st.Pending.EntryHash
 	st.Pending = nil
+	if version != 0 {
+		st.Version = version
+	}
 	if err := saveProducerState(statePath, st); err != nil {
 		return seq, result, fmt.Errorf("sequence %d was accepted but the local state is not saved; run again and the node will answer already_stored: %w", seq, err)
 	}
@@ -273,19 +297,31 @@ func runQueueSend(args []string, out io.Writer) error {
 	genesisHex := fs.String("genesis-hex", "", "the chain's genesis hash, 32 bytes of hex")
 	acceptGenesis := fs.Bool("accept-genesis", false, "re-pin this wallet to --genesis-hex (only when you mean to use that network)")
 	providerHex := fs.String("provider-hex", "", "the provider's account, 32 bytes of hex")
-	leaseID := fs.Uint64("lease-id", 0, "the lease the caller holds")
+	leaseID := fs.Uint64("lease-id", 0, "live lease of the queue's owner on this provider")
 	queueIDHex := fs.String("queue-id-hex", "", "the queue id from `queue create`, hex")
 	consumerKeyFile := fs.String("consumer-key-file", "", "the consumer's published hybrid public key, hex")
 	payloadFile := fs.String("payload-file", "", "the plaintext to seal and send (not read when a send is already pending)")
 	group := fs.String("group", "", "optional FIFO group name (at most 64 bytes)")
 	deadline := fs.Uint64("deadline-block", 0, "the finalized block by which the message must be consumed")
 	ttl := fs.Duration("ttl", 5*time.Minute, "how long the signed request may live (at most 5m)")
-	firstSend := fs.Bool("first-send", false, "allow the first send for this queue (no state file yet)")
+	firstSend := fs.Bool("first-send", false, "allow the first send for this queue (no state file yet), or the first send after its list of nodes changed")
+	replicasPath := fs.String("replicas-file", "", "the queue's five replicas (provider, url, certificate); sends to a quorum of W=3 (ADR-084)")
+	bundlePath := fs.String("bundle-file", "", "the owner's signed setup bundle for this queue (needed with --replicas-file)")
+	chainRPC := fs.String("chain", "", "the chain's JSON-RPC endpoint (loopback, or remote with --trust-rpc); needed with --replicas-file")
+	trustRPC := fs.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint (prints a warning on every run)")
+	pinsDir := fs.String("pins-dir", "", "directory of the queue's pin file (default: the wallet's directory)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *walletPath == "" || *agent == "" || *queueIDHex == "" || *consumerKeyFile == "" || *deadline == 0 {
-		return errors.New("missing required flags: --wallet, --agent, --queue-id-hex, --consumer-key-file and --deadline-block")
+	if *walletPath == "" || *queueIDHex == "" || *consumerKeyFile == "" || *deadline == 0 {
+		return errors.New("missing required flags: --wallet, --queue-id-hex, --consumer-key-file and --deadline-block")
+	}
+	if (*agent == "") == (*replicasPath == "") {
+		return errors.New("pass exactly one of --replicas-file (the replicated send, a confirmed write at W=3 of R=5) or --agent (one Agent: a single copy, NOT a confirmed write)")
+	}
+	quorum := *replicasPath != ""
+	if quorum && (*bundlePath == "" || *chainRPC == "") {
+		return errors.New("--replicas-file needs --bundle-file and --chain")
 	}
 	queueID, err := hex.DecodeString(*queueIDHex)
 	if err != nil || len(queueID) == 0 {
@@ -356,30 +392,95 @@ func runQueueSend(args []string, out io.Writer) error {
 	}
 
 	producerKey := compositesig.ShortID(ck.PublicKey())
-	qf := &queueFlags{wallet: *walletPath, agent: *agent, genesisHex: *genesisHex, acceptGenesis: *acceptGenesis,
-		providerHex: *providerHex, leaseID: *leaseID, ttl: *ttl,
-		queueID: *queueIDHex, producerHex: hex.EncodeToString(producerKey[:])}
-	if err := qf.check(); err != nil {
-		return err
-	}
 	seal := func(producer [32]byte, sequence uint64) ([]byte, [32]byte, error) {
 		return queuepayload.Seal(consumer, queueID, producer, sequence, plaintext)
 	}
-	transport := func(_ context.Context, req *queuev1.AppendRequest) (string, error) {
-		var resp queuev1.AppendResponse
-		if err := callQueue(qf, "Append", req, &resp); err != nil {
-			return "", err
-		}
-		return resp.Result, nil
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), maxQueueTimeout)
 	defer cancel()
-	seq, result, err := sendEntry(ctx, statePath, ck, queueID, []byte(*group), *deadline, seal, transport)
+
+	var transport func(context.Context, *queuev1.AppendRequest) (string, error)
+	var sendVersion uint32
+	if quorum {
+		routes, err := loadReplicasFile(*replicasPath)
+		if err != nil {
+			return err
+		}
+		bundle, err := readBundleFile(*bundlePath)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(bundle.QueueID, queueID) {
+			return errors.New("--bundle-file is for another queue")
+		}
+		dir := *pinsDir
+		if dir == "" {
+			dir = filepath.Dir(*walletPath)
+		}
+		sendVersion = bundle.Version
+		setup, err := openQuorumSend(ctx, bundle, routes, *chainRPC, *trustRPC, dir, st, *firstSend,
+			*walletPath, *acceptGenesis, edSeed, genesis, *ttl, time.Now)
+		if err != nil {
+			return err
+		}
+		defer setup.close()
+		transport = quorumTransport(setup.producer, out)
+	} else {
+		qf := &queueFlags{wallet: *walletPath, agent: *agent, genesisHex: *genesisHex, acceptGenesis: *acceptGenesis,
+			providerHex: *providerHex, leaseID: *leaseID, ttl: *ttl,
+			queueID: *queueIDHex, producerHex: hex.EncodeToString(producerKey[:])}
+		if err := qf.check(); err != nil {
+			return err
+		}
+		fmt.Fprintln(out, "warning: --agent sends to one copy only: this is not a confirmed write (a quorum needs W=3 of R=5, use --replicas-file)")
+		transport = func(_ context.Context, req *queuev1.AppendRequest) (string, error) {
+			var resp queuev1.AppendResponse
+			if err := callQueue(qf, "Append", req, &resp); err != nil {
+				return "", err
+			}
+			return resp.Result, nil
+		}
+	}
+	seq, result, err := sendEntryAt(ctx, sendVersion, statePath, ck, queueID, []byte(*group), *deadline, seal, transport)
 	if err != nil {
 		return err
 	}
 	fmt.Fprintf(out, "sequence: %d\nresult: %s\n", seq, result)
 	return nil
+}
+
+// quorumPinState says whether the queue's pin file must already exist at this version (hasEntries), and whether
+// a version with no pins may take its first pin now (allowNew, only by the explicit --first-send). Entries
+// sent under an earlier version do not count for this one. Pins are written before anything is sent, so a
+// pending first entry with no pin file was never sent: it is not a reason to refuse (QG68).
+func quorumPinState(st producerState, version uint32, firstSend bool) (hasEntries, allowNew bool) {
+	return st.Sequence > 0 && st.queueVersion() == version, firstSend || st.Sequence == 0
+}
+
+// openSendPins opens the queue's pin file for a send at version. A producer that has sent before must still hold
+// the pins of the version it sent at, also when the queue has moved to a new one: a lost pin file is refused and
+// is never taken for a new version. A new version takes its first pins only by --first-send.
+func openSendPins(dir string, genesis [32]byte, queueID []byte, version uint32, st producerState, firstSend bool) (*queuequorum.Pins, error) {
+	hasEntries, allowNew := quorumPinState(st, version, firstSend)
+	pins, err := queuequorum.OpenPins(dir, genesis, queueID, version, hasEntries)
+	if err != nil {
+		return nil, err
+	}
+	if st.Sequence > 0 && !pins.HasVersion() {
+		if st.Version > version {
+			return nil, fmt.Errorf("this wallet last sent at version %d of the queue, and the chain endpoint says the queue is at version %d: refusing; use an endpoint that is up to date", st.Version, version)
+		}
+		if !pins.HoldsPinsAt(st.Version) {
+			return nil, fmt.Errorf("this wallet has sent to the queue before, but its pin file (the node keys it accepted) is missing or incomplete in %s: refusing, also with --first-send; restore the file from a backup, or name its directory with --pins-dir", dir)
+		}
+		if !allowNew {
+			return nil, fmt.Errorf("the queue's list of nodes or its policy changed: it is now at version %d, and this wallet has not sent since. Nothing was sent. "+
+				"If the queue's owner made this change, run the same command once more with --first-send: it accepts the nodes the chain lists for version %d. If nobody made it, do not send, and ask the owner", version, version)
+		}
+	}
+	if allowNew {
+		pins.AllowNewVersion()
+	}
+	return pins, nil
 }
 
 // acquireSendLock takes an exclusive, non-blocking lock on the state path's

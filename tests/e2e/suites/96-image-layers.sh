@@ -79,15 +79,21 @@ object() {
 
 log "three storage nodes are ACTIVE"
 
-# A tiny image: two layers and a config blob, each named by its digest.
+# A tiny image: two layers and a config blob, each named by its digest. A layer is a gzip stream
+# of random bytes. Its rootfs.diff_ids entry is the sha256 of the UNCOMPRESSED stream, in layer
+# order (the same rule as Docker's diff ids, which push-layers checks against the layers).
 layers="$work/layers"
 mkdir -p "$layers"
+diff_ids=()
 for name in one two; do
-  head -c 65536 /dev/urandom >"$work/$name.layer"
+  head -c 65536 /dev/urandom >"$work/$name.raw"
+  diff_ids+=("sha256:$(sha256sum "$work/$name.raw" | cut -d' ' -f1)")
+  gzip -c "$work/$name.raw" >"$work/$name.layer"
   cp "$work/$name.layer" "$layers/$(sha256sum "$work/$name.layer" | cut -d' ' -f1)"
 done
 config="$work/config.json"
-printf '{"architecture":"amd64","os":"linux"}' >"$config"
+printf '{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":["%s","%s"]}}' \
+  "${diff_ids[0]}" "${diff_ids[1]}" >"$config"
 
 manifest="$work/manifest.json"
 output="$("$tenantctl" images push-layers --layers "$layers" --config "$config" --manifest "$manifest" \

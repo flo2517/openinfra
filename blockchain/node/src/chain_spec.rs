@@ -74,6 +74,7 @@ const MIN_GOVERNANCE_MEMBERS: usize = 3;
 /// [`PUBLIC_TESTNET_AUTHORITIES_ENV`], and genesis allocation stays empty
 /// until the allocation decision in ADR-059 (Q11) is made.
 pub fn public_testnet_chain_spec() -> Result<ChainSpec, String> {
+    refuse_test_clocks(openinfra_runtime::TEST_CLOCKS)?;
     let path = std::env::var(PUBLIC_TESTNET_AUTHORITIES_ENV)
         .map_err(|_| format!("{PUBLIC_TESTNET_AUTHORITIES_ENV} is required"))?;
     let contents = std::fs::read_to_string(&path)
@@ -99,6 +100,16 @@ pub fn public_testnet_chain_spec() -> Result<ChainSpec, String> {
         .map_err(|error| format!("read public testnet governance members: {error}"))?;
     let treasury = std::env::var(PUBLIC_TESTNET_TREASURY_ENV).ok();
     public_testnet_chain_spec_from(&contents, &members, &allocation, cap, treasury.as_deref())
+}
+
+/// A public chain must not start with the clocks of a test stack.
+fn refuse_test_clocks(test_clocks: bool) -> Result<(), String> {
+    if test_clocks {
+        return Err("this node is built with test clocks (fast-governance or \
+                    fast-challenges): it makes no public testnet spec"
+            .into());
+    }
+    Ok(())
 }
 
 /// Builds the public testnet spec from the authority file's contents. Split
@@ -444,8 +455,14 @@ mod tests {
     use super::{
         account_from_public_key_file, operator_endowments, parse_governance_members,
         parse_public_testnet_allocation, parse_public_testnet_authorities,
-        public_testnet_chain_spec_from, AccountId,
+        public_testnet_chain_spec_from, refuse_test_clocks, AccountId,
     };
+
+    #[test]
+    fn a_public_testnet_spec_takes_no_test_clock() {
+        assert!(refuse_test_clocks(true).is_err());
+        assert!(refuse_test_clocks(false).is_ok());
+    }
 
     fn three_members() -> String {
         [1u8, 2, 3].map(|n| hex::encode([n; 32])).join("\n")

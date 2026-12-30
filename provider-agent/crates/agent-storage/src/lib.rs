@@ -18,10 +18,12 @@
 //! tenant keys its operator lists, and the readers and writers those tenants
 //! grant.
 
+pub mod answers;
 pub mod attend;
 mod books;
 pub mod challenge;
 pub mod client;
+pub mod commitments;
 pub mod grant;
 pub mod lease;
 mod limit;

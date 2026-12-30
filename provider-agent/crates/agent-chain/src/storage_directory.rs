@@ -21,7 +21,7 @@ use agent_core::storage_record::StorageRecord;
 use async_trait::async_trait;
 
 use crate::bond::providers_storage_key;
-use crate::storage_node_key::{check_node_address, storage_node_key, NodeKeyError};
+use crate::storage_node_key::{check_node_address_with, storage_node_key, NodeKeyError};
 use crate::verifier::ChainVerifier;
 
 /// Records per mailbox page the directory asks for.
@@ -371,11 +371,20 @@ pub struct DialTarget {
 /// The dial targets of a listing, each address checked as a public IP and port (ND3). An
 /// address that is refused is left out and reported.
 pub fn dial_targets(listing: &Listing) -> (Vec<DialTarget>, Vec<String>) {
+    dial_targets_with(listing, false)
+}
+
+/// [`dial_targets`], with the dev switch `allow_non_public_locators_dev` (the one the delivery locators and
+/// the image layers use). Off, only public addresses are dialled.
+pub fn dial_targets_with(
+    listing: &Listing,
+    allow_non_public: bool,
+) -> (Vec<DialTarget>, Vec<String>) {
     let mut seen = BTreeSet::new();
     let mut targets = Vec::new();
     let mut problems = Vec::new();
     for (account, record) in &listing.records {
-        match check_node_address(&record.address) {
+        match check_node_address_with(&record.address, allow_non_public) {
             Ok(address) => {
                 if seen.insert((*account, address)) {
                     targets.push(DialTarget {
@@ -744,6 +753,12 @@ mod tests {
             problems.len(),
             1,
             "the loopback address is refused and reported"
+        );
+        let (targets, problems) = dial_targets_with(&listing, true);
+        assert_eq!(
+            (targets.len(), problems.len()),
+            (3, 0),
+            "with the dev switch the loopback node is dialled too"
         );
     }
 

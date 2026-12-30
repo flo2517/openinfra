@@ -38,7 +38,8 @@
 //! the Control Plane's worker carries the same 3 s mirror as `blockTime`).
 //! A chain whose real block time differs makes the estimate drift with it;
 //! the direction is stated -- a slower chain than mirrored ESTIMATES the end
-//! too early (the workload is stopped locally at the estimate; the on-chain
+//! too early ([`crate::leaseclock`] estimates it again while the chain can be
+//! read, ADR-028 Amendment 1; without a chain the workload is stopped locally at the estimate; the on-chain
 //! lifecycle -- expiry, terminal hooks, `request_completion` -- remains the
 //! authority, and ADR-044 §6's terminal-stop path converges the container
 //! regardless). The custodial path's own `lease_end` is the same kind of
@@ -52,7 +53,7 @@
 
 use std::sync::Arc;
 
-use agent_chain::delivery::{VerifiedSpec, VerifiedSpecHandler};
+use agent_chain::delivery::{DeployRefusal, VerifiedSpec, VerifiedSpecHandler};
 use agent_chain::submit::ConfirmationSubmitter;
 use agent_chain::verifier::ChainVerifier;
 use agent_core::local_state::{LocalState, VerifiedDeploy};
@@ -64,14 +65,33 @@ use tracing::{info, warn};
 use crate::proto::{DatabaseBlock, DeployRequest, ResourceLimits};
 use crate::Executor;
 
+/// True when the finalized lease is live at the head: Created or Active, and the head is before its end. A
+/// lease is Created until its first deploy is confirmed, so every retry of a first deploy sees Created; an
+/// abandoned lease keeps Created and has its end moved back. Read from the verified spec only, never from
+/// the Agent's clock.
+fn lease_is_active(lease: &agent_chain::codec::Lease, head_number: u64) -> bool {
+    use agent_chain::codec::LeaseState;
+    matches!(lease.state, LeaseState::Created | LeaseState::Active)
+        && head_number < u64::from(lease.end)
+}
+
 /// The lease a database block is admitted under, taken from the verified lease (DP11): its id, its
 /// tenant (the account that signed the spec) and its end. The tenant's workload id is not part of
 /// it, so an admission can never be keyed by a name the tenant chose.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedDatabaseLease {
     pub lease_id: String,
+    /// The workload id the customer signed in the spec: the database's name on its network is made from it, as
+    /// the name in the customer's certificate is.
+    pub workload_id: String,
     pub tenant: TenantAccount,
     pub lease_end_unix: i64,
+    /// The lease is live (Created or Active, before its end) on the finalized chain at the head this spec
+    /// was verified at (DP20: a withdrawn database is placed again only under a live lease).
+    pub lease_active: bool,
+    /// The finalized lease's resource hash: the commitment of the whole signed spec, database block
+    /// included. The database record keeps it, as a workload's verified deploy does.
+    pub resource_hash: [u8; 32],
 }
 
 /// What an admitted database is: the managed container, which is the lease's only container when the
@@ -96,6 +116,24 @@ pub trait DatabaseAdmission: Send + Sync {
     /// Undoes an admission whose workload deploy failed (DP14): the database placed for this lease
     /// is stopped and its volume is removed, or it is refused if it cannot be undone.
     async fn withdraw(&self, lease: &VerifiedDatabaseLease) -> Result<(), String>;
+
+    /// Whether new databases are accepted now (ADR-058: a missing prerequisite closes it). Only new
+    /// placements look at this; databases already held keep their admit, withdraw and erase paths.
+    fn accepting_new(&self) -> bool {
+        true
+    }
+
+    /// Whether this lease already holds a served database here: its record is kept, its container is
+    /// known and it is not withdrawn. Only such a delivery is answered while new databases are closed
+    /// (the switch is off, or a prerequisite is missing); it is then served from the record and nothing
+    /// is created. No default: an admission that wraps another one must pass the question on.
+    fn serves_held(&self, block: &DatabaseBlock, lease: &VerifiedDatabaseLease) -> bool;
+
+    /// The refusal of a new database while `accepting_new` is false. Says why it is closed.
+    fn closed_reason(&self) -> String {
+        "new managed databases are refused while a prerequisite is missing (ADR-058): nothing was created"
+            .into()
+    }
 }
 
 /// The decision for a spec's database block. `None` in the spec means nothing to decide. A block
@@ -120,6 +158,12 @@ pub async fn decide_database_block(
              enabled on this Agent, so nothing was created"
                 .into(),
         ),
+        // A closed admission refuses a new database, but serves a held one from its record.
+        (Some(admission), Some(block))
+            if !admission.accepting_new() && !admission.serves_held(block, lease) =>
+        {
+            Err(admission.closed_reason())
+        }
         (Some(admission), Some(block)) => admission.admit(block, lease, secrets).await.map(Some),
     }
 }
@@ -127,6 +171,17 @@ pub async fn decide_database_block(
 /// DP8: the database's CPU and memory, added to the workload's own, must fit the on-chain
 /// commitment. Figures round up, so a partial unit counts as a whole one. The storage figure is
 /// checked against the commitment's storage too.
+/// PQ18: the executor's refusal of a deploy. A busy Agent (`BusyRefusal`) is a "come back soon";
+/// every other refusal is a failed deploy.
+fn executor_refusal(error: &anyhow::Error) -> DeployRefusal {
+    let reason = format!("executor refused the deploy: {error}");
+    if error.downcast_ref::<crate::BusyRefusal>().is_some() {
+        DeployRefusal::Later(reason)
+    } else {
+        DeployRefusal::Failed(reason)
+    }
+}
+
 fn check_database_within_commitment(
     block: &crate::proto::DatabaseBlock,
     workload: Option<&ResourceLimits>,
@@ -189,6 +244,11 @@ pub const BLOCK_TIME_MILLIS: u64 = 3_000;
 /// hook strips it and decodes the payload.
 pub const SPEC_SALT_LEN: usize = agent_chain::codec::SPEC_SALT_BYTES;
 
+/// DeployRequest field 19: the database block (ADR-058).
+const DATABASE_BLOCK_FIELD: u32 = 19;
+/// The highest sub-field number DatabaseBlock defines (group_id = 13).
+const DATABASE_BLOCK_LAST_FIELD: u32 = 13;
+
 /// Wall-clock unix seconds (0 if the clock is before the epoch).
 pub fn now_unix() -> u64 {
     std::time::SystemTime::now()
@@ -245,7 +305,7 @@ pub trait ImageLayersPrepare: Send + Sync {
         tenant: agent_core::TenantAccount,
         lease_id: u64,
         manifest_digest: &str,
-    ) -> Result<String, String>;
+    ) -> Result<String, DeployRefusal>;
     /// The deploy of a prepared lease was refused. `Some` is a refusal for good: the layers are
     /// given back. `None` is a try later: the prepared layers are kept, so the next try does not
     /// download again (IL11).
@@ -412,7 +472,7 @@ impl SpecDeliveryHandler {
         lease_id: u64,
         workload_id: Option<&str>,
         asked: &agent_chain::payout::Limits,
-    ) -> Result<(), String> {
+    ) -> Result<(), DeployRefusal> {
         // A lease whose money ran out is not started again. What this Agent
         // already measured counts. A chain that cannot be read refuses
         // nothing here.
@@ -427,18 +487,21 @@ impl SpecDeliveryHandler {
             let exhausted =
                 agent_chain::terms::exhausted(&*self.verifier, lease_id, account, &measured).await;
             if matches!(exhausted, Ok(true)) {
-                return Err(format!(
+                return Err(DeployRefusal::from(format!(
                     "lease {lease_id} is not started, its escrow can pay nothing more"
-                ));
+                )));
             }
         }
         let Some((settings, account)) = self.payment.as_ref() else {
             return Ok(());
         };
+        // PQ18: an escrow that is not funded yet is a "come back soon": the money may arrive.
         agent_chain::terms::check(&*self.verifier, settings, lease_id, account, asked)
             .await
             .map_err(|refusal| {
-                format!("lease {lease_id} is not started, its escrow is refused: {refusal}")
+                DeployRefusal::Later(format!(
+                    "lease {lease_id} is not started, its escrow is refused: {refusal}"
+                ))
             })
     }
 
@@ -619,7 +682,7 @@ impl SpecDeliveryHandler {
 
 #[async_trait]
 impl VerifiedSpecHandler for SpecDeliveryHandler {
-    async fn on_verified_spec(&self, verified: VerifiedSpec) -> Result<(), String> {
+    async fn on_verified_spec(&self, verified: VerifiedSpec) -> Result<(), DeployRefusal> {
         let tenant = verified.tenant();
         let VerifiedSpec {
             lease_id,
@@ -634,12 +697,12 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         // -- The pinned serialization: salt(32) ‖ payload. A shorter input
         // cannot carry the salt -- a refusal, never a guess.
         if spec_bytes.len() < SPEC_SALT_LEN {
-            return Err(format!(
+            return Err(DeployRefusal::from(format!(
                 "spec_bytes are {} bytes, below the {}-byte salt prefix: the serialization \
                  is not the pinned salt ‖ payload form",
                 spec_bytes.len(),
                 SPEC_SALT_LEN
-            ));
+            )));
         }
         let mut request = DeployRequest::decode(&spec_bytes[SPEC_SALT_LEN..]).map_err(|error| {
             format!(
@@ -647,6 +710,55 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                  opened and the commitment matched, so the bytes are the tenant's -- the \
                  serialization is not this Agent's pinned form)"
             )
+        })?;
+
+        // ADR-052 amendment 2, stage 2: a spec with a signer policy is checked here, before any pull
+        // and before the payment. Without a policy this changes nothing.
+        enforce_signer_policy(&request, image_signature_enforce_enabled())?;
+
+        // ADR-052 amendment 2, stage 1 (report-only): the carried signatures are checked and logged.
+        // Off unless OPENINFRA_AGENT_IMAGE_SIGNATURE_REPORT is "true". It never refuses or delays.
+        if image_signature_report_enabled() {
+            report_carried_signatures(lease_id, &request);
+        }
+
+        // -- DP18 (ADR-058): the generated decoder drops unknown fields, so the database block's
+        // sub-fields are read from the wire bytes. A field the block does not define is refused,
+        // whatever its number, before any branch below reads the block.
+        let database_fields = agent_chain::codec::nested_field_numbers(
+            &spec_bytes[SPEC_SALT_LEN..],
+            DATABASE_BLOCK_FIELD,
+        )
+        .map_err(|error| format!("the spec's database block does not scan as protobuf: {error}"))?;
+        if let Some(unknown) = database_fields
+            .iter()
+            .find(|f| !(1..=DATABASE_BLOCK_LAST_FIELD).contains(*f))
+        {
+            return Err(DeployRefusal::from(format!(
+                "the spec's database block carries field {unknown}, which this Agent does not \
+                 define: the block is refused, not read past it"
+            )));
+        }
+
+        // -- IL31: image layers (field 17) are not combined with a function block (field 18) or a
+        // database block (field 19). Refused before any branch below, so the layers are never looked
+        // at for such a spec, and no fetch or deploy can start from it.
+        if request.image_layers.is_some() && request.function.is_some() {
+            return Err(DeployRefusal::from(
+                "the spec carries image layers (field 17) and a function block (field 18): this mix is refused"
+                    .to_string(),
+            ));
+        }
+        if request.image_layers.is_some() && request.database.is_some() {
+            return Err(DeployRefusal::from(
+                "the spec carries image layers (field 17) and a database block (field 19): this mix is refused"
+                    .to_string(),
+            ));
+        }
+
+        // Before the function and database branches, which never mount a volume.
+        crate::refuse_unmounted_volumes(&request).map_err(|reason| {
+            DeployRefusal::from(format!("the spec's volumes are refused: {reason}"))
         })?;
 
         // -- ADR-045 Amendment 5: a spec with a function block is a function, never
@@ -661,7 +773,8 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                     chain_now_ms,
                     head_number,
                 )
-                .await;
+                .await
+                .map_err(DeployRefusal::from);
         }
 
         // -- ADR-077 (field 17): an ordinary deploy's image comes from the lease's layers. The
@@ -674,15 +787,15 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                 .image
                 .ends_with(&format!("@{}", block.manifest_digest))
             {
-                return Err(
+                return Err(DeployRefusal::from(
                     "the spec's image is not pinned to the digest of its image layers".to_string(),
-                );
+                ));
             }
             if self.image_layers.is_none() {
-                return Err(
+                return Err(DeployRefusal::from(
                     "the spec carries image layers (field 17), and this Agent's image layers source is off"
                         .to_string(),
-                );
+                ));
             }
         }
 
@@ -732,11 +845,11 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         // -- The chain fills the lease-sourced fields (module doc): the
         // spec body's own lease_id/lease_end are overwritten, never trusted.
         if request.workload_id.is_empty() {
-            return Err(
+            return Err(DeployRefusal::from(
                 "the spec carries no workload_id: one lease binds one named workload, and \
                  an empty id would collide across leases in the local state"
-                    .into(),
-            );
+                    .to_string(),
+            ));
         }
         request.lease_id = lease_id.to_string();
         request.lease_end = Some(estimates_lease_end(chain_now_ms, head_number, lease.end));
@@ -755,11 +868,11 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                     .await
                     .map_err(|error| format!("chain read failed: {error}"))?;
                 if limits.gpu_count > i32::from(reserved) {
-                    return Err(format!(
+                    return Err(DeployRefusal::from(format!(
                         "limits.gpu_count {} exceeds the on-chain reservation of {reserved} \
                          GPU(s) for lease {lease_id}",
                         limits.gpu_count
-                    ));
+                    )));
                 }
             }
         }
@@ -795,35 +908,45 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                 .iter()
                 .any(|record| record.phase.consumes_capacity())
         {
-            return Err(format!(
+            return Err(DeployRefusal::from(format!(
                 "lease {lease_id} is confirmed on chain but no local record of it is visible \
                  (lost state or a foreign confirmation): refusing a second deploy"
-            ));
+            )));
         }
         for record in &records {
             if record.workload_id != request.workload_id {
-                return Err(format!(
+                return Err(DeployRefusal::from(format!(
                     "lease {lease_id} is already bound to workload {} on this Agent: one \
                      lease <-> one workload",
                     record.workload_id
-                ));
+                )));
             }
         }
+
+        // The next two checks are for a workload not started yet: a running one's spec passed them, and
+        // the lease's commitment binds the same bytes.
+        let already_running = records
+            .iter()
+            .any(|record| record.phase.consumes_capacity());
 
         // -- ADR-057 Amendment 4, rule 5: the tenant's composite key (field 20),
         // when the spec carries one, is checked against the finalized lease's
         // consumer before the deploy. The spec's commitment already binds the
         // key's bytes. An account whose key is not Ed25519 (sr25519, multisig)
         // cannot match and is refused with that reason.
-        if !request.tenant_public_key.is_empty() {
-            verify_tenant_key(&request.tenant_public_key, &lease.consumer)?;
+        // The key must be the one in force for the consumer. It is read
+        // from the finalized state now: the lease was read at the spec's head, and a read that fails
+        // refuses the spec. A key replaced since the workload started changes nothing for it.
+        if !already_running && !request.tenant_public_key.is_empty() {
+            let signer =
+                agent_chain::rotation::present_key(self.verifier.as_ref(), &lease.consumer)
+                    .await
+                    .map_err(|error| DeployRefusal::from(format!("chain read failed: {error}")))?;
+            verify_tenant_key_in_force(&request.tenant_public_key, &lease.consumer, &signer)?;
         }
 
         // -- The provider's minimum terms, for a workload not yet started: a
         // running one is never refused here.
-        let already_running = records
-            .iter()
-            .any(|record| record.phase.consumes_capacity());
         // RUNNING is written once per container: unless an earlier record
         // already holds the container the deploy returns. A failed first deploy
         // leaves a record with no such container, so its retry still records.
@@ -845,7 +968,7 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             self.executor
                 .check_deploy(&request)
                 .await
-                .map_err(|error| format!("executor refused the deploy: {error}"))?;
+                .map_err(|error| executor_refusal(&error))?;
         }
         let prepared = match request.image_layers.as_ref() {
             Some(block) => {
@@ -889,8 +1012,11 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         // decided only for a spec that passed them, so nothing is created for a refused spec.
         let database_lease = VerifiedDatabaseLease {
             lease_id: lease_id.to_string(),
+            workload_id: request.workload_id.clone(),
             tenant,
             lease_end_unix: request.lease_end.as_ref().map(|t| t.seconds).unwrap_or(0),
+            lease_active: lease_is_active(&lease, head_number),
+            resource_hash: lease.resource_hash,
         };
         if let Some(block) = request.database.as_ref() {
             check_database_within_commitment(block, request.limits.as_ref(), &scheduled, lease_id)?;
@@ -947,12 +1073,12 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                 // DP14: a database placed for this spec is undone when the workload's deploy fails.
                 if let (Some(admission), true) = (self.database.as_deref(), database_created_here) {
                     if let Err(undo) = admission.withdraw(&database_lease).await {
-                        return Err(format!(
+                        return Err(DeployRefusal::from(format!(
                             "executor refused the deploy: {error}; the database could not be withdrawn: {undo}"
-                        ));
+                        )));
                     }
                 }
-                return Err(format!("executor refused the deploy: {error}"));
+                return Err(executor_refusal(&error));
             }
         };
         info!(
@@ -1042,10 +1168,51 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             .workloads_for_lease(&lease_id.to_string())
             .map(|records| !records.is_empty())
             .unwrap_or(true);
-        if !held {
+        // IL13: a function lease has no workload record. Its stored function, or its function waiting
+        // for an image, holds the layers in the same way, so they are not given back.
+        let function_held = self
+            .local_state
+            .functions()
+            .map(|stored| stored.iter().any(|record| record.lease_id == lease_id))
+            .unwrap_or(true);
+        let waiting = self
+            .pending_ties
+            .as_ref()
+            .is_some_and(|ties| ties.holds(lease_id));
+        if !held && !function_held && !waiting {
             prepare.abandoned(lease_id).await;
         }
     }
+}
+
+/// ADR-044 Amendment 10: a spec's composite tenant key is accepted when its Ed25519 half is the key in
+/// force for the lease's consumer. A spec ordered before a key change still carries the account's own half and
+/// is refused with its own reason: the customer orders again. The key bytes are returned for the record.
+pub fn verify_tenant_key_in_force(
+    key: &[u8],
+    consumer: &[u8; 32],
+    signer: &[u8; 32],
+) -> Result<Vec<u8>, String> {
+    let set = agent_core::composite::ParamSet::of_public_key(key).map_err(|_| {
+        format!(
+            "tenant_public_key is {} bytes, not a composite public key",
+            key.len()
+        )
+    })?;
+    if set != agent_core::composite::ParamSet::Composite65 {
+        return Err("tenant_public_key is not the Ed25519 + ML-DSA-65 composite key".into());
+    }
+    if key[..32] == signer[..] {
+        return Ok(key.to_vec());
+    }
+    if key[..32] == consumer[..] {
+        return Err(
+            "the tenant key was replaced after this spec was ordered: the spec carries the account's \
+             old key, so order again"
+                .into(),
+        );
+    }
+    Err("tenant_public_key's Ed25519 half is not the key in force for the lease's consumer".into())
 }
 
 /// ADR-057 Amendment 4, rule 5: the spec's tenant key must be the composite
@@ -1106,7 +1273,7 @@ fn check_limits_within_commitment(
 /// the block-time mirror. Saturating in every direction: a lease whose term
 /// already ran (the watcher's state guard should have caught it) estimates
 /// "now", never a past or wrapped time.
-fn estimates_lease_end(
+pub(crate) fn estimates_lease_end(
     chain_now_ms: u64,
     head_number: u64,
     end_block: u32,
@@ -1440,6 +1607,7 @@ mod tests {
                     egress_mbps: 0,
                     rate_limited: false,
                     lease_end: Some(17_000_003_600),
+                    first_lease_end: None,
                     volume_mounts: Vec::new(),
                     security_group_rules: None,
                     security_groups_applied: false,
@@ -1493,7 +1661,10 @@ mod tests {
             .restart_kept("tenant-wl-1", [0x22; 32])
             .await
             .expect_err("refused");
-        assert!(refusal.contains("its escrow is refused"), "{refusal}");
+        assert!(
+            refusal.to_string().contains("its escrow is refused"),
+            "{refusal}"
+        );
         assert_eq!(executor.0.lock().unwrap().len(), 1);
     }
 
@@ -1520,7 +1691,10 @@ mod tests {
             .on_verified_spec(verified(spec_bytes("tenant-wl-1", 1.0, 256)))
             .await
             .expect_err("refused");
-        assert!(refusal.contains("its escrow is refused"), "{refusal}");
+        assert!(
+            refusal.to_string().contains("its escrow is refused"),
+            "{refusal}"
+        );
         assert!(executor.deploys.lock().unwrap().is_empty());
     }
 
@@ -1671,6 +1845,171 @@ mod tests {
         );
     }
 
+    /// ADR-058: an admission that is closed to new databases (a prerequisite is missing).
+    struct ClosedAdmission {
+        admitted: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl DatabaseAdmission for ClosedAdmission {
+        async fn admit(
+            &self,
+            _block: &DatabaseBlock,
+            _lease: &VerifiedDatabaseLease,
+            _secrets: &[crate::proto::SecretFile],
+        ) -> Result<AdmittedDatabase, String> {
+            self.admitted
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(AdmittedDatabase {
+                created_here: true,
+                container_id: "managed-closed".to_string(),
+            })
+        }
+        async fn withdraw(&self, _lease: &VerifiedDatabaseLease) -> Result<(), String> {
+            Ok(())
+        }
+        fn serves_held(&self, _block: &DatabaseBlock, _lease: &VerifiedDatabaseLease) -> bool {
+            false
+        }
+        fn accepting_new(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn dp_gate_a_closed_gate_refuses_a_new_database_before_anything_is_admitted() {
+        let admission = ClosedAdmission {
+            admitted: std::sync::atomic::AtomicBool::new(false),
+        };
+        let lease = VerifiedDatabaseLease {
+            lease_id: "lease-closed".to_string(),
+            workload_id: "closed-workload".to_string(),
+            tenant: agent_core::TenantAccount::from_committed_lease([0x33; 32]),
+            lease_end_unix: i64::MAX,
+            lease_active: true,
+            resource_hash: [0x44; 32],
+        };
+        let block = DatabaseBlock::default();
+        let refused = decide_database_block(Some(&admission), Some(&block), &lease, &[])
+            .await
+            .expect_err("a closed gate must refuse");
+        assert!(refused.contains("prerequisite is missing"), "{refused}");
+        assert!(
+            !admission.admitted.load(std::sync::atomic::Ordering::SeqCst),
+            "nothing is admitted while the gate is closed"
+        );
+    }
+
+    /// DP20: the lease of a first deploy is still Created, so that is what a retry after a failed first
+    /// deploy reads. An ended, disputed or abandoned lease (its end moved back) is not live.
+    #[test]
+    fn dp20_a_lease_is_live_while_created_or_active_and_before_its_end() {
+        let VerifiedSpec {
+            mut lease,
+            head_number,
+            ..
+        } = verified(Vec::new());
+        assert_eq!(lease.state, LeaseState::Created);
+        assert!(lease_is_active(&lease, head_number));
+        for (state, live) in [
+            (LeaseState::Active, true),
+            (LeaseState::Completed, false),
+            (LeaseState::Expired, false),
+            (LeaseState::Disputed, false),
+        ] {
+            lease.state = state;
+            assert_eq!(lease_is_active(&lease, head_number), live, "{state:?}");
+        }
+        lease.state = LeaseState::Created;
+        lease.end = head_number as u32;
+        assert!(!lease_is_active(&lease, head_number));
+    }
+
+    /// ADR-058, switch off: the admission takes no new database, and serves a held one from its record.
+    struct SwitchOffFake {
+        admitted: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl DatabaseAdmission for SwitchOffFake {
+        async fn admit(
+            &self,
+            _block: &DatabaseBlock,
+            _lease: &VerifiedDatabaseLease,
+            _secrets: &[crate::proto::SecretFile],
+        ) -> Result<AdmittedDatabase, String> {
+            self.admitted
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(AdmittedDatabase {
+                created_here: false,
+                container_id: "managed-held".to_string(),
+            })
+        }
+        async fn withdraw(&self, _lease: &VerifiedDatabaseLease) -> Result<(), String> {
+            Ok(())
+        }
+        fn accepting_new(&self) -> bool {
+            false
+        }
+        fn serves_held(&self, _block: &DatabaseBlock, lease: &VerifiedDatabaseLease) -> bool {
+            lease.lease_id == "lease-held"
+        }
+        fn closed_reason(&self) -> String {
+            "managed databases are off on this Agent (ADR-058): nothing was created".into()
+        }
+    }
+
+    fn switch_off_lease(lease_id: &str) -> VerifiedDatabaseLease {
+        VerifiedDatabaseLease {
+            lease_id: lease_id.to_string(),
+            workload_id: "switch-off-workload".to_string(),
+            tenant: agent_core::TenantAccount::from_committed_lease([0x55; 32]),
+            lease_end_unix: i64::MAX,
+            lease_active: true,
+            resource_hash: [0x66; 32],
+        }
+    }
+
+    #[tokio::test]
+    async fn dp_switch_off_serves_a_held_database_and_refuses_a_new_one() {
+        let admission = SwitchOffFake {
+            admitted: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let block = DatabaseBlock::default();
+
+        // A held lease is answered from its record: the admission is asked, and its container comes back.
+        let held = decide_database_block(
+            Some(&admission),
+            Some(&block),
+            &switch_off_lease("lease-held"),
+            &[],
+        )
+        .await
+        .expect("a held database is served with the switch off")
+        .expect("its container");
+        assert_eq!(held.container_id, "managed-held");
+        assert!(!held.created_here);
+        assert_eq!(
+            admission.admitted.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        // A lease that holds nothing is refused with the switch off, and nothing is admitted.
+        let refused = decide_database_block(
+            Some(&admission),
+            Some(&block),
+            &switch_off_lease("lease-new"),
+            &[],
+        )
+        .await
+        .expect_err("a new database is refused with the switch off");
+        assert!(refused.contains("managed databases are off"), "{refused}");
+        assert_eq!(
+            admission.admitted.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+
     /// The managed database's admission in the delivery test: it names one container.
     struct FakeAdmission;
 
@@ -1689,6 +2028,9 @@ mod tests {
         }
         async fn withdraw(&self, _lease: &VerifiedDatabaseLease) -> Result<(), String> {
             Ok(())
+        }
+        fn serves_held(&self, _block: &DatabaseBlock, _lease: &VerifiedDatabaseLease) -> bool {
+            false
         }
     }
 
@@ -2020,6 +2362,7 @@ mod tests {
                     egress_mbps: 0,
                     rate_limited: false,
                     lease_end: Some(17_000_003_600),
+                    first_lease_end: None,
                     volume_mounts: Vec::new(),
                     security_group_rules: None,
                     security_groups_applied: false,
@@ -2038,6 +2381,21 @@ mod tests {
             attestor.0.lock().unwrap().is_empty(),
             "a deploy over an existing record writes no RUNNING"
         );
+
+        // The customer's key was replaced since the workload started: it is not refused.
+        let spec = spec_bytes("tenant-wl-1", 1.5, 256);
+        let mut request = DeployRequest::decode(&spec[SPEC_SALT_LEN..]).expect("decode");
+        request.tenant_public_key = agent_core::composite::CompositeKeyPair::generate(
+            agent_core::composite::ParamSet::Composite65,
+        )
+        .expect("key")
+        .public_key();
+        let mut keyed = spec[..SPEC_SALT_LEN].to_vec();
+        keyed.append(&mut request.encode_to_vec());
+        handler
+            .on_verified_spec(verified(keyed))
+            .await
+            .expect("a running workload keeps its key");
     }
 
     #[tokio::test]
@@ -2069,6 +2427,7 @@ mod tests {
                     egress_mbps: 0,
                     rate_limited: false,
                     lease_end: Some(17_000_003_600),
+                    first_lease_end: None,
                     volume_mounts: Vec::new(),
                     security_group_rules: None,
                     security_groups_applied: false,
@@ -2212,7 +2571,7 @@ mod tests {
             .on_verified_spec(verified_on(2, function_spec(&pinned('b'), 128, 0)))
             .await
             .expect_err("the second is over the count cap");
-        assert!(err.contains("cap of 1"), "{err}");
+        assert!(err.to_string().contains("cap of 1"), "{err}");
         assert_eq!(
             registry.registered.lock().unwrap().len(),
             1,
@@ -2244,12 +2603,15 @@ mod tests {
             .on_verified_spec(verified_on(2, function_spec(&pinned('b'), 128, 0)))
             .await
             .expect_err("1024 + 512 is over 1200 MB");
-        assert!(err.contains("over its cap of 1200"), "{err}");
+        assert!(err.to_string().contains("over its cap of 1200"), "{err}");
         let alone = handler
             .on_verified_spec(verified_on(3, function_spec(&pinned('c'), 400, 0)))
             .await
             .expect_err("one function over the total cap is refused by itself");
-        assert!(alone.contains("over its cap of 1200"), "{alone}");
+        assert!(
+            alone.to_string().contains("over its cap of 1200"),
+            "{alone}"
+        );
         assert_eq!(registry.registered.lock().unwrap().len(), 1);
     }
 
@@ -2274,7 +2636,7 @@ mod tests {
             .on_verified_spec(short)
             .await
             .expect_err("256 MB x 4 slots is over a 512 MB commitment");
-        assert!(err.contains("x 4 slots"), "{err}");
+        assert!(err.to_string().contains("x 4 slots"), "{err}");
         assert!(registry.registered.lock().unwrap().is_empty());
     }
 
@@ -2292,7 +2654,7 @@ mod tests {
             .on_verified_spec(verified_on(1, function_spec(&pinned('a'), 128, 0)))
             .await
             .expect_err("no caps: refused");
-        assert!(err.contains("need both"), "{err}");
+        assert!(err.to_string().contains("need both"), "{err}");
         assert!(registry.registered.lock().unwrap().is_empty());
     }
 
@@ -2342,7 +2704,7 @@ mod tests {
             .on_verified_spec(verified(function_spec(&pinned('f'), 256, 0)))
             .await
             .expect_err("a confirmed lease with no stored function is refused");
-        assert!(err.contains("no stored function"), "{err}");
+        assert!(err.to_string().contains("no stored function"), "{err}");
         assert!(registry.registered.lock().unwrap().is_empty());
     }
 
@@ -2394,7 +2756,7 @@ mod tests {
 
     /// ADR-077 field 17: a fixed answer from the layers, and the digests it was asked for.
     struct PrepareDouble {
-        answer: Result<String, String>,
+        answer: Result<String, DeployRefusal>,
         asked: std::sync::Mutex<Vec<String>>,
         released: std::sync::Mutex<Vec<(u64, bool)>>,
         abandoned: std::sync::Mutex<Vec<u64>>,
@@ -2407,7 +2769,7 @@ mod tests {
             _tenant: agent_core::TenantAccount,
             _lease_id: u64,
             manifest_digest: &str,
-        ) -> Result<String, String> {
+        ) -> Result<String, DeployRefusal> {
             self.asked.lock().unwrap().push(manifest_digest.to_string());
             self.answer.clone()
         }
@@ -2490,7 +2852,145 @@ mod tests {
             )))
             .await
             .expect_err("the source is off");
-        assert!(refused.contains("source is off"), "{refused}");
+        assert!(refused.to_string().contains("source is off"), "{refused}");
+        assert!(executor.deploys.lock().unwrap().is_empty());
+    }
+
+    fn mixed_layers_spec(digest: &str, function: bool, database: bool) -> Vec<u8> {
+        let request = DeployRequest {
+            workload_id: "tenant-wl-il31".to_string(),
+            image: format!("registry.example/app@{digest}"),
+            image_layers: Some(crate::proto::ImageLayers {
+                manifest_digest: digest.to_string(),
+            }),
+            function: function.then(Default::default),
+            database: database.then(Default::default),
+            ..Default::default()
+        };
+        let mut spec = vec![0x5au8; SPEC_SALT_LEN];
+        spec.extend_from_slice(&request.encode_to_vec());
+        spec
+    }
+
+    /// DP18: a database block whose only sub-field is one the block does not define is refused
+    /// by name, before the database gate reads the block. Raw wire bytes: the spec's payload is the
+    /// request (workload id, image) then field 19 holding just field 14 = 1.
+    #[tokio::test]
+    async fn dp18_a_database_block_with_an_undefined_sub_field_is_refused_by_name() {
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let handler: &dyn VerifiedSpecHandler = &handler;
+        let request = DeployRequest {
+            workload_id: "tenant-wl-dp18".to_string(),
+            image: format!("registry.example/app@sha256:{}", "e".repeat(64)),
+            ..Default::default()
+        };
+        let mut payload = request.encode_to_vec();
+        // tag 19 wire 2 (0x9a 0x01), length 2, then field 14 varint 1 (0x70 0x01).
+        payload.extend_from_slice(&[0x9a, 0x01, 0x02, 0x70, 0x01]);
+        let mut spec = vec![0x5au8; SPEC_SALT_LEN];
+        spec.extend_from_slice(&payload);
+        let refused = handler
+            .on_verified_spec(verified(spec))
+            .await
+            .expect_err("an undefined sub-field is refused");
+        assert!(refused.reason().contains("field 14"), "{refused}");
+        assert!(refused.reason().contains("database block"), "{refused}");
+        assert!(executor.deploys.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn il31_layers_with_a_function_block_are_refused_before_the_layers_are_read() {
+        let digest = format!("sha256:{}", "e".repeat(64));
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let prepare = Arc::new(PrepareDouble {
+            answer: Ok("127.0.0.1:5055/app@x".to_string()),
+            asked: std::sync::Mutex::new(Vec::new()),
+            released: std::sync::Mutex::new(Vec::new()),
+            abandoned: std::sync::Mutex::new(Vec::new()),
+        });
+        let handler = handler.with_image_layers(prepare.clone());
+        let handler: &dyn VerifiedSpecHandler = &handler;
+        let refused = handler
+            .on_verified_spec(verified(mixed_layers_spec(&digest, true, false)))
+            .await
+            .expect_err("the mix is refused");
+        assert!(
+            refused.reason().contains("this mix is refused"),
+            "{refused}"
+        );
+        assert!(refused.reason().contains("field 18"), "{refused}");
+        assert!(
+            prepare.asked.lock().unwrap().is_empty(),
+            "the layers are not read"
+        );
+        assert!(executor.deploys.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn il31_layers_with_a_database_block_are_refused_before_the_layers_are_read() {
+        let digest = format!("sha256:{}", "e".repeat(64));
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let prepare = Arc::new(PrepareDouble {
+            answer: Ok("127.0.0.1:5055/app@x".to_string()),
+            asked: std::sync::Mutex::new(Vec::new()),
+            released: std::sync::Mutex::new(Vec::new()),
+            abandoned: std::sync::Mutex::new(Vec::new()),
+        });
+        let handler = handler.with_image_layers(prepare.clone());
+        let handler: &dyn VerifiedSpecHandler = &handler;
+        let refused = handler
+            .on_verified_spec(verified(mixed_layers_spec(&digest, false, true)))
+            .await
+            .expect_err("the mix is refused");
+        assert!(
+            refused.reason().contains("this mix is refused"),
+            "{refused}"
+        );
+        assert!(refused.reason().contains("field 19"), "{refused}");
+        assert!(
+            prepare.asked.lock().unwrap().is_empty(),
+            "the layers are not read"
+        );
+        assert!(executor.deploys.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_spec_with_volumes_and_a_function_block_is_refused() {
+        let request = DeployRequest {
+            workload_id: "tenant-wl-vol".to_string(),
+            image: "registry.example/app@sha256:abc".to_string(),
+            function: Some(Default::default()),
+            volumes: vec![crate::proto::VolumeAttachment {
+                volume_id: "33333333-3333-3333-3333-333333333333".to_string(),
+                mount_path: "/data".to_string(),
+                read_only: false,
+            }],
+            ..Default::default()
+        };
+        let mut spec = vec![0x5au8; SPEC_SALT_LEN];
+        spec.extend_from_slice(&request.encode_to_vec());
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let handler: &dyn VerifiedSpecHandler = &handler;
+        let refused = handler
+            .on_verified_spec(verified(spec))
+            .await
+            .expect_err("the volumes would not be mounted");
+        assert!(
+            refused.reason().contains("not mounted in a function"),
+            "{refused}"
+        );
         assert!(executor.deploys.lock().unwrap().is_empty());
     }
 
@@ -2517,7 +3017,7 @@ mod tests {
             )))
             .await
             .expect_err("the digests differ");
-        assert!(refused.contains("not pinned"), "{refused}");
+        assert!(refused.to_string().contains("not pinned"), "{refused}");
         assert!(prepare.asked.lock().unwrap().is_empty());
         assert!(executor.deploys.lock().unwrap().is_empty());
     }
@@ -2530,7 +3030,9 @@ mod tests {
         });
         let (handler, _dir) = handler(Arc::clone(&executor), 0);
         let prepare = Arc::new(PrepareDouble {
-            answer: Err("the image layers are not here yet, tried again".to_string()),
+            answer: Err(DeployRefusal::Later(
+                "the image layers are not here yet, tried again".to_string(),
+            )),
             asked: std::sync::Mutex::new(Vec::new()),
             released: std::sync::Mutex::new(Vec::new()),
             abandoned: std::sync::Mutex::new(Vec::new()),
@@ -2544,7 +3046,7 @@ mod tests {
             )))
             .await
             .expect_err("not yet");
-        assert!(refused.contains("not here yet"), "{refused}");
+        assert!(refused.to_string().contains("not here yet"), "{refused}");
         assert!(executor.deploys.lock().unwrap().is_empty());
     }
 
@@ -2596,6 +3098,35 @@ mod tests {
         // Without the layers source there is nothing to give back.
         let (plain, _dir2) = self::handler(Arc::clone(&executor), 0);
         plain.on_abandoned(77).await;
+    }
+
+    #[tokio::test]
+    async fn il13_an_abandoned_function_lease_keeps_its_layers() {
+        let executor = Arc::new(RecordingExecutor {
+            deploys: std::sync::Mutex::new(Vec::new()),
+        });
+        let (handler, _dir) = handler(Arc::clone(&executor), 0);
+        let prepare = Arc::new(PrepareDouble {
+            answer: Ok("127.0.0.1:5055/app@x".to_string()),
+            asked: std::sync::Mutex::new(Vec::new()),
+            released: std::sync::Mutex::new(Vec::new()),
+            abandoned: std::sync::Mutex::new(Vec::new()),
+        });
+        let handler = handler.with_image_layers(prepare.clone());
+        handler
+            .local_state
+            .store_function(&agent_core::local_state::StoredFunction {
+                lease_id: 78,
+                image_digest: format!("sha256:{}", "a".repeat(64)),
+                memory_mb: 128,
+                max_duration_ms: 1000,
+                lease_end_unix: u64::MAX,
+            })
+            .unwrap();
+        handler.on_abandoned(78).await;
+        assert!(prepare.abandoned.lock().unwrap().is_empty());
+        handler.on_abandoned(79).await;
+        assert_eq!(*prepare.abandoned.lock().unwrap(), vec![79]);
     }
 
     #[tokio::test]
@@ -2671,8 +3202,11 @@ mod tests {
             }])))
             .await
             .expect_err("a bad name must refuse");
-        assert!(error.contains("secrets are refused"), "got: {error}");
-        assert!(!error.contains("CANARY-VALUE-123"));
+        assert!(
+            error.to_string().contains("secrets are refused"),
+            "got: {error}"
+        );
+        assert!(!error.to_string().contains("CANARY-VALUE-123"));
         assert!(executor.deploys.lock().unwrap().is_empty());
 
         // A valid set is handed to the executor with the request.
@@ -2739,13 +3273,13 @@ mod tests {
             .on_verified_spec(verified(spec_bytes("tenant-wl-2", 3.0, 256)))
             .await
             .expect_err("over-commitment must refuse");
-        assert!(error.contains("millicores"), "got: {error}");
+        assert!(error.to_string().contains("millicores"), "got: {error}");
         // RAM over the committed record.
         let error = handler
             .on_verified_spec(verified(spec_bytes("tenant-wl-2", 1.0, 1024)))
             .await
             .expect_err("over-commitment must refuse");
-        assert!(error.contains("memory_mb"), "got: {error}");
+        assert!(error.to_string().contains("memory_mb"), "got: {error}");
         // At the bound: accepted (the boundary must not refuse legitimate
         // deploys -- check 3's own liveness note, mirrored).
         handler
@@ -2766,7 +3300,10 @@ mod tests {
             .on_verified_spec(verified(spec_bytes("tenant-wl-4", 1.0, 256)))
             .await
             .expect_err("a foreign confirmation must refuse");
-        assert!(error.contains("confirmed on chain"), "got: {error}");
+        assert!(
+            error.to_string().contains("confirmed on chain"),
+            "got: {error}"
+        );
         assert!(executor.deploys.lock().unwrap().is_empty());
     }
 
@@ -2783,7 +3320,7 @@ mod tests {
             .on_verified_spec(verified(vec![0xa5; 10]))
             .await
             .expect_err("short spec must refuse");
-        assert!(error.contains("salt prefix"), "got: {error}");
+        assert!(error.to_string().contains("salt prefix"), "got: {error}");
         // Salt + garbage payload: not a DeployRequest.
         let mut bad = vec![0xa5u8; SPEC_SALT_LEN];
         bad.extend_from_slice(&[0xff, 0xff, 0xff, 0xff]);
@@ -2791,7 +3328,7 @@ mod tests {
             .on_verified_spec(verified(bad))
             .await
             .expect_err("garbage payload must refuse");
-        assert!(error.contains("DeployRequest"), "got: {error}");
+        assert!(error.to_string().contains("DeployRequest"), "got: {error}");
         // A payload with no workload_id.
         let request = DeployRequest {
             image: "x".to_string(),
@@ -2803,7 +3340,7 @@ mod tests {
             .on_verified_spec(verified(no_id))
             .await
             .expect_err("no workload_id must refuse");
-        assert!(error.contains("workload_id"), "got: {error}");
+        assert!(error.to_string().contains("workload_id"), "got: {error}");
         assert!(executor.deploys.lock().unwrap().is_empty());
     }
 
@@ -2823,8 +3360,48 @@ mod tests {
 
 #[cfg(test)]
 mod tenant_key_tests {
-    use super::verify_tenant_key;
+    use super::{verify_tenant_key, verify_tenant_key_in_force};
     use agent_core::composite::{CompositeKeyPair, ParamSet};
+
+    #[test]
+    fn a_spec_under_the_key_in_force_is_accepted() {
+        let pair = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let key = pair.public_key();
+        let consumer = [0x22u8; 32];
+        let signer: [u8; 32] = key[..32].try_into().unwrap();
+        assert_eq!(
+            verify_tenant_key_in_force(&key, &consumer, &signer).unwrap(),
+            key
+        );
+    }
+
+    #[test]
+    fn a_spec_ordered_before_a_key_change_is_refused_with_its_own_reason() {
+        // The account's own key carried the spec; the consumer has since rotated to another key.
+        let pair = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let key = pair.public_key();
+        let consumer: [u8; 32] = key[..32].try_into().unwrap();
+        let new_key = [0x99u8; 32];
+        let err = verify_tenant_key_in_force(&key, &consumer, &new_key).unwrap_err();
+        assert!(
+            err.contains("replaced after this spec was ordered"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_spec_under_neither_the_account_nor_the_key_in_force_is_refused() {
+        let pair = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let err =
+            verify_tenant_key_in_force(&pair.public_key(), &[1u8; 32], &[2u8; 32]).unwrap_err();
+        assert!(err.contains("not the key in force"), "{err}");
+    }
+
+    #[test]
+    fn a_key_of_the_wrong_length_is_refused_in_force_too() {
+        let err = verify_tenant_key_in_force(&[1u8; 40], &[0u8; 32], &[0u8; 32]).unwrap_err();
+        assert!(err.contains("not a composite public key"), "{err}");
+    }
 
     #[test]
     fn a_composite_key_whose_ed25519_half_is_the_consumer_is_accepted() {
@@ -2839,12 +3416,493 @@ mod tenant_key_tests {
         let pair = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
         let other = [9u8; 32];
         let err = verify_tenant_key(&pair.public_key(), &other).unwrap_err();
-        assert!(err.contains("not the lease consumer account"), "{err}");
+        assert!(
+            err.to_string().contains("not the lease consumer account"),
+            "{err}"
+        );
     }
 
     #[test]
     fn a_key_of_the_wrong_length_is_refused() {
         let err = verify_tenant_key(&[1u8; 40], &[0u8; 32]).unwrap_err();
-        assert!(err.contains("not a composite public key"), "{err}");
+        assert!(
+            err.to_string().contains("not a composite public key"),
+            "{err}"
+        );
+    }
+}
+
+/// ADR-052 amendment 2, stage 1: report-only is off unless the provider sets it to "true".
+fn image_signature_report_enabled() -> bool {
+    std::env::var("OPENINFRA_AGENT_IMAGE_SIGNATURE_REPORT")
+        .map(|value| value.trim() == "true")
+        .unwrap_or(false)
+}
+
+/// The most signatures one spec's report checks. The rest are counted in the line, not checked.
+const MAX_REPORTED_SIGNATURES: usize = 4;
+
+/// The digest of a pinned reference and whether it has the only accepted form,
+/// `name@sha256:<64 lowercase hex>` with one `@`. Nothing else of the reference is ever logged: it is the
+/// tenant's text, and no check has read it yet.
+fn report_digest(image: &str) -> Option<&str> {
+    let (name, digest) = image.split_once('@')?;
+    (!name.is_empty() && agent_core::image_signature::image_digest_bytes(digest).is_ok())
+        .then_some(digest)
+}
+
+/// Logs one line on what the carried signatures say about the image's digest. Report only: nothing here
+/// refuses the spec, and the work and the line are bounded whatever the spec carries.
+fn report_carried_signatures(lease_id: u64, request: &DeployRequest) {
+    let carried = request.image_signatures.len();
+    let Some(digest) = report_digest(&request.image) else {
+        info!(
+            lease_id,
+            carried, "image signatures (report only): the image is not pinned by one digest, nothing is checked"
+        );
+        return;
+    };
+    let checked: Vec<(&[u8], &[u8])> = request
+        .image_signatures
+        .iter()
+        .take(MAX_REPORTED_SIGNATURES)
+        .map(|sig| {
+            (
+                sig.publisher_public_key.as_slice(),
+                sig.signature.as_slice(),
+            )
+        })
+        .collect();
+    let mut outcomes: Vec<String> =
+        agent_core::image_signature::report_signatures(digest, &checked)
+            .into_iter()
+            .zip(&checked)
+            .map(|(outcome, (key, _))| {
+                let signer = agent_core::composite::short_id_of_bytes(key);
+                format!("{} by {}", outcome.label(), hex::encode(&signer[..8]))
+            })
+            .collect();
+    if outcomes.is_empty() {
+        outcomes.push("unsigned (the spec carries none)".to_string());
+    }
+    info!(
+        lease_id,
+        digest,
+        carried,
+        outcomes = outcomes.join("; "),
+        "image signatures (report only, ADR-052 amendment 2): this refuses nothing; \"valid\" means the signature matches the key attached to it, it is not a check of who signed"
+    );
+}
+
+/// ADR-052 amendment 2, stage 2: enforcement is off unless the provider sets it to "true". Off, a
+/// spec with a signer policy is refused before any pull, and report-only changes nothing about it.
+fn image_signature_enforce_enabled() -> bool {
+    std::env::var("OPENINFRA_AGENT_IMAGE_SIGNATURE_ENFORCE")
+        .map(|value| value.trim() == "true")
+        .unwrap_or(false)
+}
+
+/// The refusal of a policy where amendment 2 does not cover the image: databases, VMs and the push path.
+pub(crate) const SIGNATURE_REASON_KIND: &str =
+    "image signatures are not checked for this kind of workload";
+
+/// The three refusal reasons of amendment 2, in the order an enforcing Agent tells them apart.
+const SIGNATURE_REASON_NONE: &str = "the spec requires an image signature and carries none";
+const SIGNATURE_REASON_NOT_NAMED: &str = "no signature is by a signer the spec names";
+const SIGNATURE_REASON_NOT_VALID: &str =
+    "the signature of a named signer is missing or does not verify for this digest";
+
+/// ADR-052 amendment 2, stage 2: checks a spec's signer policy before any pull and before the
+/// payment. A policy is never report-only: a provider that does not enforce refuses it. Without a
+/// policy the spec runs as today.
+fn enforce_signer_policy(request: &DeployRequest, enforcing: bool) -> Result<(), DeployRefusal> {
+    use crate::proto::image_signer_policy::Mode;
+    let refuse = |reason: &str| Err(DeployRefusal::from(reason.to_string()));
+    let Some(policy) = request.image_signer_policy.as_ref() else {
+        return Ok(());
+    };
+    // A VM boots its disk image, and `image` is ignored for it: a signature over `image` would say
+    // nothing about what runs.
+    if request.database.is_some()
+        || request.vm.is_some()
+        || request.runtime == crate::proto::Runtime::Vm as i32
+    {
+        return refuse(SIGNATURE_REASON_KIND);
+    }
+    if !enforcing {
+        return refuse("this provider does not check image signatures");
+    }
+    let is_any = policy.mode == Mode::Any as i32;
+    let is_all = policy.mode == Mode::All as i32;
+    if !is_any && !is_all {
+        return refuse("the signer policy's mode is not any or all");
+    }
+    let ids = &policy.signer_key_ids;
+    if ids.is_empty() || ids.len() > MAX_REPORTED_SIGNATURES {
+        return refuse("the signer policy must name one to four signers");
+    }
+    for (index, id) in ids.iter().enumerate() {
+        if id.len() != 32 {
+            return refuse("a signer key id in the policy is not 32 bytes");
+        }
+        if ids[..index].contains(id) {
+            return refuse("the signer policy names a signer twice");
+        }
+    }
+    if request.image_signatures.len() > MAX_REPORTED_SIGNATURES {
+        return refuse("with a signer policy, a spec carries at most four signatures");
+    }
+    // The image that will run: a function runs its block's image, never `image`.
+    let image = match request.function.as_ref() {
+        Some(function) => &function.image_digest,
+        None => &request.image,
+    };
+    let Some(digest) = report_digest(image) else {
+        return refuse(
+            "the image is not pinned by one digest, so its signatures cannot be checked",
+        );
+    };
+    if request.image_signatures.is_empty() {
+        return refuse(SIGNATURE_REASON_NONE);
+    }
+    // A signature by a key the policy does not name is ignored, in both modes.
+    let named: Vec<(Vec<u8>, &[u8], &[u8])> = request
+        .image_signatures
+        .iter()
+        .map(|sig| {
+            let key_id = agent_core::composite::short_id_of_bytes(&sig.publisher_public_key);
+            (
+                key_id.to_vec(),
+                sig.publisher_public_key.as_slice(),
+                sig.signature.as_slice(),
+            )
+        })
+        .filter(|(key_id, _, _)| ids.iter().any(|id| id.as_slice() == key_id.as_slice()))
+        .collect();
+    if named.is_empty() {
+        return refuse(SIGNATURE_REASON_NOT_NAMED);
+    }
+    let verified_for = |id: &Vec<u8>| {
+        named.iter().any(|(key_id, key, signature)| {
+            key_id.as_slice() == id.as_slice()
+                && agent_core::image_signature::verify_image_signature(key, digest, signature)
+                    .is_ok()
+        })
+    };
+    let satisfied = if is_any {
+        ids.iter().any(verified_for)
+    } else {
+        ids.iter().all(verified_for)
+    };
+    if satisfied {
+        Ok(())
+    } else {
+        refuse(SIGNATURE_REASON_NOT_VALID)
+    }
+}
+
+#[cfg(test)]
+mod signer_policy_tests {
+    use super::*;
+    use crate::proto::image_signer_policy::Mode;
+    use crate::proto::{ImageSignature, ImageSignerPolicy};
+    use agent_core::composite::{CompositeKeyPair, ParamSet};
+    use agent_core::image_signature::sign_image_digest;
+
+    const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const OTHER_DIGEST: &str =
+        "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+    fn key() -> CompositeKeyPair {
+        CompositeKeyPair::generate(ParamSet::Composite65).expect("generate key")
+    }
+
+    fn signed_by(key: &CompositeKeyPair, digest: &str) -> ImageSignature {
+        ImageSignature {
+            publisher_public_key: key.public_key(),
+            signature: sign_image_digest(key, digest).expect("sign"),
+        }
+    }
+
+    fn key_id(key: &CompositeKeyPair) -> Vec<u8> {
+        agent_core::composite::short_id_of_bytes(&key.public_key()).to_vec()
+    }
+
+    fn policy(mode: Mode, ids: Vec<Vec<u8>>) -> ImageSignerPolicy {
+        ImageSignerPolicy {
+            mode: mode as i32,
+            signer_key_ids: ids,
+        }
+    }
+
+    fn request(
+        policy: Option<ImageSignerPolicy>,
+        signatures: Vec<ImageSignature>,
+    ) -> DeployRequest {
+        DeployRequest {
+            image: format!("registry.example/app@{DIGEST}"),
+            image_signatures: signatures,
+            image_signer_policy: policy,
+            ..Default::default()
+        }
+    }
+
+    fn refusal(request: &DeployRequest, enforcing: bool) -> Option<String> {
+        enforce_signer_policy(request, enforcing)
+            .err()
+            .map(|refusal| refusal.to_string())
+    }
+
+    #[test]
+    fn a_spec_without_a_policy_is_never_refused() {
+        assert_eq!(refusal(&request(None, vec![]), true), None);
+        assert_eq!(refusal(&request(None, vec![]), false), None);
+    }
+
+    #[test]
+    fn a_provider_that_does_not_enforce_refuses_any_policy() {
+        let signer = key();
+        let req = request(
+            Some(policy(Mode::Any, vec![key_id(&signer)])),
+            vec![signed_by(&signer, DIGEST)],
+        );
+        assert!(refusal(&req, false)
+            .expect("refused")
+            .contains("this provider does not check image signatures"));
+    }
+
+    #[test]
+    fn a_valid_signature_by_a_named_signer_passes_in_both_modes() {
+        let (a, b) = (key(), key());
+        let ids = vec![key_id(&a), key_id(&b)];
+        let any = request(
+            Some(policy(Mode::Any, ids.clone())),
+            vec![signed_by(&a, DIGEST)],
+        );
+        assert_eq!(refusal(&any, true), None);
+        let all = request(
+            Some(policy(Mode::All, ids)),
+            vec![signed_by(&a, DIGEST), signed_by(&b, DIGEST)],
+        );
+        assert_eq!(refusal(&all, true), None);
+    }
+
+    #[test]
+    fn no_signature_is_the_first_reason() {
+        let signer = key();
+        let req = request(Some(policy(Mode::Any, vec![key_id(&signer)])), vec![]);
+        assert_eq!(refusal(&req, true).as_deref(), Some(SIGNATURE_REASON_NONE));
+    }
+
+    #[test]
+    fn only_another_key_is_the_second_reason() {
+        let (named, other) = (key(), key());
+        let req = request(
+            Some(policy(Mode::Any, vec![key_id(&named)])),
+            vec![signed_by(&other, DIGEST)],
+        );
+        assert_eq!(
+            refusal(&req, true).as_deref(),
+            Some(SIGNATURE_REASON_NOT_NAMED)
+        );
+    }
+
+    #[test]
+    fn a_signature_for_another_digest_is_the_third_reason_and_the_right_key_passes() {
+        let signer = key();
+        let bad = request(
+            Some(policy(Mode::Any, vec![key_id(&signer)])),
+            vec![signed_by(&signer, OTHER_DIGEST)],
+        );
+        assert_eq!(
+            refusal(&bad, true).as_deref(),
+            Some(SIGNATURE_REASON_NOT_VALID)
+        );
+        let good = request(
+            Some(policy(Mode::Any, vec![key_id(&signer)])),
+            vec![signed_by(&signer, DIGEST)],
+        );
+        assert_eq!(refusal(&good, true), None);
+    }
+
+    #[test]
+    fn all_needs_every_named_signer() {
+        let (a, b) = (key(), key());
+        let req = request(
+            Some(policy(Mode::All, vec![key_id(&a), key_id(&b)])),
+            vec![signed_by(&a, DIGEST)],
+        );
+        assert_eq!(
+            refusal(&req, true).as_deref(),
+            Some(SIGNATURE_REASON_NOT_VALID)
+        );
+    }
+
+    #[test]
+    fn a_bad_signature_does_not_hide_a_good_one() {
+        let (a, other) = (key(), key());
+        let req = request(
+            Some(policy(Mode::Any, vec![key_id(&a)])),
+            vec![signed_by(&other, DIGEST), signed_by(&a, DIGEST)],
+        );
+        assert_eq!(refusal(&req, true), None);
+    }
+
+    #[test]
+    fn malformed_policies_and_too_many_signatures_are_refused() {
+        let signer = key();
+        let unknown_mode = request(
+            Some(ImageSignerPolicy {
+                mode: 0,
+                signer_key_ids: vec![key_id(&signer)],
+            }),
+            vec![signed_by(&signer, DIGEST)],
+        );
+        assert!(refusal(&unknown_mode, true)
+            .expect("refused")
+            .contains("not any or all"));
+        let short_id = request(
+            Some(policy(Mode::Any, vec![vec![1, 2, 3]])),
+            vec![signed_by(&signer, DIGEST)],
+        );
+        assert!(refusal(&short_id, true)
+            .expect("refused")
+            .contains("not 32 bytes"));
+        let empty = request(
+            Some(policy(Mode::Any, vec![])),
+            vec![signed_by(&signer, DIGEST)],
+        );
+        assert!(refusal(&empty, true)
+            .expect("refused")
+            .contains("one to four"));
+        let five: Vec<ImageSignature> = (0..5).map(|_| signed_by(&signer, DIGEST)).collect();
+        let many = request(Some(policy(Mode::Any, vec![key_id(&signer)])), five);
+        assert!(refusal(&many, true)
+            .expect("refused")
+            .contains("at most four"));
+    }
+
+    #[test]
+    fn a_database_spec_with_a_policy_is_refused_as_an_unchecked_kind() {
+        let signer = key();
+        let mut req = request(
+            Some(policy(Mode::Any, vec![key_id(&signer)])),
+            vec![signed_by(&signer, DIGEST)],
+        );
+        req.database = Some(Default::default());
+        assert!(refusal(&req, true)
+            .expect("refused")
+            .contains("not checked for this kind of workload"));
+    }
+
+    #[test]
+    fn a_vm_spec_with_a_policy_is_refused_even_when_its_ignored_image_is_signed() {
+        let signer = key();
+        let signed = request(
+            Some(policy(Mode::Any, vec![key_id(&signer)])),
+            vec![signed_by(&signer, DIGEST)],
+        );
+        let mut by_runtime = signed.clone();
+        by_runtime.runtime = crate::proto::Runtime::Vm as i32;
+        let mut by_block = signed;
+        by_block.vm = Some(Default::default());
+        for req in [by_runtime, by_block] {
+            assert_eq!(refusal(&req, true).as_deref(), Some(SIGNATURE_REASON_KIND));
+        }
+    }
+
+    #[test]
+    fn a_function_is_checked_on_the_image_it_runs() {
+        let signer = key();
+        let mut req = request(
+            Some(policy(Mode::Any, vec![key_id(&signer)])),
+            vec![signed_by(&signer, DIGEST)],
+        );
+        req.function = Some(crate::proto::FunctionSpec {
+            image_digest: format!("registry.example/fn@{OTHER_DIGEST}"),
+            ..Default::default()
+        });
+        assert_eq!(
+            refusal(&req, true).as_deref(),
+            Some(SIGNATURE_REASON_NOT_VALID),
+            "a signature over `image` says nothing about the function's image"
+        );
+        req.image_signatures = vec![signed_by(&signer, OTHER_DIGEST)];
+        assert_eq!(refusal(&req, true), None);
+    }
+
+    #[test]
+    fn a_spec_with_a_policy_passes_the_field_check_and_reaches_the_policy() {
+        use prost::Message;
+        let signer = key();
+        let req = request(
+            Some(policy(Mode::Any, vec![key_id(&signer)])),
+            vec![signed_by(&signer, DIGEST)],
+        );
+        let mut spec = vec![0u8; SPEC_SALT_LEN];
+        spec.extend_from_slice(&req.encode_to_vec());
+        assert_eq!(
+            agent_chain::codec::admit_spec_fields(
+                &spec,
+                agent_chain::delivery::SUPPORTED_DEPLOY_FIELDS
+            ),
+            Ok(())
+        );
+    }
+}
+
+#[cfg(test)]
+mod image_signature_report_tests {
+    use super::*;
+    use crate::proto::ImageSignature;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn logged(image: String, image_signatures: Vec<ImageSignature>) -> String {
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let request = DeployRequest {
+            image,
+            image_signatures,
+            ..Default::default()
+        };
+        tracing::subscriber::with_default(subscriber, || report_carried_signatures(7, &request));
+        let out = lines.0.lock().unwrap().clone();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn the_report_is_one_short_line_whatever_the_spec_carries() {
+        let pin = format!("sha256:{}", "a".repeat(64));
+        for image in [
+            format!("{}@{pin}", "a".repeat(100_000)),
+            format!("x\n2026-01-01T00:00:00Z  INFO a forged line\x1b[2J@{pin}"),
+            format!("a@{pin}@{pin}"),
+            format!("a@sha256:{}", "A".repeat(64)),
+            format!("a@{pin}\nforged"),
+            "nginx:1".to_string(),
+            String::new(),
+        ] {
+            let out = logged(image, vec![ImageSignature::default(); 50_000]);
+            assert_eq!(out.lines().count(), 1, "{out}");
+            assert!(out.len() < 1_200, "{} bytes", out.len());
+            assert!(!out.contains("forged"), "{out}");
+            assert!(out.contains("carried=50000"), "{out}");
+        }
     }
 }

@@ -521,8 +521,15 @@ const (
 	// 40 -> 41: storage for ended governance proposals (ADR-049 Amendment 7). No call changes.
 	// spec_version 41 -> 42, transaction_version 26 -> 27: submit_proof is removed (ADR-047 Amendment 6).
 	// The bridge never signed it.
-	supportedSpecVersion        = 42
-	supportedTransactionVersion = 27
+	// spec_version 42 -> 43: a validator's suspension follows its account (ADR-018 Amendment 1). No call changes.
+	// spec_version 43 -> 44, transaction_version 27 -> 28: storage commitments and the validators' service
+	// addresses (ADR-080). The bridge signs none of their calls.
+	// spec_version 44 -> 45, transaction_version 28 -> 29: resolve_dispute takes the corrected score (ADR-018
+	// Amendment 2), an ended lease says why (ADR-045 Amendment 10), and close_unstarted_lease (Amendment 11).
+	// spec_version 45 -> 46: a ruling that upholds a dispute sets the provider's score (ADR-018 Amendment 3).
+	// spec_version 46 -> 47: what a signed call costs (ADR-046 Amendment 3).
+	supportedSpecVersion        = 47
+	supportedTransactionVersion = 29
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0
@@ -534,14 +541,17 @@ const (
 	// request_completion (Active -> Completed). call_index 1 is the retired
 	// update_lease_state and is never reused (ADR-045 Amendment 2).
 	requestCompletionCallIndex = 2
-	leaseStateCreated          = 0
-	leaseStateActive           = 1
-	leaseStateCompleted        = 2
-	leaseStateExpired          = 3
-	leaseStateDisputed         = 4
-	statusRegistered           = 0
-	statusVerified             = 1
-	statusActive               = 2
+	// closeUnstartedLeaseCallIndex is pallet-lease's close_unstarted_lease
+	// (ADR-045 Amendment 11).
+	closeUnstartedLeaseCallIndex = 7
+	leaseStateCreated            = 0
+	leaseStateActive             = 1
+	leaseStateCompleted          = 2
+	leaseStateExpired            = 3
+	leaseStateDisputed           = 4
+	statusRegistered             = 0
+	statusVerified               = 1
+	statusActive                 = 2
 
 	// minProviderStake mirrors the runtime's pallet-provider-registry
 	// MinStake (= MinProviderStake, blockchain/runtime/src/lib.rs).
@@ -608,15 +618,26 @@ var ErrVerificationGoverned = errors.New("provider verification requires a valid
 // errors.Is; the wrapped message names the lease and the state.
 var ErrLeaseTerminalState = errors.New("lease reached a terminal or disputed state")
 
+// ErrLeaseNumberTaken reports that the finalized lease under an id names
+// another account as its consumer. The chain refuses a second lease under that
+// id, so the caller needs another one.
+var ErrLeaseNumberTaken = errors.New("the lease id is held by another account")
+
+// ErrLeaseOfAnotherWorkload reports a lease of this account under the id with
+// another resource hash than the workload's: it is not that workload's lease.
+var ErrLeaseOfAnotherWorkload = errors.New("the lease under this id is another workload's")
+
 type Registrar struct {
 	rpc        *RPCClient
 	privateKey ed25519.PrivateKey
 	account    [ed25519.PublicKeySize]byte
 	// actsFor is the identity this key was rotated in for, set by
 	// ResolveIdentity (keyrotation.go).
-	actsFor      *[ed25519.PublicKeySize]byte
-	pollInterval time.Duration
-	mu           fairLock
+	actsFor *[ed25519.PublicKeySize]byte
+	// expectGenesis is the only chain this Registrar signs for, set by ExpectGenesis.
+	expectGenesis *[32]byte
+	pollInterval  time.Duration
+	mu            fairLock
 	// inflight holds, per call key, the transaction this Registrar submitted that is not final yet
 	// (CP-21, NL3). Guarded by mu.
 	inflight map[string]inflightSubmission
@@ -648,7 +669,7 @@ type FinalizedLease struct {
 
 // EnsureLeaseCompleted returns only after the lease is Completed in finalized
 // storage. Repeating the call for an already completed lease is a no-op.
-func (r *Registrar) EnsureLeaseCompleted(ctx context.Context, leaseID uint64) (FinalizedLease, error) {
+func (r *Registrar) EnsureLeaseCompleted(ctx context.Context, leaseID uint64, resourceHash [32]byte) (FinalizedLease, error) {
 	if err := r.lock(ctx); err != nil {
 		return FinalizedLease{}, err
 	}
@@ -673,6 +694,9 @@ func (r *Registrar) EnsureLeaseCompleted(ctx context.Context, leaseID uint64) (F
 	}
 	if lease.Consumer != r.Account() {
 		return FinalizedLease{}, fmt.Errorf("lease %d is not owned by the bridge account", leaseID)
+	}
+	if lease.ResourceHash != resourceHash {
+		return FinalizedLease{}, fmt.Errorf("lease %d: %w", leaseID, ErrLeaseOfAnotherWorkload)
 	}
 	if lease.State == leaseStateCompleted {
 		return lease, nil
@@ -858,7 +882,12 @@ func (r *Registrar) WaitLeaseActive(ctx context.Context, leaseID uint64, provide
 }
 
 func (r *Registrar) validateLease(lease FinalizedLease, provider, resourceHash [32]byte, duration uint32) error {
-	if lease.Provider != provider || lease.Consumer != r.Account() || lease.ResourceHash != resourceHash || lease.End < lease.Start || lease.End-lease.Start != duration {
+	// Only this account can create a lease that names it as the consumer, so
+	// another consumer means the lease is not this Control Plane's.
+	if lease.Consumer != r.Account() {
+		return fmt.Errorf("lease %d: %w", lease.LeaseID, ErrLeaseNumberTaken)
+	}
+	if lease.Provider != provider || lease.ResourceHash != resourceHash || lease.End < lease.Start || lease.End-lease.Start != duration {
 		return fmt.Errorf("lease %d finalized data does not match request", lease.LeaseID)
 	}
 	return nil

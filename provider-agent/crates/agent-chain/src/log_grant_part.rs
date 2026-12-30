@@ -259,6 +259,42 @@ mod tests {
         }
     }
 
+    /// The part tenantctl builds (sdk/vectors/log-grant-part.json, checked on its side too): this Agent opens
+    /// it with the provider's key, parses it, and accepts its grant for the lease.
+    #[test]
+    fn the_part_tenantctl_sends_opens_and_parses() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../sdk/vectors/log-grant-part.json"))
+                .unwrap();
+        let bytes = |name: &str| hex::decode(v[name].as_str().unwrap()).unwrap();
+        let genesis: [u8; 32] = bytes("genesis").try_into().unwrap();
+        let lease = v["lease"].as_u64().unwrap();
+        let provider = must(crate::hybridkem::PrivateKey::from_seed(&bytes(
+            "provider_seed",
+        )));
+        let plain = must(crate::image_layers_part::open_plain(
+            crate::image_layers_part::LOG_GRANT,
+            &provider,
+            &genesis,
+            lease,
+            &bytes("sealed"),
+        ));
+        assert_eq!(*plain, bytes("plain"));
+        let part = must(parse(&plain));
+        assert_eq!(part.not_after_unix, v["not_after"].as_u64().unwrap());
+        assert_eq!(part.nodes.len(), 3);
+        assert!(part
+            .nodes
+            .iter()
+            .all(|n| n.address == v["address"].as_str().unwrap()));
+        let observation = must(crate::hybridkem::PrivateKey::from_seed(&bytes(
+            "observation_seed",
+        )));
+        assert_eq!(part.recipient, observation.public_key().to_bytes());
+        let tenant: [u8; 32] = part.grant.public_key[..32].try_into().unwrap();
+        must(check_for(&part, genesis, lease, tenant, [0xa1; 32]));
+    }
+
     /// The grant of the shared vector's accepted case, so the part carries a real, signed grant.
     fn shared_grant() -> (WriteGrant, Vec<[u8; 32]>) {
         let vectors: serde_json::Value = serde_json::from_str(include_str!(

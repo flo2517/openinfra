@@ -37,7 +37,7 @@ pub struct Observation<A> {
     pub finalized_height: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct EpochFence<A> {
     me: A,
     max_staleness_ms: u64,

@@ -91,6 +91,7 @@ func run(args []string) error {
 	snapshotOrdersHighest := flags.String("snapshot-orders-highest", "", "with --snapshot-orders: the file that keeps each lease's highest sequence across restarts. Required with --snapshot-orders: a restart must not reopen a sequence that was used")
 	peerRecords := flags.Bool("peer-records", false, "serve the mesh peer record route (/peer-records/, ADR-065 §3): meshed providers PUT records sealed to each other and GET their own. Refused signatures are limited by source address, so no proxy may sit in front. Off by default: the route answers 404 and nothing is stored")
 	endpointWarmup := flags.Duration("endpoint-warmup", 6*time.Minute, "with --endpoint-records: a GET for an unknown provider answers 404 only once the mailbox could accept that provider's record for this long, and 503 before: the time counts from the first provider list read that has it, after a start, an outage, a join or a key rotation, since Agents resend every 300 s (RR10a, RR10c, RR15). 0 disables it, for dev only")
+	signerStatements := flags.Bool("signer-statements", false, "with --endpoint-records: serve the signer statement route (/signer-statements/, ADR-052 amendment 2): providers PUT their signed statement that they enforce image signers, and tenants GET it before payment. Off by default")
 	endpointRecords := flags.Bool("endpoint-records", false, "serve the endpoint-record route (/endpoint-records/, ADR-013 amendment §2): providers PUT their signed endpoint records and validators GET them. Off by default: the route answers 404 and nothing is stored")
 	storageRecords := flags.Bool("storage-records", false, "serve the storage node record routes (/storage-records, ADR-068 Amendment 3): providers PUT their signed records and tenants GET and list them. Off by default. --endpoint-warmup also sets how long after a start or an outage a list says it is incomplete")
 	leaseRecords := flags.Bool("lease-records", false, "serve the signed lease endpoint record route (/lease-endpoint-records/, ADR-069 Amendment 3): Agents PUT their signed record for each lease, registered gateways GET it signed. Off by default: the route answers 404 and nothing is stored. Needs --lease-mailbox-id")
@@ -125,6 +126,10 @@ func run(args []string) error {
 		}
 	} else if *tlsCert != "" || *tlsKey != "" {
 		return errors.New("--tls-cert and --tls-key need --tls-listen: nothing would be served over TLS")
+	}
+
+	if *signerStatements && !*endpointRecords {
+		return errors.New("--signer-statements needs --endpoint-records: it admits the same provider keys")
 	}
 
 	logger := slog.Default()
@@ -221,22 +226,29 @@ func run(args []string) error {
 		copy(genesis[:], genesisBytes)
 		records := server.EnableEndpointRecords(genesis)
 		records.SetWarmup(*endpointWarmup)
+		if *signerStatements {
+			server.EnableSignerStatements(genesis)
+			logger.Info("mailbox: signer statement route on")
+		}
 		// The live provider list (Verified or Active) is read at a fixed interval;
 		// a read that fails keeps the last list (see RefreshProviders).
-		source := func() (map[[32]byte]uint8, error) {
+		source := func() (mailbox.ProviderList, error) {
 			readCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			live, skipped, err := rpc.FinalizedLiveProviders(readCtx)
-			if skipped > 0 {
-				logger.Warn("mailbox: skipped provider keys that do not decode in the live list", "skipped", skipped)
+			list, err := rpc.FinalizedLiveList(readCtx)
+			if list.Skipped > 0 {
+				logger.Warn("mailbox: skipped provider keys that do not decode in the live list", "skipped", list.Skipped)
 			}
-			// A record is signed with, and filed under, the key the provider
-			// signs with now (ADR-049 Amendment 6).
-			keys := make(map[[32]byte]uint8, len(live))
-			for _, provider := range live {
-				keys[provider.Key] = provider.Status
+			if err != nil {
+				return mailbox.ProviderList{}, err
 			}
-			return keys, err
+			// A record is signed with the key the account has in force now, and is filed under the account, with
+			// the counter of that key (ADR-049 Amendment 6). The list carries the head it was read at.
+			entries := make(map[[32]byte]mailbox.ProviderEntry, len(list.Live))
+			for account, provider := range list.Live {
+				entries[account] = mailbox.ProviderEntry{Present: provider.Key, Rotations: provider.Rotations, Status: provider.Status}
+			}
+			return mailbox.ProviderList{Head: list.Head, Entries: entries}, nil
 		}
 		recordsStop = make(chan struct{})
 		go records.RunProviderRefresh(recordsStop, source)
@@ -252,18 +264,21 @@ func run(args []string) error {
 		}
 		records := server.EnableStorageRecords(genesis)
 		records.SetWarmup(*endpointWarmup)
-		source := func() (map[[32]byte]mailbox.StorageProvider, error) {
+		source := func() (mailbox.StorageProviderList, error) {
 			readCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			live, skipped, err := rpc.FinalizedLiveProviders(readCtx)
-			if skipped > 0 {
-				logger.Warn("mailbox: skipped provider keys that do not decode in the live list", "skipped", skipped)
+			list, err := rpc.FinalizedLiveList(readCtx)
+			if list.Skipped > 0 {
+				logger.Warn("mailbox: skipped provider keys that do not decode in the live list", "skipped", list.Skipped)
 			}
-			providers := make(map[[32]byte]mailbox.StorageProvider, len(live))
-			for account, provider := range live {
+			if err != nil {
+				return mailbox.StorageProviderList{}, err
+			}
+			providers := make(map[[32]byte]mailbox.StorageProvider, len(list.Live))
+			for account, provider := range list.Live {
 				providers[account] = mailbox.StorageProvider{Status: provider.Status, Key: provider.Key}
 			}
-			return providers, err
+			return mailbox.StorageProviderList{Head: list.Head, Providers: providers}, nil
 		}
 		storageStop := make(chan struct{})
 		defer close(storageStop)

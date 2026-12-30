@@ -21,6 +21,7 @@ type queueHashVector struct {
 		WriteQuorum       uint32 `json:"write_quorum"`
 		RetentionDays     uint32 `json:"retention_days"`
 		MaxReceives       uint32 `json:"max_receives"`
+		MaxBytes          uint64 `json:"max_bytes"`
 	} `json:"policy"`
 	PolicyCanonicalHex      string   `json:"policy_canonical_hex"`
 	PolicyHashHex           string   `json:"policy_hash_hex"`
@@ -68,7 +69,7 @@ func TestQueueHashVectors(t *testing.T) {
 		owner := decodeHex32(t, v.OwnerHex)
 		p := QueuePolicy{
 			ReplicationFactor: v.Policy.ReplicationFactor, WriteQuorum: v.Policy.WriteQuorum,
-			RetentionDays: v.Policy.RetentionDays, MaxReceives: v.Policy.MaxReceives, Owner: owner,
+			RetentionDays: v.Policy.RetentionDays, MaxReceives: v.Policy.MaxReceives, MaxBytes: v.Policy.MaxBytes, Owner: owner,
 		}
 		for _, h := range v.ProducersHex {
 			p.Producers = append(p.Producers, decodeHexStrict(t, h))
@@ -178,7 +179,7 @@ func validPolicy(t *testing.T) QueuePolicy {
 		t.Fatal(err)
 	}
 	v := vectors[0]
-	p := QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 14, MaxReceives: 3, Owner: decodeHex32(t, v.OwnerHex)}
+	p := QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 14, MaxReceives: 3, MaxBytes: v.Policy.MaxBytes, Owner: decodeHex32(t, v.OwnerHex)}
 	for _, h := range v.ProducersHex {
 		p.Producers = append(p.Producers, decodeHexStrict(t, h))
 	}

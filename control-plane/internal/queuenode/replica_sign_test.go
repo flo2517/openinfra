@@ -122,7 +122,7 @@ func TestCertificateMustMatchTheNodeKeyAndChain(t *testing.T) {
 	}
 	bad := *cert
 	bad.NodeKey = other.PublicKey()
-	if _, err := New(Config{Enabled: true, ListenAddr: "127.0.0.1:0", Store: st, Leases: f.leases,
+	if _, err := New(Config{Enabled: true, MaxQueueBytes: 1 << 30, MaxTotalBytes: 8 << 30, ListenAddr: "127.0.0.1:0", Store: st, Leases: f.leases,
 		Genesis: f.genesis, Provider: f.provider, ReplayDir: f.replay, Admissions: f.admissions,
 		Registry: f.registry, Signer: signer, Certificate: &bad}); err == nil {
 		t.Fatal("a certificate for another key must be refused at construction")
@@ -139,7 +139,7 @@ func TestCertificateMustNameThisProvider(t *testing.T) {
 	}
 	cert := certFor(t, f, signer)
 	cert.Provider = [32]byte{0xee}
-	if _, err := New(Config{Enabled: true, ListenAddr: "127.0.0.1:0", Store: st, Leases: f.leases,
+	if _, err := New(Config{Enabled: true, MaxQueueBytes: 1 << 30, MaxTotalBytes: 8 << 30, ListenAddr: "127.0.0.1:0", Store: st, Leases: f.leases,
 		Genesis: f.genesis, Provider: f.provider, ReplayDir: f.replay, Admissions: f.admissions,
 		Registry: f.registry, Signer: signer, Certificate: cert}); err == nil {
 		t.Fatal("a certificate for another provider must be refused")
@@ -160,7 +160,7 @@ func TestSharedStateDirIsRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := New(Config{Enabled: true, ListenAddr: "127.0.0.1:0", Store: shared, Leases: f.leases,
+	if _, err := New(Config{Enabled: true, MaxQueueBytes: 1 << 30, MaxTotalBytes: 8 << 30, ListenAddr: "127.0.0.1:0", Store: shared, Leases: f.leases,
 		Genesis: f.genesis, Provider: f.provider, ReplayDir: f.replay, Admissions: f.admissions,
 		Registry: f.registry, Signer: signer}); !errors.Is(err, ErrSharedStateDir) {
 		t.Fatalf("a shared state directory must be refused: %v", err)
@@ -194,5 +194,43 @@ func TestInitReplicaRefusesAnExistingKey(t *testing.T) {
 	again, err := queuereplica.LoadNodeKey(queuereplica.NodeKeyPath(state))
 	if err != nil || again.PublicKey() != first.PublicKey() {
 		t.Fatal("the key must be the one the init created")
+	}
+}
+
+// A certificate that has ended refuses the node at start, before it serves anything.
+func TestExpiredCertificateRefusesTheStart(t *testing.T) {
+	f := newFixture(t)
+	st, state := separateStore(t, f)
+	signer, err := InitReplica(st, queuereplica.NodeKeyPath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := certFor(t, f, signer)
+	cert.NotAfter = uint64(f.now.Unix())
+	if _, err := New(Config{Enabled: true, MaxQueueBytes: 1 << 30, MaxTotalBytes: 8 << 30, ListenAddr: "127.0.0.1:0", Store: st, Leases: f.leases,
+		Genesis: f.genesis, Provider: f.provider, ReplayDir: f.replay, Admissions: f.admissions,
+		Registry: f.registry, Signer: signer, Certificate: cert, Now: func() time.Time { return f.now }}); err == nil {
+		t.Fatal("an expired certificate must refuse the start")
+	}
+}
+
+// When the certificate ends while the node runs, the node stops signing its replies.
+// The reply here is unsigned, so the check is the one under test, not the store state.
+func TestSigningStopsWhenTheCertificateEnds(t *testing.T) {
+	f := newFixture(t)
+	st, state := separateStore(t, f)
+	signer, err := InitReplica(st, queuereplica.NodeKeyPath(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.store, f.signer, f.cert = st, signer, certFor(t, f, signer)
+	f.start(t)
+	req, entry := f.appendReq(t, 1, [32]byte{}, []byte("first"))
+	_ = req
+	f.now = f.now.Add(2 * time.Hour) // past the certificate's end
+	var resp queuev1.AppendResponse
+	f.node.signConfirmation(&resp, entry)
+	if len(resp.Signature) != 0 || len(resp.ReplicaKey) != 0 {
+		t.Fatal("an expired certificate must not sign a confirmation")
 	}
 }

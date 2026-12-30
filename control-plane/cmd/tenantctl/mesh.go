@@ -116,6 +116,13 @@ func runMesh(args []string, out io.Writer) error {
 		if _, err := resolveSigningGenesis(ctx, client, *walletPath, *genesisOpts, os.Stderr); err != nil {
 			return err
 		}
+		// Leaving only: a network's tag comes from the wallet's seed, so a rotated key would join another network
+		// under the same name.
+		if verb == "remove" {
+			if err := client.ActForItsAccount(ctx); err != nil {
+				return err
+			}
+		}
 	}
 
 	switch verb {

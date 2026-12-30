@@ -186,7 +186,7 @@ fn append(path: &Path, line: &str) -> io::Result<()> {
         return Err(error);
     }
     if created {
-        fs::File::open(directory)?.sync_all()?;
+        fs::File::open(agent_core::keyfile::folder_of(path))?.sync_all()?;
     }
     Ok(())
 }
@@ -599,5 +599,25 @@ mod tests {
         // The one with a write under way stayed.
         assert!(matches!(small(&books, 1000, "p"), Err(BookError::Busy)));
         drop(under_way);
+    }
+}
+
+/// A book file with a bare name has an empty parent. Creating it must sync the current folder.
+#[cfg(test)]
+mod bare_name_tests {
+    use super::*;
+
+    #[test]
+    fn a_new_book_file_with_a_bare_name_is_appended_and_synced() {
+        struct Removed(std::path::PathBuf);
+        impl Drop for Removed {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let name = format!("book-bare-{}.log", std::process::id());
+        let _cleanup = Removed(name.clone().into());
+        append(Path::new(&name), "line\n").expect("appended and synced");
+        assert_eq!(std::fs::read_to_string(&name).expect("read"), "line\n");
     }
 }

@@ -1,0 +1,16 @@
+{
+  "marker": "given up",
+  "counted": [
+    "the image pull of workload {workload} moved 0 bytes a second, under 262144, while others waited; the place is given up",
+    "no request came for the image pull of workload {workload} for 90s; the deployment is given up for now",
+    "the image pull of workload {workload} ran for 5400s, longer than a lease may wait to start; the place is given up",
+    "the image pull of workload {workload} made no progress for 30s; the place is given up",
+    "the image pull of workload {workload} timed out after 180s; the place is given up",
+    "the image pull of workload {workload} did not finish within 20 minutes while others waited; this provider is too busy or too slow for this image now; try another provider; the place is given up"
+  ],
+  "busy": [
+    "the image pull of workload {workload} has run for 600s while others waited; try again",
+    "the Docker disk for the image pull of workload {workload} is under its free-space floor; try again; the provider sets the floor with OPENINFRA_AGENT_DISK_FLOOR and the largest pull with OPENINFRA_AGENT_MAX_IMAGE_PULL_BYTES",
+    "the image pull of workload {workload} gave its place to a newer deployment; try again"
+  ]
+}

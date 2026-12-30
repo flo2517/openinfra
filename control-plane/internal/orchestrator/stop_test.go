@@ -36,7 +36,7 @@ func TestUnreadableRowsGoThroughTheBoundedRetryPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", PublicKey: make([]byte, 32)}}
+	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", Account: make([]byte, 32), PublicKey: make([]byte, 32)}}
 	invalid := []byte("invalid")
 	rows := []struct {
 		name string
@@ -72,7 +72,7 @@ func TestUnreadableRowsGoThroughTheBoundedRetryPolicy(t *testing.T) {
 
 type failingCompletion struct{ successfulLeases }
 
-func (failingCompletion) EnsureLeaseCompleted(context.Context, uint64) (blockchainbridge.FinalizedLease, error) {
+func (failingCompletion) EnsureLeaseCompleted(context.Context, uint64, [32]byte) (blockchainbridge.FinalizedLease, error) {
 	return blockchainbridge.FinalizedLease{}, errors.New("lease is not active")
 }
 

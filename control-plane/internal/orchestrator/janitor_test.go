@@ -41,7 +41,7 @@ type scriptedReleaser struct {
 	kept    []bool
 }
 
-func (s *scriptedReleaser) EndStoppedLease(_ context.Context, leaseID uint64, keepToTerm bool) (blockchainbridge.LeaseEnd, error) {
+func (s *scriptedReleaser) EndStoppedLease(_ context.Context, leaseID uint64, _ [32]byte, keepToTerm bool) (blockchainbridge.LeaseEnd, error) {
 	s.ended = append(s.ended, leaseID)
 	s.kept = append(s.kept, keepToTerm)
 	if s.end != 0 {

@@ -17,6 +17,10 @@ type ClaimScope struct {
 	// their share of a worker's slots, so one provider cannot fill them all.
 	// Workloads with no provider yet are never excluded by it.
 	ExcludeProviders []string
+	// ExcludeOwnerProviders lists "owner|provider" pairs. An owner that already holds a slot on a
+	// provider is skipped there until it holds none: one owner has at most one of a provider's
+	// slots. A stop is never skipped by it.
+	ExcludeOwnerProviders []string
 }
 
 // ClaimWork is ClaimNext with a scope. The claim is the same database claim
@@ -39,14 +43,36 @@ func (r *PostgresRepository) ClaimWork(ctx context.Context, workerID string, lea
 	if excludedProviders == nil {
 		excludedProviders = []string{}
 	}
+	excludedPairs := scope.ExcludeOwnerProviders
+	if excludedPairs == nil {
+		excludedPairs = []string{}
+	}
 	query := `WITH candidate AS (
 		SELECT workload_id FROM workloads
 		WHERE state IN (` + states + `)
 		  AND (next_attempt_at IS NULL OR next_attempt_at <= now())
 		  AND (worker_lease_until IS NULL OR worker_lease_until <= now())
-		  AND (owner_id IS NULL OR owner_id::text <> ALL($3::text[]))
-		  AND (provider_id IS NULL OR provider_id = '' OR provider_id <> ALL($4::text[]))
-		ORDER BY created_at
+		  AND ` + claimRulesSQL("workloads") + `
+		  -- CP6, CP15, CP16: the line for one provider is the deployments waiting with AGENT_BUSY and the ones whose
+		  -- pull was given up. Only the first of the line that could be claimed is asked; a given-up pull goes last.
+		  AND (NOT (state <> 'STOPPING' AND COALESCE(error_code, '') <> 'AGENT_PULLING' AND (COALESCE(error_code, '') = 'AGENT_BUSY' OR pull_given_up)) OR NOT EXISTS (
+			SELECT 1 FROM workloads AS ahead
+			WHERE ahead.provider_id = workloads.provider_id
+			  AND COALESCE(ahead.error_code, '') <> 'AGENT_PULLING'
+			  AND (ahead.error_code = 'AGENT_BUSY' OR ahead.pull_given_up)
+			  AND ahead.workload_id <> workloads.workload_id
+			  AND ahead.state IN ('REQUESTED','SCHEDULING','LEASE_PENDING','LEASED','DEPLOYING')
+			  -- A line member holds the line only when it is due within the busy backoff (5 s). A counted backoff can
+			  -- run for minutes, and a free place must not stay empty for that long.
+			  AND (ahead.next_attempt_at IS NULL OR ahead.next_attempt_at <= now() + interval '5 seconds')
+			  AND ` + claimRulesSQL("ahead") + `
+			  AND (ahead.pull_given_up, COALESCE(ahead.busy_since, ahead.created_at), ahead.created_at, ahead.workload_id)
+			    < (workloads.pull_given_up, COALESCE(workloads.busy_since, workloads.created_at), workloads.created_at, workloads.workload_id)))
+		  -- CP4: a marked deployment is never held back by another marked one, so every marked row is
+		  -- asked again; an unmarked one still waits behind a marked one of its owner on the provider.
+		-- The order is the time a workload became due: a retry goes behind those that waited longer,
+		-- so no workload is passed over for ever by newer ones.
+		ORDER BY COALESCE(next_attempt_at, created_at), created_at
 		FOR UPDATE SKIP LOCKED
 		LIMIT 1
 	)
@@ -55,7 +81,7 @@ func (r *PostgresRepository) ClaimWork(ctx context.Context, workerID string, lea
 	FROM candidate
 	WHERE w.workload_id=candidate.workload_id
 	RETURNING ` + returningWorkload
-	return scanWorkload(r.pool.QueryRow(ctx, query, workerID, lease.String(), excluded, excludedProviders))
+	return scanWorkload(r.pool.QueryRow(ctx, query, workerID, lease.String(), excluded, excludedProviders, excludedPairs))
 }
 
 // releaseClaimSQL matches the claim's version too. Two steps of one worker id
@@ -89,4 +115,24 @@ func (r *PostgresRepository) RenewClaim(ctx context.Context, item Workload, leas
 		return ErrConflict
 	}
 	return nil
+}
+
+// claimRulesSQL are the rules that decide whether this claim may take the row named by alias, apart from its
+// state, its timing and its worker lease: the scope's owner and provider exclusions, and CP4's owner rule.
+// CP15: the line of a provider uses the same rules, so a deployment this claim cannot take never holds the line.
+// The line ignores the worker lease on purpose: a deployment being asked now still holds the line for the others.
+// Its timing is bounded in ClaimWork.
+func claimRulesSQL(alias string) string {
+	other := alias + "_other"
+	return `(` + alias + `.owner_id IS NULL OR ` + alias + `.owner_id::text <> ALL($3::text[]))
+		  AND (` + alias + `.provider_id IS NULL OR ` + alias + `.provider_id = '' OR ` + alias + `.provider_id <> ALL($4::text[]))
+		  AND (` + alias + `.state = 'STOPPING' OR NOT (
+		        COALESCE(` + alias + `.owner_id::text, '') || '|' || COALESCE(` + alias + `.provider_id, '') = ANY($5::text[])))
+		  AND (` + alias + `.state = 'STOPPING' OR ` + alias + `.error_code = 'AGENT_PULLING' OR NOT EXISTS (
+			SELECT 1 FROM workloads AS ` + other + `
+			WHERE ` + other + `.owner_id = ` + alias + `.owner_id
+			  AND ` + other + `.provider_id = ` + alias + `.provider_id
+			  AND ` + other + `.workload_id <> ` + alias + `.workload_id
+			  AND ` + other + `.error_code = 'AGENT_PULLING'
+			  AND ` + other + `.state IN ('REQUESTED','SCHEDULING','LEASE_PENDING','LEASED','DEPLOYING')))`
 }

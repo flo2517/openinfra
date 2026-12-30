@@ -1,6 +1,7 @@
 package queuestore
 
 import (
+	"bytes"
 	"encoding/binary"
 	"os"
 	"path/filepath"
@@ -49,8 +50,8 @@ func TestRuleTornTipWhenStoreIsAheadByOneStaysCaughtUp(t *testing.T) {
 	}
 }
 
-// QG38 (a): a damaged length in the middle of the tips is damage, not a torn tail, so the
-// good records after it are not cut.
+// QG38 (a): a damaged length in the middle of the tips is damage. The good records after
+// it are never cut: the tip file is left exactly as it was, and the replica is lost.
 func TestRuleDamagedLengthInTheMiddleIsLost(t *testing.T) {
 	dir, state, c := storeWithThreeEntries(t)
 	path := filepath.Join(state, tipsName)
@@ -61,10 +62,14 @@ func TestRuleDamagedLengthInTheMiddleIsLost(t *testing.T) {
 	if err := os.WriteFile(path, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	before := mustRead(t, path)
 	s := reopen(t, dir, state, c)
 	defer s.Close()
 	if s.CaughtUp() {
 		t.Fatal("a damaged length before good records must be lost, not cut")
+	}
+	if after := mustRead(t, path); !bytes.Equal(before, after) {
+		t.Fatalf("the good records after the damage were cut: %d bytes before, %d after", len(before), len(after))
 	}
 }
 
@@ -91,16 +96,16 @@ func TestRuleFirstRecordBeforeFirstSegmentStaysCaughtUp(t *testing.T) {
 // that Sweep removed is recorded before its removal, so the same gap seen after an
 // expiry is still caught up.
 func TestRuleMissingFirstSegmentIsLost(t *testing.T) {
-	dir, c := t.TempDir(), &clock{time.Unix(1_000_000, 0)}
+	dir, state, c := t.TempDir(), t.TempDir(), &clock{time.Unix(1_000_000, 0)}
+	con := [32]byte{21}
 	cf := cfg(dir, c)
 	cf.MaxSegmentBytes = 200
 	cf.Retention = 24 * time.Hour
-	con := [32]byte{21}
 	cf.Consumers = func([]byte) [][32]byte { return [][32]byte{con} }
 	cf.BlockHeight = func() uint64 { return 100 }
-	cf.StateDir = t.TempDir()
-	s, err := Open(cf)
-	if err != nil {
+	cf.StateDir = state
+	s := reopenWith(t, cf)
+	if err := s.InitCaughtUp(); err != nil {
 		t.Fatal(err)
 	}
 	es, cts, sigs := seq(t, 1, 10, [32]byte{})
@@ -112,6 +117,11 @@ func TestRuleMissingFirstSegmentIsLost(t *testing.T) {
 		t.Fatalf("sweep must free an expired segment: %d %v", removed, err)
 	}
 	s.Close()
+	s = reopenWith(t, cf)
+	if !s.CaughtUp() {
+		t.Fatal("setup: a replica that stored and swept its entries is caught up")
+	}
+	s.Close()
 	files, _ := filepath.Glob(filepath.Join(dir, "queue", "*", "*", "*.log"))
 	if len(files) < 2 {
 		t.Fatalf("need two retained segments, have %d", len(files))
@@ -120,10 +130,7 @@ func TestRuleMissingFirstSegmentIsLost(t *testing.T) {
 	if err := os.Remove(files[0]); err != nil { // the oldest retained file goes missing
 		t.Fatal(err)
 	}
-	s, err = Open(cf)
-	if err != nil {
-		t.Fatal(err)
-	}
+	s = reopenWith(t, cf)
 	defer s.Close()
 	if s.CaughtUp() {
 		t.Fatal("a segment missing below the recorded first sequence is lost")
@@ -149,4 +156,15 @@ func TestRuleRolledBackTipIsRaisedAtOpen(t *testing.T) {
 	if recs[mustKey(t)].seq != 3 {
 		t.Fatalf("the tip must be raised to the store's sequence 3, got %d", recs[mustKey(t)].seq)
 	}
+}
+
+// reopenWith opens the store with the test's own configuration (consumers and block height
+// for the lease records), on the same state directory.
+func reopenWith(t *testing.T, cf Config) *Store {
+	t.Helper()
+	s, err := Open(cf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
 }

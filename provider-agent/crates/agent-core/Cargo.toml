@@ -3,6 +3,11 @@ name = "agent-core"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+# Test-only: a 60-second retention for the host test suite. Off by default; a release build refuses it
+# (see the compile check in local_state.rs), and the Agent warns at start when it is on.
+test-short-retention = []
+
 [dependencies]
 chacha20poly1305 = "0.10"
 anyhow = "1.0"

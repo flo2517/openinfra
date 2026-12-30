@@ -107,9 +107,9 @@ func PeerIdentity(ctx context.Context, ca *CA) (providerID, serial string, chain
 // revoke-provider command lands," not "until this connection happens to
 // close." Fails closed: any ambiguity (no peer certificate, unresolvable
 // identity, revocation-store error) rejects the call.
-func UnaryServerInterceptor(ca *CA, revocation RevocationChecker) grpc.UnaryServerInterceptor {
+func UnaryServerInterceptor(ca *CA, revocation RevocationChecker, certs CertificateRegistry) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
-		providerID, _, chainVerified, ok := PeerIdentity(ctx, ca)
+		providerID, serial, chainVerified, ok := PeerIdentity(ctx, ca)
 		if !ok {
 			return nil, status.Error(codes.Unauthenticated, "no client certificate identity on this connection")
 		}
@@ -118,6 +118,11 @@ func UnaryServerInterceptor(ca *CA, revocation RevocationChecker) grpc.UnaryServ
 				return handler(ctx, req)
 			}
 			return nil, status.Error(codes.Unauthenticated, "a bootstrap (self-signed) certificate may only call BeginJoin/CompleteJoin")
+		}
+		if !bootstrapAllowedMethods[methodSuffix(info.FullMethod)] {
+			if err := checkRecordedCertificate(ctx, certs, providerID, serial); err != nil {
+				return nil, err
+			}
 		}
 		if revocation != nil {
 			revoked, err := revocation.IsRevoked(ctx, providerID)
@@ -143,9 +148,9 @@ func UnaryServerInterceptor(ca *CA, revocation RevocationChecker) grpc.UnaryServ
 // hot path of every event). Fails closed exactly like the unary
 // interceptor: any ambiguity (no peer certificate, unresolvable identity,
 // revocation-store error) rejects the stream.
-func StreamServerInterceptor(ca *CA, revocation RevocationChecker) grpc.StreamServerInterceptor {
+func StreamServerInterceptor(ca *CA, revocation RevocationChecker, certs CertificateRegistry) grpc.StreamServerInterceptor {
 	return func(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-		providerID, _, chainVerified, ok := PeerIdentity(ss.Context(), ca)
+		providerID, serial, chainVerified, ok := PeerIdentity(ss.Context(), ca)
 		if !ok {
 			return status.Error(codes.Unauthenticated, "no client certificate identity on this connection")
 		}
@@ -154,6 +159,11 @@ func StreamServerInterceptor(ca *CA, revocation RevocationChecker) grpc.StreamSe
 				return handler(srv, ss)
 			}
 			return status.Error(codes.Unauthenticated, "a bootstrap (self-signed) certificate may only call BeginJoin/CompleteJoin")
+		}
+		if !bootstrapAllowedMethods[methodSuffix(info.FullMethod)] {
+			if err := checkRecordedCertificate(ss.Context(), certs, providerID, serial); err != nil {
+				return err
+			}
 		}
 		if revocation != nil {
 			revoked, err := revocation.IsRevoked(ss.Context(), providerID)

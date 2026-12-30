@@ -219,9 +219,16 @@ impl FinalityTracker {
 /// this Agent signs changes. 39 -> 40: a metering statement names its chain
 /// (ADR-029 Amendment 3). 40 -> 41: storage for ended governance proposals
 /// (ADR-049 Amendment 7). 41/26 -> 42/27: submit_proof is removed (ADR-047
-/// Amendment 6); this Agent never signed it.
-pub const EXPECTED_SPEC_VERSION: u32 = 42;
-pub const EXPECTED_TRANSACTION_VERSION: u32 = 27;
+/// Amendment 6); this Agent never signed it. 42/27 -> 43/27: a validator's
+/// suspension follows its account (ADR-018 Amendment 1); no call changes.
+/// 43/27 -> 44/28: storage commitments and the validators' service addresses
+/// (ADR-080); this Agent signs none of their calls yet. 44/28 -> 45/29: a
+/// dispute ruling names the score (ADR-018 Amendment 2) and an ended lease says
+/// why (ADR-045 Amendment 10); no call this Agent signs changes. 45 -> 46: a
+/// ruling that upholds a dispute sets the score (ADR-018 Amendment 3).
+/// 46 -> 47: what a signed call costs (ADR-046 Amendment 3).
+pub const EXPECTED_SPEC_VERSION: u32 = 47;
+pub const EXPECTED_TRANSACTION_VERSION: u32 = 29;
 
 /// The runtime version pair an Agent build was compiled for (see
 /// [`EXPECTED_SPEC_VERSION`]/[`EXPECTED_TRANSACTION_VERSION`]): what a source
@@ -281,6 +288,16 @@ pub fn check_readiness(
             actual: version.transaction_version,
         });
     }
+    check_finality(lag, max_finality_lag, max_finality_stale)
+}
+
+/// The lag gate alone (ADR-044 §5): the finalized head is neither too many blocks behind the announced one nor
+/// too long without moving. For a check that reads the chain and does not depend on the runtime's version.
+pub fn check_finality(
+    lag: &LagStatus,
+    max_finality_lag: u64,
+    max_finality_stale: Duration,
+) -> Result<(), ReadinessRefusal> {
     if let Some(announced) = lag.announced {
         let lag_blocks = announced.number.saturating_sub(lag.finalized.number);
         if lag_blocks > max_finality_lag {
@@ -493,6 +510,14 @@ pub trait ChainVerifier: Send + Sync {
     /// `NotSynced` until the chain answers -- a signature is never computed
     /// over an unbound or zero genesis hash.
     async fn signing_genesis_hash(&self) -> Result<[u8; 32], ChainError>;
+
+    /// Block 0's hash as the source answers it now. An operator's node can be
+    /// wiped and started on a new chain behind the same address while the Agent
+    /// runs, so that source asks again. A source tied to its chain spec keeps
+    /// this default.
+    async fn current_genesis_hash(&self) -> Result<[u8; 32], ChainError> {
+        self.signing_genesis_hash().await
+    }
 
     /// The account's nonce at the finalized head (`system_accountNextIndex`,
     /// design §4.2): the sequential submission counter the confirmation

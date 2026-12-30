@@ -57,3 +57,13 @@ deployments/testnet/material/
 
 # Logs of a two-machine mesh test run (tests/two-host/k8.sh)
 two-host-logs-*/
+__pycache__/
+*.pyc
+
+# Compiled binary from `go build ./cmd/tenantctl` in the control-plane directory
+/control-plane/tenantctl
+
+# Built command binary (a go build of ./cmd/gateway run from control-plane writes here)
+/control-plane/gateway
+# Written by the tenant tests into their package folder.
+control-plane/cmd/tenantctl/logs-record-*.json

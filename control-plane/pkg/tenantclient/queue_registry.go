@@ -33,6 +33,27 @@ func EncodeQueueRegisterCall(queueIDHash, commitment [32]byte) []byte {
 // tenant's account and returns the extrinsic hash. It does not wait for
 // finality: the caller checks the Queues entry on the finalized head.
 func (c *Client) RegisterQueue(ctx context.Context, queueIDHash, commitment [32]byte) (string, error) {
+	return c.submitQueueCall(ctx, EncodeQueueRegisterCall(queueIDHash, commitment), "register queue")
+}
+
+// EncodeQueueUpdateCommitmentCall encodes update_commitment(queue_id_hash, commitment): pallet index, call
+// index, then the two 32-byte arguments, unprefixed.
+func EncodeQueueUpdateCommitmentCall(queueIDHash, commitment [32]byte) []byte {
+	call := make([]byte, 0, 2+32+32)
+	call = append(call, QueueRegistryPalletIndex, QueueUpdateCommitmentCallIndex)
+	call = append(call, queueIDHash[:]...)
+	return append(call, commitment[:]...)
+}
+
+// UpdateQueueCommitment signs and submits update_commitment as the owner, which replaces the queue's
+// commitment and bumps its version (ADR-073). It returns the extrinsic hash and does not wait for finality:
+// the caller checks the Queues entry on the finalized head.
+func (c *Client) UpdateQueueCommitment(ctx context.Context, queueIDHash, commitment [32]byte) (string, error) {
+	return c.submitQueueCall(ctx, EncodeQueueUpdateCommitmentCall(queueIDHash, commitment), "update the queue commitment")
+}
+
+// submitQueueCall signs a pallet-queue-registry call as this account and submits it.
+func (c *Client) submitQueueCall(ctx context.Context, call []byte, what string) (string, error) {
 	if err := c.EnsureVersion(ctx); err != nil {
 		return "", err
 	}
@@ -48,9 +69,9 @@ func (c *Client) RegisterQueue(ctx context.Context, queueIDHash, commitment [32]
 	if err != nil {
 		return "", err
 	}
-	hash, err := c.SignAndSubmit(ctx, EncodeQueueRegisterCall(queueIDHash, commitment), nonce, version, genesis)
+	hash, err := c.SignAndSubmit(ctx, call, nonce, version, genesis)
 	if err != nil {
-		return "", fmt.Errorf("submit register queue: %w", err)
+		return "", fmt.Errorf("submit %s: %w", what, err)
 	}
 	return hash, nil
 }

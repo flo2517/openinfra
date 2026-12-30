@@ -1,0 +1,13 @@
+# Test stacks only, for tests/e2e/suites/105-storage-commitments.sh: a chain
+# with 1-minute validator rounds, every committed storage node challenged in
+# every window, 6-round days and 1 day of history (the `fast-challenges`
+# feature, beside `fast-governance`). Never for a public network.
+#
+#   make dev-clean
+#   make dev-up COMPOSE_EXTRA="-f deployments/docker-compose.fast-challenges.yml"
+services:
+  blockchain-node:
+    image: openinfra-blockchain-node:fast-challenges
+    build:
+      args:
+        NODE_FEATURES: fast-governance,fast-challenges

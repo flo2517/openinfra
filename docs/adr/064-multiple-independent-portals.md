@@ -175,3 +175,35 @@ Each is a separate pull request. Slices 2, 3 and 5 are independent of each other
 ## Verification
 
 Checked against `main` on 2026-12-19: `workloadapi.ClaimNext` and `escrow.go` claims use `FOR UPDATE SKIP LOCKED`; `cmd/controlplane/main.go` starts the two loops of §Context without a lock; the Agent reads a single `control_plane.endpoint`; the highest ADR number on `main` is 063. No command was run for this ADR beyond reading those files, and no code is changed by it.
+
+## Amendment 1: a stop names its lease (Proposed)
+
+Status: Proposed. It adds a rule to the "Stop" row of §3.
+
+`StopRequest` and `StopKeepingDataRequest` carry the `lease_id` the caller stops the workload under. The Agent compares it with the lease of its record, or, for a workload it has no record of, with the `openinfra.lease_id` label of the container. It refuses another lease with `FailedPrecondition`, before anything is stopped or given up. While it pins several Portal keys it also refuses a stop that names no lease; with one key it accepts it, so that a Control Plane that predates the field keeps working.
+
+A lease id is public on chain. The check therefore catches a stop sent about the wrong lease; it does not authenticate the caller, which the mTLS key pin does (§5).
+
+**Upgrade order.** Update the Control Plane before pinning a second Portal key, including the old and new key of a rotation: an older Control Plane names no lease and its stops are then refused.
+
+## Amendment 2: which Portal may act on a workload (Accepted)
+
+Status: Accepted by Florian, the repository owner, on 2026-12-25: Portals of different owners may serve the same Agents, and each provider chooses the ones it accepts.
+
+**The right comes from the lease's consumer.** In the Agent's configuration, each group of pinned keys is one Portal and names the chain account that signs its leases. The Agent takes a deployment, a stop (`Stop`, `StopKeepingData`) or `DeleteVolume` from a group only when the consumer of the finalized lease is that group's account. A lease's consumer never changes, so the same rule covers a deployment sent again, a record made before this rule, and the rotation of a Portal's keys.
+
+A deployment mounts only volumes that carry its own lease's consumer. This holds with one Portal too, and on both deploy paths.
+
+- The record keeps the consumer in a field of its own, written at deployment, so that a stop still works while the chain cannot be read. It is kept beside each volume too, which outlives the stop; with several groups, a volume or a container that carries no consumer or lease is refused.
+- The mark that forbids a later deployment of a stopped workload belongs to the pair of lease and workload, not to the workload id alone. With VM workloads switched on, the lease is kept beside the VM's name; until that is built, the Agent refuses to start with several groups and VM workloads on.
+- With several groups, the Agent refuses to start in `chain_mode: off`, or when one key or account is in two groups.
+- **A Portal learns of its own workloads only.** `GetWorkloadStatus` and `GetUsageSummary` follow the same rule. Each group also names its Control Plane addresses among `control_plane.endpoints`, each address in exactly one group. A heartbeat lists only the workloads of the account whose address receives it, and a workload's provider events go to its own account's addresses; a workload with no known consumer, or of no group's account, is listed and sent nowhere. The Agent joins, heartbeats and renews its certificate with each group on its own, among that group's addresses, and keeps one certificate per account. The disconnect rule of ADR-028 applies per group. The validator list comes from the chain, which groups require, so no Portal supplies it.
+- A group with addresses names the server name their certificate must carry, different from every other group's, and may name the CA that signs it. A certificate that is valid for one Portal is then refused on another's address.
+- Each Portal's provider events have a queue and a worker of their own, so one that answers late, or not at all, delays its own only. One that does not answer is also left alone for a minute.
+- With groups, the join is bound to the TLS connection that carries it (ADR-050 §3, the bound composite signature). The Agent joins no Portal that does not bind it.
+- What a group needs is checked again each time the file is read. Changing between a flat list and groups, or giving an address to another group, needs a restart.
+- **One Portal is unchanged.** A flat list of keys with no account named, as today, is one Portal and keeps the behaviour of Amendment 1.
+
+**Workloads pulled from the chain.** `pull` is an Agent mode that still takes deployments sent by a Portal; a pulled workload is one the Agent deploys from a lease that its tenant signed. No Portal account signed that lease, so no Portal may ask for its stop. The tenant ends the lease on chain with the same key, and the Agent obeys without any Portal. A separate signed stop, relayed by a Portal, is not added.
+
+Tests required: two groups, where one cannot deploy, stop, give up or delete the volumes of the other's workload, nor read its status or usage; a heartbeat and a provider event that reach only their account's address; no Portal can stop a pulled workload; a record without the new field; a stop while the chain cannot be read; a flat list behaves as today.

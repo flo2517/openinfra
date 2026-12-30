@@ -24,6 +24,9 @@ default = ["std"]
 # Empty marker, like the repo's other pallets; the suite lives in
 # pallet-scheduling-benchmarks.
 runtime-benchmarks = []
+# Test networks only: every node with a commitment is drawn in every window,
+# and a day is 6 rounds (see `commitments`). Never in a release.
+fast-challenges = []
 std = [
     "codec/std",
     "frame-support/std",

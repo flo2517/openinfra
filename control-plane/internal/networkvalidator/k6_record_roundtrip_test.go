@@ -24,8 +24,8 @@ func TestAValidatorReadsWhatTheRealMailboxHoldsForTheAgentsKey(t *testing.T) {
 
 	srv := mailbox.NewServer(nil, nil, nil)
 	store := srv.EnableEndpointRecords(rrGenesis)
-	if err := store.RefreshProviders(func() (map[[32]byte]uint8, error) {
-		return map[[32]byte]uint8{account: mailbox.ProviderStatusActive}, nil
+	if err := store.RefreshProviders(func() (mailbox.ProviderList, error) {
+		return mailbox.ProviderList{Entries: map[[32]byte]mailbox.ProviderEntry{account: {Present: account, Status: mailbox.ProviderStatusActive}}}, nil
 	}); err != nil {
 		t.Fatal(err)
 	}

@@ -102,7 +102,7 @@ func (index *Index) Rows(ctx context.Context) ([]Row, error) {
 	result, err := index.pool.Query(ctx, `
 		SELECT lease_id::text, signed_by, workload_id, provider_id, state, container_id, error_code,
 		       lease_state, stop_reason, who_scheduled, who_asked, verdict, reasons, last_sequence::text, last_event_id
-		FROM portal_leases ORDER BY lease_id`)
+		FROM portal_leases ORDER BY portal_leases.lease_id`)
 	if err != nil {
 		return nil, fmt.Errorf("portal: read the index: %w", err)
 	}

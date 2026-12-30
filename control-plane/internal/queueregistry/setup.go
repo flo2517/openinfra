@@ -110,6 +110,7 @@ type bundleJSON struct {
 	Quorum      uint32   `json:"write_quorum"`
 	Retention   uint32   `json:"retention_days"`
 	MaxReceives uint32   `json:"max_receives"`
+	MaxBytes    uint64   `json:"max_bytes"`
 	Producers   []string `json:"producers"`
 	Consumers   []string `json:"consumers"`
 	ReplicaSet  string   `json:"replica_set_commitment"`
@@ -124,7 +125,7 @@ func MarshalBundle(b *Bundle) ([]byte, error) {
 		QueueID: hex.EncodeToString(b.QueueID), Version: b.Version,
 		OwnerKey: hex.EncodeToString(b.OwnerKey), Owner: hex.EncodeToString(b.Policy.Owner[:]),
 		Replication: b.Policy.ReplicationFactor, Quorum: b.Policy.WriteQuorum,
-		Retention: b.Policy.RetentionDays, MaxReceives: b.Policy.MaxReceives,
+		Retention: b.Policy.RetentionDays, MaxReceives: b.Policy.MaxReceives, MaxBytes: b.Policy.MaxBytes,
 		ReplicaSet: hex.EncodeToString(b.ReplicaSet[:]), Nonce: hex.EncodeToString(b.Nonce[:]),
 		Signature: hex.EncodeToString(b.Signature),
 	}
@@ -148,6 +149,7 @@ func ParseBundle(raw []byte) (*Bundle, error) {
 	}
 	b := &Bundle{Version: j.Version, Policy: tenantclient.QueuePolicy{
 		ReplicationFactor: j.Replication, WriteQuorum: j.Quorum, RetentionDays: j.Retention, MaxReceives: j.MaxReceives,
+		MaxBytes: j.MaxBytes,
 	}}
 	var err error
 	if b.QueueID, err = hex.DecodeString(j.QueueID); err != nil || len(b.QueueID) == 0 {

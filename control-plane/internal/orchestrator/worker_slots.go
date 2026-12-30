@@ -61,6 +61,9 @@ type slotPool struct {
 	mu        sync.Mutex
 	owners    map[string]int
 	providers map[string]int
+	// pairs counts the slots held per "owner|provider", for the rule that an owner holding a
+	// provider's slot waits there while another owner is waiting.
+	pairs map[string]int
 }
 
 func newSlotPool(slots, ownerCap, providerCap int) *slotPool {
@@ -70,7 +73,12 @@ func newSlotPool(slots, ownerCap, providerCap int) *slotPool {
 		providerCap: providerCap,
 		owners:      make(map[string]int),
 		providers:   make(map[string]int),
+		pairs:       make(map[string]int),
 	}
+}
+
+func ownerProviderKey(owner, provider string) string {
+	return owner + "|" + provider
 }
 
 func (p *slotPool) start(owner, provider string) {
@@ -79,6 +87,7 @@ func (p *slotPool) start(owner, provider string) {
 	p.owners[owner]++
 	if provider != "" {
 		p.providers[provider]++
+		p.pairs[ownerProviderKey(owner, provider)]++
 	}
 }
 
@@ -93,11 +102,28 @@ func (p *slotPool) finish(owner, provider string) {
 	if provider == "" {
 		return
 	}
+	key := ownerProviderKey(owner, provider)
+	if p.pairs[key] <= 1 {
+		delete(p.pairs, key)
+	} else {
+		p.pairs[key]--
+	}
 	if p.providers[provider] <= 1 {
 		delete(p.providers, provider)
 	} else {
 		p.providers[provider]--
 	}
+}
+
+// heldOwnerProviders lists the "owner|provider" pairs that hold a slot now.
+func (p *slotPool) heldOwnerProviders() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pairs := make([]string, 0, len(p.pairs))
+	for key := range p.pairs {
+		pairs = append(pairs, key)
+	}
+	return pairs
 }
 
 // cappedOwners lists the owners that already hold their full share.
@@ -191,6 +217,10 @@ func (w *Worker) startOne(ctx context.Context, inFlight *sync.WaitGroup, pool *s
 		return false
 	}
 	scope := workloadapi.ClaimScope{StopsOnly: stopsOnly, ExcludeOwners: pool.cappedOwners(), ExcludeProviders: pool.cappedProviders()}
+	if !stopsOnly {
+		// Stops are never held back by this rule: their scope does not carry it.
+		scope.ExcludeOwnerProviders = pool.heldOwnerProviders()
+	}
 	item, err := claimer.ClaimWork(ctx, w.workerID, w.claimDuration, scope)
 	if err != nil {
 		<-pool.slots

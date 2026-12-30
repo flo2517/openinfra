@@ -17,6 +17,9 @@ package main
 //	tenantctl object prune                          ask again for unconfirmed deletions
 //	tenantctl object seal                           list an index written by an earlier version and, once confirmed, authenticate it
 //	tenantctl object grant-key --key storage.key    make the ML-DSA half of the grant key and print the id the node operators list
+//	tenantctl object grant-key --key new.key --account <hex>
+//	                                                after a change of key: print the id the operators list for that account,
+//	                                                from the new key and the ML-DSA half of the replaced one (ADR-068 Amendment 5)
 //	tenantctl object grant  --lease N --name N [--name N]... [--ttl 1h] --out F
 //	                                                let the Agent of that lease, and no other, read those objects until then,
 //	                                                the lease's end at the latest (ADR-068 Amendment 1)
@@ -66,13 +69,16 @@ const objectUsage = `usage: tenantctl object key    --key <file>
    or: tenantctl object nodes  --key <file> --chain <json-rpc> (--mailboxes <url[,url]> [--mailbox-ca <file[,file]>] | --chain-spec <file>)
    or: tenantctl object prune  --index <file> --root <file> --key <file> --chain <json-rpc>
    or: tenantctl object seal   --index <file> --root <file>
-   or: tenantctl object grant-key --key <file>
+   or: tenantctl object grant-key --key <file> [--account <hex>]
    or: tenantctl object grant  --index <file> --root <file> --key <file> --chain <json-rpc> --lease <id> --account <hex> --name <name> [--name <name>]... --out <file> [--ttl <duration>] [--reader <agent key>] [--genesis <hex>]
    or: tenantctl object keygen --root <file> --out <file>
    or: tenantctl object publish   --index <file> --root <file> --key <file> --chain <json-rpc> --nodes ... --bucket <name> --wallet <file> [--genesis <hex>]
    or: tenantctl object pull      --index <file> --root <file> --key <file> --chain <json-rpc> --nodes ... --bucket <name> (--account <hex> | --wallet <file>) [--discard]
    or: tenantctl object buckets   --root <file> --key <file> --chain <json-rpc> --nodes ... (--account <hex> | --wallet <file>)
    or: tenantctl object unpublish --index <file> --root <file> --key <file> --chain <json-rpc> --wallet <file> [--genesis <hex>]
+   or: tenantctl object commit    --index <file> --root <file> --key <file> --chain <json-rpc> --nodes ... --wallet <file> --max-deposit <units> [--replace]
+   or: tenantctl object uncommit  --key <file> --chain <json-rpc> --nodes ... --wallet <file>
+   or: tenantctl object claim     --chain <json-rpc> --wallet <file> [--nodes ...]
    or: tenantctl object status    --index <file> [--root <file>]
    or: tenantctl object names   --key <file> --chain <json-rpc> --nodes ... --prefix observation/<lease>/ [--start-after <name>]
    or: tenantctl object rm-name --key <file> --chain <json-rpc> --nodes ... --name <name> [--name <name>]...`
@@ -92,6 +98,7 @@ type objectFlags struct {
 
 	mailboxes, mailboxCA, chainSpec string
 	allowHTTP, allowPrivate         bool
+	maxDeposit                      string
 }
 
 // nameList is --name, which `grant` takes once per object. The other commands
@@ -121,6 +128,10 @@ var objectRequired = map[string][]string{
 
 	"grant-key": {"key"},
 	"grant":     {"index", "root", "key", "chain", "lease", "account", "name", "out"},
+	// ADR-080.
+	"commit":   {"index", "root", "key", "chain", "nodes", "wallet", "max-deposit"},
+	"uncommit": {"key", "chain", "nodes", "wallet"},
+	"claim":    {"chain", "wallet"},
 	// ADR-074.
 	"keygen":    {"root", "out"},
 	"publish":   {"index", "root", "key", "chain", "nodes", "bucket", "wallet"},
@@ -159,9 +170,9 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 	flags.StringVar(&f.out, "out", "", "where to write the object, or the grant")
 	flags.StringVar(&f.reader, "reader", "", "`grant`: the key the lease's Agent must have, 64 hex digits; by default the one its provider registered")
 	flags.StringVar(&f.lease, "lease", "", "`grant`: the lease the reader serves")
-	flags.StringVar(&f.account, "account", "", "an account, 64 hex digits (`tenantctl account` prints yours): for `grant` the one the lease must belong to; for `pull` and `buckets` the publishing one, when the wallet is not at hand")
+	flags.StringVar(&f.account, "account", "", "an account, 64 hex digits (`tenantctl account` prints yours): for `grant` the one the lease must belong to; for `pull` and `buckets` the publishing one, when the wallet is not at hand; for `grant-key` the one the node operators list, when --key has replaced it")
 	flags.DurationVar(&f.ttl, "ttl", defaultGrantTTL, "`grant`: how long the grant lasts, up to the lease's end; by default the shorter of 24h and what is left of the lease")
-	flags.BoolVar(&f.replace, "replace", false, "replace an object of the same name")
+	flags.BoolVar(&f.replace, "replace", false, "`put`: replace an object of the same name; `commit`: replace a node's commitment to another list")
 	flags.StringVar(&f.bucket, "bucket", "", "the published bucket's name; it never goes on chain")
 	flags.StringVar(&f.wallet, "wallet", "", "the wallet that signs the bucket's pointer (and pays for it)")
 	flags.BoolVar(&f.discard, "discard", false, "let `pull` drop changes that were not published")
@@ -171,6 +182,7 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 	flags.BoolVar(&f.reencrypt, "reencrypt", false, "`repair`: give each holder of an older object a ciphertext of its own")
 	flags.DurationVar(&f.every, "every", 0, "`repair --all`: run again after this long, until stopped")
 	flags.DurationVar(&f.grace, "grace", defaultRepairGrace, "`repair --all --every`: how long an object that still has two copies may stay short before it is copied again")
+	flags.StringVar(&f.maxDeposit, "max-deposit", "", "`commit`: the most units one node's commitment may hold from the wallet")
 	f.directoryFlags(flags)
 	genesis := genesisFlags(flags)
 	if err := flags.Parse(args[1:]); err != nil {
@@ -226,18 +238,7 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 	}
 
 	if command == "grant-key" {
-		mldsaSeed, err := compositesig.LoadOrCreateSeedFile(grantSeedPath(f.key))
-		if err != nil {
-			return err
-		}
-		grantKey, err := tenantobjects.NewGrantKey(key, mldsaSeed)
-		zeroBytes(mldsaSeed)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintln(stdout, grantKey.ID())
-		grantKey.Wipe()
-		return nil
+		return printGrantKeyID(key, f, stdout, stderr)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -263,6 +264,7 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 		config.Key, config.Keys = key, tenantobjects.Registry{RPC: rpc}
 		config.AllowPrivateAddresses = f.allowPrivate
 		if command == "publish" || command == "pull" || command == "buckets" || command == "unpublish" ||
+			command == "commit" || command == "uncommit" || command == "claim" ||
 			command == "repair" && f.bucket != "" {
 			if chain, err = bucketChainFor(ctx, endpoints[0], f, *genesis, stderr); err != nil {
 				return err
@@ -283,6 +285,10 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		nodes = append(nodes, address)
+	}
+	// A claim names accounts and reads nothing of the objects.
+	if command == "claim" {
+		return claimObjects(ctx, chain, nodes, stdout)
 	}
 	var directory *storagedirectory.Directory
 	if f.asksMailboxes() {
@@ -442,6 +448,10 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 		if failed > 0 {
 			return fmt.Errorf("%d of %d holders failed the audit; `tenantctl object repair` restores the copies", failed, len(results))
 		}
+	case "commit":
+		return commitObjects(ctx, store, chain, nodes, f, stdout)
+	case "uncommit":
+		return uncommitObjects(ctx, chain, nodes, stdout)
 	case "nodes":
 		return findNodes(ctx, store, directory, f.allowPrivate, stdout, stderr)
 	case "repair":
@@ -503,6 +513,48 @@ func confirmSeal(stdout io.Writer) func(tenantobjects.SealReport) bool {
 // grantSeedPath is where the ML-DSA half of the grant key is kept, beside the
 // storage key.
 func grantSeedPath(keyPath string) string { return keyPath + ".mldsa" }
+
+// printGrantKeyID prints the id a node operator lists as a tenant's grant_key_id. It is over the listed public key
+// and the ML-DSA half. With --account, --key is a key that replaced that account: a storage node follows the change by
+// itself, and keeps to the id it lists, so the ML-DSA half stays the replaced key's (ADR-068 Amendment 5).
+func printGrantKeyID(key ed25519.PrivateKey, f objectFlags, stdout, stderr io.Writer) error {
+	var account []byte
+	if f.account != "" {
+		decoded, err := hex.DecodeString(strings.TrimPrefix(f.account, "0x"))
+		if err != nil || len(decoded) != ed25519.PublicKeySize {
+			return errors.New("--account must be an account, 64 hex digits")
+		}
+		account = decoded
+	}
+	load := compositesig.LoadOrCreateSeedFile
+	if account != nil {
+		// A new ML-DSA half would have an id that no operator has listed.
+		load = compositesig.ReadSeedFile
+	}
+	mldsaSeed, err := load(grantSeedPath(f.key))
+	if account != nil && errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%s does not exist: copy the .mldsa file of the key you replaced to that name", grantSeedPath(f.key))
+	}
+	if err != nil {
+		return err
+	}
+	grantKey, err := tenantobjects.NewGrantKey(key, mldsaSeed)
+	zeroBytes(mldsaSeed)
+	if err != nil {
+		return err
+	}
+	defer grantKey.Wipe()
+	if account == nil {
+		fmt.Fprintln(stdout, grantKey.ID())
+		return nil
+	}
+	listed := grantKey.PublicKey()
+	copy(listed, account)
+	id := compositesig.ShortID(listed)
+	fmt.Fprintln(stdout, hex.EncodeToString(id[:]))
+	fmt.Fprintf(stderr, "the node operators list public_key %x with this grant_key_id\n", account)
+	return nil
+}
 
 // defaultGrantTTL is how long a grant lasts when the lease has longer to run.
 const defaultGrantTTL = 24 * time.Hour

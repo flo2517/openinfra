@@ -154,12 +154,6 @@ impl InvocationService {
             .get(&lease_id)
             .cloned()
             .ok_or(InvokeError::UnknownFunction)?;
-        {
-            let meter = self.meter.lock().unwrap_or_else(|p| p.into_inner());
-            if meter.seen(lease_id, &nonce) {
-                return Err(InvokeError::Meter(MeterError::Duplicate));
-            }
-        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -168,6 +162,12 @@ impl InvocationService {
             return Err(InvokeError::LeaseNotLive);
         }
         let _permit = self.concurrency.admit(lease_id, tenant)?;
+        // The nonce is taken before the target runs: a second call with it is refused here.
+        self.meter
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .reserve(lease_id, nonce)
+            .map_err(InvokeError::Meter)?;
         let limit = Duration::from_millis(
             effective_timeout_ms(requested_timeout_ms).min(function.max_duration_ms),
         );
@@ -176,7 +176,7 @@ impl InvocationService {
         let elapsed_ms = (started.elapsed().as_millis() as u64).min(MAX_DURATION_MS);
         {
             let mut meter = self.meter.lock().unwrap_or_else(|p| p.into_inner());
-            meter.record(InvocationRecord {
+            meter.bill(InvocationRecord {
                 lease_id,
                 nonce,
                 duration_ms: elapsed_ms,
@@ -260,17 +260,27 @@ impl InvocationService {
             .collect();
         for lease in &ended {
             functions.remove(lease);
+            self.meter
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .forget_lease(*lease);
         }
         ended
     }
 
     /// Removes a lease's function. Returns whether one was present.
     pub fn remove(&self, lease_id: u64) -> bool {
-        self.functions
+        let removed = self
+            .functions
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&lease_id)
-            .is_some()
+            .is_some();
+        self.meter
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .forget_lease(lease_id);
+        removed
     }
 
     /// The period summary for a function, as the chain commitment hashes it.
@@ -356,6 +366,37 @@ mod tests {
             "the duplicate never reached the target"
         );
         assert!(svc.summary_hash(7).is_some());
+    }
+
+    /// Sleeps, so two calls overlap, then counts the run.
+    struct Overlapping(Arc<AtomicUsize>);
+    #[async_trait::async_trait]
+    impl InvocationTarget for Overlapping {
+        async fn run(&self, _: u64, body: &[u8]) -> Result<Vec<u8>, String> {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(body.to_vec())
+        }
+    }
+
+    #[tokio::test]
+    async fn two_simultaneous_calls_with_one_nonce_run_the_target_once() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let f = ReservedFunction::new(7, 256, Arc::new(Overlapping(calls.clone()))).unwrap();
+        let svc = InvocationService::new(vec![f]);
+        svc.mark_live(7, test_now());
+        let (first, second) = tokio::join!(
+            svc.invoke(TENANT, 7, [4; 16], b"a", 1_000),
+            svc.invoke(TENANT, 7, [4; 16], b"a", 1_000)
+        );
+        let outcomes = [first, second];
+        assert_eq!(
+            outcomes.iter().filter(|r| r.is_ok()).count(),
+            1,
+            "exactly one call may run: {outcomes:?}"
+        );
+        assert!(outcomes.contains(&Err(InvokeError::Meter(MeterError::Duplicate))));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

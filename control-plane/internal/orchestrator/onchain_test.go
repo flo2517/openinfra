@@ -70,7 +70,7 @@ func basicDefinition() *sharedv1.WorkloadDefinition {
 // goodLocalProvider is a provider the OFF-CHAIN ranker would happily pick.
 func goodLocalProvider() agentmanager.SchedulableProvider {
 	return agentmanager.SchedulableProvider{
-		RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "local-best", AgentEndpoint: "https://agent:50052", PublicKey: make([]byte, 32)},
+		RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "local-best", AgentEndpoint: "https://agent:50052", Account: make([]byte, 32), PublicKey: make([]byte, 32)},
 		Capabilities:       &sharedv1.ResourceCapability{CpuAvailable: 16, CpuTotal: 16, RamAvailableMb: 65536, RamTotalMb: 65536, StorageAvailableGb: 1000, StorageTotalGb: 1000},
 	}
 }

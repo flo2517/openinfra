@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/envelopesig"
 	"github.com/openinfra/network/internal/hybridkem"
 )
@@ -41,7 +42,20 @@ type SubmitOptions struct {
 	NoDeliver bool
 	// HTTPClient is the mailbox PUT transport (the default client when nil).
 	HTTPClient *http.Client
+	// LocatorClients gives a locator its own client (an https mailbox verified against its certificate).
+	LocatorClients map[string]*http.Client
+	// CheckProvider, when set, is asked about the provider the chain chose, before the spec is sealed for it.
+	// The chain chooses, so it can differ from the provider the caller checked before the request. An error
+	// stops the flow with ErrProviderRefused: the lease exists and nothing is delivered.
+	CheckProvider func(ctx context.Context, provider [32]byte) error
+	// BeforeDelivery, when set, runs after CheckProvider and before the provider's encryption key is read and the
+	// spec is sealed. A managed database uses it to make its epoch record final first (ADR-076), so the Agent never
+	// meets a database without a record. An error stops the flow: the lease exists and nothing is delivered.
+	BeforeDelivery func(ctx context.Context, leaseID uint64, lease FinalizedLease) error
 }
+
+// ErrProviderRefused is returned when CheckProvider refuses the provider the chain chose.
+var ErrProviderRefused = errors.New("tenantclient: the provider the chain chose is refused, so nothing is delivered to it")
 
 // LocatorResult is one delivery locator's outcome.
 type LocatorResult struct {
@@ -102,6 +116,12 @@ func Submit(ctx context.Context, c *Client, opts SubmitOptions) (SubmitResult, e
 		return result, err
 	}
 
+	// A key rotated in for another account orders for that account (ADR-045 Amendment 12): the mailboxes take
+	// its envelopes under the key in force, so the order is no longer refused here.
+	if err := c.ActForItsAccount(ctx); err != nil {
+		return result, err
+	}
+
 	// -- Step 0: the spec's limits are checked once, before anything is signed.
 	if err := ValidateSpecLimits(opts.Spec); err != nil {
 		return result, err
@@ -129,35 +149,20 @@ func Submit(ctx context.Context, c *Client, opts SubmitOptions) (SubmitResult, e
 	if err != nil {
 		return result, err
 	}
-	version, err := c.RuntimeVersion(ctx)
-	if err != nil {
-		return result, err
-	}
 	genesis, err := c.signingGenesis(ctx)
 	if err != nil {
 		return result, err
 	}
-	nonce, err := c.AccountNonce(ctx)
+	// An order the chain has already placed is resumed without a second signature or fee.
+	leaseID, consumer, placed, err := c.ScheduledWorkload(ctx, result.SpecHash)
 	if err != nil {
 		return result, err
 	}
-	if _, err := c.SignAndSubmit(ctx, call, nonce, version, genesis); err != nil {
-		return result, fmt.Errorf("submit schedule_workload: %w", err)
-	}
-
-	// -- Step 2: the finalized decision (the evidence is the finalized
-	// index, never the relay's acknowledgement).
-	timeout := opts.WaitTimeout
-	if timeout <= 0 {
-		timeout = 120 * time.Second
-	}
-	poll := opts.PollInterval
-	if poll <= 0 {
-		poll = time.Second
-	}
-	leaseID, consumer, err := c.WaitForScheduledWorkload(ctx, result.SpecHash, timeout, poll)
-	if err != nil {
-		return result, fmt.Errorf("wait for the scheduling decision: %w (the request was submitted; re-running with the SAME spec bytes is the same request -- ADR-038 §2's idempotency returns the same decision)", err)
+	if !placed {
+		leaseID, consumer, err = c.placeOrder(ctx, call, result.SpecHash, genesis, opts)
+		if err != nil {
+			return result, err
+		}
 	}
 	if consumer != c.Account() {
 		return result, fmt.Errorf("%w: the lease names %x, this client's account is %x",
@@ -180,7 +185,21 @@ func Submit(ctx context.Context, c *Client, opts SubmitOptions) (SubmitResult, e
 		return result, fmt.Errorf("%w: lease %d carries %x, this request committed %x",
 			ErrSpecHashMismatch, leaseID, lease.ResourceHash, result.SpecHash)
 	}
+	if err := refuseEndedLease(lease, leaseID); err != nil {
+		return result, err
+	}
 	result.Provider = lease.Provider
+	if opts.CheckProvider != nil {
+		if err := opts.CheckProvider(ctx, lease.Provider); err != nil {
+			return result, fmt.Errorf("%w: provider %x (lease %d): %w", ErrProviderRefused, lease.Provider, leaseID, err)
+		}
+	}
+
+	if opts.BeforeDelivery != nil {
+		if err := opts.BeforeDelivery(ctx, leaseID, lease); err != nil {
+			return result, err
+		}
+	}
 
 	// -- Step 3: the provider's published encryption key (absence = not
 	// eligible for v2 -- ADR-045 §3; a loud failure, never a fallback).
@@ -218,10 +237,67 @@ func Submit(ctx context.Context, c *Client, opts SubmitOptions) (SubmitResult, e
 	}
 	for _, locator := range opts.Params.DeliveryLocators {
 		locatorResult := LocatorResult{Locator: locator}
-		locatorResult.StatusCode, locatorResult.Err = PutEnvelope(ctx, httpClient, locator, leaseID, envelope, result.Signature)
+		client := httpClient
+		if own := opts.LocatorClients[locator]; own != nil {
+			client = own
+		}
+		locatorResult.StatusCode, locatorResult.Err = PutEnvelope(ctx, client, locator, leaseID, envelope, result.Signature)
 		result.Locators = append(result.Locators, locatorResult)
 	}
 	return result, nil
+}
+
+// placeOrder signs and submits a schedule_workload call, then waits for the finalized decision.
+func (c *Client) placeOrder(ctx context.Context, call []byte, specHash, genesis [32]byte, opts SubmitOptions) (leaseID uint64, consumer [32]byte, err error) {
+	if err := c.checkOrderBalance(ctx, RequiredOrderBalance(len(opts.Params.DeliveryLocators))); err != nil {
+		return 0, consumer, err
+	}
+	version, err := c.RuntimeVersion(ctx)
+	if err != nil {
+		return 0, consumer, err
+	}
+	nonce, err := c.AccountNonce(ctx)
+	if err != nil {
+		return 0, consumer, err
+	}
+	// The finalized head before the submit: the extrinsic can only land after it.
+	startBlock, err := blockchainbridge.FinalizedEraAnchor(ctx, c.rpc)
+	if err != nil {
+		return 0, consumer, fmt.Errorf("read the finalized head before the submit: %w", err)
+	}
+	submitted, err := c.SignAndSubmit(ctx, call, nonce, version, genesis)
+	if err != nil {
+		return 0, consumer, fmt.Errorf("submit schedule_workload: %w", err)
+	}
+
+	// -- Step 2: the finalized decision (the evidence is the finalized
+	// index, never the relay's acknowledgement).
+	timeout := opts.WaitTimeout
+	if timeout <= 0 {
+		timeout = 120 * time.Second
+	}
+	poll := opts.PollInterval
+	if poll <= 0 {
+		poll = time.Second
+	}
+	leaseID, consumer, err = c.WaitForScheduledWorkload(ctx, specHash, timeout, poll)
+	if errors.Is(err, ErrTimedOut) {
+		if reason := c.refusalReason(ctx, submitted, startBlock.Number); reason != "" {
+			// Read the order once more: an order that is placed is never called refused, or the customer would
+			// order and pay twice.
+			placedLease, placedFor, placed, readErr := c.ScheduledWorkload(ctx, specHash)
+			if readErr == nil && !placed {
+				return 0, consumer, errors.New(RefusalMessage(reason))
+			}
+			if readErr == nil {
+				leaseID, consumer, err = placedLease, placedFor, nil
+			}
+		}
+	}
+	if err != nil {
+		return 0, consumer, fmt.Errorf("wait for the scheduling decision: %w (the request was submitted; re-running with the SAME spec bytes is the same request -- ADR-038 §2's idempotency returns the same decision)", err)
+	}
+	return leaseID, consumer, nil
 }
 
 // PutEnvelope PUTs an envelope to one mailbox locator (ADR-045 §4's
@@ -249,4 +325,13 @@ func PutEnvelope(ctx context.Context, client *http.Client, locator string, lease
 	// Drain + close (the mailbox's error bodies are small text).
 	_, _ = io.Copy(io.Discard, response.Body)
 	return response.StatusCode, nil
+}
+
+// refuseEndedLease refuses to deliver an envelope to a lease that has ended. A mailbox answers 409 for such a lease
+// too, so the 409 would read as delivered while nothing runs.
+func refuseEndedLease(lease FinalizedLease, leaseID uint64) error {
+	if lease.State == LeaseStateCompleted || lease.State == 3 || lease.State == 4 {
+		return fmt.Errorf("%w: lease %d (state %d) has ended, so nothing is delivered to it and nothing is sent", ErrLeaseEnded, leaseID, lease.State)
+	}
+	return nil
 }

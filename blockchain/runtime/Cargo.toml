@@ -69,6 +69,11 @@ default = ["std"]
 # release builds, and the public testnet, never enable it -- a runtime test
 # pins the default constants.
 fast-governance = []
+# 1-minute validator rounds, every committed storage node challenged in every
+# window, 6-round days and 1 day of history, so that an E2E suite sees storage
+# commitments and challenges within minutes. Like fast-governance: test stacks
+# only, never a release or the public testnet.
+fast-challenges = ["pallet-storage/fast-challenges"]
 # The emergency runtime of a finality recovery (src/recovery.rs). Needs
 # OPENINFRA_RECOVERY_GRANDPA_KEYS and OPENINFRA_RECOVERY_FINALIZED at build
 # time. Never part of a release.

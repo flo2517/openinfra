@@ -12,13 +12,19 @@ import (
 	"github.com/openinfra/network/internal/openstackapi/osauth"
 )
 
-// tcBurstKbps mirrors agent-executor's rate_limit.rs TBF_BURST_BYTES
-// (32*1024 bytes = 262144 bits, floor-divided to kbit) -- the exact
-// token-bucket burst tc programs against a workload's veth for egress
-// enforcement (ADR-025 §3). A literal constant, computed the same way,
-// not read from the Rust crate this Go binary cannot import; keep the
-// two in sync by hand if TBF_BURST_BYTES ever changes.
-const tcBurstKbps = 32 * 1024 * 8 / 1000
+// egressBurstKbps mirrors agent-executor's rate_limit.rs
+// police_burst_bytes, the burst of the policer on what a workload sends
+// (ADR-025 §3): 250 ms at the rate, at least 128 KiB, at most what tc can
+// take (32 bits of bytes), floor-divided to kbit. This Go binary cannot
+// import the Rust crate; keep the two in sync by hand.
+func egressBurstKbps(mbps int64) int64 {
+	const minBytes, maxBytes = 128 * 1024, 1<<32 - 1
+	burst := int64(maxBytes)
+	if mbps < maxBytes/(125*250) {
+		burst = max(mbps*125*250, minBytes)
+	}
+	return burst * 8 / 1000
+}
 
 // bandwidthRuleNamespace is a fixed, arbitrary namespace UUID used only
 // to derive a stable, RFC-4122-shaped bandwidth_limit_rule id from

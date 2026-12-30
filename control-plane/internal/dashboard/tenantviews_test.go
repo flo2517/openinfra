@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -455,4 +456,68 @@ func TestOperatorCanSubmitButOnlyOwnsWhatItSubmits(t *testing.T) {
 	if ownerID != operatorID {
 		t.Fatalf("owner_id = %q, want the operator's own %q", ownerID, operatorID)
 	}
+}
+
+// CP5 (b): a held-back deployment says why it waits, in its owner's words. The reason is set only when another
+// of the owner's own deployments on the same provider is still pulling its image.
+func TestAHeldBackWorkloadSaysItWaitsBehindItsOwnPull(t *testing.T) {
+	ctx, server, pool := newAuthTestServer(t)
+	aliceID, aliceKey := issueSessionKeyForUser(t, server, userauth.RoleTenant)
+	bobID, _ := issueSessionKeyForUser(t, server, userauth.RoleTenant)
+	provider := "cp5-provider-1"
+	alone := "cp5-provider-2"
+	for _, id := range []string{provider, alone} {
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO providers (provider_id, public_key, protocol_version, agent_version, capabilities, status, registered_at)
+			VALUES ($1,$2,'1','test',$3,2,now()) ON CONFLICT (provider_id) DO NOTHING`,
+			id, providerTestKey(id), []byte{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	place := func(workloadID, providerID, state, errorCode string, lease int64) {
+		t.Helper()
+		if _, err := pool.Exec(ctx,
+			`UPDATE workloads SET state=$2, provider_id=$3, error_code=NULLIF($4,''), lease_id=$5 WHERE workload_id=$1`,
+			workloadID, state, providerID, errorCode, lease); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pulling := insertOwnedWorkload(t, ctx, pool, aliceID, 2, 512)
+	place(pulling, provider, "DEPLOYING", "AGENT_PULLING", 900001)
+	waiting := insertOwnedWorkload(t, ctx, pool, aliceID, 2, 512)
+	place(waiting, provider, "LEASED", "", 900002)
+	// Bob's pull on the same provider is not Alice's reason to wait.
+	bobPulling := insertOwnedWorkload(t, ctx, pool, bobID, 2, 512)
+	place(bobPulling, provider, "DEPLOYING", "AGENT_PULLING", 900003)
+	quiet := insertOwnedWorkload(t, ctx, pool, aliceID, 2, 512)
+	place(quiet, alone, "LEASED", "", 900004)
+
+	reasonOf := func(workloadID string) string {
+		t.Helper()
+		recorder := doAuthedGet(t, server.Handler(), "/api/v1/my/workloads/"+workloadID, aliceKey)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200: %s", recorder.Code, recorder.Body.String())
+		}
+		var body TenantWorkload
+		if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		return body.WaitingReason
+	}
+	if got := reasonOf(waiting); !strings.Contains(got, "another of your deployments on this provider is still pulling its image") {
+		t.Fatalf("WaitingReason = %q, want the owner's own pull named in words", got)
+	}
+	if got := reasonOf(pulling); got != "" {
+		t.Fatalf("a deployment that is itself pulling has no waiting reason, got %q", got)
+	}
+	if got := reasonOf(quiet); got != "" {
+		t.Fatalf("no pull of the owner's on that provider, so no reason, got %q", got)
+	}
+}
+
+// providerTestKey gives each test provider its own public key (the column is unique).
+func providerTestKey(providerID string) []byte {
+	key := make([]byte, 32)
+	copy(key, providerID)
+	return key
 }

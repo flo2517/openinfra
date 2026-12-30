@@ -191,3 +191,29 @@ func copyTree(t *testing.T, src, dst string) {
 		t.Fatal(err)
 	}
 }
+
+// QG102: a wrong state folder that exists and holds no tips must not take the marker away. The store
+// refuses to open beside it, the marker stays, and the right folder still opens as caught up.
+func TestWrongExistingStateDirIsRefusedAndKeepsTheMarker(t *testing.T) {
+	dir, state, c := t.TempDir(), t.TempDir(), &clock{time.Unix(1_000_000, 0)}
+	s := newReplicaStore(t, dir, state, c)
+	if err := s.InitCaughtUp(); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	other := t.TempDir()
+	cf := cfg(dir, c)
+	cf.StateDir = other
+	if _, err := Open(cf); !errors.Is(err, ErrWrongStateDir) {
+		t.Fatalf("opening beside another state folder: %v, want ErrWrongStateDir", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, caughtUpName)); err != nil {
+		t.Fatalf("the marker was removed by the refused open: %v", err)
+	}
+	s = reopen(t, dir, state, c)
+	if !s.CaughtUp() {
+		t.Fatal("the right state folder must still open as caught up")
+	}
+	s.Close()
+}

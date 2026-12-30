@@ -67,6 +67,13 @@ impl std::error::Error for PermanentRefusal {}
 #[async_trait]
 pub trait EventSubmitter: Send + Sync {
     async fn submit(&self, envelope: sharedv1::EventEnvelope) -> Result<()>;
+
+    /// ADR-064 Amendment 2: the Portal that takes this subject's entries, so
+    /// that only its own entries wait for its slow answers. `None`: there is
+    /// one Control Plane, or the subject belongs to no Portal.
+    fn lane(&self, _subject_id: &[u8]) -> Option<[u8; 32]> {
+        None
+    }
 }
 
 /// Production retry schedule for one entry. It ramps up to a 30 second cap,
@@ -130,6 +137,11 @@ pub trait EventHeadStore: Send + Sync {
     /// Persists one attestation request before it is queued. Durable when it
     /// returns; the returned id orders the requests.
     fn push_pending(&self, record: &[u8]) -> Result<u64>;
+    /// Persists the request for a workload stopped at its term's end and clears
+    /// its mark, in one step (ADR-039 Amendment 7). `None`: there is no mark.
+    fn push_term_end(&self, _workload_id: &str, _record: &[u8]) -> Result<Option<u64>> {
+        Ok(None)
+    }
     /// Removes a request once the Control Plane has accepted its entry.
     fn remove_pending(&self, id: u64) -> Result<()>;
     /// Every pending request, oldest first.
@@ -170,6 +182,10 @@ pub trait EventHeadStore: Send + Sync {
 impl EventHeadStore for LocalState {
     fn push_pending(&self, record: &[u8]) -> Result<u64> {
         Ok(self.push_pending_attestation(record)?)
+    }
+
+    fn push_term_end(&self, workload_id: &str, record: &[u8]) -> Result<Option<u64>> {
+        Ok(self.queue_term_end(workload_id, record)?)
     }
 
     fn remove_pending(&self, id: u64) -> Result<()> {
@@ -232,6 +248,12 @@ pub trait LeaseAnchorSource: Send + Sync {
     /// Agent then does not attest, because an anchor it cannot justify would
     /// be refused by the Control Plane.
     async fn anchor_for_lease(&self, lease_id: u64) -> Result<ChainAnchor>;
+
+    /// The same for an entry that says the lease's term is over: the anchor's
+    /// block is at or past the lease's end (ADR-039 Amendment 7, point 2).
+    async fn anchor_past_term(&self, lease_id: u64) -> Result<ChainAnchor> {
+        self.anchor_for_lease(lease_id).await
+    }
 }
 
 /// Anchors on the chain verifier's finalized head.
@@ -258,6 +280,30 @@ impl LeaseAnchorSource for ChainLeaseAnchors {
             .into());
         }
         let head = self.verifier.finalized_head().await?;
+        Ok(ChainAnchor {
+            lease_id,
+            block_hash: head.hash,
+        })
+    }
+
+    async fn anchor_past_term(&self, lease_id: u64) -> Result<ChainAnchor> {
+        let Some(lease) = self.verifier.read_lease(lease_id).await? else {
+            return Err(HealableRefusal(format!(
+                "lease {lease_id} is not on chain at the finalized head"
+            ))
+            .into());
+        };
+        // This is another read than the one that found the term over. A node
+        // behind the first one answers an older head: the entry waits, since one
+        // signed there would never pass a reader's check, and is never signed again.
+        let head = self.verifier.finalized_head().await?;
+        if head.number < u64::from(lease.end) {
+            return Err(HealableRefusal(format!(
+                "lease {lease_id} ends at block {} and the finalized head read is {}",
+                lease.end, head.number
+            ))
+            .into());
+        }
         Ok(ChainAnchor {
             lease_id,
             block_hash: head.hash,
@@ -372,6 +418,48 @@ fn envelope_position(envelope: &sharedv1::EventEnvelope) -> Result<(u64, [u8; 32
 }
 
 /// The signed fields of an envelope, in the form `verify_entry` checks.
+/// Whether the signature of an envelope verifies over its own fields.
+async fn entry_verifies(
+    identity: &dyn IdentityManager,
+    envelope: &sharedv1::EventEnvelope,
+    signed: &SignedEntry,
+) -> Result<bool> {
+    let (sequence, _) = envelope_position(envelope)?;
+    let prev_event_hash: [u8; 32] = envelope
+        .prev_event_hash
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow!("prev_event_hash is not 32 bytes"))?;
+    let fields = EntryFields {
+        subject_type: PROVIDER_ATTESTED,
+        subject_id: &envelope.subject_id,
+        sequence,
+        prev_event_hash,
+        event_type: &envelope.event_type,
+        payload: &envelope.payload,
+        chain_anchor: envelope_anchor(envelope)?,
+    };
+    Ok(verify_entry(identity, &fields, signed).await?)
+}
+
+/// The chain anchor an envelope carries, when it has one.
+fn envelope_anchor(envelope: &sharedv1::EventEnvelope) -> Result<Option<ChainAnchor>> {
+    envelope
+        .chain_anchor
+        .as_ref()
+        .map(|anchor| -> Result<ChainAnchor> {
+            Ok(ChainAnchor {
+                lease_id: anchor.lease_id,
+                block_hash: anchor
+                    .block_hash
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| anyhow!("anchor block hash is not 32 bytes"))?,
+            })
+        })
+        .transpose()
+}
+
 fn signed_from_envelope(envelope: &sharedv1::EventEnvelope) -> Result<SignedEntry> {
     let (_, event_id) = envelope_position(envelope)?;
     Ok(SignedEntry {
@@ -499,6 +587,171 @@ impl Signer {
         format!("{}:{}", self.provider_id, workload_id).into_bytes()
     }
 
+    /// Whether this Agent's outbox holds the entry at this position.
+    fn outbox_holds(
+        &self,
+        subject: &[u8],
+        sequence: u64,
+        event_id: [u8; 32],
+    ) -> std::result::Result<bool, Failure> {
+        let Some(record) = self
+            .heads
+            .outbox(PROVIDER_ATTESTED, subject)
+            .map_err(Failure::transient)?
+        else {
+            return Ok(false);
+        };
+        let (_, envelope) = decode_outbox(&record).map_err(Failure::refused_from)?;
+        Ok(envelope_position(&envelope).map_err(Failure::refused_from)? == (sequence, event_id))
+    }
+
+    /// Whether a key is this Agent's: its current key, or one it held before a rotation.
+    async fn is_own_key(&self, key: &[u8; 32]) -> std::result::Result<bool, Failure> {
+        let own = decode_own_key(&self.identity)
+            .await
+            .map_err(Failure::transient)?;
+        if *key == own {
+            return Ok(true);
+        }
+        let retired = self
+            .identity
+            .retired_public_keys()
+            .await
+            .map_err(Failure::transient)?;
+        Ok(retired.contains(key))
+    }
+
+    /// (#793): the Control Plane already holds this outbox entry: same sequence and id, with a valid
+    /// signature under a key of this Agent. The entry is accepted (the head advances) and not sent again.
+    async fn held_by_control_plane(
+        &self,
+        subject: &[u8],
+        envelope: &sharedv1::EventEnvelope,
+    ) -> std::result::Result<Option<SignedEntry>, Failure> {
+        let stored = match self.checker.stored_head(subject).await {
+            Ok(stored) => stored,
+            Err(e)
+                if e.downcast_ref::<HealableRefusal>().is_some()
+                    || e.downcast_ref::<PermanentRefusal>().is_some() =>
+            {
+                return Err(Failure::Parked(e));
+            }
+            Err(e) => return Err(Failure::Transient(e)),
+        };
+        let Some(theirs) = stored else {
+            return Ok(None);
+        };
+        if theirs.subject_type != PROVIDER_ATTESTED || theirs.subject_id != subject {
+            return Ok(None);
+        }
+        // Only an entry that would be signed again needs this check. Under this Agent's own key, the plain
+        // resend of the same bytes is the one that the Control Plane accepts as a duplicate.
+        let own_signed = signed_from_envelope(envelope).map_err(Failure::refused_from)?;
+        let own = decode_own_key(&self.identity)
+            .await
+            .map_err(Failure::transient)?;
+        if own_signed.signer_public_key == own {
+            return Ok(None);
+        }
+        let (sequence, event_id) = envelope_position(envelope).map_err(Failure::refused_from)?;
+        if envelope_position(&theirs).map_err(Failure::Parked)? != (sequence, event_id) {
+            return Ok(None);
+        }
+        let signed = signed_from_envelope(&theirs).map_err(Failure::Parked)?;
+        if !self.is_own_key(&signed.signer_public_key).await? {
+            return Ok(None);
+        }
+        let verified = entry_verifies(&*self.identity, &theirs, &signed)
+            .await
+            .map_err(Failure::transient)?;
+        if !verified {
+            return Ok(None);
+        }
+        self.advance_to_accepted(subject, sequence, event_id)?;
+        Ok(Some(signed))
+    }
+
+    /// A fresh anchor for an entry, signed for the first time or again. The end
+    /// of a term is anchored at or past the lease's end (ADR-039 Amendment 7).
+    async fn anchor_of(&self, payload: &[u8], lease_id: u64) -> Result<ChainAnchor> {
+        let ended =
+            crate::attestation_payload::stopped(crate::attestation_payload::StopReason::LeaseEnded);
+        if payload == ended {
+            self.anchors.anchor_past_term(lease_id).await
+        } else {
+            self.anchors.anchor_for_lease(lease_id).await
+        }
+    }
+
+    /// an entry signed by a key this Agent has since replaced, and not yet
+    /// accepted, is signed again with the key in force before it is sent. Its id
+    /// covers neither the signature nor the signer, so its sequence and its chain
+    /// position stay as they are.
+    async fn resign_outbox(
+        &self,
+        subject: &[u8],
+        job_id: u64,
+        envelope: sharedv1::EventEnvelope,
+    ) -> std::result::Result<sharedv1::EventEnvelope, Failure> {
+        let signed = signed_from_envelope(&envelope).map_err(Failure::refused_from)?;
+        let own = decode_own_key(&self.identity)
+            .await
+            .map_err(Failure::transient)?;
+        if signed.signer_public_key == own {
+            return Ok(envelope);
+        }
+        if !self.is_own_key(&signed.signer_public_key).await? {
+            return Err(Failure::parked("outbox entry is not signed by this Agent"));
+        }
+        let (sequence, event_id) = envelope_position(&envelope).map_err(Failure::refused_from)?;
+        let prev_event_hash: [u8; 32] = envelope
+            .prev_event_hash
+            .as_slice()
+            .try_into()
+            .map_err(|_| Failure::refused("outbox entry prev_event_hash is not 32 bytes"))?;
+        // (#793): the anchor must be one the key in force holds at its block; a snapshot keeps its own.
+        let chain_anchor = match envelope_anchor(&envelope).map_err(Failure::refused_from)? {
+            Some(anchor) if envelope.event_type != SNAPSHOT_JOB => Some(
+                self.anchor_of(&envelope.payload, anchor.lease_id)
+                    .await
+                    .map_err(|e| {
+                        if e.downcast_ref::<HealableRefusal>().is_some()
+                            || e.downcast_ref::<PermanentRefusal>().is_some()
+                        {
+                            Failure::Parked(e)
+                        } else {
+                            Failure::Transient(e)
+                        }
+                    })?,
+            ),
+            other => other,
+        };
+        let fields = EntryFields {
+            subject_type: PROVIDER_ATTESTED,
+            subject_id: subject,
+            sequence,
+            prev_event_hash,
+            event_type: &envelope.event_type,
+            payload: &envelope.payload,
+            chain_anchor,
+        };
+        let resigned = sign_entry(&*self.identity, &fields)
+            .await
+            .map_err(Failure::transient)?;
+        if resigned.event_id != event_id {
+            return Err(Failure::refused("re-signing changed the entry's id"));
+        }
+        let envelope = envelope_for(&resigned, &fields, now_timestamp());
+        self.heads
+            .put_outbox(
+                PROVIDER_ATTESTED,
+                subject,
+                &outbox_record(job_id, &envelope),
+            )
+            .map_err(Failure::transient)?;
+        Ok(envelope)
+    }
+
     /// One attempt at a job. Order of work:
     ///
     /// 1. A signed entry not yet acknowledged for this subject is sent again,
@@ -518,8 +771,16 @@ impl Signer {
             .map_err(Failure::transient)?
         {
             let (outbox_job, envelope) = decode_outbox(&record).map_err(Failure::refused_from)?;
-            self.fork_check(&subject, &envelope).await?;
-            let signed = self.send_outbox(&subject, &envelope).await?;
+            // (#793): an entry the Control Plane already holds, whose answer was lost, is accepted
+            // without a second send. The head is read before anything is signed again.
+            let signed = match self.held_by_control_plane(&subject, &envelope).await? {
+                Some(signed) => signed,
+                None => {
+                    let envelope = self.resign_outbox(&subject, outbox_job, envelope).await?;
+                    self.fork_check(&subject, &envelope).await?;
+                    self.send_outbox(&subject, &envelope).await?
+                }
+            };
             if outbox_job == job.id {
                 self.finish(job, &subject)?;
                 return Ok(signed);
@@ -575,7 +836,8 @@ impl Signer {
         let anchor = if job.event_type == SNAPSHOT_JOB {
             self.covered_anchor(&subject, sequence - 1)?
         } else {
-            match self.anchors.anchor_for_lease(job.lease_id).await {
+            let anchor = self.anchor_of(&job.payload, job.lease_id).await;
+            match anchor {
                 Ok(anchor) => anchor,
                 Err(e) if e.downcast_ref::<PermanentRefusal>().is_some() => {
                     return Err(Failure::Refused(e))
@@ -720,6 +982,17 @@ impl Signer {
             );
         }
         let (sequence, event_id) = envelope_position(envelope).map_err(Failure::refused_from)?;
+        self.advance_to_accepted(subject, sequence, event_id)?;
+        signed_from_envelope(envelope).map_err(Failure::refused_from)
+    }
+
+    /// Records that the Control Plane accepted the entry at this position: the local head advances to it.
+    fn advance_to_accepted(
+        &self,
+        subject: &[u8],
+        sequence: u64,
+        event_id: [u8; 32],
+    ) -> std::result::Result<(), Failure> {
         match self
             .heads
             .head(PROVIDER_ATTESTED, subject)
@@ -736,7 +1009,7 @@ impl Signer {
                 .advance(PROVIDER_ATTESTED, subject, sequence, event_id)
                 .map_err(Failure::transient)?,
         }
-        signed_from_envelope(envelope).map_err(Failure::refused_from)
+        Ok(())
     }
 
     /// Clears the job's pending record and its outbox, in that order. If a
@@ -883,10 +1156,8 @@ impl Signer {
         let (sequence, event_id) = envelope_position(&envelope).map_err(Failure::Parked)?;
         let signed = signed_from_envelope(&envelope).map_err(Failure::Parked)?;
         // EA13: a failure to read this Agent's own key is local, so it retries.
-        let own_key = decode_own_key(&self.identity)
-            .await
-            .map_err(Failure::transient)?;
-        if signed.signer_public_key != own_key {
+        // a key this Agent held before a rotation is its own too. The signature is verified below.
+        if !self.is_own_key(&signed.signer_public_key).await? {
             return Err(Failure::parked(
                 "control plane head is not signed by this Agent",
             ));
@@ -922,6 +1193,21 @@ impl Signer {
             return Err(Failure::parked(
                 "control plane head signature does not verify",
             ));
+        }
+
+        // (#793): a head signed by a replaced key is continued only when it is the local head or this
+        // Agent's own outbox entry. Ahead of the local head, or with no local head, it parks: a stolen
+        // replaced key must not make an entry this Agent never wrote the base of its next one.
+        let own = decode_own_key(&self.identity)
+            .await
+            .map_err(Failure::transient)?;
+        if signed.signer_public_key != own {
+            let is_local = local == Some((sequence, event_id));
+            if !is_local && !self.outbox_holds(subject, sequence, event_id)? {
+                return Err(Failure::parked(
+                    "control plane head is signed by a replaced key and is not an entry this Agent holds",
+                ));
+            }
         }
 
         let head = match local {
@@ -1006,6 +1292,273 @@ impl Default for EmitterSettings {
     }
 }
 
+/// One worker's queue, and how many requests are pending in it.
+#[derive(Clone)]
+struct Lane {
+    jobs: mpsc::UnboundedSender<Job>,
+    queued: Arc<AtomicUsize>,
+}
+
+/// The workers: one for each Portal that entries go to (ADR-064 Amendment 2),
+/// and one when there is a single Control Plane. A worker waits for its own
+/// Portal only, so one that answers late holds back nobody else's entries.
+struct Lanes {
+    signer: Arc<Signer>,
+    runtime: tokio::runtime::Handle,
+    stopped: Arc<AtomicBool>,
+    retry_delays: Vec<Duration>,
+    park_delays: Vec<Duration>,
+    open: StdMutex<HashMap<Option<[u8; 32]>, Lane>>,
+    /// The lane each subject went to first. It never changes, so two workers
+    /// never read and advance one subject's head.
+    of_subject: StdMutex<HashMap<Vec<u8>, Option<[u8; 32]>>>,
+}
+
+impl Lanes {
+    /// The subject's lane. Its worker starts at the first use.
+    fn of(&self, subject: &[u8]) -> Lane {
+        let key = *self
+            .of_subject
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(subject.to_vec())
+            .or_insert_with(|| self.signer.submitter.lane(subject));
+        self.open
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(key)
+            .or_insert_with(|| {
+                let (jobs, queue) = mpsc::unbounded_channel::<Job>();
+                let queued = Arc::new(AtomicUsize::new(0));
+                // A weak handle: the worker must not keep its own queue open,
+                // or it never stops when the emitter is dropped.
+                self.runtime.spawn(drain(
+                    Arc::clone(&self.signer),
+                    queue,
+                    jobs.downgrade(),
+                    Arc::clone(&queued),
+                    Arc::clone(&self.stopped),
+                    self.retry_delays.clone(),
+                    self.park_delays.clone(),
+                ));
+                Lane { jobs, queued }
+            })
+            .clone()
+    }
+}
+
+/// One lane's worker: its queue is drained in order until the emitter is dropped.
+async fn drain(
+    worker: Arc<Signer>,
+    mut queue: mpsc::UnboundedReceiver<Job>,
+    snapshot_jobs: mpsc::WeakUnboundedSender<Job>,
+    worker_queued: Arc<AtomicUsize>,
+    worker_stopped: Arc<AtomicBool>,
+    retry_delays: Vec<Duration>,
+    park_delays: Vec<Duration>,
+) {
+    let mut parked: HashMap<Vec<u8>, Parked> = HashMap::new();
+    loop {
+        let next_due = parked.values().map(|p| p.due).min();
+        tokio::select! {
+            next = queue.recv() => {
+                let Some(job) = next else { break };
+                let subject = worker.subject_id(&job.workload_id);
+                // SN2: a snapshot is optional. It never waits behind a parked
+                // subject, and it never parks one.
+                if job.event_type == SNAPSHOT_JOB && parked.contains_key(&subject) {
+                    worker.drop_snapshot(&job, &subject);
+                    worker_queued.fetch_sub(1, Ordering::SeqCst);
+                    continue;
+                }
+                // A subject parked for a healable refusal keeps its
+                // order: later requests queue behind the parked one.
+                if let Some(entry) = parked.get_mut(&subject) {
+                    // EA9: a per-subject cap keeps one subject from
+                    // filling the shared queue.
+                    if entry.jobs.len() >= PER_SUBJECT_CAP {
+                        error!(
+                            workload_id = %job.workload_id,
+                            cap = PER_SUBJECT_CAP,
+                            "attestation dropped: this workload already has the maximum number of waiting requests"
+                        );
+                        worker_queued.fetch_sub(1, Ordering::SeqCst);
+                        if let Some(reply) = job.reply {
+                            let _ = reply.send(Err("this workload has too many attestations waiting".into()));
+                        }
+                    } else {
+                        entry.jobs.push_back(job);
+                    }
+                    continue;
+                }
+                let stop = match worker.heads.refused(PROVIDER_ATTESTED, &subject) {
+                    Ok(Some(reason)) => Some(format!("this workload is stopped: {reason}")),
+                    Ok(None) => None,
+                    Err(e) => Some(format!("stop record unreadable: {e}")),
+                };
+                if let Some(message) = stop {
+                    // EA9: a stopped subject's request does not keep its
+                    // place in the shared queue.
+                    worker_queued.fetch_sub(1, Ordering::SeqCst);
+                    if job.event_type == SNAPSHOT_JOB {
+                        worker.drop_snapshot(&job, &subject);
+                    }
+                    if let Some(reply) = job.reply {
+                        let _ = reply.send(Err(message));
+                    }
+                    continue;
+                }
+                // One entry, retried in place on the clock. Only a
+                // permanent refusal stops; a healable one parks.
+                let mut attempt = 0usize;
+                let outcome = loop {
+                    match worker.process(&job).await {
+                        Ok(signed) => break Step::Done(Ok(signed)),
+                        Err(Failure::Refused(e)) => break Step::Done(Err(e)),
+                        Err(Failure::Parked(e)) => break Step::Park(e),
+                        Err(Failure::Transient(e)) => {
+                            let delay = retry_delays
+                                .get(attempt)
+                                .or(retry_delays.last())
+                                .copied()
+                                .unwrap_or(Duration::from_secs(30));
+                            attempt = attempt.saturating_add(1);
+                            warn!(
+                                workload_id = %job.workload_id,
+                                attempt,
+                                error = %e,
+                                "attestation not accepted yet; retrying the same entry"
+                            );
+                            if worker_stopped.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            tokio::time::sleep(delay).await;
+                        }
+                    }
+                };
+                match outcome {
+                    Step::Done(Ok(signed)) => {
+                        worker_queued.fetch_sub(1, Ordering::SeqCst);
+                        queue_next_snapshot(&worker, &job, &subject, &snapshot_jobs, &worker_queued);
+                        if let Some(reply) = job.reply {
+                            let _ = reply.send(Ok(signed));
+                        }
+                    }
+                    Step::Done(Err(e))
+                        if job.event_type == SNAPSHOT_JOB
+                            && !worker.snapshot_signed(&job, &subject) =>
+                    {
+                        // SN2: a refused snapshot is dropped. The subject is
+                        // not stopped, and its entries go on.
+                        warn!(
+                            workload_id = %job.workload_id,
+                            error = %e,
+                            "snapshot refused; it is dropped and the workload's entries continue"
+                        );
+                        worker.drop_snapshot(&job, &subject);
+                        worker_queued.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    Step::Park(e)
+                        if job.event_type == SNAPSHOT_JOB
+                            && !worker.snapshot_signed(&job, &subject) =>
+                    {
+                        // SN2: a snapshot never parks its subject.
+                        warn!(
+                            workload_id = %job.workload_id,
+                            error = %e,
+                            "snapshot deferred; it is dropped and the workload's entries continue"
+                        );
+                        worker.drop_snapshot(&job, &subject);
+                        worker_queued.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    Step::Done(Err(e)) => {
+                        error!(
+                            workload_id = %job.workload_id,
+                            event_type = %job.event_type,
+                            error = %e,
+                            "attestation refused; this workload is stopped until an operator clears it"
+                        );
+                        if let Err(record) = worker.heads.mark_refused(
+                            PROVIDER_ATTESTED,
+                            &subject,
+                            &e.to_string(),
+                        ) {
+                            error!(error = %record, "the stop could not be recorded; it holds for this run only");
+                        }
+                        worker_queued.fetch_sub(1, Ordering::SeqCst);
+                        if let Some(reply) = job.reply {
+                            let _ = reply.send(Err(e.to_string()));
+                        }
+                    }
+                    Step::Park(e) => {
+                        warn!(
+                            workload_id = %job.workload_id,
+                            error = %e,
+                            "attestation parked; this workload is retried slowly, other workloads continue"
+                        );
+                        parked.insert(
+                            subject,
+                            Parked {
+                                due: tokio::time::Instant::now() + park_delay(&park_delays, 0),
+                                attempt: 0,
+                                jobs: VecDeque::from([job]),
+                            },
+                        );
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(next_due.unwrap_or_else(tokio::time::Instant::now)), if next_due.is_some() => {
+                let now = tokio::time::Instant::now();
+                let due: Vec<Vec<u8>> = parked
+                    .iter()
+                    .filter(|(_, p)| p.due <= now)
+                    .map(|(subject, _)| subject.clone())
+                    .collect();
+                for subject in due {
+                    let Some(mut entry) = parked.remove(&subject) else { continue };
+                    let mut still_parked = false;
+                    while let Some(job) = entry.jobs.front() {
+                        match worker.process(job).await {
+                            Ok(signed) => {
+                                let job = entry.jobs.pop_front().expect("front exists");
+                                worker_queued.fetch_sub(1, Ordering::SeqCst);
+                                // SN11: a snapshot that waited is finished here too.
+                                queue_next_snapshot(&worker, &job, &subject, &snapshot_jobs, &worker_queued);
+                                if let Some(reply) = job.reply {
+                                    let _ = reply.send(Ok(signed));
+                                }
+                            }
+                            Err(Failure::Refused(e)) => {
+                                error!(error = %e, "parked attestation refused; this workload is stopped until an operator clears it");
+                                if let Err(record) = worker.heads.mark_refused(PROVIDER_ATTESTED, &subject, &e.to_string()) {
+                                    error!(error = %record, "the stop could not be recorded; it holds for this run only");
+                                }
+                                for job in entry.jobs.drain(..) {
+                                    worker_queued.fetch_sub(1, Ordering::SeqCst);
+                                    if let Some(reply) = job.reply {
+                                        let _ = reply.send(Err(e.to_string()));
+                                    }
+                                }
+                                break;
+                            }
+                            Err(Failure::Parked(e)) | Err(Failure::Transient(e)) => {
+                                entry.attempt = entry.attempt.saturating_add(1);
+                                warn!(attempt = entry.attempt, error = %e, "parked attestation not accepted yet; retried later");
+                                entry.due = tokio::time::Instant::now() + park_delay(&park_delays, entry.attempt as usize);
+                                still_parked = true;
+                                break;
+                            }
+                        }
+                    }
+                    if still_parked {
+                        parked.insert(subject, entry);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Signs and sends this Agent's attestations, one chain per workload.
 ///
 /// `record` queues an attestation and returns at once, so a deploy or stop
@@ -1014,8 +1567,9 @@ impl Default for EmitterSettings {
 /// before it is acknowledged, so a subject's entries are sent in the order
 /// they were produced, with no gap.
 pub struct ProviderEventEmitter {
-    jobs: mpsc::UnboundedSender<Job>,
-    queued: Arc<AtomicUsize>,
+    lanes: Lanes,
+    /// Most pending requests of one lane: a Portal whose entries pile up does
+    /// not fill the others' places.
     queue_limit: usize,
     signer: Arc<Signer>,
     /// Set on drop. The worker then stops retrying; what is pending stays
@@ -1072,18 +1626,24 @@ impl ProviderEventEmitter {
             snapshot_state: StdMutex::new(HashMap::new()),
             signed_anchors: StdMutex::new(HashMap::new()),
         });
-        let (jobs, mut queue) = mpsc::unbounded_channel::<Job>();
-        // A weak handle: the worker must not keep its own queue open, or it never stops
-        // when the emitter is dropped.
-        let snapshot_jobs = jobs.downgrade();
-        let queued = Arc::new(AtomicUsize::new(0));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let lanes = Lanes {
+            signer: Arc::clone(&signer),
+            runtime: tokio::runtime::Handle::current(),
+            stopped: Arc::clone(&stopped),
+            retry_delays: settings.retry_delays,
+            park_delays: settings.park_delays,
+            open: StdMutex::new(HashMap::new()),
+            of_subject: StdMutex::new(HashMap::new()),
+        };
         match signer.heads.pending() {
             Ok(items) => {
-                queued.store(items.len(), Ordering::SeqCst);
                 for (id, bytes) in items {
                     match decode_job(id, &bytes) {
                         Ok(job) => {
-                            let _ = jobs.send(job);
+                            let lane = lanes.of(&signer.subject_id(&job.workload_id));
+                            lane.queued.fetch_add(1, Ordering::SeqCst);
+                            let _ = lane.jobs.send(job);
                         }
                         Err(e) => error!(
                             pending = id,
@@ -1095,217 +1655,8 @@ impl ProviderEventEmitter {
             }
             Err(e) => error!(error = %e, "pending attestations could not be read at start"),
         }
-        let worker = Arc::clone(&signer);
-        let worker_queued = Arc::clone(&queued);
-        let stopped = Arc::new(AtomicBool::new(false));
-        let worker_stopped = Arc::clone(&stopped);
-        let retry_delays = settings.retry_delays;
-        let park_delays = settings.park_delays;
-        tokio::spawn(async move {
-            let mut parked: HashMap<Vec<u8>, Parked> = HashMap::new();
-            loop {
-                let next_due = parked.values().map(|p| p.due).min();
-                tokio::select! {
-                    next = queue.recv() => {
-                        let Some(job) = next else { break };
-                        let subject = worker.subject_id(&job.workload_id);
-                        // SN2: a snapshot is optional. It never waits behind a parked
-                        // subject, and it never parks one.
-                        if job.event_type == SNAPSHOT_JOB && parked.contains_key(&subject) {
-                            worker.drop_snapshot(&job, &subject);
-                            worker_queued.fetch_sub(1, Ordering::SeqCst);
-                            continue;
-                        }
-                        // A subject parked for a healable refusal keeps its
-                        // order: later requests queue behind the parked one.
-                        if let Some(entry) = parked.get_mut(&subject) {
-                            // EA9: a per-subject cap keeps one subject from
-                            // filling the shared queue.
-                            if entry.jobs.len() >= PER_SUBJECT_CAP {
-                                error!(
-                                    workload_id = %job.workload_id,
-                                    cap = PER_SUBJECT_CAP,
-                                    "attestation dropped: this workload already has the maximum number of waiting requests"
-                                );
-                                worker_queued.fetch_sub(1, Ordering::SeqCst);
-                                if let Some(reply) = job.reply {
-                                    let _ = reply.send(Err("this workload has too many attestations waiting".into()));
-                                }
-                            } else {
-                                entry.jobs.push_back(job);
-                            }
-                            continue;
-                        }
-                        let stop = match worker.heads.refused(PROVIDER_ATTESTED, &subject) {
-                            Ok(Some(reason)) => Some(format!("this workload is stopped: {reason}")),
-                            Ok(None) => None,
-                            Err(e) => Some(format!("stop record unreadable: {e}")),
-                        };
-                        if let Some(message) = stop {
-                            // EA9: a stopped subject's request does not keep its
-                            // place in the shared queue.
-                            worker_queued.fetch_sub(1, Ordering::SeqCst);
-                            if job.event_type == SNAPSHOT_JOB {
-                                worker.drop_snapshot(&job, &subject);
-                            }
-                            if let Some(reply) = job.reply {
-                                let _ = reply.send(Err(message));
-                            }
-                            continue;
-                        }
-                        // One entry, retried in place on the clock. Only a
-                        // permanent refusal stops; a healable one parks.
-                        let mut attempt = 0usize;
-                        let outcome = loop {
-                            match worker.process(&job).await {
-                                Ok(signed) => break Step::Done(Ok(signed)),
-                                Err(Failure::Refused(e)) => break Step::Done(Err(e)),
-                                Err(Failure::Parked(e)) => break Step::Park(e),
-                                Err(Failure::Transient(e)) => {
-                                    let delay = retry_delays
-                                        .get(attempt)
-                                        .or(retry_delays.last())
-                                        .copied()
-                                        .unwrap_or(Duration::from_secs(30));
-                                    attempt = attempt.saturating_add(1);
-                                    warn!(
-                                        workload_id = %job.workload_id,
-                                        attempt,
-                                        error = %e,
-                                        "attestation not accepted yet; retrying the same entry"
-                                    );
-                                    if worker_stopped.load(Ordering::SeqCst) {
-                                        return;
-                                    }
-                                    tokio::time::sleep(delay).await;
-                                }
-                            }
-                        };
-                        match outcome {
-                            Step::Done(Ok(signed)) => {
-                                worker_queued.fetch_sub(1, Ordering::SeqCst);
-                                queue_next_snapshot(&worker, &job, &subject, &snapshot_jobs, &worker_queued);
-                                if let Some(reply) = job.reply {
-                                    let _ = reply.send(Ok(signed));
-                                }
-                            }
-                            Step::Done(Err(e))
-                                if job.event_type == SNAPSHOT_JOB
-                                    && !worker.snapshot_signed(&job, &subject) =>
-                            {
-                                // SN2: a refused snapshot is dropped. The subject is
-                                // not stopped, and its entries go on.
-                                warn!(
-                                    workload_id = %job.workload_id,
-                                    error = %e,
-                                    "snapshot refused; it is dropped and the workload's entries continue"
-                                );
-                                worker.drop_snapshot(&job, &subject);
-                                worker_queued.fetch_sub(1, Ordering::SeqCst);
-                            }
-                            Step::Park(e)
-                                if job.event_type == SNAPSHOT_JOB
-                                    && !worker.snapshot_signed(&job, &subject) =>
-                            {
-                                // SN2: a snapshot never parks its subject.
-                                warn!(
-                                    workload_id = %job.workload_id,
-                                    error = %e,
-                                    "snapshot deferred; it is dropped and the workload's entries continue"
-                                );
-                                worker.drop_snapshot(&job, &subject);
-                                worker_queued.fetch_sub(1, Ordering::SeqCst);
-                            }
-                            Step::Done(Err(e)) => {
-                                error!(
-                                    workload_id = %job.workload_id,
-                                    event_type = %job.event_type,
-                                    error = %e,
-                                    "attestation refused; this workload is stopped until an operator clears it"
-                                );
-                                if let Err(record) = worker.heads.mark_refused(
-                                    PROVIDER_ATTESTED,
-                                    &subject,
-                                    &e.to_string(),
-                                ) {
-                                    error!(error = %record, "the stop could not be recorded; it holds for this run only");
-                                }
-                                worker_queued.fetch_sub(1, Ordering::SeqCst);
-                                if let Some(reply) = job.reply {
-                                    let _ = reply.send(Err(e.to_string()));
-                                }
-                            }
-                            Step::Park(e) => {
-                                warn!(
-                                    workload_id = %job.workload_id,
-                                    error = %e,
-                                    "attestation parked; this workload is retried slowly, other workloads continue"
-                                );
-                                parked.insert(
-                                    subject,
-                                    Parked {
-                                        due: tokio::time::Instant::now() + park_delay(&park_delays, 0),
-                                        attempt: 0,
-                                        jobs: VecDeque::from([job]),
-                                    },
-                                );
-                            }
-                        }
-                    }
-                    _ = tokio::time::sleep_until(next_due.unwrap_or_else(tokio::time::Instant::now)), if next_due.is_some() => {
-                        let now = tokio::time::Instant::now();
-                        let due: Vec<Vec<u8>> = parked
-                            .iter()
-                            .filter(|(_, p)| p.due <= now)
-                            .map(|(subject, _)| subject.clone())
-                            .collect();
-                        for subject in due {
-                            let Some(mut entry) = parked.remove(&subject) else { continue };
-                            let mut still_parked = false;
-                            while let Some(job) = entry.jobs.front() {
-                                match worker.process(job).await {
-                                    Ok(signed) => {
-                                        let job = entry.jobs.pop_front().expect("front exists");
-                                        worker_queued.fetch_sub(1, Ordering::SeqCst);
-                                        // SN11: a snapshot that waited is finished here too.
-                                        queue_next_snapshot(&worker, &job, &subject, &snapshot_jobs, &worker_queued);
-                                        if let Some(reply) = job.reply {
-                                            let _ = reply.send(Ok(signed));
-                                        }
-                                    }
-                                    Err(Failure::Refused(e)) => {
-                                        error!(error = %e, "parked attestation refused; this workload is stopped until an operator clears it");
-                                        if let Err(record) = worker.heads.mark_refused(PROVIDER_ATTESTED, &subject, &e.to_string()) {
-                                            error!(error = %record, "the stop could not be recorded; it holds for this run only");
-                                        }
-                                        for job in entry.jobs.drain(..) {
-                                            worker_queued.fetch_sub(1, Ordering::SeqCst);
-                                            if let Some(reply) = job.reply {
-                                                let _ = reply.send(Err(e.to_string()));
-                                            }
-                                        }
-                                        break;
-                                    }
-                                    Err(Failure::Parked(e)) | Err(Failure::Transient(e)) => {
-                                        entry.attempt = entry.attempt.saturating_add(1);
-                                        warn!(attempt = entry.attempt, error = %e, "parked attestation not accepted yet; retried later");
-                                        entry.due = tokio::time::Instant::now() + park_delay(&park_delays, entry.attempt as usize);
-                                        still_parked = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            if still_parked {
-                                parked.insert(subject, entry);
-                            }
-                        }
-                    }
-                }
-            }
-        });
         Self {
-            jobs,
-            queued,
+            lanes,
             queue_limit: settings.queue_limit,
             signer,
             stopped,
@@ -1317,13 +1668,16 @@ impl ProviderEventEmitter {
         self.signer.subject_id(workload_id)
     }
 
-    /// Reserves one place in the pending queue, or refuses when it is full.
-    fn admit(&self) -> bool {
-        self.queued
+    /// Reserves one place in the pending queue of the workload's lane, or
+    /// refuses when it is full.
+    fn admit(&self, workload_id: &str) -> Option<Lane> {
+        let lane = self.lanes.of(&self.signer.subject_id(workload_id));
+        lane.queued
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                 (n < self.queue_limit).then_some(n + 1)
             })
             .is_ok()
+            .then_some(lane)
     }
 
     /// Persists an attestation request, then queues it. Returns at once. A
@@ -1337,35 +1691,22 @@ impl ProviderEventEmitter {
                 return;
             }
         };
-        if !self.admit() {
+        let Some(lane) = self.admit(workload_id) else {
             error!(
                 workload_id,
                 event_type, "attestation queue is full; not recorded"
             );
             return;
-        }
+        };
         let id = match self.signer.heads.push_pending(&encoded) {
             Ok(id) => id,
             Err(e) => {
-                self.queued.fetch_sub(1, Ordering::SeqCst);
+                lane.queued.fetch_sub(1, Ordering::SeqCst);
                 error!(workload_id, error = %e, "attestation could not be persisted; not recorded");
                 return;
             }
         };
-        let job = Job {
-            id,
-            workload_id: workload_id.to_string(),
-            lease_id,
-            event_type: event_type.to_string(),
-            payload,
-            reply: None,
-        };
-        if self.jobs.send(job).is_err() {
-            error!(
-                workload_id,
-                "attestation worker has stopped; it stays pending until the next start"
-            );
-        }
+        send(&lane, id, workload_id, lease_id, event_type, payload);
     }
 
     /// Queues one attestation and waits for its outcome. Used by tests and
@@ -1378,18 +1719,18 @@ impl ProviderEventEmitter {
         payload: &[u8],
     ) -> Result<SignedEntry> {
         let encoded = encode_job(workload_id, lease_id, event_type, payload)?;
-        if !self.admit() {
+        let Some(lane) = self.admit(workload_id) else {
             return Err(anyhow!("attestation queue is full"));
-        }
+        };
         let id = match self.signer.heads.push_pending(&encoded) {
             Ok(id) => id,
             Err(e) => {
-                self.queued.fetch_sub(1, Ordering::SeqCst);
+                lane.queued.fetch_sub(1, Ordering::SeqCst);
                 return Err(e);
             }
         };
         let (reply, outcome) = oneshot::channel();
-        self.jobs
+        lane.jobs
             .send(Job {
                 id,
                 workload_id: workload_id.to_string(),
@@ -1403,6 +1744,31 @@ impl ProviderEventEmitter {
             .await
             .map_err(|_| anyhow!("attestation worker has stopped"))?
             .map_err(|e| anyhow!(e))
+    }
+}
+
+/// Hands a persisted request to its lane's worker.
+fn send(
+    lane: &Lane,
+    id: u64,
+    workload_id: &str,
+    lease_id: u64,
+    event_type: &str,
+    payload: Vec<u8>,
+) {
+    let job = Job {
+        id,
+        workload_id: workload_id.to_string(),
+        lease_id,
+        event_type: event_type.to_string(),
+        payload,
+        reply: None,
+    };
+    if lane.jobs.send(job).is_err() {
+        error!(
+            workload_id,
+            "attestation worker has stopped; it stays pending until the next start"
+        );
     }
 }
 
@@ -1453,6 +1819,27 @@ impl crate::specdelivery::RunningAttestor for ProviderEventEmitter {
 
     fn record_notice(&self, workload_id: &str, lease_id: u64, payload: Vec<u8>) {
         self.record(workload_id, lease_id, "NOTICE", payload);
+    }
+}
+
+impl crate::termend::TermEndSink for ProviderEventEmitter {
+    fn term_ended(&self, workload_id: &str, lease_id: u64) -> Result<()> {
+        let payload =
+            crate::attestation_payload::stopped(crate::attestation_payload::StopReason::LeaseEnded);
+        let encoded = encode_job(workload_id, lease_id, "STOPPED", &payload)?;
+        let Some(lane) = self.admit(workload_id) else {
+            return Err(anyhow!("attestation queue is full"));
+        };
+        match self.signer.heads.push_term_end(workload_id, &encoded) {
+            Ok(Some(id)) => {
+                send(&lane, id, workload_id, lease_id, "STOPPED", payload);
+                Ok(())
+            }
+            outcome => {
+                lane.queued.fetch_sub(1, Ordering::SeqCst);
+                outcome.map(|_no_mark| ())
+            }
+        }
     }
 }
 
@@ -2394,6 +2781,277 @@ mod tests {
         );
     }
 
+    /// The identity after a rotation: the key in force, and the keys it replaced.
+    struct Rotated {
+        current: SeedIdentity,
+        retired: Vec<[u8; 32]>,
+    }
+
+    #[async_trait]
+    impl IdentityManager for Rotated {
+        async fn get_public_key(&self) -> Result<String, IdentityError> {
+            self.current.get_public_key().await
+        }
+        async fn sign(&self, message: &[u8]) -> Result<Vec<u8>, IdentityError> {
+            self.current.sign(message).await
+        }
+        async fn verify(
+            &self,
+            message: &[u8],
+            signature: &[u8],
+            public_key: &[u8],
+        ) -> Result<bool, IdentityError> {
+            self.current.verify(message, signature, public_key).await
+        }
+        async fn retired_public_keys(&self) -> Result<Vec<[u8; 32]>, IdentityError> {
+            Ok(self.retired.clone())
+        }
+    }
+
+    fn public_key_of(seed: u8) -> [u8; 32] {
+        SigningKey::from_bytes(&[seed; 32])
+            .verifying_key()
+            .to_bytes()
+    }
+
+    fn emitter_rotated(
+        old: u8,
+        new: u8,
+        submitter: Arc<RecordingSubmitter>,
+        heads: Arc<dyn EventHeadStore>,
+        anchors: Arc<dyn LeaseAnchorSource>,
+    ) -> ProviderEventEmitter {
+        ProviderEventEmitter::with_settings(
+            Arc::new(Rotated {
+                current: SeedIdentity(SigningKey::from_bytes(&[new; 32])),
+                retired: vec![public_key_of(old)],
+            }),
+            "provider-a".to_string(),
+            submitter.clone(),
+            heads,
+            anchors,
+            submitter,
+            fast_settings(),
+        )
+    }
+
+    /// (#793): the Control Plane holds an entry signed by the key this Agent replaced. The next
+    /// entry is continued from it, and signed by the key in force.
+    #[tokio::test]
+    async fn an_entry_signed_by_a_replaced_key_is_continued_by_the_key_in_force() {
+        let submitter = Arc::new(RecordingSubmitter::default());
+        let anchors = Arc::new(FixedAnchors { refuse: false });
+        // The rotated Agent keeps the local store it had: an empty one would park the head.
+        let heads = Arc::new(MemoryHeads::default());
+        let before = emitter_signed_by(0x61, submitter.clone(), heads.clone(), anchors.clone());
+        before.attest("w1", 9, "RUNNING", b"{}").await.unwrap();
+
+        let after = Arc::new(emitter_rotated(
+            0x61,
+            0x62,
+            submitter.clone(),
+            heads,
+            anchors,
+        ));
+        let job = spawn_attest(&after, "STOPPED");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        job.abort();
+
+        let sent = submitter.sent.lock().unwrap();
+        assert_eq!(sent.len(), 2, "the next entry is sent");
+        assert_eq!(sent[1].sequence, 2);
+        assert_eq!(
+            signed_from_envelope(&sent[1]).unwrap().signer_public_key,
+            public_key_of(0x62),
+            "signed by the key in force"
+        );
+    }
+
+    /// (#793): an entry that was signed by a replaced key and not yet accepted is signed again by the
+    /// key in force before it is sent. Its id, sequence and chain position stay the same.
+    #[tokio::test]
+    async fn an_unaccepted_entry_of_a_replaced_key_is_signed_again_before_it_is_sent() {
+        let submitter = Arc::new(RecordingSubmitter::default());
+        let heads = Arc::new(MemoryHeads::default());
+        let subject = b"provider-a:w1".to_vec();
+        // The state a rotation leaves behind: the job is pending, and its outbox entry is signed by the
+        // key that was replaced. The Control Plane has not accepted it.
+        let job_id = heads
+            .push_pending(&encode_job("w1", 9, "RUNNING", b"{}").unwrap())
+            .unwrap();
+        let replaced = SeedIdentity(SigningKey::from_bytes(&[0x71; 32]));
+        let fields = EntryFields {
+            subject_type: PROVIDER_ATTESTED,
+            subject_id: &subject,
+            sequence: 1,
+            prev_event_hash: [0; 32],
+            event_type: "RUNNING",
+            payload: b"{}",
+            chain_anchor: None,
+        };
+        let signed = sign_entry(&replaced, &fields).await.unwrap();
+        let envelope = envelope_for(&signed, &fields, now_timestamp());
+        heads
+            .put_outbox(
+                PROVIDER_ATTESTED,
+                &subject,
+                &outbox_record(job_id, &envelope),
+            )
+            .unwrap();
+
+        let _after = emitter_rotated(
+            0x71,
+            0x72,
+            submitter.clone(),
+            heads.clone(),
+            Arc::new(FixedAnchors { refuse: false }),
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let sent = submitter.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1, "the pending entry is sent at the next start");
+        assert_eq!(sent[0].sequence, 1);
+        assert_eq!(sent[0].event_id, envelope.event_id, "same entry, same id");
+        assert_eq!(
+            signed_from_envelope(&sent[0]).unwrap().signer_public_key,
+            public_key_of(0x72),
+            "re-signed by the key in force"
+        );
+    }
+
+    /// (#793): the Control Plane already holds an outbox entry, its answer having been lost. After a
+    /// rotation the entry is accepted and is not sent again.
+    #[tokio::test]
+    async fn an_entry_the_control_plane_holds_is_not_sent_again_after_a_rotation() {
+        let submitter = Arc::new(RecordingSubmitter::default());
+        let anchors = Arc::new(FixedAnchors { refuse: false });
+        let before = emitter_signed_by(
+            0x91,
+            submitter.clone(),
+            Arc::new(MemoryHeads::default()),
+            anchors.clone(),
+        );
+        before.attest("w1", 9, "RUNNING", b"{}").await.unwrap();
+        drop(before);
+        let held = submitter.sent.lock().unwrap()[0].clone();
+
+        let heads = Arc::new(MemoryHeads::default());
+        let subject = b"provider-a:w1".to_vec();
+        let job_id = heads
+            .push_pending(&encode_job("w1", 9, "RUNNING", b"{}").unwrap())
+            .unwrap();
+        heads
+            .put_outbox(PROVIDER_ATTESTED, &subject, &outbox_record(job_id, &held))
+            .unwrap();
+        let _after = emitter_rotated(0x91, 0x92, submitter.clone(), heads.clone(), anchors);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(submitter.sent.lock().unwrap().len(), 1, "not sent again");
+        assert_eq!(
+            heads.head(PROVIDER_ATTESTED, &subject).unwrap(),
+            Some((1, envelope_position(&held).unwrap().1)),
+            "the head advances to the entry the Control Plane holds"
+        );
+    }
+
+    /// (#793): a replaced key, stolen, signs entry 2 on the Control Plane. The rotated Agent, whose
+    /// local head is 1, does not continue from it.
+    #[tokio::test]
+    async fn a_head_of_a_replaced_key_ahead_of_the_local_head_is_not_continued() {
+        let submitter = Arc::new(RecordingSubmitter::default());
+        let anchors = Arc::new(FixedAnchors { refuse: false });
+        let agent_heads = Arc::new(MemoryHeads::default());
+        let agent = emitter_signed_by(
+            0xa1,
+            submitter.clone(),
+            agent_heads.clone(),
+            anchors.clone(),
+        );
+        agent.attest("w1", 9, "RUNNING", b"{}").await.unwrap();
+        drop(agent);
+        let (_, first_id) = envelope_position(&submitter.sent.lock().unwrap()[0]).unwrap();
+
+        let thief_heads = Arc::new(MemoryHeads::default());
+        thief_heads
+            .adopt(PROVIDER_ATTESTED, b"provider-a:w1", 1, first_id)
+            .unwrap();
+        let thief = emitter_signed_by(0xa1, submitter.clone(), thief_heads, anchors.clone());
+        thief.attest("w1", 9, "STOPPED", b"{}").await.unwrap();
+        drop(thief);
+        assert_eq!(submitter.sent.lock().unwrap().len(), 2);
+
+        let after = Arc::new(emitter_rotated(
+            0xa1,
+            0xa2,
+            submitter.clone(),
+            agent_heads,
+            anchors,
+        ));
+        let job = spawn_attest(&after, "NEXT");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        job.abort();
+        assert_eq!(
+            submitter.sent.lock().unwrap().len(),
+            2,
+            "nothing is signed on top of the entry of the replaced key"
+        );
+    }
+
+    /// (#793): an entry signed again takes a fresh anchor, not the one of before the rotation.
+    #[tokio::test]
+    async fn an_entry_signed_again_takes_a_fresh_anchor() {
+        let submitter = Arc::new(RecordingSubmitter::default());
+        let heads = Arc::new(MemoryHeads::default());
+        let subject = b"provider-a:w1".to_vec();
+        let job_id = heads
+            .push_pending(&encode_job("w1", 9, "RUNNING", b"{}").unwrap())
+            .unwrap();
+        let replaced = SeedIdentity(SigningKey::from_bytes(&[0xb1; 32]));
+        let fields = EntryFields {
+            subject_type: PROVIDER_ATTESTED,
+            subject_id: &subject,
+            sequence: 1,
+            prev_event_hash: [0; 32],
+            event_type: "RUNNING",
+            payload: b"{}",
+            chain_anchor: Some(ChainAnchor {
+                lease_id: 9,
+                block_hash: [1; 32],
+            }),
+        };
+        let signed = sign_entry(&replaced, &fields).await.unwrap();
+        let envelope = envelope_for(&signed, &fields, now_timestamp());
+        heads
+            .put_outbox(
+                PROVIDER_ATTESTED,
+                &subject,
+                &outbox_record(job_id, &envelope),
+            )
+            .unwrap();
+
+        let _after = emitter_rotated(
+            0xb1,
+            0xb2,
+            submitter.clone(),
+            heads.clone(),
+            Arc::new(FixedAnchors { refuse: false }),
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let sent = submitter.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let anchor = sent[0].chain_anchor.as_ref().expect("an anchor");
+        assert_eq!(
+            anchor.block_hash.as_slice(),
+            &[7u8; 32][..],
+            "a fresh anchor"
+        );
+        assert_eq!(
+            signed_from_envelope(&sent[0]).unwrap().signer_public_key,
+            public_key_of(0xb2)
+        );
+    }
+
     #[tokio::test]
     async fn a_head_this_agent_did_not_sign_is_never_continued() {
         let submitter = Arc::new(RecordingSubmitter::default());
@@ -2508,6 +3166,65 @@ mod tests {
         emitter.record("w2", 9, "RUNNING", b"{}".to_vec());
         emitter.record("w3", 9, "RUNNING", b"{}".to_vec());
         assert_eq!(heads.pending.lock().unwrap().len(), 2);
+    }
+
+    /// Two Portals: the workloads named `b-` are Portal B's, which takes its
+    /// entries and never answers.
+    struct SilentSecondPortal(Arc<RecordingSubmitter>);
+
+    #[async_trait]
+    impl EventSubmitter for SilentSecondPortal {
+        async fn submit(&self, envelope: sharedv1::EventEnvelope) -> Result<()> {
+            if self.lane(&envelope.subject_id) == Some([2u8; 32]) {
+                std::future::pending::<()>().await;
+            }
+            self.0.submit(envelope).await
+        }
+
+        fn lane(&self, subject_id: &[u8]) -> Option<[u8; 32]> {
+            let second = subject_id.starts_with(b"provider-a:b-");
+            Some(if second { [2u8; 32] } else { [1u8; 32] })
+        }
+    }
+
+    /// ADR-064 Amendment 2: a Portal that holds its own entries holds nobody
+    /// else's, neither in the worker nor in the pending queue.
+    #[tokio::test]
+    async fn a_portal_that_does_not_answer_holds_its_own_entries_only() {
+        let recorded = Arc::new(RecordingSubmitter::default());
+        let heads = Arc::new(MemoryHeads::default());
+        let emitter = ProviderEventEmitter::with_settings(
+            Arc::new(SeedIdentity(SigningKey::from_bytes(&[0x42u8; 32]))),
+            "provider-a".to_string(),
+            Arc::new(SilentSecondPortal(recorded.clone())),
+            heads.clone(),
+            Arc::new(FixedAnchors { refuse: false }),
+            recorded.clone(),
+            EmitterSettings {
+                park_delays: vec![],
+                retry_delays: vec![],
+                queue_limit: 2,
+                snapshot_policy: None,
+            },
+        );
+        for workload in ["b-1", "b-2", "b-3"] {
+            emitter.record(workload, 9, "RUNNING", b"{}".to_vec());
+        }
+        assert_eq!(
+            heads.pending.lock().unwrap().len(),
+            2,
+            "B's places are full"
+        );
+        for workload in ["a-1", "a-2", "a-3"] {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                emitter.attest(workload, 9, "RUNNING", b"{}"),
+            )
+            .await
+            .expect("Portal A's entry does not wait for Portal B")
+            .unwrap();
+        }
+        assert_eq!(recorded.sent.lock().unwrap().len(), 3);
     }
 
     #[tokio::test]
@@ -2739,15 +3456,12 @@ mod tests {
     }
 
     /// The worker releases its handle once the emitter is dropped, which
-    /// happens asynchronously, so a reopen retries briefly on the lock.
+    /// happens asynchronously: the open waits for it on another thread.
     async fn reopen(path: &std::path::Path) -> LocalState {
-        for _ in 0..200 {
-            if let Ok(state) = LocalState::open(path) {
-                return state;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        LocalState::open(path).expect("reopen state")
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || LocalState::open(path).expect("reopen state"))
+            .await
+            .expect("the opening thread")
     }
 
     /// Waits until the worker has made `attempts` submissions, then a moment
@@ -2996,5 +3710,138 @@ mod tests {
         let anchors = ChainLeaseAnchors::new(chain.clone());
         assert!(anchors.anchor_for_lease(7).await.is_err());
         assert_eq!(*chain.calls.lock().unwrap(), vec!["lease"]);
+    }
+
+    /// ADR-039 Amendment 7: a node behind the one that showed the term over must
+    /// not anchor the entry below the lease's end (the fake head is block 42).
+    #[tokio::test]
+    async fn an_end_of_term_entry_is_never_anchored_before_the_leases_end() {
+        for (end, anchored) in [(42, true), (43, false)] {
+            let anchors = ChainLeaseAnchors::new(Arc::new(FakeChain {
+                lease: Some(agent_chain::codec::Lease { end, ..a_lease() }),
+                rpc_fails: false,
+                calls: Mutex::new(Vec::new()),
+            }));
+            match anchors.anchor_past_term(7).await {
+                Ok(anchor) => assert!(anchored && anchor.block_hash == [9u8; 32]),
+                Err(error) => {
+                    assert!(!anchored, "end {end}: {error}");
+                    assert!(error.downcast_ref::<HealableRefusal>().is_some());
+                }
+            }
+            assert!(anchors.anchor_for_lease(7).await.is_ok(), "others go on");
+        }
+    }
+
+    /// Its first read is behind the lease's end.
+    struct BehindOnce(Mutex<usize>);
+
+    #[async_trait]
+    impl LeaseAnchorSource for BehindOnce {
+        async fn anchor_for_lease(&self, _lease_id: u64) -> Result<ChainAnchor> {
+            unimplemented!("an end of term entry asks for an anchor past the term")
+        }
+
+        async fn anchor_past_term(&self, lease_id: u64) -> Result<ChainAnchor> {
+            let mut reads = self.0.lock().unwrap();
+            *reads += 1;
+            if *reads == 1 {
+                return Err(HealableRefusal("behind".into()).into());
+            }
+            Ok(ChainAnchor {
+                lease_id,
+                block_hash: [8u8; 32],
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_term_end_mark_is_signed_once_and_only_past_the_end() {
+        use crate::termend::TermEndSink;
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(LocalState::open(dir.path()).unwrap());
+        state.enable_term_end_marks();
+        state.note_term_over("w1", 9).unwrap();
+        state
+            .mark_term_end(&crate::tests::workload_record(
+                "w1",
+                "9",
+                agent_core::local_state::WorkloadPhase::Running,
+            ))
+            .unwrap();
+        let submitter = Arc::new(RecordingSubmitter::default());
+        let anchors = Arc::new(BehindOnce(Mutex::new(0)));
+        let emitter = emitter_with(submitter.clone(), state.clone(), anchors.clone());
+        emitter.term_ended("w1", 9).unwrap();
+        emitter.term_ended("w1", 9).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !state.pending_attestations().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the entry is accepted");
+        let sent = submitter.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1, "one entry for two asks");
+        assert_eq!(sent[0].event_type, "STOPPED");
+        assert_eq!(
+            sent[0].payload,
+            br#"{"layout":2,"state":"STOPPED","stop_reason":"LEASE_ENDED"}"#
+        );
+        assert_eq!(*anchors.0.lock().unwrap(), 2);
+        assert!(state.term_ends().unwrap().is_empty());
+    }
+
+    /// An end of term signed again after a key rotation is anchored past the end too.
+    #[tokio::test]
+    async fn a_term_end_signed_again_is_anchored_past_the_end() {
+        let submitter = Arc::new(RecordingSubmitter::default());
+        let heads = Arc::new(MemoryHeads::default());
+        let subject = b"provider-a:w1".to_vec();
+        let payload =
+            crate::attestation_payload::stopped(crate::attestation_payload::StopReason::LeaseEnded);
+        let job_id = heads
+            .push_pending(&encode_job("w1", 9, "STOPPED", &payload).unwrap())
+            .unwrap();
+        let fields = EntryFields {
+            subject_type: PROVIDER_ATTESTED,
+            subject_id: &subject,
+            sequence: 1,
+            prev_event_hash: [0; 32],
+            event_type: "STOPPED",
+            payload: &payload,
+            chain_anchor: Some(ChainAnchor {
+                lease_id: 9,
+                block_hash: [1; 32],
+            }),
+        };
+        let replaced = SeedIdentity(SigningKey::from_bytes(&[0xc1; 32]));
+        let signed = sign_entry(&replaced, &fields).await.unwrap();
+        let envelope = envelope_for(&signed, &fields, now_timestamp());
+        heads
+            .put_outbox(
+                PROVIDER_ATTESTED,
+                &subject,
+                &outbox_record(job_id, &envelope),
+            )
+            .unwrap();
+
+        let anchors = Arc::new(BehindOnce(Mutex::new(0)));
+        let _after = emitter_rotated(0xc1, 0xc2, submitter.clone(), heads, anchors.clone());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while submitter.sent.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the entry is sent");
+        let sent = submitter.sent.lock().unwrap();
+        let anchor = sent[0].chain_anchor.as_ref().expect("an anchor");
+        assert_eq!(anchor.block_hash.as_slice(), &[8u8; 32][..]);
+        assert_eq!(
+            *anchors.0.lock().unwrap(),
+            2,
+            "nothing signed below the end"
+        );
     }
 }

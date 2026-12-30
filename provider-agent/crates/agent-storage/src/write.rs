@@ -180,26 +180,69 @@ pub fn verify_grant(grant: &WriteGrant) -> Result<Verified, WriteError> {
     Ok(Verified { tenant, body })
 }
 
+/// The listed accounts whose grant key has the ML-DSA half of `public_key`: the
+/// short id of the account's key joined to that half is the listed one. The
+/// Ed25519 half is not looked at.
+pub(crate) fn accounts_of_grant_key(
+    public_key: &[u8],
+    keys: &HashMap<TenantKey, [u8; 32]>,
+) -> Vec<TenantKey> {
+    let mut listed_form = public_key.to_vec();
+    keys.iter()
+        .filter(|(account, id)| {
+            listed_form[..32].copy_from_slice(*account);
+            composite::short_id(&listed_form) == **id
+        })
+        .map(|(account, _)| *account)
+        .collect()
+}
+
+/// A grant whose signature verified, before the chain says whose lease it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Presented {
+    /// The Ed25519 half of the key that signed.
+    pub signer: [u8; 32],
+    /// The listed accounts whose grant key holds the grant's ML-DSA half.
+    accounts: Vec<TenantKey>,
+    /// The terms. `tenant` is nobody until [`Presented::terms_of`] names it.
+    pub terms: Terms,
+}
+
+impl Presented {
+    /// The terms as a grant of `account`, if `account` is listed with a grant
+    /// key that the ML-DSA half of this grant's key is part of.
+    pub fn terms_of(&self, account: &TenantKey) -> Option<Terms> {
+        self.accounts.contains(account).then(|| Terms {
+            tenant: *account,
+            ..self.terms.clone()
+        })
+    }
+}
+
 /// Checks that `grant` lets an Agent write on the node `node`, an account.
-/// `keys` holds, per tenant that may grant, the short id of its composite key.
-/// The writer, the lease, the expiry and the name are the caller's to check.
+/// `keys` holds, per account that may grant, the short id of the composite of
+/// that account's Ed25519 key and its ML-DSA grant key. After a change of key
+/// the grant is signed by the new Ed25519 key and the same ML-DSA key
+/// (ADR-068 Amendment 5). Whose lease it is, that the signer still signs for
+/// that account, the writer, the expiry and the name are the caller's to check.
 pub fn check(
     grant: &WriteGrant,
     node: &[u8; 32],
     keys: &HashMap<TenantKey, [u8; 32]>,
-) -> Result<Terms, WriteError> {
+) -> Result<Presented, WriteError> {
     let parameters = ParamSet::Composite65;
     if grant.public_key.len() != parameters.public_key_size()
         || grant.signature.len() != parameters.signature_size()
     {
         return Err(WriteError::Malformed);
     }
-    let tenant: TenantKey = grant.public_key[..32]
+    let signer: [u8; 32] = grant.public_key[..32]
         .try_into()
         .map_err(|_| WriteError::Malformed)?;
     let body = decode_body(&grant.body)?;
     // The cheap refusals come before the signatures.
-    if keys.get(&tenant) != Some(&composite::short_id(&grant.public_key)) {
+    let accounts = accounts_of_grant_key(&grant.public_key, keys);
+    if accounts.is_empty() {
         return Err(WriteError::UnknownKey);
     }
     if !body.nodes.contains(node) {
@@ -207,15 +250,19 @@ pub fn check(
     }
     composite::verify(&grant.public_key, CONTEXT, &grant.body, &grant.signature)
         .map_err(|_| WriteError::BadSignature)?;
-    Ok(Terms {
-        tenant,
-        genesis: body.genesis,
-        lease: body.lease,
-        agent: body.agent,
-        streams: body.streams,
-        max_day_bytes: body.max_day_bytes,
-        max_total_bytes: body.max_total_bytes,
-        expiry_height: body.expiry_height,
+    Ok(Presented {
+        signer,
+        accounts,
+        terms: Terms {
+            tenant: [0; 32],
+            genesis: body.genesis,
+            lease: body.lease,
+            agent: body.agent,
+            streams: body.streams,
+            max_day_bytes: body.max_day_bytes,
+            max_total_bytes: body.max_total_bytes,
+            expiry_height: body.expiry_height,
+        },
     })
 }
 

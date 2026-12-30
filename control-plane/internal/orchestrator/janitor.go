@@ -45,7 +45,7 @@ type OpenLeaseStore interface {
 // LeaseReleaser is the janitor's view of the bridge.
 type LeaseReleaser interface {
 	ReleaseUnstartedLease(ctx context.Context, leaseID uint64) (blockchainbridge.ReleaseResult, error)
-	EndStoppedLease(ctx context.Context, leaseID uint64, keepToTerm bool) (blockchainbridge.LeaseEnd, error)
+	EndStoppedLease(ctx context.Context, leaseID uint64, resourceHash [32]byte, keepToTerm bool) (blockchainbridge.LeaseEnd, error)
 }
 
 const (
@@ -150,7 +150,7 @@ func (j *LeaseJanitor) close(ctx context.Context, lease workloadapi.OpenLease) (
 	}
 	endCtx, cancel := context.WithTimeout(ctx, janitorReleaseTimeout)
 	defer cancel()
-	end, endErr := j.releaser.EndStoppedLease(endCtx, lease.LeaseID, lease.KeepToTerm)
+	end, endErr := j.releaser.EndStoppedLease(endCtx, lease.LeaseID, lease.ResourceHash, lease.KeepToTerm)
 	if endErr != nil {
 		return "", false, endErr
 	}

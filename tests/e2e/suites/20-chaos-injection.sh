@@ -252,13 +252,41 @@ scenario_postgres_recovery() {
   log "PASS: PostgreSQL recovery -- control-plane survived the outage and a post-recovery workload reached RUNNING"
 }
 
+# dump_lease_state <wid> <disposable_provider_id>
+# Diagnostic only, printed when a workload never reaches DEPLOYING: the
+# workload row (state, provider, lease), every provider row, and the on-chain
+# Offers entry of each provider the Control Plane knows, so a lease placed on
+# another provider (or an offer that has not landed yet) shows in the log.
+dump_lease_state() {
+  local wid="$1" disposable="$2"
+  ensure_chainverify_tool || log "lease state: chainverify could not be built, offers not read"
+  local lease_provider
+  lease_provider="$(psql_exec "SELECT coalesce(provider_id,'none') FROM workloads WHERE workload_id='$wid';" | tr -d '[:space:]')"
+  log "lease state: the lease's provider is $lease_provider; this disposable Agent's account is $disposable (same: $([[ "$lease_provider" == "$disposable" ]] && echo yes || echo no))"
+  log "lease state: workload row"
+  psql_exec "SELECT state, provider_id, lease_id, updated_at FROM workloads WHERE workload_id='$wid';" || true
+  log "lease state: providers (status 2 = ACTIVE, 3 = OFFLINE)"
+  psql_exec "SELECT provider_id, status FROM providers ORDER BY provider_id;" || true
+  local chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)}" p
+  local -a accounts=("$disposable")
+  while IFS= read -r p; do
+    p="$(tr -d '[:space:]' <<<"$p")"
+    [[ -n "$p" && "$p" != "$disposable" ]] && accounts+=("$p")
+  done < <(psql_exec "SELECT provider_id FROM providers;" 2>/dev/null || true)
+  for p in "${accounts[@]}"; do
+    [[ "$p" =~ ^[0-9a-f]{64}$ ]] || continue
+    log "lease state: on-chain offer of provider $p"
+    "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$p" 2>&1 | head -5 || true
+  done
+}
+
 # --- E: Agent timeout -- an unresponsive Agent process ----------------------
 scenario_agent_timeout() {
   log "=== scenario: Agent timeout ==="
   local work_dir port provider_id api_key wid
   work_dir="$(mktemp -d)"
-  port=50110
-  provider_id="$(start_provider_agent "$work_dir" "$port")" || fail "scenario_agent_timeout: provider agent failed to join/start"
+  port=$((50110 + ${OPENINFRA_PORT_OFFSET:-0}))
+  provider_id="$(E2E_AGENT_CHAIN_MODE=verify start_provider_agent "$work_dir" "$port")" || fail "scenario_agent_timeout: provider agent failed to join/start"
   # This scenario needs the workload to land on *this* disposable agent
   # specifically, not whichever provider the scheduler ranks highest (it
   # may prefer the always-on Compose agent). ListSchedulableProviders only
@@ -269,12 +297,25 @@ scenario_agent_timeout() {
   register_cleanup "psql_exec \"UPDATE providers SET status=2 WHERE provider_id NOT IN ('$provider_id');\" >/dev/null 2>&1 || true"
   psql_exec "UPDATE providers SET status=3 WHERE provider_id NOT IN ('$provider_id');" >/dev/null || true
 
+  # Submit only once this disposable Agent's own offer is final on chain. A
+  # lease placed before that offer landed has no Agent to activate it, and
+  # the workload then waits out the whole deadline (run 51696228901).
+  local agent_chain_account
+  agent_chain_account="$(cd "$work_dir" && "$E2E_BIN_DIR/agent-cli" account | tr -d '[:space:]')"
+  [[ "$agent_chain_account" =~ ^[0-9a-f]{64}$ ]] || fail "scenario_agent_timeout: no chain account for the disposable agent"
+  ensure_chainverify_tool || fail "scenario_agent_timeout: chainverify could not be built"
+  local chain_rpc="${SUBSTRATE_RPC_URL:-http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)}"
+  wait_until 180 5 "the disposable agent's finalized on-chain offer" \
+    "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$agent_chain_account" \
+    || fail "scenario_agent_timeout: the disposable agent's offer never became final"
+  log "the disposable agent's offer is final on chain: $agent_chain_account"
+
   api_key="$(new_tenant "e2e-chaos-agent-timeout")"
   wid="$(submit_workload "$api_key")"
 
   wait_until 60 2 "workload $wid reaches DEPLOYING against provider $provider_id" \
     workload_state_is "$wid" DEPLOYING \
-    || fail "workload $wid never reached DEPLOYING before the agent was killed"
+    || { dump_lease_state "$wid" "$agent_chain_account"; fail "workload $wid never reached DEPLOYING before the agent was killed"; }
 
   # start_provider_agent always runs the same shared binary
   # ($E2E_BIN_DIR/agent-cli start); this scenario is the only one in this
@@ -310,6 +351,7 @@ scenario_agent_timeout() {
     exec "$E2E_BIN_DIR/agent-cli" start >"$work_dir/start-2.log" 2>&1
   ) &
   local restarted_pid=$!
+  remember_work_log "$work_dir/start-2.log"
   register_cleanup "kill $restarted_pid >/dev/null 2>&1 || true; wait $restarted_pid 2>/dev/null || true"
 
   state="$(wait_workload_terminal "$wid" 180)" || true
@@ -324,6 +366,11 @@ scenario_agent_timeout() {
   # normal single-Compose-agent world, not this scenario's rigged one.
   # The trap-based register_cleanup entries above stay in place purely as
   # a safety net for the unhappy (early-fail) path.
+  # The Agent is still needed to stop its workload. Once it is gone, its last
+  # heartbeat stays fresh for a while, and the next scenario's workload was
+  # placed on it: it is taken out of the schedulable providers first.
+  stop_and_release_capacity "$api_key" "$wid"
+  psql_exec "UPDATE providers SET status=3 WHERE provider_id='$provider_id';" >/dev/null || true
   kill "$restarted_pid" >/dev/null 2>&1 || true
   wait "$restarted_pid" 2>/dev/null || true
   psql_exec "UPDATE providers SET status=2 WHERE provider_id NOT IN ('$provider_id');" >/dev/null || true
@@ -385,8 +432,8 @@ scenario_chain_delay() {
 # Scoped deliberately to not touch the always-on Compose control-plane's
 # own Postgres connection at all (see deployments/docker-compose.yml's
 # toxiproxy comment for why): this scenario starts one extra, disposable
-# `controlplane` worker process (lib/common.sh's
-# start_extra_controlplane_worker, same mechanism suite 10 uses for
+# `controlplane` worker container (lib/common.sh's
+# start_compose_controlplane_worker, same mechanism suite 10 uses for
 # concurrency) whose DATABASE_URL is the only thing different -- routed
 # through the "chaos"-profile toxiproxy proxy instead of straight to
 # Postgres -- so only this one worker's traffic can have a toxic injected
@@ -394,8 +441,7 @@ scenario_chain_delay() {
 # this matrix are completely unaffected by this scenario running.
 scenario_postgres_torn_connection() {
   log "=== scenario: Postgres torn connection (toxiproxy reset_peer) ==="
-  local toxi_admin="http://127.0.0.1:${TOXIPROXY_ADMIN_PORT:-8474}"
-  local toxi_pg_port="${TOXIPROXY_POSTGRES_PORT:-15432}"
+  local toxi_admin="http://127.0.0.1:${TOXIPROXY_ADMIN_PORT:-$((8474 + ${OPENINFRA_PORT_OFFSET:-0}))}"
   local proxy_name="postgres-e2e-chaos"
 
   # Lazy expansion of the global `compose` array (not a locally-scoped
@@ -410,18 +456,18 @@ scenario_postgres_torn_connection() {
   curl -fsS "$toxi_admin/proxies/$proxy_name" >/dev/null \
     || fail "toxiproxy proxy $proxy_name not found at $toxi_admin -- check deployments/local/toxiproxy/config.json"
 
-  local work_dir grpc_port=50130 http_port=8130 worker_pid
-  work_dir="$(mktemp -d)"
-  local proxied_database_url="postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:${toxi_pg_port}/${POSTGRES_DB}?sslmode=disable"
-  worker_pid="$(start_extra_controlplane_worker "$work_dir" "$grpc_port" "$http_port" "$proxied_database_url")" \
+  # On the stack's network, where the proxy listens on its container port.
+  local worker_id
+  local proxied_database_url="postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@toxiproxy:15432/${POSTGRES_DB}?sslmode=disable"
+  worker_id="$(start_compose_controlplane_worker "$(mktemp -d)" "$proxied_database_url")" \
     || fail "toxiproxy-routed extra control-plane worker failed to start"
-  log "extra control-plane worker $worker_pid routing Postgres through toxiproxy"
+  log "extra control-plane worker $worker_id routing Postgres through toxiproxy"
 
   # internal/orchestrator's claim-scan ticks every 1s (worker.go), so a
   # few seconds is generous room for this worker to have already used its
   # proxied connection at least once before the toxic below lands on it.
   sleep 5
-  kill -0 "$worker_pid" 2>/dev/null || fail "toxiproxy-routed worker $worker_pid exited before the toxic was even injected"
+  container_running "$worker_id" || fail "toxiproxy-routed worker $worker_id exited before the toxic was even injected"
 
   log "injecting reset_peer toxics (real TCP RST, both directions) on $proxy_name"
   curl -fsS -X POST "$toxi_admin/proxies/$proxy_name/toxics" -H 'Content-Type: application/json' \
@@ -434,8 +480,8 @@ scenario_postgres_torn_connection() {
   # The torn connection must not crash the worker process -- a reset mid-
   # query is a driver-level error to retry, never a reason to exit.
   sleep 15
-  kill -0 "$worker_pid" 2>/dev/null || fail "toxiproxy-routed worker $worker_pid crashed after its Postgres connection was reset mid-flight -- a torn connection must be recoverable, not fatal"
-  log "toxiproxy-routed worker $worker_pid survived a torn (reset_peer) Postgres connection while it was live"
+  container_running "$worker_id" || fail "toxiproxy-routed worker $worker_id crashed after its Postgres connection was reset mid-flight -- a torn connection must be recoverable, not fatal"
+  log "toxiproxy-routed worker $worker_id survived a torn (reset_peer) Postgres connection while it was live"
 
   # Meanwhile the rest of the system -- the always-on Compose
   # control-plane, talking to Postgres directly and completely unaffected
@@ -472,8 +518,7 @@ scenario_postgres_torn_connection() {
   # Explicit teardown now (same reasoning as scenario_agent_timeout's own
   # early teardown): the next scenario (or the suite's own exit) must see
   # this worker and the chaos-profile proxy stopped, not still running.
-  kill "$worker_pid" >/dev/null 2>&1 || true
-  wait "$worker_pid" 2>/dev/null || true
+  docker rm -f "$worker_id" >/dev/null 2>&1 || true
   "${compose[@]}" --profile chaos stop toxiproxy >/dev/null 2>&1 || true
 
   log "PASS: Postgres torn connection -- worker survived a mid-flight reset_peer TCP RST, the shared system kept working throughout, and recovery after healing left no duplicate lease/container"

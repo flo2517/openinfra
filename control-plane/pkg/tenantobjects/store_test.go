@@ -921,3 +921,38 @@ func TestPutOfASourceThatFailsAtItsEndChangesNothing(t *testing.T) {
 		}
 	}
 }
+
+func TestReadNamedBlobReturnsTheStoredBytesAsTheyAre(t *testing.T) {
+	f := newFixture(t, 3)
+	ctx := context.Background()
+	plain := pattern(2*LeafSize + 100)
+	if _, err := f.store.Put(ctx, "raw/object", bytes.NewReader(plain), f.addresses(), false); err != nil {
+		t.Fatal(err)
+	}
+	// Each node holds its own copy under its own blob id: read each one from that node.
+	for k, node := range f.nodes {
+		node.mu.Lock()
+		var id Hash
+		var stored []byte
+		for key, data := range node.blobs {
+			id, stored = key, data
+		}
+		node.mu.Unlock()
+		var got bytes.Buffer
+		if err := f.store.ReadNamedBlob(ctx, f.addresses()[k], id[:], uint64(len(stored)), uint64(len(stored)), &got); err != nil {
+			t.Fatalf("node %d: %v", k, err)
+		}
+		if !bytes.Equal(got.Bytes(), stored) {
+			t.Fatalf("node %d: the raw read is not the stored bytes (%d vs %d)", k, got.Len(), len(stored))
+		}
+	}
+}
+
+func TestReadNamedBlobRefusesAnObjectOverTheLimitBeforeAnyRead(t *testing.T) {
+	f := newFixture(t, 3)
+	var got bytes.Buffer
+	err := f.store.ReadNamedBlob(context.Background(), f.addresses()[0], make([]byte, 32), 11, 10, &got)
+	if !errors.Is(err, ErrNamedTooLarge) || got.Len() != 0 {
+		t.Fatalf("over the limit: %v, %d bytes written", err, got.Len())
+	}
+}

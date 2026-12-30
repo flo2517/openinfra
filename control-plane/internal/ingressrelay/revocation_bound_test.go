@@ -12,7 +12,7 @@ const revocationBound = time.Second
 
 func TestARemovedLineStopsRoutingWithinTheBound(t *testing.T) {
 	h := newHarness(t, allow{ok: true})
-	open, err := h.dialAndHandshake(t, 1, "192.0.2.10:40001", 8080)
+	open, err := h.dialAndHandshake(t, 1, h.hostPort(), 8080)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,7 +34,7 @@ func TestARemovedLineStopsRoutingWithinTheBound(t *testing.T) {
 	}
 
 	// A new connection on the removed line gets no nonce, so it cannot open, and no byte reaches the container.
-	fresh, err := h.dialAndHandshake(t, 1, "192.0.2.10:40001", 8080)
+	fresh, err := h.dialAndHandshake(t, 1, h.hostPort(), 8080)
 	if err == nil {
 		fresh.Close()
 		t.Fatal("a new connection on a removed line was admitted")

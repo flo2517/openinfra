@@ -262,7 +262,7 @@ impl SledVersions {
     /// so that secret versions never share a file with values.
     pub fn open(path: &Path) -> Result<Self, Failed> {
         crate::keyfile::ensure_private_directory(path).map_err(|_| Failed)?;
-        let db = sled::open(path).map_err(|_| Failed)?;
+        let db = crate::local_state::open_database(path).map_err(|_| Failed)?;
         let tree = db.open_tree("secret_versions").map_err(|_| Failed)?;
         Ok(Self {
             tree,
@@ -1068,6 +1068,19 @@ mod tests {
         assert!(!valid_name(".hidden"));
         assert!(!valid_name(""));
         assert!(valid_name("db-password.v2"));
+    }
+
+    /// The store it replaces can hold the folder's lock a moment longer (#283).
+    #[test]
+    fn the_version_store_waits_for_a_lock_about_to_be_freed() {
+        let dir = tempfile::tempdir().unwrap();
+        let holder = sled::open(dir.path()).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(holder);
+        });
+        assert!(SledVersions::open(dir.path()).is_ok());
+        releaser.join().unwrap();
     }
 
     #[test]

@@ -100,3 +100,48 @@ func TestShortSpecHasNoCommitment(t *testing.T) {
 		t.Fatal("a spec shorter than its salt has no commitment")
 	}
 }
+
+// TestSharedDatabaseBlockVectorsMatchTheRustScan reads the vectors the Rust codec test also
+// reads (agent-chain testdata/database-block-vectors.json). A field added on one side only
+// makes that side's test fail.
+func TestSharedDatabaseBlockVectorsMatchTheRustScan(t *testing.T) {
+	raw, err := os.ReadFile("../../../provider-agent/crates/agent-chain/testdata/database-block-vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		OuterField protowire.Number `json:"outer_field"`
+		Cases      []struct {
+			Name       string             `json:"name"`
+			PayloadHex string             `json:"payload_hex"`
+			Nested     []protowire.Number `json:"nested"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range doc.Cases {
+		payload, err := hex.DecodeString(c.PayloadHex)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := NestedFields(payload, doc.OuterField)
+		if c.Nested == nil {
+			if err == nil {
+				t.Fatalf("%s: a truncated block must fail", c.Name)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", c.Name, err)
+		}
+		if len(got) != len(c.Nested) {
+			t.Fatalf("%s: got %v, want %v", c.Name, got, c.Nested)
+		}
+		for i := range got {
+			if got[i] != c.Nested[i] {
+				t.Fatalf("%s: got %v, want %v", c.Name, got, c.Nested)
+			}
+		}
+	}
+}

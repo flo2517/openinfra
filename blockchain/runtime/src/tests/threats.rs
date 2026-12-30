@@ -111,7 +111,16 @@ fn submit(provider: &interface::AccountId, round: u64, scores: &[(interface::Acc
 }
 
 fn close(provider: &interface::AccountId, round: u64, caller: &interface::AccountId) {
-    start_round(round + 1);
+    close_at(provider, round, round + 1, caller);
+}
+
+fn close_at(
+    provider: &interface::AccountId,
+    round: u64,
+    current: u64,
+    caller: &interface::AccountId,
+) {
+    start_round(current);
     assert_ok!(NetworkValidator::close_round(
         signed(caller),
         provider.clone(),
@@ -138,6 +147,7 @@ fn upheld(provider: &interface::AccountId, round: u64) -> RuntimeCall {
         round,
         dimension: DIMENSION,
         uphold: true,
+        corrected_score_bps: Some(2_000),
     })
 }
 
@@ -192,7 +202,7 @@ fn sybil_validators_get_no_say_in_governance() {
 ///
 /// Must hold: the fifth can contest it, which withdraws the score at once; the
 /// colluders cannot rule on it; and if two thirds of governance agree, every
-/// colluder whose submission was counted is slashed.
+/// colluder is slashed and the fifth is not.
 ///
 /// Colluders holding most of a committee set its score (the accepted gap of
 /// ADR-018). The remedy is lost when they hold every seat and the provider is
@@ -236,29 +246,70 @@ fn a_colluding_committee_is_undone_by_one_honest_member() {
                 provider.clone(),
                 2,
                 DIMENSION,
-                false
+                false,
+                None
             ),
             frame::deps::sp_runtime::traits::BadOrigin
         );
 
         execute(propose(&members[0], &members, upheld(&provider, 2)));
         assert_eq!(score(&provider), 2_000);
-        // Three colluders were counted; the fourth was trimmed with the
-        // extremes and keeps its bond (ADR-018).
+        // Every colluder pays, and the one who reported the ruled score does
+        // not (ADR-018 Amendment 2).
         let slashed = MinValidatorStake::get() - ValidatorSlashAmount::get();
-        assert!(colluders[..3].iter().all(|v| stake(v) == slashed));
-        assert_eq!(stake(&colluders[3]), MinValidatorStake::get());
+        assert!(colluders.iter().all(|v| stake(v) == slashed));
+        assert_eq!(stake(honest), MinValidatorStake::get());
+    });
+}
+
+/// A ruling waits out the timelock, and rounds go on meanwhile: once a newer
+/// one has closed, its score stays (ADR-018 Amendment 3). The submitters of the
+/// round are slashed all the same.
+#[test]
+fn a_ruling_leaves_the_score_of_a_round_closed_while_it_waited() {
+    let committee: Vec<_> = (1..=5).map(id).collect();
+    let members: Vec<_> = (61..=63).map(id).collect();
+    let provider = id(50);
+    let accounts = [&committee[..], &members, core::slice::from_ref(&provider)].concat();
+    chain(&accounts).execute_with(|| {
+        register_provider(&provider);
+        committee.iter().for_each(register);
+        start_round(1);
+        members.iter().for_each(admit);
+        let all = |seats: &[interface::AccountId], score| -> Vec<_> {
+            seats.iter().map(|v| (v.clone(), score)).collect()
+        };
+        submit(&provider, 1, &all(&committee, 10_000));
+        close(&provider, 1, &committee[0]);
+        assert_ok!(NetworkValidator::dispute_round(
+            signed(&provider),
+            provider.clone(),
+            1,
+            DIMENSION
+        ));
+        let proposal = propose(&members[0], &members, upheld(&provider, 1));
+
+        // The members are validators too, and may sit on this committee.
+        let seats = NetworkValidator::committee(&provider, 2);
+        submit(&provider, 2, &all(&seats, 7_000));
+        close(&provider, 2, &committee[0]);
+        assert_eq!(score(&provider), 7_000);
+
+        execute(proposal);
+        assert_eq!(score(&provider), 7_000);
+        let slashed = MinValidatorStake::get() - ValidatorSlashAmount::get();
+        assert!(committee.iter().all(|v| stake(v) == slashed));
     });
 }
 
 /// Bribery. A provider pays four of a committee's five validators, and they ask
 /// to leave as soon as the round closes.
 ///
-/// Must hold: a counted validator cannot take its bond out while its round is
+/// Must hold: a submitter cannot take its bond out while its round is
 /// under dispute, even once unbonding has run, so the bribe is exposed to the
 /// slash.
 ///
-/// The hold applies to every counted validator, however many were paid. The
+/// The hold applies to every submitter, however many were paid. The
 /// slash needs two thirds of the members: with more than a third of them bought
 /// too, or silent, the dispute lapses, the score returns and the bond is
 /// released whole.
@@ -275,7 +326,6 @@ fn a_bribed_validator_cannot_leave_with_its_bond_before_the_ruling() {
             committee.iter().for_each(register);
             start_round(1);
             members.iter().for_each(admit);
-            let unrated = score(&provider);
             let mut paid: Vec<_> = bribed.iter().map(|v| (v.clone(), 10_000)).collect();
             paid.push((honest.clone(), 2_000));
             submit(&provider, 1, &paid);
@@ -304,7 +354,7 @@ fn a_bribed_validator_cannot_leave_with_its_bond_before_the_ruling() {
 
             let lost = if honest_members == 3 {
                 execute(proposal);
-                assert_eq!(score(&provider), unrated);
+                assert_eq!(score(&provider), 2_000);
                 ValidatorSlashAmount::get()
             } else {
                 // One approval of three: nothing to execute.
@@ -488,4 +538,101 @@ fn governance_is_captured_from_two_thirds_and_no_less() {
             });
         }
     }
+}
+
+/// Evasion. A suspended validator asks to leave, takes its bond back and
+/// registers again.
+///
+/// Must hold: leaving is never refused and costs nothing more, but the account
+/// comes back suspended. It rates no provider, and only governance ends the
+/// suspension.
+///
+/// The rule follows the account, not the person: a new account with a new bond
+/// starts clean, as any newcomer does (ADR-018 Amendment 1).
+#[test]
+fn a_suspension_outlasts_leaving_and_returning() {
+    let members: Vec<_> = (61..=63).map(id).collect();
+    let target = id(1);
+    chain(&[members.clone(), vec![target.clone()]].concat()).execute_with(|| {
+        members.iter().for_each(admit);
+        register(&target);
+        let ruling =
+            |call: pallet_network_validator::Call<Runtime>| RuntimeCall::NetworkValidator(call);
+        let suspend = ruling(pallet_network_validator::Call::suspend {
+            validator: target.clone(),
+        });
+        execute(propose(&members[0], &members, suspend));
+
+        assert_ok!(NetworkValidator::request_exit(signed(&target)));
+        System::set_block_number(System::block_number() + ValidatorUnbondingPeriod::get());
+        assert_ok!(NetworkValidator::withdraw_unbonded(signed(&target)));
+        assert_eq!(Balances::reserved_balance(&target), 0);
+
+        register(&target);
+        let status = || {
+            pallet_network_validator::Validators::<Runtime>::get(&target)
+                .expect("registered")
+                .status
+        };
+        assert_eq!(status(), ValidatorStatus::Suspended);
+        assert_noop!(
+            NetworkValidator::submit_evidence(
+                signed(&target),
+                id(50),
+                NetworkValidator::current_round().unwrap(),
+                DIMENSION,
+                5_000,
+                10,
+                [0; 32],
+            ),
+            pallet_network_validator::Error::<Runtime>::NotAnActiveValidator
+        );
+        assert_noop!(
+            Governance::admit_validator(governance_origin(), target.clone()),
+            pallet_governance::Error::<Runtime>::NotActiveValidator
+        );
+
+        let reinstate = ruling(pallet_network_validator::Call::reinstate {
+            validator: target.clone(),
+        });
+        execute(propose(&members[0], &members, reinstate));
+        assert_eq!(status(), ValidatorStatus::Active);
+    });
+}
+
+/// Collusion with seats missing. Two of a committee's five validators agree a
+/// score and two others are silent.
+///
+/// Must hold: the score stays where it was, or at the fifth's submission (ADR-011
+/// Amendment 3); and two silent seats do not stop the other three.
+#[test]
+fn two_seats_do_not_set_a_score_when_others_are_silent() {
+    let committee: Vec<_> = (1..=5).map(id).collect();
+    let provider = id(50);
+    let accounts = [&committee[..], core::slice::from_ref(&provider)].concat();
+    let all = |seats: &[interface::AccountId], score: u16| -> Vec<_> {
+        seats.iter().map(|v| (v.clone(), score)).collect()
+    };
+    // With seats missing, a round closes once it no longer takes evidence.
+    let close_late = |round: u64| {
+        start_round(round + 1);
+        close_at(&provider, round, round + 2, &committee[2]);
+    };
+    chain(&accounts).execute_with(|| {
+        register_provider(&provider);
+        committee.iter().for_each(register);
+        start_round(1);
+        submit(&provider, 1, &all(&committee, 4_000));
+        close(&provider, 1, &committee[4]);
+        assert_eq!(score(&provider), 4_000);
+
+        let split = [all(&committee[..2], 10_000), all(&committee[2..3], 4_000)].concat();
+        submit(&provider, 2, &split);
+        close_late(2);
+        assert_eq!(score(&provider), 4_000);
+
+        submit(&provider, 4, &all(&committee[2..], 2_000));
+        close_late(4);
+        assert_eq!(score(&provider), 2_000);
+    });
 }
