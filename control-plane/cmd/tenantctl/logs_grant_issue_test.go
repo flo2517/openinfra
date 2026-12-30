@@ -70,6 +70,7 @@ func testPlan(t *testing.T, mailboxes []string) logGrantPlan {
 		TotalBytes:  1 << 33,
 		Key:         key,
 		Consumer:    consumer,
+		Account:     [32]byte(consumer.Public().(ed25519.PublicKey)),
 		Recipient:   recipient,
 		Observation: observation,
 		Mailboxes:   mailboxes,

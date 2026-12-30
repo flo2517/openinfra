@@ -106,7 +106,7 @@ func logsGrantPreflight(chain string, trustRPC bool, mailboxes, mailboxCA string
 // signed by the lease's consumer: with another key the lease would be paid and its logs never written.
 func checkLogKeyIsTheWallet(logKey, wallet ed25519.PublicKey) error {
 	if !wallet.Equal(logKey) {
-		return errors.New("the log key is not the wallet's key: the Agent takes a log grant only from the account that holds the lease, so give the wallet's own seed file (and run `tenantctl object grant-key --key <wallet seed file>` once)")
+		return errors.New("the log key is not the wallet's key: the Agent takes a log grant only from the key in force of the account that holds the lease, so give the wallet's own seed file (and run `tenantctl object grant-key --key <wallet seed file>` once)")
 	}
 	return nil
 }

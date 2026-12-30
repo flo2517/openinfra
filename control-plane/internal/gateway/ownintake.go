@@ -159,6 +159,14 @@ type ownRev struct {
 	Record   string `json:"record"`  // the record hash h, kept across a restart (DN32)
 	Account  string `json:"account"` // the account the pair belongs to (the per-account bound)
 	Port     uint16 `json:"port"`    // the declared container port; an own route opens only on it
+	// Key is the key that signed it, hex. A floor a replaced key left does not refuse the key in force.
+	// It is empty in a floor written before the key was kept, which then holds for every key.
+	Key string `json:"key,omitempty"`
+}
+
+// holdsFor says whether the floor holds for a declaration signed by d's key.
+func (r ownRev) holdsFor(d ownname.Declaration) bool {
+	return r.Key == "" || r.Key == hex.EncodeToString(d.Key[:32])
 }
 
 // maxOwnPairsPerAccount bounds the pairs one account may hold in the floor.
@@ -708,9 +716,9 @@ func (in *OwnIntake) revisionCheck(d ownname.Declaration, digest, account string
 		return http.StatusServiceUnavailable
 	case !ok && perAccount >= maxOwnPairsPerAccount:
 		return http.StatusServiceUnavailable
-	case ok && d.Revision < cur.Revision:
+	case ok && cur.holdsFor(d) && d.Revision < cur.Revision:
 		return http.StatusConflict
-	case ok && d.Revision == cur.Revision && cur.Digest != digest:
+	case ok && cur.holdsFor(d) && d.Revision == cur.Revision && cur.Digest != digest:
 		return http.StatusConflict
 	}
 	return 0
@@ -814,7 +822,7 @@ func (in *OwnIntake) withdraw(d ownname.Declaration, account [32]byte, h [32]byt
 func (in *OwnIntake) record(d ownname.Declaration, account [32]byte, h [32]byte, digest string, now time.Time) {
 	in.mu.Lock()
 	defer in.mu.Unlock()
-	in.revisions[revKey(d.Lease, d.FullName)] = ownRev{Revision: d.Revision, Digest: digest, Lease: d.Lease, Record: hex.EncodeToString(h[:]), Account: hex.EncodeToString(account[:]), Port: d.Port}
+	in.revisions[revKey(d.Lease, d.FullName)] = ownRev{Revision: d.Revision, Digest: digest, Lease: d.Lease, Record: hex.EncodeToString(h[:]), Account: hex.EncodeToString(account[:]), Port: d.Port, Key: hex.EncodeToString(d.Key[:32])}
 	next := ownname.DecideName(ownname.NameState{}, now, []ownname.Decl{{ID: hex.EncodeToString(h[:]), Outcome: ownname.AgreedPresent}})
 	in.decls[dkey(d.FullName, d.Lease)] = ownDecl{
 		Name:    d.FullName,
@@ -834,10 +842,10 @@ func (in *OwnIntake) recordFloor(d ownname.Declaration, digest, record, account 
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	k := revKey(d.Lease, d.FullName)
-	if cur, ok := in.revisions[k]; ok && cur.Revision > d.Revision {
+	if cur, ok := in.revisions[k]; ok && cur.holdsFor(d) && cur.Revision > d.Revision {
 		return
 	}
-	in.revisions[k] = ownRev{Revision: d.Revision, Digest: digest, Lease: d.Lease, Record: record, Account: account}
+	in.revisions[k] = ownRev{Revision: d.Revision, Digest: digest, Lease: d.Lease, Record: record, Account: account, Key: hex.EncodeToString(d.Key[:32])}
 	in.saveLocked()
 }
 

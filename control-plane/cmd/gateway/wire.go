@@ -254,7 +254,7 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 	if err != nil {
 		return nil, err
 	}
-	caller, err := gateway.NewIngressCaller(s.account, s.genesis, gatewaychain.Leases{Chain: chain}, revisions)
+	caller, err := gateway.NewIngressCaller(s.account, s.genesis, gatewaychain.Leases{Chain: chain}, revisions, gatewaychain.OwnPresentKey(chain))
 	if err != nil {
 		_ = revisions.Close()
 		return nil, err
@@ -287,7 +287,7 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 		a.ownLn = oln
 	}
 	if s.sniAddr != "" {
-		sni, err := gateway.NewSNIListener(gateway.SNIConfig{Enabled: true, ListenAddr: s.sniAddr})
+		sni, err := gateway.NewSNIListener(gateway.SNIConfig{Enabled: true, ListenAddr: s.sniAddr, OtherConns: gw.MaxConns()})
 		if err != nil {
 			_ = revisions.Close()
 			_ = ln.Close()

@@ -71,6 +71,9 @@ set -euo pipefail
 #                      every extrinsic, so this float is what the bond's fee
 #                      -- and the dev tenant's schedule_workload fee +
 #                      SchedulingDeposit (10, --tenant mode) -- is paid from.
+#                      A tenant bonds nothing, so its whole amount is free: an
+#                      order needs 225 units free at signing (ADR-046
+#                      Amendment 3), and costs about 10 on a small network.
 #
 # Idempotent in the bootstrap script's sense: re-running costs the funder
 # account one more transfer per provider (negligible against its 1,000,000

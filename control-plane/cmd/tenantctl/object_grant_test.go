@@ -206,6 +206,36 @@ func TestObjectGrantNamesTheReaderAndTheObjects(t *testing.T) {
 	if again, err := run("grant-key", "--key", path("storage.key")); err != nil || again != id {
 		t.Fatalf("the id changed: %q, %q, %v", id, again, err)
 	}
+	// After a change of key, the id stays the one the operators list: the listed
+	// key is the account, and the ML-DSA half is the replaced key's.
+	storage := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, 32))
+	account := hex.EncodeToString(storage.Public().(ed25519.PublicKey))
+	if err := os.WriteFile(path("new.key"), bytes.Repeat([]byte{2}, 32), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	afterChange := []string{"grant-key", "--key", path("new.key"), "--account", account}
+	if _, err := run(afterChange...); err == nil || !strings.Contains(err.Error(), ".mldsa") {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := os.Stat(path("new.key.mldsa")); err == nil {
+		t.Fatal("an ML-DSA half was made that no operator has listed")
+	}
+	half, err := os.ReadFile(path("storage.key.mldsa"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path("new.key.mldsa"), half, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if same, err := run(afterChange...); err != nil || same != id {
+		t.Fatalf("not the listed id: %q, %q, %v", id, same, err)
+	}
+	if other, err := run("grant-key", "--key", path("new.key")); err != nil || other == id {
+		t.Fatalf("without --account the id is the new key's own: %q, %v", other, err)
+	}
+	if _, err := run("grant-key", "--key", path("new.key"), "--account", "07"); err == nil {
+		t.Fatal("a short account was accepted")
+	}
 
 	for what, args := range map[string][]string{
 		"an unknown name":               grantArgs("--name", "layer-c"),

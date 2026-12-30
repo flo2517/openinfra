@@ -575,6 +575,32 @@ impl<T> SessionRegistry<T> {
         }
     }
 
+    /// The keys of the running sessions (not the ones still starting).
+    pub fn running_keys(&self) -> Vec<String> {
+        let state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .slots
+            .iter()
+            .filter(|(_, slot)| matches!(slot, Slot::Running(_)))
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    /// Looks at a running session without taking it out. `None` when no session runs under `workload`.
+    pub fn with_running<R>(&self, workload: &str, look: impl FnOnce(&T) -> R) -> Option<R> {
+        let state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match state.slots.get(workload) {
+            Some(Slot::Running(session)) => Some(look(session)),
+            _ => None,
+        }
+    }
+
     /// Ends a workload. Returns its running session for the caller to stop. A session still
     /// starting loses its slot, so it is handed back when it attaches.
     pub fn end(&self, workload: &str) -> Option<T> {
@@ -1064,7 +1090,10 @@ mod tests {
         signer: &Arc<CompositeKeyPair>,
     ) -> LeaseLogSession {
         let slots = PipelineSlots::new(8);
-        for _ in 0..200 {
+        // A stopped session releases its streams when its workers have written the queued records
+        // (stop drains the queue, so the delay grows with the backlog: about 0.7 s for these 300 metrics
+        // numbers on an idle runner, about 1.7 s under CPU load). It is a drain, not a lost stream.
+        for _ in 0..3000 {
             let attempt = start_session(spec(true, true, Accepts), &slots, |store| {
                 streams
                     .iter()
