@@ -17,10 +17,12 @@ use frame_support::{dispatch::DispatchResult, weights::Weight};
 use pallet_openinfra_lease::{EndReason, LeaseState};
 
 pub trait WeightInfo {
-    fn schedule_workload() -> Weight;
+    /// Weight of one placement that scans `candidates` providers.
+    fn schedule_workload(candidates: u32) -> Weight;
     /// Weight of a replica group of `n` replicas carrying `delivery_locators`
-    /// locators in total (ADR-038 Amendments 1 and 2).
-    fn schedule_replica_group(n: u32, delivery_locators: u32) -> Weight;
+    /// locators in total (ADR-038 Amendments 1 and 2), each replica scanning
+    /// `candidates` providers.
+    fn schedule_replica_group(n: u32, delivery_locators: u32, candidates: u32) -> Weight;
     fn abandon_unstarted_lease() -> Weight;
     fn cancel_unstarted_lease() -> Weight;
     fn confirm_deployed() -> Weight;
@@ -39,11 +41,12 @@ pub trait WeightInfo {
 // pallet-transaction-payment), so weights are the only block-stuffing
 // defense.
 impl WeightInfo for () {
-    fn schedule_workload() -> Weight {
+    fn schedule_workload(candidates: u32) -> Weight {
         Weight::from_parts(10_000, 0)
+            .saturating_add(Weight::from_parts(100, 0).saturating_mul(u64::from(candidates)))
     }
-    fn schedule_replica_group(n: u32, delivery_locators: u32) -> Weight {
-        Weight::from_parts(10_000, 0)
+    fn schedule_replica_group(n: u32, delivery_locators: u32, candidates: u32) -> Weight {
+        Self::schedule_workload(candidates)
             .saturating_mul(u64::from(n))
             .saturating_add(
                 Weight::from_parts(1_000, 0).saturating_mul(u64::from(delivery_locators)),
@@ -226,7 +229,7 @@ pub mod pallet {
     use alloc::vec::Vec;
     use codec::Encode;
     use frame_support::{
-        dispatch::{DispatchResultWithPostInfo, Pays, PostDispatchInfo},
+        dispatch::{DispatchErrorWithPostInfo, DispatchResultWithPostInfo, Pays, PostDispatchInfo},
         ensure,
         pallet_prelude::*,
         sp_runtime::traits::{SaturatedConversion, Saturating, Zero},
@@ -1078,8 +1081,12 @@ pub mod pallet {
         /// PR). Idempotent replays ignore it (the replay check returns
         /// before any argument is read -- the FIRST submission's delivery
         /// is the one on record).
+        ///
+        /// ADR-046 Amendment 3: the call is declared, and its fee withdrawn,
+        /// at the bound of the candidate set, and it pays for the candidates
+        /// it scanned. A refusal pays the same way, and a replay scans none.
         #[pallet::call_index(0)]
-        #[pallet::weight(T::WeightInfo::schedule_workload())]
+        #[pallet::weight(T::WeightInfo::schedule_workload(T::MaxSchedulableProviders::get()))]
         #[allow(clippy::too_many_arguments)]
         pub fn schedule_workload(
             origin: OriginFor<T>,
@@ -1090,67 +1097,25 @@ pub mod pallet {
             duration: BlockNumberFor<T>,
             spec_version: u8,
             delivery: BoundedDelivery,
-        ) -> DispatchResult {
+        ) -> DispatchResultWithPostInfo {
             let caller = ensure_signed(origin)?;
-            ensure!(
-                OnChainSchedulingEnabled::<T>::get(),
-                Error::<T>::OnChainSchedulingDisabled
-            );
-            ensure!(
-                constraints.min_reputation_bps <= 10_000,
-                Error::<T>::InvalidMinReputationBps
-            );
-            // ADR-045 §2/§3 (issue #229 slice 1): the declared
-            // commitment version selects the eligibility rule -- v2
-            // requires the chosen provider to have published an
-            // encryption key, v1 (custodial) does not. Validated before
-            // anything is read or written: an unknown version is caller
-            // error, never a silently-downgraded path.
-            ensure!(
-                spec_version == SPEC_VERSION_V1 || spec_version == SPEC_VERSION_V2,
-                Error::<T>::InvalidSpecVersion
-            );
-
-            // Idempotency (ADR-038 §2), scoped to the submitting
-            // consumer: a replay by the SAME consumer is an Ok no-op
-            // returning the same decision -- the relayer that lost the
-            // first call's response reads the same answer from
-            // storage/event history instead of an opaque failure. No
-            // event, no state change. A replay by a DIFFERENT consumer
-            // is WorkloadIdTaken: the hash names one workload commitment
-            // exactly once, and claiming someone else's decision is not
-            // a retry.
-            if let Some(existing) = ScheduledWorkloads::<T>::get(workload_id_hash) {
-                ensure!(existing.consumer == caller, Error::<T>::WorkloadIdTaken);
-                return Ok(());
-            }
-
-            // ADR-046 §4 (issue #230): the per-account bound on
-            // unconfirmed scheduled leases. Checked before the O(N)
-            // scan so an over-cap caller is refused cheaply; the push
-            // below re-establishes the bound inside the commit phase
-            // (same dispatch, no reentrancy -- the check cannot go
-            // stale between the two).
-            let pending_count =
-                u32::try_from(PendingLeases::<T>::get(&caller).len()).unwrap_or(u32::MAX);
-            ensure!(
-                pending_count < T::MaxPendingPerConsumer::get(),
-                Error::<T>::TooManyPendingLeases
-            );
-
-            let (total_bps, provider) =
-                Self::select_provider(profile, &requirements, &constraints, spec_version, &[])?;
-
-            Self::commit_scheduled_lease(
+            let mut scanned = 0;
+            let result = Self::place_workload(
                 caller,
                 workload_id_hash,
-                provider,
-                total_bps,
-                &requirements,
+                profile,
+                requirements,
+                constraints,
                 duration,
+                spec_version,
                 delivery,
-            )
-            .map(|_| ())
+                &mut scanned,
+            );
+            let post_info = Some(T::WeightInfo::schedule_workload(scanned)).into();
+            match result {
+                Ok(()) => Ok(post_info),
+                Err(error) => Err(DispatchErrorWithPostInfo { post_info, error }),
+            }
         }
 
         /// ADR-038 Amendment 1 (ADR-056 Phase 1): place a replica group, one
@@ -1165,10 +1130,15 @@ pub mod pallet {
         /// A custodial (v1) group carries no `deliveries`; a tenant-signed
         /// (v2) one carries one per replica, in replica order, none of them
         /// empty (Amendment 2).
+        ///
+        /// ADR-046 Amendment 3: the call is declared, and its fee withdrawn,
+        /// at the bound of the candidate set, and it pays for the candidates
+        /// each replica scanned. A refusal pays the same way, and a replay scans none.
         #[pallet::call_index(5)]
         #[pallet::weight(T::WeightInfo::schedule_replica_group(
             workload_id_hashes.len() as u32,
-            deliveries.iter().map(|d| d.len() as u32).sum()
+            deliveries.iter().map(|d| d.len() as u32).sum(),
+            T::MaxSchedulableProviders::get()
         ))]
         #[allow(clippy::too_many_arguments)]
         pub fn schedule_replica_group(
@@ -1181,142 +1151,31 @@ pub mod pallet {
             constraints: BoundedConstraints<T>,
             duration: BlockNumberFor<T>,
             spec_version: u8,
-        ) -> DispatchResult {
+        ) -> DispatchResultWithPostInfo {
             let caller = ensure_signed(origin)?;
-            ensure!(
-                OnChainSchedulingEnabled::<T>::get(),
-                Error::<T>::OnChainSchedulingDisabled
-            );
-            ensure!(
-                constraints.min_reputation_bps <= 10_000,
-                Error::<T>::InvalidMinReputationBps
-            );
-            ensure!(
-                spec_version == SPEC_VERSION_V1 || spec_version == SPEC_VERSION_V2,
-                Error::<T>::InvalidSpecVersion
-            );
-            // ADR-038 Amendment 2: a custodial group carries no delivery at
-            // all; a tenant-signed one carries one per replica, none empty.
-            let replicas = workload_id_hashes.len();
-            if spec_version == SPEC_VERSION_V2 {
-                ensure!(
-                    deliveries.len() == replicas,
-                    Error::<T>::DeliveriesLengthMismatch
-                );
-                ensure!(
-                    deliveries.iter().all(|delivery| !delivery.is_empty()),
-                    Error::<T>::EmptyReplicaDelivery
-                );
-            } else {
-                ensure!(
-                    deliveries.is_empty(),
-                    Error::<T>::CustodialGroupTakesNoDelivery
-                );
-            }
-            ensure!(
-                !workload_id_hashes.is_empty(),
-                Error::<T>::EmptyReplicaGroup
-            );
-            for (index, hash) in workload_id_hashes.iter().enumerate() {
-                ensure!(
-                    !workload_id_hashes[..index].contains(hash),
-                    Error::<T>::DuplicateReplicaHash
-                );
-            }
-
-            // Idempotency (ADR-038 Amendment 1): a replay of the same request
-            // is an Ok no-op. Any other request under this commitment is
-            // refused, never answered Ok with the old terms still in force.
-            let request = (
-                &workload_id_hashes,
-                &deliveries,
+            let replicas = workload_id_hashes.len() as u32;
+            let locators = deliveries.iter().map(|d| d.len() as u32).sum();
+            let mut scanned = 0;
+            let result = Self::place_replica_group(
+                caller,
+                group_commitment,
+                workload_id_hashes,
+                deliveries,
                 profile,
-                &requirements,
-                &constraints,
+                requirements,
+                constraints,
                 duration,
                 spec_version,
+                &mut scanned,
             );
-            let request_hash = Blake2_256::hash(&request.encode());
-            if let Some(existing) = ScheduledGroups::<T>::get(&caller, group_commitment) {
-                ensure!(
-                    existing.request_hash == request_hash,
-                    Error::<T>::GroupCommitmentTaken
-                );
-                return Ok(());
+            let post_info = Some(T::WeightInfo::schedule_replica_group(
+                replicas, locators, scanned,
+            ))
+            .into();
+            match result {
+                Ok(()) => Ok(post_info),
+                Err(error) => Err(DispatchErrorWithPostInfo { post_info, error }),
             }
-            for hash in workload_id_hashes.iter() {
-                ensure!(
-                    ScheduledWorkloads::<T>::get(*hash).is_none(),
-                    Error::<T>::WorkloadIdTaken
-                );
-            }
-
-            // ADR-046 §4: the whole group counts against the consumer's
-            // pending bound, checked before any scan.
-            let replica_count = u32::try_from(replicas).unwrap_or(u32::MAX);
-            let pending_count =
-                u32::try_from(PendingLeases::<T>::get(&caller).len()).unwrap_or(u32::MAX);
-            ensure!(
-                pending_count.saturating_add(replica_count) <= T::MaxPendingPerConsumer::get(),
-                Error::<T>::TooManyPendingLeases
-            );
-
-            // Selection for every replica before any commit: each replica
-            // excludes the providers already chosen for this group.
-            let mut chosen: Vec<T::AccountId> = Vec::with_capacity(workload_id_hashes.len());
-            let mut placements: Vec<(u32, T::AccountId)> =
-                Vec::with_capacity(workload_id_hashes.len());
-            for _ in 0..workload_id_hashes.len() {
-                let (total_bps, provider) = Self::select_provider(
-                    profile,
-                    &requirements,
-                    &constraints,
-                    spec_version,
-                    &chosen,
-                )
-                .map_err(|_| Error::<T>::InsufficientDistinctProviders)?;
-                chosen.push(provider.clone());
-                placements.push((total_bps, provider));
-            }
-
-            // Commit in replica-index order. Each commit is the same atomic
-            // unit schedule_workload uses; a failure in any of them reverts the
-            // whole dispatch.
-            let mut lease_ids: Vec<u64> = Vec::with_capacity(workload_id_hashes.len());
-            for (index, (hash, (total_bps, provider))) in
-                workload_id_hashes.iter().zip(placements).enumerate()
-            {
-                let delivery = deliveries.get(index).cloned().unwrap_or_default();
-                let lease_id = Self::commit_scheduled_lease(
-                    caller.clone(),
-                    *hash,
-                    provider,
-                    total_bps,
-                    &requirements,
-                    duration,
-                    delivery,
-                )?;
-                lease_ids.push(lease_id);
-            }
-
-            let bounded_leases: BoundedVec<u64, T::MaxReplicasPerGroup> =
-                BoundedVec::try_from(lease_ids.clone())
-                    .map_err(|_| Error::<T>::ReplicaGroupBoundExceeded)?;
-            ScheduledGroups::<T>::insert(
-                &caller,
-                group_commitment,
-                ScheduledGroup::<T> {
-                    request_hash,
-                    workload_id_hashes,
-                    lease_ids: bounded_leases,
-                },
-            );
-            Self::deposit_event(Event::ReplicaGroupScheduled {
-                who: caller,
-                group_commitment,
-                lease_ids,
-            });
-            Ok(())
         }
 
         /// ADR-038 §2's capacity-release path for the "provider
@@ -1879,22 +1738,259 @@ pub mod pallet {
             }
         }
 
+        /// `schedule_workload`'s decision and commit. `scanned` is set to the
+        /// number of candidates read, whether the placement succeeds or not.
+        #[allow(clippy::too_many_arguments)]
+        fn place_workload(
+            caller: T::AccountId,
+            workload_id_hash: [u8; 32],
+            profile: u8,
+            requirements: BoundedRequirements,
+            constraints: BoundedConstraints<T>,
+            duration: BlockNumberFor<T>,
+            spec_version: u8,
+            delivery: BoundedDelivery,
+            scanned: &mut u32,
+        ) -> DispatchResult {
+            ensure!(
+                OnChainSchedulingEnabled::<T>::get(),
+                Error::<T>::OnChainSchedulingDisabled
+            );
+            ensure!(
+                constraints.min_reputation_bps <= 10_000,
+                Error::<T>::InvalidMinReputationBps
+            );
+            // ADR-045 §2/§3 (issue #229 slice 1): the declared
+            // commitment version selects the eligibility rule -- v2
+            // requires the chosen provider to have published an
+            // encryption key, v1 (custodial) does not. Validated before
+            // anything is read or written: an unknown version is caller
+            // error, never a silently-downgraded path.
+            ensure!(
+                spec_version == SPEC_VERSION_V1 || spec_version == SPEC_VERSION_V2,
+                Error::<T>::InvalidSpecVersion
+            );
+
+            // Idempotency (ADR-038 §2), scoped to the submitting
+            // consumer: a replay by the SAME consumer is an Ok no-op
+            // returning the same decision -- the relayer that lost the
+            // first call's response reads the same answer from
+            // storage/event history instead of an opaque failure. No
+            // event, no state change. A replay by a DIFFERENT consumer
+            // is WorkloadIdTaken: the hash names one workload commitment
+            // exactly once, and claiming someone else's decision is not
+            // a retry.
+            if let Some(existing) = ScheduledWorkloads::<T>::get(workload_id_hash) {
+                ensure!(existing.consumer == caller, Error::<T>::WorkloadIdTaken);
+                return Ok(());
+            }
+
+            // ADR-046 §4 (issue #230): the per-account bound on
+            // unconfirmed scheduled leases. Checked before the O(N)
+            // scan so an over-cap caller is refused cheaply; the push
+            // below re-establishes the bound inside the commit phase
+            // (same dispatch, no reentrancy -- the check cannot go
+            // stale between the two).
+            let pending_count =
+                u32::try_from(PendingLeases::<T>::get(&caller).len()).unwrap_or(u32::MAX);
+            ensure!(
+                pending_count < T::MaxPendingPerConsumer::get(),
+                Error::<T>::TooManyPendingLeases
+            );
+
+            let (total_bps, provider) = Self::select_provider(
+                profile,
+                &requirements,
+                &constraints,
+                spec_version,
+                &[],
+                scanned,
+            )?;
+
+            Self::commit_scheduled_lease(
+                caller,
+                workload_id_hash,
+                provider,
+                total_bps,
+                &requirements,
+                duration,
+                delivery,
+            )
+            .map(|_| ())
+        }
+
+        /// `schedule_replica_group`'s decisions and commits. `scanned` is set
+        /// to the number of candidates each replica reads.
+        #[allow(clippy::too_many_arguments)]
+        fn place_replica_group(
+            caller: T::AccountId,
+            group_commitment: [u8; 32],
+            workload_id_hashes: BoundedVec<[u8; 32], T::MaxReplicasPerGroup>,
+            deliveries: BoundedVec<BoundedDelivery, T::MaxReplicasPerGroup>,
+            profile: u8,
+            requirements: BoundedRequirements,
+            constraints: BoundedConstraints<T>,
+            duration: BlockNumberFor<T>,
+            spec_version: u8,
+            scanned: &mut u32,
+        ) -> DispatchResult {
+            ensure!(
+                OnChainSchedulingEnabled::<T>::get(),
+                Error::<T>::OnChainSchedulingDisabled
+            );
+            ensure!(
+                constraints.min_reputation_bps <= 10_000,
+                Error::<T>::InvalidMinReputationBps
+            );
+            ensure!(
+                spec_version == SPEC_VERSION_V1 || spec_version == SPEC_VERSION_V2,
+                Error::<T>::InvalidSpecVersion
+            );
+            // ADR-038 Amendment 2: a custodial group carries no delivery at
+            // all; a tenant-signed one carries one per replica, none empty.
+            let replicas = workload_id_hashes.len();
+            if spec_version == SPEC_VERSION_V2 {
+                ensure!(
+                    deliveries.len() == replicas,
+                    Error::<T>::DeliveriesLengthMismatch
+                );
+                ensure!(
+                    deliveries.iter().all(|delivery| !delivery.is_empty()),
+                    Error::<T>::EmptyReplicaDelivery
+                );
+            } else {
+                ensure!(
+                    deliveries.is_empty(),
+                    Error::<T>::CustodialGroupTakesNoDelivery
+                );
+            }
+            ensure!(
+                !workload_id_hashes.is_empty(),
+                Error::<T>::EmptyReplicaGroup
+            );
+            for (index, hash) in workload_id_hashes.iter().enumerate() {
+                ensure!(
+                    !workload_id_hashes[..index].contains(hash),
+                    Error::<T>::DuplicateReplicaHash
+                );
+            }
+
+            // Idempotency (ADR-038 Amendment 1): a replay of the same request
+            // is an Ok no-op. Any other request under this commitment is
+            // refused, never answered Ok with the old terms still in force.
+            let request = (
+                &workload_id_hashes,
+                &deliveries,
+                profile,
+                &requirements,
+                &constraints,
+                duration,
+                spec_version,
+            );
+            let request_hash = Blake2_256::hash(&request.encode());
+            if let Some(existing) = ScheduledGroups::<T>::get(&caller, group_commitment) {
+                ensure!(
+                    existing.request_hash == request_hash,
+                    Error::<T>::GroupCommitmentTaken
+                );
+                return Ok(());
+            }
+            for hash in workload_id_hashes.iter() {
+                ensure!(
+                    ScheduledWorkloads::<T>::get(*hash).is_none(),
+                    Error::<T>::WorkloadIdTaken
+                );
+            }
+
+            // ADR-046 §4: the whole group counts against the consumer's
+            // pending bound, checked before any scan.
+            let replica_count = u32::try_from(replicas).unwrap_or(u32::MAX);
+            let pending_count =
+                u32::try_from(PendingLeases::<T>::get(&caller).len()).unwrap_or(u32::MAX);
+            ensure!(
+                pending_count.saturating_add(replica_count) <= T::MaxPendingPerConsumer::get(),
+                Error::<T>::TooManyPendingLeases
+            );
+
+            // Selection for every replica before any commit: each replica
+            // excludes the providers already chosen for this group.
+            let mut chosen: Vec<T::AccountId> = Vec::with_capacity(workload_id_hashes.len());
+            let mut placements: Vec<(u32, T::AccountId)> =
+                Vec::with_capacity(workload_id_hashes.len());
+            for _ in 0..workload_id_hashes.len() {
+                let (total_bps, provider) = Self::select_provider(
+                    profile,
+                    &requirements,
+                    &constraints,
+                    spec_version,
+                    &chosen,
+                    scanned,
+                )
+                .map_err(|_| Error::<T>::InsufficientDistinctProviders)?;
+                chosen.push(provider.clone());
+                placements.push((total_bps, provider));
+            }
+
+            // Commit in replica-index order. Each commit is the same atomic
+            // unit schedule_workload uses; a failure in any of them reverts the
+            // whole dispatch.
+            let mut lease_ids: Vec<u64> = Vec::with_capacity(workload_id_hashes.len());
+            for (index, (hash, (total_bps, provider))) in
+                workload_id_hashes.iter().zip(placements).enumerate()
+            {
+                let delivery = deliveries.get(index).cloned().unwrap_or_default();
+                let lease_id = Self::commit_scheduled_lease(
+                    caller.clone(),
+                    *hash,
+                    provider,
+                    total_bps,
+                    &requirements,
+                    duration,
+                    delivery,
+                )?;
+                lease_ids.push(lease_id);
+            }
+
+            let bounded_leases: BoundedVec<u64, T::MaxReplicasPerGroup> =
+                BoundedVec::try_from(lease_ids.clone())
+                    .map_err(|_| Error::<T>::ReplicaGroupBoundExceeded)?;
+            ScheduledGroups::<T>::insert(
+                &caller,
+                group_commitment,
+                ScheduledGroup::<T> {
+                    request_hash,
+                    workload_id_hashes,
+                    lease_ids: bounded_leases,
+                },
+            );
+            Self::deposit_event(Event::ReplicaGroupScheduled {
+                who: caller,
+                group_commitment,
+                lease_ids,
+            });
+            Ok(())
+        }
+
         /// ADR-038 §3's bounded linear scan, factored out of
         /// `schedule_workload` so a replica group can reuse it. Every
         /// candidate is scored by the same pure function; `exclude` names
         /// providers already chosen for the same group (ADR-056 §2
-        /// anti-affinity). Returns the winning total and provider.
+        /// anti-affinity). Returns the winning total and provider, and sets
+        /// `scanned` to the size of the candidate set.
         fn select_provider(
             profile: u8,
             requirements: &BoundedRequirements,
             constraints: &BoundedConstraints<T>,
             spec_version: u8,
             exclude: &[T::AccountId],
+            scanned: &mut u32,
         ) -> Result<(u32, T::AccountId), DispatchError> {
             // The bounded linear scan (ADR-038 §3): O(MaxSchedulableProviders)
             // worst case, every candidate scored by the same pure function.
             let mut best: Option<(u32, Vec<u8>, T::AccountId)> = None;
-            for provider in SchedulableProviders::<T>::get().iter() {
+            let candidates = SchedulableProviders::<T>::get();
+            *scanned = u32::try_from(candidates.len()).unwrap_or(u32::MAX);
+            for provider in candidates.iter() {
                 if exclude.contains(provider) {
                     continue;
                 }
