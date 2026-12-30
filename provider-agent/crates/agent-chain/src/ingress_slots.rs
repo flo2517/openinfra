@@ -281,6 +281,9 @@ pub struct Signing {
     pub signer: [u8; 32],
 }
 
+/// A slot's floor key: lease, slot, and the key that signed the frame.
+type SlotKey = (u64, u8, [u8; 32]);
+
 /// The floors of this Agent, kept on disk. Per (lease, slot, signer) the highest revision with the digest of its
 /// sealed bytes (LH27), and per (lease, gateway, signer) the highest revision (LH22, section 3a). A replaced key
 /// starts its own floors (KR43). The rows written before the key was kept carry no signer: they belong to the
@@ -288,7 +291,7 @@ pub struct Signing {
 #[derive(Debug)]
 pub struct SlotFloors {
     path: PathBuf,
-    slots: BTreeMap<(u64, u8, [u8; 32]), (u64, [u8; 32])>,
+    slots: BTreeMap<SlotKey, (u64, [u8; 32])>,
     gateways: BTreeMap<(u64, [u8; 32], [u8; 32]), u64>,
     legacy_slots: BTreeMap<(u64, u8), (u64, [u8; 32])>,
     legacy_gateways: BTreeMap<(u64, [u8; 32]), u64>,
