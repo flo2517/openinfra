@@ -178,3 +178,31 @@ Rules:
   only the Control Plane is on that network.
 - The dashboard has no login; it is safe only because it stays on loopback.
 - Public boot node, peer port, gRPC port and faucet page exposure: level two.
+
+## Rehearsal findings (26 and 30 December, not yet closed)
+
+Run once in a cloud container with native processes (chain nodes, Control Plane, Agent)
+and the data services in Docker. Findings, in the order a new operator meets them:
+
+1. **Keystores before the list.** The authorities' session keys (aura, grandpa) come out of
+   the keystore step, and `authorities.txt` needs their public keys. Make the keystores
+   first, then write the list.
+2. **Governance members are Ed25519 PEM keys** (as the validator keys of the dev stack),
+   not sr25519 accounts. Keep each PEM off the VM and back it up.
+3. **The mailbox list is required.** `deployments/testnet/scripts/export-spec.sh` refuses
+   to write a spec without `mailboxes.json` (two or more entries, two operators, two hosts)
+   and without `BOOTNODES`.
+4. **Boot nodes are required for an Agent to sync.** The spec's `bootNodes` must hold the
+   boot node's multiaddr. Without it the Agent's light client finds no peer. With it, the
+   light client starts but got no finalized head in 10 seconds in this rehearsal: **open**
+   (the boot node's transport for the light client, TCP or WebSocket, is not yet confirmed).
+5. **Turning on on-chain scheduling is a governance act.** The chain flag
+   (`OnChainSchedulingEnabled`) can only be changed by governance (`EnsureGovernance`), not
+   by sudo. The Control Plane's own flag does nothing without it. Commissioning command:
+   `controlplane-admin set-on-chain-scheduling --enable --i-know-this-is-not-dev`, with
+   `--validator-key <pem>` for each governance member, and `SUBSTRATE_RPC_URL` set.
+   Timing on the public runtime: voting lasts 3 hours of blocks, then the proposal waits one
+   day (execution delay). The command waits at most 10 minutes by default, so it stops after
+   the vote; the execution is a later call once the timelock has passed. Plan one day.
+6. **Fees and the new runtime.** Runtime 47 changes the fees (about 210 units free for an
+   order) and gives a new key 250 units. The real network must start on runtime 47.
