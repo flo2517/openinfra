@@ -73,3 +73,79 @@ func TestARouteNeedsItsCustomer(t *testing.T) {
 		t.Fatalf("a route with no customer: %v", err)
 	}
 }
+
+// A customer's own-domain names are in the same count, and a refused connection leaves no trace in it.
+func TestACustomersOwnDomainsShareItsLimit(t *testing.T) {
+	clk := &clock{now: time.Unix(1_700_000_000, 0)}
+	l := startSNI(t, SNIConfig{MaxConnsPerCustomer: 2})
+	routes := &fakeOwnRoutes{}
+	routes.set("one.example.test", 7)
+	routes.set("two.example.test", 7)
+	routes.set("other.example.test", 8)
+	gw := ownSNIGateway(t, clk, map[uint64]*sniReplica{7: startSNIReplica(t, "7"), 8: startSNIReplica(t, "8")})
+	if err := l.SetOwnRoutes(routes, gw); err != nil {
+		t.Fatal(err)
+	}
+	// The fake's account of lease 7: the same customer also has a name set by the operator.
+	if err := l.SetRouteFor("set.example.test", [32]byte{7}, sniGateway(t, startSNIReplica(t, "set"), clk)); err != nil {
+		t.Fatal(err)
+	}
+	openSNI(t, l.Addr(), "one.example.test")
+	openSNI(t, l.Addr(), "two.example.test")
+	for _, n := range []string{"one.example.test", "two.example.test", "set.example.test"} {
+		if got, err := sniSend(t, l.Addr(), clientHelloFor(n)); err == nil {
+			t.Fatalf("%s: a third connection of one customer was admitted: %q", n, got)
+		}
+	}
+	openSNI(t, l.Addr(), "other.example.test")
+	l.CutLease("one.example.test", 7)
+	waitNoCount(t, l, [32]byte{7}, 1)
+	openSNI(t, l.Addr(), "set.example.test")
+}
+
+func waitNoCount(t *testing.T, l *SNIListener, customer [32]byte, want int) {
+	t.Helper()
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		l.mu.Lock()
+		n := l.liveByCustomer[customer]
+		l.mu.Unlock()
+		if n == want {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatalf("the customer's count is %d, want %d", n, want)
+		}
+	}
+}
+
+// A name a customer has proved as its own domain cannot be taken by a route set for somebody else.
+func TestAProvenNameCannotBeSetForAnotherCustomer(t *testing.T) {
+	clk := &clock{now: time.Unix(1_700_000_000, 0)}
+	l := startSNI(t, SNIConfig{})
+	routes := &fakeOwnRoutes{}
+	routes.set("shop.example.test", 7)
+	if err := l.SetOwnRoutes(routes, ownSNIGateway(t, clk, map[uint64]*sniReplica{7: startSNIReplica(t, "7")})); err != nil {
+		t.Fatal(err)
+	}
+	gw := sniGateway(t, startSNIReplica(t, "b"), clk)
+	if err := l.SetRouteFor("shop.example.test", [32]byte{2}, gw); !errors.Is(err, ErrNameOwned) {
+		t.Fatalf("a proven name was set for another customer: %v", err)
+	}
+	if err := l.SetRoute("shop.example.test", gw); !errors.Is(err, ErrNameOwned) {
+		t.Fatalf("a proven name was set as a plain route: %v", err)
+	}
+}
+
+// The limit per customer must leave places for somebody else.
+func TestTheLimitPerCustomerIsBelowTheTotal(t *testing.T) {
+	if _, err := NewSNIListener(SNIConfig{ListenAddr: "127.0.0.1:0", MaxConns: 8, MaxConnsPerCustomer: 8}); !errors.Is(err, ErrCustomerFillsListener) {
+		t.Fatalf("one customer may fill the listener: %v", err)
+	}
+	l, err := NewSNIListener(SNIConfig{ListenAddr: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l.cfg.MaxConnsPerCustomer*4 != l.cfg.MaxConns {
+		t.Fatalf("by default %d of %d places for one customer", l.cfg.MaxConnsPerCustomer, l.cfg.MaxConns)
+	}
+}
