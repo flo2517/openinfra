@@ -68,7 +68,8 @@ func (c *cachingValidator) Lease(ctx context.Context, leaseID uint64) (LeaseFact
 	return facts, exists, nil
 }
 
-// LeaseSigner is not cached: the key in force must be read fresh, at the head the lease is read at.
+// LeaseSigner is not cached here: the key in force is read at a head asked for after the request came in.
+// RPCValidator keeps what it read at the newest head.
 func (c *cachingValidator) LeaseSigner(ctx context.Context, leaseID uint64) (LeaseFacts, bool, [32]byte, error) {
 	return c.inner.LeaseSigner(ctx, leaseID)
 }
