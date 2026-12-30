@@ -135,16 +135,14 @@ impl RateLimiter {
     /// way a container's veth peer is via `resolve_veth_name`.
     pub fn apply_to_interface(&self, iface: &str, egress_mbps: i32) -> Result<(), ExecutorError> {
         // What the workload sends comes first: it is the limit the API names.
-        // Any failure is an error, so the caller retries the whole set, and
-        // every command can be repeated.
-        for args in [
-            ingress_qdisc_args(iface),
-            police_args(iface, egress_mbps),
-            tbf_args(iface, egress_mbps),
-        ] {
-            self.run_tc(iface, &args)?;
-        }
-        Ok(())
+        // The two limits are independent: a kernel without the police action
+        // still gets the other one. Any failure is an error, so the caller
+        // retries the whole set, and every command can be repeated.
+        let sends = self
+            .run_tc(iface, &ingress_qdisc_args(iface))
+            .and_then(|()| self.run_tc(iface, &police_args(iface, egress_mbps)));
+        let receives = self.run_tc(iface, &tbf_args(iface, egress_mbps));
+        sends.and(receives)
     }
 
     fn run_tc(&self, iface: &str, args: &[String]) -> Result<(), ExecutorError> {
@@ -494,12 +492,19 @@ mod tests {
             2,
             "RTNETLINK answers: Permission denied",
         ));
-        let limiter = RateLimiter::new(runner);
+        let limiter = RateLimiter::new(runner.clone());
 
         let result = limiter.apply_to_interface("oivmabcd1234", 100);
 
         let error = result.expect_err("nonzero tc exit must surface as an error");
         assert!(error.to_string().contains("Permission denied"));
+        // The limit on what the workload receives is still tried.
+        let invocations = runner.invocations.lock().expect("invocations lock");
+        assert!(invocations
+            .last()
+            .expect("a command")
+            .1
+            .contains(&"tbf".to_string()));
     }
 
     // --- The real kernel. ---
