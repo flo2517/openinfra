@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/openinfra/network/internal/tenantkeystore"
 	"github.com/openinfra/network/internal/tenantsecrets"
 )
 
@@ -21,6 +22,8 @@ func runSecretsT(t *testing.T, stdin string, args ...string) (stdout, stderr str
 func TestSecretsInitPhraseRecover(t *testing.T) {
 	dir := t.TempDir()
 	root := filepath.Join(dir, "tsr.key")
+	// init (twice), phrase, recover (twice): every prompt takes one line.
+	usePassphrase(t, strings.Repeat("a passphrase\n", 6))
 
 	phrase, stderr, err := runSecretsT(t, "", "init", "--root", root)
 	if err != nil {
@@ -44,9 +47,19 @@ func TestSecretsInitPhraseRecover(t *testing.T) {
 	if _, _, err := runSecretsT(t, phrase+"\n", "recover", "--root", rebuilt); err != nil {
 		t.Fatal(err)
 	}
-	a, _ := os.ReadFile(root)
-	b, _ := os.ReadFile(rebuilt)
-	if !bytes.Equal(a, b) {
+	// Each file is sealed with its own salt, so compare what opens from them.
+	usePassphrase(t, "a passphrase\na passphrase\n")
+	a, err := loadTenantRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := loadTenantRoot(rebuilt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pa, _ := a.Phrase()
+	pb, _ := b.Phrase()
+	if pa != pb {
 		t.Fatal("recovered seed differs from the original")
 	}
 }
@@ -54,6 +67,7 @@ func TestSecretsInitPhraseRecover(t *testing.T) {
 func TestSecretsRefusals(t *testing.T) {
 	dir := t.TempDir()
 	root := filepath.Join(dir, "tsr.key")
+	usePassphrase(t, strings.Repeat("a passphrase\n", 4))
 	if _, _, err := runSecretsT(t, "", "init", "--root", root); err != nil {
 		t.Fatal(err)
 	}
@@ -104,5 +118,51 @@ func TestReadSecretFlags(t *testing.T) {
 	// An error must never echo the value.
 	if _, err := readSecretFlags([]string{"x=" + filepath.Join(dir, "nope")}); err != nil && strings.Contains(err.Error(), "hunter2") {
 		t.Error("an error leaked a secret value")
+	}
+}
+
+// CR30-32: a secrets root written before the change is a plain seed. It still
+// opens, and without a terminal it is not sealed here.
+func TestLegacySecretsRootStillOpens(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tsr.key")
+	seed := make([]byte, tenantsecrets.SeedSize)
+	for i := range seed {
+		seed[i] = byte(i + 7)
+	}
+	if err := os.WriteFile(path, seed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	usePassphrase(t, "")
+	want, err := tenantsecrets.RootFromSeed(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPhrase, _ := want.Phrase()
+	phrase, _, err := runSecretsT(t, "", "phrase", "--root", path)
+	if err != nil {
+		t.Fatalf("the plain root must still open: %v", err)
+	}
+	if strings.TrimSpace(phrase) != wantPhrase {
+		t.Fatal("the plain root opened to another seed")
+	}
+	raw, _ := os.ReadFile(path)
+	if len(raw) != tenantsecrets.SeedSize {
+		t.Fatal("without a terminal the plain root must not be rewritten")
+	}
+}
+
+// A new root is written sealed: the plain seed is not on disk.
+func TestNewSecretsRootIsSealed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tsr.key")
+	usePassphrase(t, "a passphrase\na passphrase\n")
+	if _, _, err := runSecretsT(t, "", "init", "--root", path); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !tenantkeystore.IsEncrypted(raw) {
+		t.Fatal("a new secrets root must be sealed under a passphrase")
 	}
 }

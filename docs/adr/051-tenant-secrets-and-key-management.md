@@ -382,3 +382,13 @@ digest = sha256("openinfra-secret-update-consumer-v1\0" || genesis || lease_id |
 ```
 
 The lease consumer signs this digest with the ADR-045 Amendment 1 wallet scheme. It covers the TSI signature, so a valid PUT cannot be resent with another TSI signature and displace the tenant's update. The mailbox checks it; the Agent does not need it. The digest names no mailbox, so one signed update can be posted to several mailboxes (see the handler's doc comment in `control-plane/internal/mailbox/secretupdates_http.go`).
+
+## Amendment (30 Dec 2026): the tenant secrets root and the queue consumer key are sealed
+
+The secrets root (TSR) seed file and the queue consumer's private key were plain 32-byte or hex files (mode 0600). Both are long-lived secrets, and the wallet seed is already sealed under a passphrase (ADR-062 §3.2). Both files are now sealed in the same keystore format and with the same prompt, through `tenantkeystore`.
+
+- A new root or consumer key is written sealed. `tenantctl secrets init` and `recover` seal the seed; `queue consumer-key` seals the private key.
+- A file written before this change still opens. On a terminal it is sealed in place at its next use; without a terminal it stays as it is with a warning, so no prompt reads a script's stdin. `tenantctl keystore migrate` remains the way to seal a wallet seed.
+- Scripts pass the passphrase on stdin, one line per prompt, as the wallet does.
+
+Not changed: how the root's data keys (DEKs) are wrapped, and the recovery phrase. The root is opened with the passphrase only for the command that uses it.

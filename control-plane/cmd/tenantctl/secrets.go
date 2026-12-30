@@ -54,12 +54,12 @@ func runSecrets(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 		if err != nil {
 			return err
 		}
-		if err := root.Save(*rootPath); err != nil {
+		if err := saveTenantRoot(root, *rootPath); err != nil {
 			return err
 		}
 		return printPhrase(root, stdout, stderr, "Secrets root created at "+*rootPath+".")
 	case "phrase":
-		root, err := tenantsecrets.LoadRoot(*rootPath)
+		root, err := loadTenantRoot(*rootPath)
 		if err != nil {
 			return err
 		}
@@ -73,7 +73,7 @@ func runSecrets(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 		if err != nil {
 			return err
 		}
-		if err := root.Save(*rootPath); err != nil {
+		if err := saveTenantRoot(root, *rootPath); err != nil {
 			return err
 		}
 		fmt.Fprintln(stderr, "Secrets root recovered to "+*rootPath+".")

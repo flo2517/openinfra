@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/openinfra/network/internal/blockchainbridge"
-	"github.com/openinfra/network/internal/tenantsecrets"
 	"github.com/openinfra/network/pkg/imagelayers"
 	"github.com/openinfra/network/pkg/tenantclient"
 	"github.com/openinfra/network/pkg/tenantobjects"
@@ -107,7 +106,7 @@ func runImages(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	secrets, err := tenantsecrets.LoadRoot(root)
+	secrets, err := loadTenantRoot(root)
 	if err != nil {
 		return err
 	}
