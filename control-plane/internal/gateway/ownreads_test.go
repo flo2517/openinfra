@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// DN66: one declared key has its own budget of chain reads a minute, and a minute later it has
+// one declared key has its own budget of chain reads a minute, and a minute later it has
 // the budget again.
 func TestOneKeyHasItsOwnChainReadBudget(t *testing.T) {
 	f := newOwnFixture(t)
@@ -31,7 +31,7 @@ func TestOneKeyHasItsOwnChainReadBudget(t *testing.T) {
 	}
 }
 
-// DN66: all keys together share one total, so many keys with their own budgets cannot make reads
+// all keys together share one total, so many keys with their own budgets cannot make reads
 // without end. A new key is refused once the total is spent.
 func TestAllKeysShareOneChainReadTotal(t *testing.T) {
 	f := newOwnFixture(t)
