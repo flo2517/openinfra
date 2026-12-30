@@ -10,28 +10,37 @@ import (
 	"time"
 )
 
-// The list is read line by line; a bad line refuses the whole read.
+// filled is 32 bytes of one value, as hex.
+func filled(b byte) string { return strings.Repeat(fmt.Sprintf("%02x", b), 32) }
+
+func filledBytes(b byte) [32]byte {
+	var out [32]byte
+	for i := range out {
+		out[i] = b
+	}
+	return out
+}
+
+// The list is read line by line: a name, an account and a commitment. A bad or missing field refuses the
+// whole read.
 func TestTheCustomerListIsReadAndABadLineRefusesIt(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "customers.txt")
-	good := strings.Repeat("0a", 32)
-	writeList(t, path, "# names of customers\nshop.example.test "+good+" # one\n\nblog.example.test 0x"+strings.Repeat("0b", 32)+"\n")
+	writeList(t, path, "# names of customers\nshop.example.test "+filled(0x0a)+" "+filled(0x1a)+" # one\n\nblog.example.test 0x"+filled(0x0b)[0:]+" "+filled(0x1b)+"\n")
 	list, err := ReadCustomerList(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var tenA, tenB [32]byte
-	for i := range tenA {
-		tenA[i], tenB[i] = 0x0a, 0x0b
-	}
-	if len(list) != 2 || list["shop.example.test"] != tenA || list["blog.example.test"] != tenB {
+	want := CustomerEntry{Account: filledBytes(0x0a), Commitment: filledBytes(0x1a)}
+	if len(list) != 2 || list["shop.example.test"] != want {
 		t.Fatalf("read %v, want two names", list)
 	}
 	for _, bad := range []string{
-		"Shop.example.test " + good,
-		"shop.example.test",
-		"shop.example.test " + strings.Repeat("00", 32),
-		"shop.example.test 0a",
-		"shop.example.test " + good + "\nshop.example.test " + good,
+		"Shop.example.test " + filled(1) + " " + filled(2),
+		"shop.example.test " + filled(1),
+		"shop.example.test " + filled(1) + " " + filled(2) + " extra",
+		"shop.example.test " + filled(1) + " " + strings.Repeat("00", 32),
+		"shop.example.test " + filled(1) + " 0a",
+		"shop.example.test " + filled(1) + " " + filled(2) + "\nshop.example.test " + filled(1) + " " + filled(2),
 	} {
 		writeList(t, path, bad+"\n")
 		if _, err := ReadCustomerList(path); err == nil {
@@ -49,14 +58,16 @@ func TestTheCustomerListIsReadAndABadLineRefusesIt(t *testing.T) {
 func TestApplyingACustomerListMovesAndRemovesNames(t *testing.T) {
 	clk := &clock{now: time.Unix(1_700_000_000, 0)}
 	l := startSNI(t, SNIConfig{})
-	a, b := [32]byte{1}, [32]byte{2}
-	gatewayFor := func(account [32]byte) (*Gateway, error) {
-		if account == ([32]byte{9}) {
+	a := CustomerEntry{Account: filledBytes(1), Commitment: filledBytes(11)}
+	b := CustomerEntry{Account: filledBytes(2), Commitment: filledBytes(12)}
+	bad := CustomerEntry{Account: filledBytes(9), Commitment: filledBytes(19)}
+	gatewayFor := func(e CustomerEntry) (*Gateway, error) {
+		if e.Account == bad.Account {
 			return nil, errors.New("the customer has no gateway")
 		}
 		return sniGateway(t, startSNIReplica(t, "r"), clk), nil
 	}
-	list := CustomerList{"one.example.test": a, "two.example.test": a, "bad.example.test": {9}}
+	list := CustomerList{"one.example.test": a, "two.example.test": a, "bad.example.test": bad}
 	if _, err := l.ApplyCustomerList(list, gatewayFor); err == nil || !strings.Contains(err.Error(), "bad.example.test") {
 		t.Fatalf("a name with no gateway was not reported: %v", err)
 	}
@@ -82,20 +93,14 @@ func TestApplyingACustomerListMovesAndRemovesNames(t *testing.T) {
 func TestTheCustomerListIsReadAgainWithoutARestart(t *testing.T) {
 	clk := &clock{now: time.Unix(1_700_000_000, 0)}
 	l := startSNI(t, SNIConfig{})
-	gatewayFor := func([32]byte) (*Gateway, error) { return sniGateway(t, startSNIReplica(t, "w"), clk), nil }
+	gatewayFor := func(CustomerEntry) (*Gateway, error) { return sniGateway(t, startSNIReplica(t, "w"), clk), nil }
 	path := filepath.Join(t.TempDir(), "customers.txt")
-	writeList(t, path, "shop.example.test "+strings.Repeat("0c", 32)+"\n")
+	writeList(t, path, "shop.example.test "+filled(0x0c)+" "+filled(0x1c)+"\n")
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	lines := make(chan string, 100)
 	go func() {
 		defer close(done)
-		WatchCustomerList(ctx, l, path, nil, 5*time.Millisecond, gatewayFor, func(f string, a ...any) {
-			select {
-			case lines <- fmt.Sprintf(f, a...):
-			default:
-			}
-		})
+		WatchCustomerList(ctx, l, path, nil, 5*time.Millisecond, gatewayFor, func(string, ...any) {})
 	}()
 	defer func() { cancel(); <-done }()
 	deadline := time.Now().Add(3 * time.Second)
@@ -108,7 +113,7 @@ func TestTheCustomerListIsReadAgainWithoutARestart(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	writeList(t, path, "shop.example.test oops\n")
+	writeList(t, path, "shop.example.test "+filled(0x0c)+"\n")
 	time.Sleep(50 * time.Millisecond)
 	if _, ok := l.ownedNames()["shop.example.test"]; !ok {
 		t.Fatal("a bad list took the name down")

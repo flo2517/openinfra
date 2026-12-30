@@ -4,17 +4,25 @@ import (
 	"bufio"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"time"
 )
 
-// CustomerList maps each name served for a customer to that customer's account.
-type CustomerList map[string][32]byte
+// CustomerEntry is a customer: its account, and the commitment of the replica group it is served by.
+type CustomerEntry struct {
+	Account    [32]byte
+	Commitment [32]byte
+}
 
-// ReadCustomerList reads the list: one line a name and the customer's account (32 bytes of hex),
-// '#' starts a comment. Any other line refuses the whole list, so the caller keeps the list it has.
+// CustomerList maps each name served for a customer to that customer.
+type CustomerList map[string]CustomerEntry
+
+// ReadCustomerList reads the list: one line a name, the customer's account and its commitment (32
+// bytes of hex each), '#' starts a comment. A line with a missing or malformed field refuses the whole
+// list, so the caller keeps the list it has.
 func ReadCustomerList(path string) (CustomerList, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -28,17 +36,21 @@ func ReadCustomerList(path string) (CustomerList, error) {
 		fields := strings.Fields(line)
 		switch {
 		case len(fields) == 0:
-		case len(fields) == 2 && listedHostName(fields[0]):
-			raw, err := hex.DecodeString(strings.TrimPrefix(fields[1], "0x"))
-			if err != nil || len(raw) != 32 || [32]byte(raw) == ([32]byte{}) {
+		case len(fields) == 3 && listedHostName(fields[0]):
+			account, err := hex32Field(fields[1])
+			if err != nil {
 				return nil, fmt.Errorf("customer list line %d: the account is not 32 non-zero bytes of hex", n)
+			}
+			commitment, err := hex32Field(fields[2])
+			if err != nil {
+				return nil, fmt.Errorf("customer list line %d: the commitment is not 32 non-zero bytes of hex", n)
 			}
 			if _, dup := list[fields[0]]; dup {
 				return nil, fmt.Errorf("customer list line %d: the name is listed twice", n)
 			}
-			list[fields[0]] = [32]byte(raw)
+			list[fields[0]] = CustomerEntry{Account: account, Commitment: commitment}
 		default:
-			return nil, fmt.Errorf("customer list line %d is not a host name and an account", n)
+			return nil, fmt.Errorf("customer list line %d is not a host name, an account and a commitment", n)
 		}
 	}
 	if err := sc.Err(); err != nil {
@@ -47,11 +59,20 @@ func ReadCustomerList(path string) (CustomerList, error) {
 	return list, nil
 }
 
-// ownedNames returns the names served for a customer, and their customer.
-func (l *SNIListener) ownedNames() CustomerList {
+// hex32Field reads 32 non-zero bytes of hex, with an optional 0x.
+func hex32Field(s string) ([32]byte, error) {
+	raw, err := hex.DecodeString(strings.TrimPrefix(s, "0x"))
+	if err != nil || len(raw) != 32 || [32]byte(raw) == ([32]byte{}) {
+		return [32]byte{}, errors.New("not 32 non-zero bytes of hex")
+	}
+	return [32]byte(raw), nil
+}
+
+// ownedNames returns the names served for a customer, and the account of each.
+func (l *SNIListener) ownedNames() map[string][32]byte {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	out := CustomerList{}
+	out := map[string][32]byte{}
 	for name, rt := range l.routes {
 		if rt.owned {
 			out[name] = rt.owner
@@ -64,25 +85,25 @@ func (l *SNIListener) ownedNames() CustomerList {
 // and a name that moves to another customer is removed first, which closes its connections.
 // gatewayFor builds the gateway of a customer that gets a new name. A name that cannot be set is
 // reported, and the others are still applied. It returns how many connections it closed.
-func (l *SNIListener) ApplyCustomerList(list CustomerList, gatewayFor func(account [32]byte) (*Gateway, error)) (int, error) {
+func (l *SNIListener) ApplyCustomerList(list CustomerList, gatewayFor func(CustomerEntry) (*Gateway, error)) (int, error) {
 	owned := l.ownedNames()
 	closed := 0
 	var errs []string
 	for name, account := range owned {
-		if want, listed := list[name]; !listed || want != account {
+		if want, listed := list[name]; !listed || want.Account != account {
 			closed += l.RemoveRoute(name)
 		}
 	}
-	for name, account := range list {
-		if owned[name] == account {
+	for name, entry := range list {
+		if owned[name] == entry.Account {
 			continue
 		}
-		gw, err := gatewayFor(account)
+		gw, err := gatewayFor(entry)
 		if err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %v", name, err))
 			continue
 		}
-		if err := l.SetRouteFor(name, account, gw); err != nil {
+		if err := l.SetRouteFor(name, entry.Account, gw); err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %v", name, err))
 		}
 	}
@@ -96,7 +117,7 @@ func (l *SNIListener) ApplyCustomerList(list CustomerList, gatewayFor func(accou
 // inForce, the list the caller applied before it served. A read that fails is logged and the list in
 // force stays. An empty file is a list with no names: everything served for a customer is removed.
 func WatchCustomerList(ctx context.Context, l *SNIListener, path string, inForce CustomerList, every time.Duration,
-	gatewayFor func(account [32]byte) (*Gateway, error), logf func(format string, args ...any)) {
+	gatewayFor func(CustomerEntry) (*Gateway, error), logf func(format string, args ...any)) {
 	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for {
