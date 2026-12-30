@@ -1,6 +1,7 @@
 # ADR-085: Replacing a chain authority's key, and what a double signature costs
 
-Status: Proposed, 2026-12-24. Docs only, no code. The three questions at the end are the repository owner's.
+Status: Accepted 2026-12-30, decided by the coordinator under the repository owner's delegation (proposed 2026-12-24).
+The three answers are at the end.
 Refs #36 (independent chain authorities), #340 (public testnet).
 
 ## Context
@@ -88,7 +89,7 @@ finality settles which one stays.
 honest mistakes. It makes sense once anyone can become an authority by paying. As long as governance chooses
 them one by one, losing the place is the stronger sanction.
 
-## Proposed decision
+## Decision
 
 1. Four authorities at least before the chain carries real value, run by independent operators (ADR-049 §4).
    The genesis tool refuses a repeated key, and fewer than four on such a network.
@@ -108,14 +109,23 @@ them one by one, losing the place is the stronger sanction.
   of its own.
 - An operator erases a replaced key once the change is finalized, and each release moves the block from which
   light clients start. Old keys then have no use against a client that starts late.
-- Until this is written, a lost or stolen authority key is handled by a runtime upgrade, or by the recovery
+- Until this runs on a chain, a lost or stolen authority key is handled by a runtime upgrade, or by the recovery
   runtime if finality has stopped.
 - If more than a third of the keys are stolen at once, no rule on chain is enough. The operators then agree
   off chain on the last good block and use the recovery runtime.
 
-## For the owner
+## The three answers
 
-1. Is four the minimum for a real network? Recommended: yes. It costs one more machine and operator than the
-   three of #340.
-2. Who replaces a key: the operator alone with its offline account (B, recommended), or only a vote?
-3. What does a double vote cost: the place (recommended), or the place and a deposit?
+Given on 2026-12-30 with the acceptance, each as recommended:
+
+1. A network that carries real value has four authorities at least. A test network may start with three: a stolen key
+   can then be replaced as Part 1 says, but a lost one stops finality until its server is back, and if the key is gone
+   it takes the recovery runtime.
+2. The operator replaces its own keys, alone, with an account kept offline.
+3. A double vote costs the place and nothing else. With fewer than five authorities it is only recorded, since nobody can
+   be taken off a list of four or less: governance then replaces that authority.
+
+**No genesis has to wait for this.** A chain that runs takes it by an ordinary runtime upgrade voted by governance: the
+upgrade reads the two present lists from the chain, and governance then admits an operator account for each place. The
+number of the list starts at zero on a chain whose voters never changed. On a chain that went through a recovery, the
+upgrade has to be given the number that the nodes count.
