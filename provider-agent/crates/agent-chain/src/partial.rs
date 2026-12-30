@@ -135,20 +135,11 @@ impl PartialSettler {
         }
         self.verifier.readiness().await?;
         let genesis = self.verifier.signing_genesis_hash().await?;
-        let records = self.local_state.chain_workloads()?;
-        // ADR-058: a lease with a managed database is metered through the database's record only, whatever
-        // the tenant's record says: its container is the database's, so it is one bill, not two.
-        let database_leases: std::collections::HashSet<String> = records
-            .iter()
-            .filter(|r| agent_core::local_state::is_database_record_id(&r.workload_id))
-            .map(|r| r.lease_id.clone())
-            .collect();
-        for record in records {
-            if record.phase != WorkloadPhase::Running {
-                continue;
-            }
-            if !agent_core::local_state::is_database_record_id(&record.workload_id)
-                && database_leases.contains(&record.lease_id)
+        for record in self.local_state.chain_workloads()? {
+            // ADR-058: a managed database shares its container with the tenant's record, which its starts
+            // mark Running and whose stopped time is not counted. That one is metered, never the database's own.
+            if record.phase != WorkloadPhase::Running
+                || agent_core::local_state::is_database_record_id(&record.workload_id)
             {
                 continue;
             }
@@ -330,11 +321,24 @@ mod tests {
         }
     }
 
-    /// ADR-058: a lease with a managed database is metered through the database's record only. With both
-    /// the tenant's record and the database's Running, one settlement goes out for the lease, and it is
-    /// the database's.
+    /// ADR-058: a lease with a managed database is metered through the tenant's record. The database's own
+    /// is Starting after its first start and Running after a pause: neither settles, even when it is read first.
     #[tokio::test]
-    async fn a_lease_with_a_managed_database_is_metered_through_the_database_only() {
+    async fn a_lease_with_a_managed_database_is_metered_through_the_tenants_record() {
+        for own_phase in [WorkloadPhase::Starting, WorkloadPhase::Running] {
+            let sampled = sampled_with_a_database(own_phase).await;
+            assert!(
+                !sampled.is_empty(),
+                "{own_phase:?}: the lease must be settled"
+            );
+            assert!(
+                sampled.iter().all(|id| id == "tenant-7"),
+                "{own_phase:?}: only the tenant's record is metered: {sampled:?}"
+            );
+        }
+    }
+
+    async fn sampled_with_a_database(own_phase: WorkloadPhase) -> Vec<String> {
         let dir = tempfile::tempdir().unwrap();
         let key_path = dir.path().join("identity.key");
         std::fs::write(&key_path, [9u8; 32]).unwrap();
@@ -373,9 +377,11 @@ mod tests {
             tenant_key: None,
         };
         let db = "pgdb-6f1d2c3e-0000-4000-8000-000000000004";
-        // Sorted before the database's id, so a tenant record that was not skipped would settle first.
-        state.reserve_workload(&record("a-tenant-7"), 4).unwrap();
-        state.reserve_workload(&record(db), 4).unwrap();
+        // Sorted after the database's id, so a database record that was not skipped would settle first.
+        state.reserve_workload(&record("tenant-7"), 4).unwrap();
+        let mut own = record(db);
+        own.phase = own_phase;
+        state.reserve_workload(&own, 4).unwrap();
         let chain = Arc::new(TestChain::new());
         escrow(&chain, &account, 0);
         chain.with_lease(7, &chain.lease(account, LeaseState::Active));
@@ -395,11 +401,7 @@ mod tests {
         settler.poll(NOW).await.unwrap();
         settler.poll(NOW + 10 * 3600).await.unwrap();
         let sampled = sampler.0.lock().unwrap().clone();
-        assert!(!sampled.is_empty(), "the lease must be settled");
-        assert!(
-            sampled.iter().all(|id| id == db),
-            "only the database's record is metered: {sampled:?}"
-        );
+        sampled
     }
 
     fn setup(cpu_core_seconds: u64) -> Setup {
