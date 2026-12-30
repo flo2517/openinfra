@@ -213,7 +213,7 @@ var ErrActsForAnotherAccount = errors.New("tenantclient: this key is the key in 
 // ActForItsAccount makes the client act for the account its key was rotated in for, if any: Account then is that
 // account, and every call is sent through Keys.act_as. A key that is no longer in force is refused. Call it before
 // Account is read. A workload's order calls it; a queue's setup is still signed by the account's first key, so
-// the queue commands must not call it.
+// the queue commands must not call it, but for `queue retire` and `queue remove`, which no node reads a signature of.
 func (c *Client) ActForItsAccount(ctx context.Context) error {
 	account, err := c.actingAccount(ctx)
 	if err != nil {

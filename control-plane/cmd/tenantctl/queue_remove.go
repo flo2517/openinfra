@@ -81,6 +81,10 @@ func runQueueEnd(command string, args []string, out io.Writer) error {
 	if _, err := resolveSigningGenesis(ctx, client, *walletPath, *genesisOpts, os.Stderr); err != nil {
 		return err
 	}
+	// Both calls are for the chain only, so after a key change the key in force makes them for the queue's account.
+	if err := client.ActForItsAccount(ctx); err != nil {
+		return err
+	}
 	owner := client.Account()
 	idHash := tenantclient.QueueIDHash(owner, queueID)
 	record, err := reader.Queue(owner, idHash)
