@@ -8,7 +8,7 @@ pub struct QueueRegistryBench<T: crate::Config>(pallet_queue_registry::Pallet<T>
 
 #[benchmarks]
 mod suite {
-    use crate::Config;
+    use crate::{Config, BENCH_ENDOWMENT};
     use frame_benchmarking::v2::*;
     use frame_support::{assert_ok, traits::Get};
     use frame_system::RawOrigin;
@@ -20,6 +20,7 @@ mod suite {
 
     fn registered<T: Config>() -> T::AccountId {
         let owner: T::AccountId = whitelisted_caller();
+        T::endow_account(&owner, BENCH_ENDOWMENT);
         assert_ok!(pallet_queue_registry::Pallet::<T>::register(
             RawOrigin::Signed(owner.clone()).into(),
             ID,
@@ -31,6 +32,7 @@ mod suite {
     #[benchmark]
     fn register() {
         let owner: T::AccountId = whitelisted_caller();
+        T::endow_account(&owner, BENCH_ENDOWMENT);
         pallet_queue_registry::OwnerQueueCount::<T>::insert(
             &owner,
             <T as pallet_queue_registry::Config>::MaxQueuesPerOwner::get() - 1,
@@ -66,5 +68,21 @@ mod suite {
             pallet_queue_registry::Queues::<T>::get(&owner, ID).map(|r| r.retired),
             Some(true)
         );
+    }
+
+    #[benchmark]
+    fn remove() {
+        let owner = registered::<T>();
+        assert_ok!(pallet_queue_registry::Pallet::<T>::retire(
+            RawOrigin::Signed(owner.clone()).into(),
+            ID
+        ));
+
+        #[extrinsic_call]
+        _(RawOrigin::Signed(owner.clone()), ID);
+
+        assert!(!pallet_queue_registry::Queues::<T>::contains_key(
+            &owner, ID
+        ));
     }
 }

@@ -79,6 +79,9 @@ func runQueueCreate(args []string, out io.Writer) error {
 	if _, err := resolveSigningGenesis(ctx, client, *walletPath, *genesisOpts, os.Stderr); err != nil {
 		return err
 	}
+	if err := showQueueDeposit(ctx, client, out); err != nil {
+		return err
+	}
 	extrinsic, err := client.RegisterQueue(ctx, idHash, commitment)
 	if err != nil {
 		return err

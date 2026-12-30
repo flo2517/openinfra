@@ -122,6 +122,8 @@ export async function money(api, at) {
     for (const [, v] of await a.query.providerSlashing.appealDeposits.entries()) c += n(v.unwrap());
     expect['ProviderSlashing.AppealDeposit'] = c;
   }
+  if (a.query.queueRegistry.queueDeposits)
+    expect['QueueRegistry.QueueRecord'] = 10 * (await count('queueRegistry', 'queueDeposits'));
   if (a.query.bucketStorage.commitments) {
     let c = 0n;
     for (const [, v] of await a.query.bucketStorage.commitments.entries())

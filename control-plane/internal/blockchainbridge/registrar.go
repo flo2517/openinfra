@@ -530,8 +530,10 @@ const (
 	// spec_version 46 -> 47: what a signed call costs (ADR-046 Amendment 3).
 	// 47 -> 48: rules corrected after a review; no call changes (MIGRATION.md, "Spec 48").
 	// 48 -> 49, transaction_version 29 -> 30: pallet-authorities (ADR-085); the bridge signs none of its calls.
-	supportedSpecVersion        = 49
-	supportedTransactionVersion = 30
+	// 49 -> 50, transaction_version 30 -> 31: a deposit for each queue record and queue_registry.remove (ADR-073
+	// Amendment 4); the bridge signs neither.
+	supportedSpecVersion        = 50
+	supportedTransactionVersion = 31
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0
