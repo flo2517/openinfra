@@ -1,6 +1,6 @@
 # Several customers on one public port
 
-Status: Accepted (2026-12-30, delegated: the coordinator, under Florian's delegation for PRs). Not in code yet; the code follows as its own change. Today the gateway process serves one
+Status: Accepted (2026-12-30, under the project owner's delegation for PRs). Not in code yet; the code follows as its own change. Today the gateway process serves one
 customer group on its SNI port: `--sni-name` takes one name and the plain route serves one group.
 This page is the rule the change must keep before any second customer is routed on the same port.
 
