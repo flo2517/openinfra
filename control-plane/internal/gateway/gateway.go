@@ -108,6 +108,7 @@ type Gateway struct {
 	cfg      Config
 	table    *replicaroute.Table
 	refusals *refusalLog
+	panics   panicLog
 	group    map[uint64]bool
 	observer map[string]bool
 	targets  map[uint64]Target // the route targets of the last publish, by lease
@@ -196,7 +197,7 @@ func New(cfg Config) (*Gateway, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Gateway{fromNew: true, cfg: cfg, table: table, refusals: newRefusalLog(cfg.Now), group: group, observer: observers,
+	return &Gateway{fromNew: true, cfg: cfg, table: table, refusals: newRefusalLog(cfg.Now), panics: panicLog{lines: newRefusalLog(nil)}, group: group, observer: observers,
 		perSrc: make(map[string]int), perWide: make(map[string]int), srcRate: make(map[string]*srcWindow),
 		live: make(map[uint64]map[*proxied]struct{}), gen: make(map[uint64]uint64)}, nil
 }
@@ -422,7 +423,7 @@ func (g *Gateway) serveOn(ctx context.Context, ln net.Listener) error {
 			continue
 		}
 		backoff = 5 * time.Millisecond
-		go g.handle(conn)
+		go g.handleSafely(conn)
 	}
 }
 
@@ -513,6 +514,15 @@ func (g *Gateway) release(src string) {
 	}
 }
 
+// handleSafely runs one connection. A panic in it ends that connection only.
+func (g *Gateway) handleSafely(client net.Conn) {
+	defer g.panics.contain(client)
+	g.handle(client)
+}
+
+// MaxConns is how many connections the gateway may hold open.
+func (g *Gateway) MaxConns() int { return g.cfg.MaxConns }
+
 // handle proxies one client connection to a routable replica, or closes it.
 // Each direction is copied independently, so a client that half-closes still
 // receives the response. The idle timeout counts activity in either direction,
@@ -562,19 +572,34 @@ func (g *Gateway) handle(client net.Conn) {
 		}
 	}
 
+	g.splice(client, backend, &g.panics)
+}
+
+// splice copies both ways until each side ends, using the gateway's idle and lifetime limits. A
+// panic in one of its goroutines closes both ends, so the others end too.
+func (g *Gateway) splice(client, backend net.Conn, panics *panicLog) {
 	var lastActive atomic.Int64
 	lastActive.Store(time.Now().UnixNano())
 	touch := func() { lastActive.Store(time.Now().UnixNano()) }
 
 	stop := make(chan struct{})
-	go g.watch(&lastActive, stop, client, backend)
+	defer close(stop)
+	go func() {
+		defer panics.contain(client, backend)
+		g.watch(&lastActive, stop, client, backend)
+	}()
 
 	done := make(chan struct{}, 2)
-	go func() { g.pump(backend, client, touch); closeWrite(backend); done <- struct{}{} }()
-	go func() { g.pump(client, backend, touch); closeWrite(client); done <- struct{}{} }()
+	copyTo := func(dst, src net.Conn) {
+		defer func() { done <- struct{}{} }()
+		defer panics.contain(client, backend)
+		g.pump(dst, src, touch)
+		closeWrite(dst)
+	}
+	go copyTo(backend, client)
+	go copyTo(client, backend)
 	<-done
 	<-done
-	close(stop)
 }
 
 // pump copies src to dst until src ends or fails. Writes are bounded by the

@@ -20,10 +20,12 @@ import (
 	"net"
 	"os"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 )
+
+// openFilesMargin is the descriptors kept for the logs, the state files and the chain client.
+const openFilesMargin = 64
 
 // SNIConfig configures the listener. Zero values take the defaults.
 type SNIConfig struct {
@@ -39,6 +41,9 @@ type SNIConfig struct {
 	MaxHellos, MaxHellosPerSource int
 	// MaxConns bounds live connections in total and per source. Zero means 256 and 16.
 	MaxConns, MaxConnsPerSource int
+	// OtherConns is how many proxied connections the other listeners of this process may hold
+	// (Gateway.MaxConns): they count in the open-file limit too.
+	OtherConns int
 }
 
 // Lifetime, idle and dial policy come from each route's Gateway configuration, so
@@ -48,11 +53,9 @@ var (
 	// ErrGatewayNotBuilt is returned for a route whose gateway did not come from New (SN6).
 	ErrGatewayNotBuilt = errors.New("the route's gateway must be built by New")
 	// ErrListenerStopped is returned by a second Serve on a listener that has stopped.
-	// ErrOpenFileLimit: the process may not hold every connection the listener admits.
-	ErrOpenFileLimit = errors.New("the open-file limit is too low for the listener")
-	// openFilesMargin: descriptors kept for the logs, the state files and the chain client.
-	openFilesMargin    = 64
 	ErrListenerStopped = errors.New("the SNI listener has stopped and cannot serve again")
+	// ErrOpenFileLimit: the process may not hold every connection its listeners admit.
+	ErrOpenFileLimit = errors.New("the open-file limit is too low for the listener")
 	// ErrAlreadyServing is returned by a second Serve while the first is running.
 	ErrAlreadyServing = errors.New("the SNI listener is already serving")
 )
@@ -98,7 +101,7 @@ type OwnRoutes interface {
 // SNIListener routes connections by exact server name.
 type SNIListener struct {
 	cfg    SNIConfig
-	panics atomic.Uint64
+	panics panicLog
 
 	mu          sync.Mutex
 	routes      map[string]*sniRoute
@@ -154,6 +157,7 @@ func NewSNIListener(cfg SNIConfig) (*SNIListener, error) {
 	}
 	return &SNIListener{
 		cfg:         cfg,
+		panics:      panicLog{lines: newRefusalLog(nil)},
 		routes:      map[string]*sniRoute{},
 		liveBySrc:   map[string]int{},
 		hellosBySrc: map[string]int{},
@@ -161,12 +165,13 @@ func NewSNIListener(cfg SNIConfig) (*SNIListener, error) {
 }
 
 // checkOpenFiles refuses a process whose open-file limit cannot hold every live connection
-// (client and backend) and every hello in flight, with a margin.
+// (client and backend) of all its listeners and every hello in flight, with a margin.
 func checkOpenFiles(limit uint64, cfg SNIConfig) error {
-	need := uint64(2*cfg.MaxConns + cfg.MaxHellos + openFilesMargin)
+	conns := cfg.MaxConns + cfg.OtherConns
+	need := uint64(2*conns + cfg.MaxHellos + openFilesMargin)
 	if limit < need {
-		return fmt.Errorf("%w: the limit is %d, the listener needs %d (2 x %d connections + %d hellos + %d)",
-			ErrOpenFileLimit, limit, need, cfg.MaxConns, cfg.MaxHellos, openFilesMargin)
+		return fmt.Errorf("%w: the limit is %d, the gateway needs %d (2 x %d connections + %d hellos + %d)",
+			ErrOpenFileLimit, limit, need, conns, cfg.MaxHellos, openFilesMargin)
 	}
 	return nil
 }
@@ -470,20 +475,14 @@ func (l *SNIListener) attach(sc *sniConn, backend net.Conn) bool {
 	return true
 }
 
-// handleSafely runs one connection. A panic in it ends that connection only: the
-// connection is closed, the panic is counted, and every other connection keeps going.
+// handleSafely runs one connection. A panic in it ends that connection only.
 func (l *SNIListener) handleSafely(client net.Conn) {
-	defer func() {
-		if r := recover(); r != nil {
-			l.panics.Add(1)
-			_ = client.Close()
-		}
-	}()
+	defer l.panics.contain(client)
 	l.handle(client)
 }
 
-// Panics counts the connections that ended in a panic since the listener was built.
-func (l *SNIListener) Panics() uint64 { return l.panics.Load() }
+// Panics counts the panics contained since the listener was built.
+func (l *SNIListener) Panics() uint64 { return l.panics.count.Load() }
 
 func (l *SNIListener) handle(client net.Conn) {
 	defer client.Close()
@@ -492,6 +491,7 @@ func (l *SNIListener) handle(client net.Conn) {
 	if !ok {
 		return
 	}
+	defer l.releaseHello(slot) // also when reading the hello panics; a second release does nothing
 	name, raw, err := ReadServerName(client, time.Now().Add(l.cfg.HelloTimeout))
 	l.releaseHello(slot)
 	if err != nil {
@@ -580,17 +580,7 @@ func (l *SNIListener) handle(client net.Conn) {
 // splice copies both ways until either side ends, using the route's idle and
 // lifetime limits.
 func (l *SNIListener) splice(gw *Gateway, client, backend net.Conn) {
-	var lastActive atomic.Int64
-	lastActive.Store(time.Now().UnixNano())
-	touch := func() { lastActive.Store(time.Now().UnixNano()) }
-	stop := make(chan struct{})
-	go gw.watch(&lastActive, stop, client, backend)
-	done := make(chan struct{}, 2)
-	go func() { gw.pump(backend, client, touch); closeWrite(backend); done <- struct{}{} }()
-	go func() { gw.pump(client, backend, touch); closeWrite(client); done <- struct{}{} }()
-	<-done
-	<-done
-	close(stop)
+	gw.splice(client, backend, &l.panics)
 }
 
 // ownDeclaration reads the declaration of an own name on a lease from the own source.
@@ -669,6 +659,13 @@ func dialOpened(gw *Gateway, dialer net.Dialer, client net.Conn, lease, gen uint
 		backend.Close()
 		return nil, nil, false, errors.New("gateway: route withdrawn during the dial")
 	}
+	opened := false
+	defer func() {
+		if !opened { // refused, or a panic while the answer was read: nothing stays open
+			gw.untrack(pc)
+			backend.Close()
+		}
+	}()
 	if t.ContainerPort != 0 {
 		// The answer is due by the visitor's total budget, so a silent lease does not outlast it
 		until := time.Now().Add(OpeningAccept)
@@ -676,11 +673,10 @@ func dialOpened(gw *Gateway, dialer net.Dialer, client net.Conn, lease, gen uint
 			until = budget
 		}
 		if err := performOpeningUntil(backend, gw.cfg.TransportKey, gw.cfg.GatewayAccount, t.Genesis, lease, t, until); err != nil {
-			gw.untrack(pc)
-			backend.Close()
 			return nil, nil, true, err
 		}
 	}
+	opened = true
 	return backend, pc, false, nil
 }
 
