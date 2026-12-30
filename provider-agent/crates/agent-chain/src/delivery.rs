@@ -310,6 +310,8 @@ pub struct IngressSlotFetch {
     /// The replaced keys whose period is open now, or None when the key-change record could not be read
     /// (then no line is ended on the record). A frame may be signed by the key in force or by one of these.
     pub open_keys: Option<Vec<[u8; 32]>>,
+    /// Each open replaced key with the Unix second its period ends: a line it opens expires no later.
+    pub open_period_ends: Vec<([u8; 32], i64)>,
     pub frames: [Option<Vec<u8>>; 4],
 }
 
@@ -952,6 +954,30 @@ impl SpecDelivery {
         };
         let mut signers = vec![signer];
         signers.extend(open_keys.iter().flatten().copied());
+        let open_period_ends: Vec<([u8; 32], i64)> = match &self.key_changes {
+            Some(store) => {
+                let head = self.verifier.finalized_head().await?.number;
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                match store.observe(&view.consumer, &signer, head, now_secs) {
+                    Ok(open) => open
+                        .iter()
+                        .map(|c| {
+                            (
+                                c.old_key,
+                                c.first_seen_unix
+                                    .saturating_add(key_period::PERIOD_SECONDS)
+                                    .min(i64::MAX as u64) as i64,
+                            )
+                        })
+                        .collect(),
+                    Err(_) => Vec::new(),
+                }
+            }
+            None => Vec::new(),
+        };
         let candidates = self.channel.named_for(lease_id).await?;
         let mut newest: Vec<Option<(u64, Vec<u8>)>> =
             vec![None; crate::ingress_slots::SLOTS as usize];
@@ -1022,6 +1048,7 @@ impl SpecDelivery {
             consumer: view.consumer,
             signer,
             open_keys,
+            open_period_ends,
             frames,
         }))
     }

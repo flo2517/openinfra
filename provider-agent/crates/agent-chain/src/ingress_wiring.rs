@@ -274,7 +274,15 @@ pub async fn plan(
             Some(&entry),
             Some(&container),
         ) {
-            Ok(line) => {
+            Ok(mut line) => {
+                // A line under a replaced key expires no later than that key's period ends, so the relay
+                // ends it even if the Agent is stopped (ADR-044 Amendment 10).
+                if used != fetch.signer {
+                    if let Some((_, end)) = fetch.open_period_ends.iter().find(|(k, _)| *k == used)
+                    {
+                        line.expires = line.expires.min(*end);
+                    }
+                }
                 // The key that opened the line is recorded with it, so the line ends with that key's period.
                 if let Err(e) = floors.set_opener(lease, slot, used) {
                     forget(&mut after, &gw);
@@ -555,6 +563,7 @@ mod tests {
             consumer: d.account,
             signer: d.account,
             open_keys: Some(Vec::new()),
+            open_period_ends: Vec::new(),
             frames: [Some(frame), None, None, None],
         };
         // Pass one: the registry is down. Nothing is sent, and the frame's floor has moved.
@@ -609,6 +618,7 @@ mod tests {
                 consumer: d.account,
                 signer: d.account,
                 open_keys: Some(Vec::new()),
+                open_period_ends: Vec::new(),
                 frames,
             };
             let input = PassInput {
@@ -663,6 +673,7 @@ mod tests {
             consumer: [0; 32],
             signer: [0; 32],
             open_keys: Some(Vec::new()),
+            open_period_ends: Vec::new(),
             frames: [Some(frame), None, None, None],
         }
     }
@@ -681,6 +692,7 @@ mod tests {
             consumer: d.account,
             signer,
             open_keys,
+            open_period_ends: Vec::new(),
             frames: [frame, None, None, None],
         };
         let mut floors = aw3_floors();
@@ -743,6 +755,95 @@ mod tests {
             pass_after_a_change(Some(vec![d.account]), [0x77; 32], Some(frame), &d, &private).await;
         assert_eq!(got.lines.get(&0), Some(&d.gateway), "{:?}", got.refused);
         assert_eq!(floors.opener(d.lease, 0), Some(d.account));
+    }
+
+    #[tokio::test]
+    async fn a_line_under_a_replaced_key_expires_no_later_than_its_period() {
+        let (d, frame, private) = crate::ingress_slots::tests::sealed_frame(4_000_000_000);
+        let mut fetch = one_frame(frame);
+        fetch.genesis = d.genesis;
+        fetch.consumer = d.account;
+        fetch.signer = [0x77; 32];
+        fetch.open_keys = Some(vec![d.account]);
+        fetch.open_period_ends = vec![(d.account, 2_000)];
+        let mut floors = aw3_floors();
+        let mut ports = fresh_ports();
+        let got = plan(
+            &fetch,
+            d.lease,
+            [3; 32],
+            1_000,
+            100,
+            &private,
+            &[],
+            &mut floors,
+            "203.0.113.7",
+            &mut ports,
+            &Registry(Ok(Some(entry()))),
+            &Fixed(Some(container())),
+        )
+        .await;
+        let line = got
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                RelayAction::Set(line) => Some(line.clone()),
+                _ => None,
+            })
+            .expect("the frame under the open key declares its line");
+        assert_eq!(line.expires, 2_000, "{:?}", got.refused);
+    }
+
+    #[tokio::test]
+    async fn a_restart_mid_period_keeps_the_recorded_key_and_reads_the_frame_again() {
+        let (d, frame, private) = crate::ingress_slots::tests::sealed_frame(4_000_000_000);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("floors.json");
+        let mut fetch = one_frame(frame);
+        fetch.genesis = d.genesis;
+        fetch.consumer = d.account;
+        fetch.signer = [0x77; 32];
+        fetch.open_keys = Some(vec![d.account]);
+        fetch.open_period_ends = vec![(d.account, 2_000)];
+        {
+            let mut floors = SlotFloors::open(&path).unwrap();
+            let mut ports = fresh_ports();
+            plan(
+                &fetch,
+                d.lease,
+                [3; 32],
+                1_000,
+                100,
+                &private,
+                &[],
+                &mut floors,
+                "203.0.113.7",
+                &mut ports,
+                &Registry(Ok(Some(entry()))),
+                &Fixed(Some(container())),
+            )
+            .await;
+        }
+        // The Agent restarts: the floors come back from disk, and the same frame is read again.
+        let mut floors = SlotFloors::open(&path).unwrap();
+        assert_eq!(floors.opener(d.lease, 0), Some(d.account));
+        let mut ports = fresh_ports();
+        let got = plan(
+            &fetch,
+            d.lease,
+            [3; 32],
+            1_000,
+            100,
+            &private,
+            &[],
+            &mut floors,
+            "203.0.113.7",
+            &mut ports,
+            &Registry(Ok(Some(entry()))),
+            &Fixed(Some(container())),
+        )
+        .await;
+        assert_eq!(got.lines.get(&0), Some(&d.gateway), "{:?}", got.refused);
     }
 
     #[tokio::test]
@@ -991,6 +1092,7 @@ mod tests {
             consumer: d.account,
             signer: d.account,
             open_keys: Some(Vec::new()),
+            open_period_ends: Vec::new(),
             frames: [Some(frame), None, None, None],
         };
         let got = plan(
@@ -1031,6 +1133,7 @@ mod tests {
             consumer: tenant.account(),
             signer: tenant.account(),
             open_keys: Some(Vec::new()),
+            open_period_ends: Vec::new(),
             frames: [
                 Some(tenant.frame(0, 1, a, 80)),
                 Some(tenant.frame(1, 1, b, 80)),
@@ -1150,6 +1253,7 @@ mod tests {
             consumer: [2; 32],
             signer: [2; 32],
             open_keys: Some(Vec::new()),
+            open_period_ends: Vec::new(),
             frames: [Some(vec![0u8; 100]), None, None, None],
         };
         let mut ports = fresh_ports();
@@ -1185,6 +1289,7 @@ mod tests {
             consumer: [2; 32],
             signer: [2; 32],
             open_keys: Some(Vec::new()),
+            open_period_ends: Vec::new(),
             frames: [None, None, None, None],
         };
         let mut ports = fresh_ports();
