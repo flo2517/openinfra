@@ -369,6 +369,27 @@ func TestAGrantAfterAKeyChangeContinuesTheRecord(t *testing.T) {
 	}
 }
 
+// A statement whose counter is below the record's highest is refused, with the pin file gone too: an older
+// statement from a node that is behind or lies is never kept.
+func TestAStatementBelowTheRecordsHighestCounterIsRefused(t *testing.T) {
+	p := testPlanWithNoPut(t, testPlan(t, nil))
+	if err := issueLogGrant(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	rotated := verifiedStatement{Raw: []byte{0x10, 0xfe}, Counter: 2, Key: []byte{4, 5, 6}}
+	if err := keepStatement(p.RecordPath, mustLoad(t, p.RecordPath), rotated); err != nil {
+		t.Fatalf("counter 2 is kept: %v", err)
+	}
+	older := verifiedStatement{Raw: []byte{0x01}, Counter: 1, Key: []byte{7, 7, 7}}
+	if err := keepStatement(p.RecordPath, mustLoad(t, p.RecordPath), older); err == nil || !strings.Contains(err.Error(), "refused") {
+		t.Fatalf("counter 1 below the record's highest 2 was accepted: %v", err)
+	}
+	bodies, err := mustLoad(t, p.RecordPath).StatementBodies()
+	if err != nil || len(bodies) != 1 {
+		t.Fatalf("the refused statement was written: %v %+v", err, bodies)
+	}
+}
+
 // A renewal keeps the lease's nodes whatever the listing's order, and a node that is gone is replaced: the
 // lease must not be left without a grant because one operator stopped.
 func TestARenewalKeepsTheLeasesNodesAndReplacesOneThatIsGone(t *testing.T) {
