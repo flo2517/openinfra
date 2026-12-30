@@ -35,8 +35,9 @@ use bollard::Docker;
 use tokio::sync::oneshot;
 
 use crate::log_grant::{check_live, GrantRefusal, WRITE_QUORUM};
-use crate::log_observer::{LogSink, SessionStarter, StartError};
+use crate::log_observer::{LogSink, Replaced, SessionStarter, StartError};
 use crate::metrics_sampler;
+use agent_chain::key_change_store::Standing;
 
 /// Bytes a pump keeps for one line before it cuts it, and the cap on one read (bounded memory).
 const LINE_CAP: usize = 16 * 1024;
@@ -66,6 +67,13 @@ pub trait LogSources: Send + Sync {
     /// This lease's log-grant part, `Ok(None)` when none has been delivered yet.
     /// The grant and the key it was checked under: the key in force, or a replaced key within its period.
     fn grant_part(&self, lease_id: u64) -> Result<Option<(LogGrantPart, [u8; 32])>, String>;
+
+    /// Whether `signer` may still sign for this lease's consumer, read now (ADR-044 Amendment 10).
+    fn standing(
+        &self,
+        lease_id: u64,
+        signer: [u8; 32],
+    ) -> Result<agent_chain::key_change_store::Standing, String>;
     /// The storage nodes listed at the finalized head, with their current keys.
     fn storage_nodes(&self) -> Result<Vec<StorageNode>, String>;
     /// The finalized height and its block hash, `None` when the chain cannot be read.
@@ -140,6 +148,21 @@ impl SessionStarter for LogStarter {
             Ok(None) => return Ok(None),
             Err(reason) => return Err(StartError::Refused(reason)),
         };
+        // ADR-044 Amendment 10: a grant under a replaced key ends with that key's period, at the period's
+        // block or its 24 hours, whichever comes first. A closed period refuses the start.
+        let standing = self
+            .sources
+            .standing(lease_id, consumer)
+            .map_err(StartError::Refused)?;
+        let replaced_end = match standing {
+            Standing::Current => None,
+            Standing::Open { end_block, .. } => Some(end_block),
+            Standing::Closed => {
+                return Err(StartError::Refused(
+                    "the grant's key has no open period here: it may sign nothing more".to_string(),
+                ))
+            }
+        };
         let genesis = self.sources.genesis().map_err(StartError::Refused)?;
         let finalized = self.sources.finalized();
         let now = self.sources.now_unix();
@@ -153,6 +176,19 @@ impl SessionStarter for LogStarter {
             now,
         )
         .map_err(refusal)?;
+        let expiry = replaced_end.map_or(expiry, |end| expiry.min(end));
+        let replaced = replaced_end.map(|_| {
+            let sources = Arc::clone(&self.sources);
+            Replaced {
+                lease_id,
+                still_open: Arc::new(move || {
+                    matches!(
+                        sources.standing(lease_id, consumer),
+                        Ok(Standing::Current | Standing::Open { .. })
+                    )
+                }),
+            }
+        });
         // SG53: the grant's streams decide which streams are written; no other stream gets a writer.
         let granted_streams = agent_storage::write::verify_grant(&part.grant)
             .map(|verified| verified.body.streams)
@@ -296,6 +332,7 @@ impl SessionStarter for LogStarter {
             container_id.to_string(),
             self.engine.clone(),
             self.runtime.clone(),
+            replaced,
         ))))
     }
 }
@@ -371,6 +408,8 @@ fn now_ms() -> u64 {
 /// A running session with its container's log pump: the pump offers each line to the session, and
 /// a stop ends the pump, then drains the session.
 pub struct PumpedSession {
+    /// The grant's key is a replaced key within its period: the session ends with the period.
+    replaced: Option<Replaced>,
     session: Arc<LeaseLogSession>,
     stop: Option<oneshot::Sender<()>>,
     pump: Option<JoinHandle<()>>,
@@ -406,6 +445,7 @@ impl PumpedSession {
         container: String,
         engine: Option<Arc<dyn agent_executor::ContainerEngine>>,
         runtime: tokio::runtime::Handle,
+        replaced: Option<Replaced>,
     ) -> Self {
         let session = Arc::new(session);
         let (stop_tx, stop_rx) = oneshot::channel();
@@ -436,6 +476,7 @@ impl PumpedSession {
             (None, None)
         };
         Self {
+            replaced,
             session,
             stop: Some(stop_tx),
             pump: Some(pump),
@@ -446,6 +487,10 @@ impl PumpedSession {
 }
 
 impl LogSink for PumpedSession {
+    fn replaced(&self) -> Option<&Replaced> {
+        self.replaced.as_ref()
+    }
+
     fn stop(mut self: Box<Self>) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
@@ -929,6 +974,9 @@ mod tests {
         fn storage_nodes(&self) -> Result<Vec<StorageNode>, String> {
             Ok(self.nodes.clone())
         }
+        fn standing(&self, _lease_id: u64, _signer: [u8; 32]) -> Result<Standing, String> {
+            Ok(Standing::Current)
+        }
         fn finalized(&self) -> Option<(u64, [u8; 32])> {
             self.finalized
         }
@@ -1125,6 +1173,9 @@ mod tests {
             fn grant_part(&self, _: u64) -> Result<Option<(LogGrantPart, [u8; 32])>, String> {
                 Ok(Some((accepted_part(), [0xEE; 32])))
             }
+            fn standing(&self, _: u64, _: [u8; 32]) -> Result<Standing, String> {
+                Ok(Standing::Current)
+            }
             fn storage_nodes(&self) -> Result<Vec<StorageNode>, String> {
                 Ok(Vec::new())
             }
@@ -1143,6 +1194,39 @@ mod tests {
         assert!(matches!(
             starter.start(LEASE, "c1"),
             Err(StartError::Refused(_))
+        ));
+    }
+
+    /// ADR-044 Amendment 10: a grant under a replaced key whose period has closed starts nothing and is tried
+    /// again, so a grant of the key in force can reopen the logs.
+    #[test]
+    fn a_grant_under_a_closed_key_period_is_refused_so_it_is_tried_again() {
+        struct ClosedKey;
+        impl LogSources for ClosedKey {
+            fn grant_part(&self, _: u64) -> Result<Option<(LogGrantPart, [u8; 32])>, String> {
+                Ok(Some((accepted_part(), crate::log_grant::tests::consumer())))
+            }
+            fn standing(&self, _: u64, _: [u8; 32]) -> Result<Standing, String> {
+                Ok(Standing::Closed)
+            }
+            fn storage_nodes(&self) -> Result<Vec<StorageNode>, String> {
+                Ok(Vec::new())
+            }
+            fn finalized(&self) -> Option<(u64, [u8; 32])> {
+                Some((1, [0; 32]))
+            }
+            fn genesis(&self) -> Result<[u8; 32], String> {
+                Ok([9; 32])
+            }
+            fn now_unix(&self) -> u64 {
+                NOW
+            }
+        }
+        let mut starter = starter(None, None);
+        starter.sources = Arc::new(ClosedKey);
+        assert!(matches!(
+            starter.start(LEASE, "c1"),
+            Err(StartError::Refused(reason)) if reason.contains("no open period")
         ));
     }
 

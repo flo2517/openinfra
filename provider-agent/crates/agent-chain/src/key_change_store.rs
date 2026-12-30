@@ -7,12 +7,13 @@
 //! key become that change's record, and its period runs from the first sight of the change (see
 //! [`crate::key_change_period`]). If the chain gives the block of the change, a later version may use it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
-use crate::key_change_period::{self, KeyChange, Period};
+use crate::key_change_period::{self, KeyChange, Period, PERIOD_BLOCKS, PERIOD_SECONDS};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct AccountRecord {
@@ -24,15 +25,73 @@ struct AccountRecord {
     changes: Vec<KeyChange>,
 }
 
+/// Whether a key may still sign what it signed, as seen at a finalized head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// The key is the key in force: nothing ends.
+    Current,
+    /// A replaced key within its period: the period ends at `end_block` (finalized) or `end_unix`, whichever
+    /// comes first.
+    Open { end_block: u64, end_unix: u64 },
+    /// No period is open for this key: it may sign nothing more here.
+    Closed,
+}
+
+/// One lock per folder, shared by every handle on it, so a read and a write of one account never interleave.
+fn folder_lock(dir: &std::path::Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(
+        map.entry(dir.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
 /// The store, in one folder. Each account's record is written before its change is used.
 #[derive(Debug, Clone)]
 pub struct KeyChangeStore {
     dir: PathBuf,
+    lock: Arc<Mutex<()>>,
 }
 
 impl KeyChangeStore {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        let dir = dir.into();
+        let lock = folder_lock(&dir);
+        Self { dir, lock }
+    }
+
+    fn guard(&self) -> MutexGuard<'_, ()> {
+        self.lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The standing of `signer` for `account`, as the key in force and the finalized `head` show it now. A
+    /// key that is not the key in force needs an open period; with no head, no period is taken to be open.
+    pub fn standing(
+        &self,
+        account: &[u8; 32],
+        key_in_force: &[u8; 32],
+        signer: &[u8; 32],
+        head: Option<u64>,
+        now: u64,
+    ) -> Result<Standing, String> {
+        if signer == key_in_force {
+            return Ok(Standing::Current);
+        }
+        let Some(head) = head else {
+            return Ok(Standing::Closed);
+        };
+        let open = self.observe(account, key_in_force, head, now)?;
+        Ok(match open.iter().find(|change| change.old_key == *signer) {
+            Some(change) => Standing::Open {
+                end_block: change.changed_at_block.saturating_add(PERIOD_BLOCKS),
+                end_unix: change.first_seen_unix.saturating_add(PERIOD_SECONDS),
+            },
+            None => Standing::Closed,
+        })
     }
 
     fn path(&self, account: &[u8; 32]) -> PathBuf {
@@ -67,6 +126,7 @@ impl KeyChangeStore {
         head: u64,
         now: u64,
     ) -> Result<Vec<KeyChange>, String> {
+        let _guard = self.guard();
         let mut record = self.load(account)?;
         let mut dirty = false;
         match record.current_key {
@@ -104,6 +164,7 @@ impl KeyChangeStore {
         key_in_force: &[u8; 32],
         frame: &[u8],
     ) -> Result<(), String> {
+        let _guard = self.guard();
         let mut record = self.load(account)?;
         if record.current_key != Some(*key_in_force) {
             return Err("the key in force moved while the delivery was read".into());
@@ -206,5 +267,55 @@ mod tests {
         let store = KeyChangeStore::new(dir.path());
         store.observe(&ACCOUNT, &OLD, 500, T0).unwrap();
         assert!(store.record_applied(&ACCOUNT, &NEW, b"x").is_err());
+    }
+
+    #[test]
+    fn the_key_in_force_is_current_and_an_old_key_is_open_then_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = KeyChangeStore::new(dir.path());
+        store.observe(&ACCOUNT, &OLD, 500, T0).unwrap();
+        assert_eq!(
+            store.standing(&ACCOUNT, &OLD, &OLD, Some(500), T0).unwrap(),
+            Standing::Current
+        );
+        store.observe(&ACCOUNT, &NEW, 510, T0).unwrap();
+        assert_eq!(
+            store
+                .standing(&ACCOUNT, &NEW, &OLD, Some(510), T0 + 1)
+                .unwrap(),
+            Standing::Open {
+                end_block: 510 + PERIOD_BLOCKS,
+                end_unix: T0 + PERIOD_SECONDS
+            }
+        );
+        assert_eq!(
+            store
+                .standing(&ACCOUNT, &NEW, &OLD, Some(510 + PERIOD_BLOCKS), T0 + 1)
+                .unwrap(),
+            Standing::Closed
+        );
+    }
+
+    #[test]
+    fn an_unknown_key_and_an_unread_head_are_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = KeyChangeStore::new(dir.path());
+        store.observe(&ACCOUNT, &NEW, 510, T0).unwrap();
+        assert_eq!(
+            store.standing(&ACCOUNT, &NEW, &OLD, Some(510), T0).unwrap(),
+            Standing::Closed
+        );
+        assert_eq!(
+            store.standing(&ACCOUNT, &NEW, &OLD, None, T0).unwrap(),
+            Standing::Closed
+        );
+    }
+
+    #[test]
+    fn two_handles_on_one_folder_share_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = KeyChangeStore::new(dir.path());
+        let b = KeyChangeStore::new(dir.path());
+        assert!(Arc::ptr_eq(&a.lock, &b.lock));
     }
 }

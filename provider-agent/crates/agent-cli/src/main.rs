@@ -3175,8 +3175,16 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                         resolver: None,
                         operator_ca: config.chain.mailbox_ca_bundles()?,
                     },
+                    agent_chain::key_change_store::KeyChangeStore::new(
+                        config
+                            .executor
+                            .state_path
+                            .parent()
+                            .unwrap_or_else(|| std::path::Path::new("."))
+                            .join("key-changes"),
+                    ),
                 ));
-                let observer = log_wiring::build_observer(log_wiring::ObserverInputs {
+                let observer = Arc::new(log_wiring::build_observer(log_wiring::ObserverInputs {
                     sources,
                     docker: agent_executor::connect_docker()?,
                     engine: Some(docker_for_resume.engine()),
@@ -3186,8 +3194,13 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     base_dir: config.executor.state_path.with_file_name("tenant-logs"),
                     runtime: tokio::runtime::Handle::current(),
                     metrics: log_wiring::metrics_enabled_from_env(),
-                });
-                log_late.set(Arc::new(observer));
+                }));
+                // ADR-044 Amendment 10: a session under a replaced key ends with its period, within a minute.
+                crate::log_observer::spawn_replaced_check(
+                    Arc::clone(&observer),
+                    std::time::Duration::from_secs(60),
+                );
+                log_late.set(observer);
                 // SG78: a container already running at this start is told again, and the observer
                 // gets it now; a remembered call is not told twice (the executor's own record decides).
                 docker_for_resume

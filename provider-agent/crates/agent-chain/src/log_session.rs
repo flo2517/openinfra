@@ -577,6 +577,32 @@ impl<T> SessionRegistry<T> {
 
     /// Ends a workload. Returns its running session for the caller to stop. A session still
     /// starting loses its slot, so it is handed back when it attaches.
+    /// The keys of the running sessions (not the ones still starting).
+    pub fn running_keys(&self) -> Vec<String> {
+        let state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .slots
+            .iter()
+            .filter(|(_, slot)| matches!(slot, Slot::Running(_)))
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    /// Looks at a running session without taking it out. `None` when no session runs under `workload`.
+    pub fn with_running<R>(&self, workload: &str, look: impl FnOnce(&T) -> R) -> Option<R> {
+        let state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match state.slots.get(workload) {
+            Some(Slot::Running(session)) => Some(look(session)),
+            _ => None,
+        }
+    }
+
     pub fn end(&self, workload: &str) -> Option<T> {
         let mut state = self
             .inner
