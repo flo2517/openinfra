@@ -7411,16 +7411,20 @@ impl DockerExecutor {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |since| since.as_secs());
-            if let Err(error) = self.read_usage_once(now).await {
+            let clock = || {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |since| since.as_secs())
+            };
+            if let Err(error) = self.read_usage_once(&clock).await {
                 error!(%error, "could not list the workloads whose usage is read");
             }
         }
     }
 
-    async fn read_usage_once(&self, now: u64) -> Result<()> {
+    /// One round. Each container is read at its own time on `clock`: a round can last as long as Docker's
+    /// slowest answer.
+    async fn read_usage_once(&self, clock: &(dyn Fn() -> u64 + Sync)) -> Result<()> {
         let running = self
             .state
             .workloads()?
@@ -7431,7 +7435,7 @@ impl DockerExecutor {
                 let workload_id = &record.workload_id;
                 // Until the totals are written nothing moves, so a reading that
                 // is dropped here is inside the next one.
-                match tokio::time::timeout(USAGE_READ_TIMEOUT, self.read_one(workload_id, now)).await {
+                match tokio::time::timeout(USAGE_READ_TIMEOUT, self.read_one(workload_id, clock)).await {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => {
                         warn!(workload_id, %error, "usage reading not stored; the next one covers it");
@@ -7448,12 +7452,12 @@ impl DockerExecutor {
 
     /// One local reading. It signs nothing and does not move the statement's
     /// period.
-    async fn read_one(&self, workload_id: &str, now: u64) -> Result<()> {
+    async fn read_one(&self, workload_id: &str, clock: &(dyn Fn() -> u64 + Sync)) -> Result<()> {
         let sampling = self.sampling_lock(workload_id);
         let _one_at_a_time = sampling.lock().await;
         let record = self.state.workload(workload_id)?;
         if record.phase == WorkloadPhase::Running {
-            self.measure(&record, now).await?;
+            self.measure(&record, clock()).await?;
         }
         Ok(())
     }
@@ -18049,7 +18053,7 @@ mod tests {
         for minute in 1..=30 {
             read(10 + minute * 60);
             executor
-                .read_usage_once(now + minute * 60)
+                .read_usage_once(&|| now + minute * 60)
                 .await
                 .expect("local reading");
         }
@@ -18058,7 +18062,7 @@ mod tests {
         executor.note_exits(Some(&id)).await.expect("check");
         // Nothing is counted while it is stopped.
         executor
-            .read_usage_once(now + 1860)
+            .read_usage_once(&|| now + 1860)
             .await
             .expect("local reading");
         assert!(executor
@@ -18067,7 +18071,7 @@ mod tests {
             .expect("restart"));
         read(5);
         executor
-            .read_usage_once(now + 2460)
+            .read_usage_once(&|| now + 2460)
             .await
             .expect("local reading");
 
@@ -18124,14 +18128,14 @@ mod tests {
         };
         let now = 1_700_000_000;
         read(10);
-        executor.read_usage_once(now).await.expect("baseline");
+        executor.read_usage_once(&|| now).await.expect("baseline");
 
         read(70);
         *engine.usage_reading_delays.lock().expect("delays lock") =
             [Duration::from_secs(3600)].into();
         let started = tokio::time::Instant::now();
         executor
-            .read_usage_once(now + 60)
+            .read_usage_once(&|| now + 60)
             .await
             .expect("local reading");
         assert_eq!(started.elapsed(), USAGE_READ_TIMEOUT);
@@ -18139,10 +18143,58 @@ mod tests {
 
         read(130);
         executor
-            .read_usage_once(now + 120)
+            .read_usage_once(&|| now + 120)
             .await
             .expect("local reading");
         assert_eq!(billed(), [120, 120]);
+    }
+
+    /// A reading that waited for its workload's lock counts up to when it is made, not up to when its round began.
+    #[tokio::test(start_paused = true)]
+    async fn a_usage_reading_counts_up_to_its_own_time() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = tenant_executor(engine.clone(), directory.path());
+        let request = new_request();
+        let workload_id = request.workload_id.clone();
+        executor
+            .deploy_for_tenant(request, tenant(1))
+            .await
+            .expect("deploy");
+        let read = |cpu_seconds: u64| {
+            *engine.usage_reading.lock().expect("usage reading lock") = Some(ContainerUsage {
+                cpu_total_ns: cpu_seconds * 1_000_000_000,
+                memory_bytes: Some(1024 * 1024),
+            });
+        };
+        let start = 1_000_000;
+        let time = std::sync::atomic::AtomicU64::new(start);
+        let clock = || time.load(std::sync::atomic::Ordering::SeqCst);
+        read(0);
+        executor.read_usage_once(&clock).await.expect("baseline");
+
+        read(200);
+        let lock = executor.sampling_lock(&workload_id);
+        let held = lock.lock().await;
+        time.store(start + 60, std::sync::atomic::Ordering::SeqCst);
+        let round = executor.read_usage_once(&clock);
+        let later = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            time.store(start + 90, std::sync::atomic::Ordering::SeqCst);
+            drop(held);
+        };
+        let (read, ()) = tokio::join!(round, later);
+        read.expect("local reading");
+        let lease = executor
+            .state
+            .workload(&workload_id)
+            .expect("record")
+            .lease_id;
+        let totals = executor
+            .state
+            .metering_totals(&workload_id, &lease)
+            .expect("totals");
+        assert_eq!(totals.ram_mb_seconds, 90);
     }
 
     /// A managed database is started by its own engine, and its stopped time is not billed either.
@@ -18177,16 +18229,22 @@ mod tests {
         };
         let now = 1_700_000_000;
         read(10);
-        executor.read_usage_once(now).await.expect("baseline");
+        executor.read_usage_once(&|| now).await.expect("baseline");
 
         // Stopped, then started by the database engine: its counter is already past the last reading.
         executor.owe_managed_groups(&id).await.expect("starting");
         executor.managed_started(&id).await.expect("started");
         read(20);
-        executor.read_usage_once(now + 300).await.expect("reading");
+        executor
+            .read_usage_once(&|| now + 300)
+            .await
+            .expect("reading");
         assert_eq!(billed(), (0, 0));
         read(25);
-        executor.read_usage_once(now + 360).await.expect("reading");
+        executor
+            .read_usage_once(&|| now + 360)
+            .await
+            .expect("reading");
         assert_eq!(billed(), (5, 60));
     }
 
