@@ -369,7 +369,7 @@ func (in *OwnIntake) Serve(ctx context.Context, ln net.Listener) error {
 		<-ctx.Done()
 		_ = srv.Close()
 	}()
-	err := srv.Serve(ln)
+	err := srv.Serve(limitConnections(ln, intakeMaxConns))
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}

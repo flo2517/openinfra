@@ -1,0 +1,58 @@
+package gateway
+
+import (
+	"net"
+	"sync"
+)
+
+// intakeMaxConns bounds the connections an intake's HTTP server holds at once. Each connection holds
+// an open file of the whole process, and the server has no limit of its own. A connection that is
+// not accepted waits in the kernel's queue; an idle one ends by the intake's timeouts, which free its
+// place.
+const intakeMaxConns = 128
+
+// capListener accepts at most cap connections at once. A place is given back when its connection closes.
+type capListener struct {
+	net.Listener
+	slots     chan struct{}
+	done      chan struct{}
+	closeOnce sync.Once
+}
+
+func limitConnections(ln net.Listener, n int) net.Listener {
+	return &capListener{Listener: ln, slots: make(chan struct{}, n), done: make(chan struct{})}
+}
+
+// Accept waits for a place, unless the listener is closed first.
+func (l *capListener) Accept() (net.Conn, error) {
+	select {
+	case l.slots <- struct{}{}:
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+	c, err := l.Listener.Accept()
+	if err != nil {
+		<-l.slots
+		return nil, err
+	}
+	return &slotConn{Conn: c, release: func() { <-l.slots }}, nil
+}
+
+// Close stops the listener, and a waiting Accept returns at once.
+func (l *capListener) Close() error {
+	l.closeOnce.Do(func() { close(l.done) })
+	return l.Listener.Close()
+}
+
+// slotConn gives its place back once, when it is closed.
+type slotConn struct {
+	net.Conn
+	once    sync.Once
+	release func()
+}
+
+func (c *slotConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.release)
+	return err
+}
