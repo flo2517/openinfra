@@ -969,19 +969,18 @@ async fn handle_rotate_key() -> Result<()> {
         &agent_chain::submit::SubmitTiming::default(),
     )
     .await?;
-    agent_chain::rotation::write_marker(&config.security.key_path)?;
-    let identity = identity.adopt_next_key()?;
+    // Whoever had the old key may have had the encryption key and the ML-DSA seed too: they go with it.
+    let identity = agent_chain::rotation::adopt(
+        identity,
+        &config.security.key_path,
+        &config.chain.encryption_key_path,
+    )?;
     println!(
         "Rotated: the provider account {} is now signed for by the key {}",
         hex::encode(identity.account().await?),
         identity.get_public_key().await?
     );
     println!("Start the Agent again: it signs and publishes its records under this key from its next start.");
-    // Whoever had the old key may have had this one too.
-    agent_chain::encryption::replace_key_pair(&config.chain.encryption_key_path).map_err(
-        |error| anyhow::anyhow!("the signing key rotated, but not the encryption key: {error}"),
-    )?;
-    agent_chain::rotation::clear_marker(&config.security.key_path)?;
     println!(
         "New encryption key: it is published when the Agent starts. The replaced ones stay in {} \
          to open running leases; delete that file once they have ended, and not before the \
@@ -989,9 +988,10 @@ async fn handle_rotate_key() -> Result<()> {
         agent_chain::encryption::previous_key_path(&config.chain.encryption_key_path).display()
     );
     println!(
-        "Not replaced: the ML-DSA seed ({}) and any TLS key file of this host.",
-        identity.mldsa_seed_path().display()
+        "New ML-DSA seed: the composite public key of this provider changed with it. Whoever pins that key \
+         needs a new statement: run `provider-key-statement`."
     );
+    println!("Not replaced: any TLS key file of this host.");
     Ok(())
 }
 

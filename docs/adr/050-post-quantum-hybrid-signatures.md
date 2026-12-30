@@ -338,7 +338,8 @@ frontend releases) and the TLS channel binding follow in their own PRs, each dua
   (`sha256` of that key) and the on-chain account therefore do not change, and no chain or Control
   Plane record is re-keyed. §1's `blake2_256(ed ‖ mldsa)` short id is the composite key's own id and
   becomes the account id at stage 2, with ADR-049's rotation link. The ML-DSA seed is a second file
-  next to the Ed25519 key (`<key_path>.mldsa`, mode 0600, created once, never overwritten).
+  next to the Ed25519 key (`<key_path>.mldsa`, mode 0600, created once and kept until
+  a key rotation replaces both halves: ADR-045 Amendment 9 §3).
 - **Protocol.** `BeginJoinRequest.composite_public_key` and `CompleteJoinRequest.composite_signature`
   are additive optional fields. The Agent announces the 1984-byte Ed25519 + ML-DSA-65 key at
   BeginJoin; at CompleteJoin it signs the same bytes as the legacy signature
