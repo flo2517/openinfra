@@ -16498,6 +16498,11 @@ mod tests {
                     .expect("interface");
                 let (_, qdiscs) = run("tc", &["qdisc", "show", "dev", &veth]);
                 assert!(qdiscs.contains("tbf"), "no ceiling on {veth}: {qdiscs}");
+                let (_, filters) = run("tc", &["filter", "show", "dev", &veth, "parent", "ffff:"]);
+                assert!(
+                    filters.contains("police"),
+                    "no egress limit on {veth}: {filters}"
+                );
                 for chain in ["from", "to"] {
                     let chain = format!("{chain}_{veth}");
                     let (found, rules) =

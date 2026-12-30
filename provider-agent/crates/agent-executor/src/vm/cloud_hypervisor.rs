@@ -2498,24 +2498,25 @@ mod tests {
         engine.rate_limit(&handle, 75).await.expect("rate_limit");
 
         let invocations = runner.invocations.lock().expect("invocations lock");
-        assert_eq!(invocations.len(), 1);
-        let (program, args) = &invocations[0];
-        assert_eq!(program, "tc");
+        let commands: Vec<String> = invocations
+            .iter()
+            .map(|(program, args)| format!("{program} {}", args.join(" ")))
+            .collect();
+        // What the VM sends arrives on the tap's ingress: the policer. What it
+        // receives is what the host transmits: the root qdisc.
         assert_eq!(
-            args,
-            &[
-                "qdisc",
-                "replace",
-                "dev",
-                expected_tap.as_str(),
-                "root",
-                "tbf",
-                "rate",
-                "75mbit",
-                "burst",
-                "32768",
-                "latency",
-                "50ms",
+            commands,
+            [
+                format!("tc qdisc replace dev {expected_tap} handle ffff: ingress"),
+                format!(
+                    "tc filter replace dev {expected_tap} parent ffff: protocol all pref 1 \
+                     handle 800::1 u32 match u32 0 0 police rate 75mbit burst 2343750 mtu 65535 \
+                     drop flowid :1"
+                ),
+                format!(
+                    "tc qdisc replace dev {expected_tap} root tbf rate 75mbit burst 32768 \
+                     latency 50ms"
+                ),
             ]
         );
     }
