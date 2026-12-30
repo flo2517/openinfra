@@ -228,6 +228,27 @@ impl RelayLink {
         Ok(())
     }
 
+    /// Makes one gateway's line of a lease end no later than `expires`. A line that already does, or that
+    /// is not held, is left as it is.
+    pub fn end_by(
+        &self,
+        lease: u64,
+        gateway: [u8; 32],
+        expires: i64,
+    ) -> Result<(), RelayWireError> {
+        let mut state = self.state();
+        let Some(held) = state.lines.get_mut(&(lease, gateway)) else {
+            return Ok(());
+        };
+        if held.expires <= expires {
+            return Ok(());
+        }
+        held.expires = expires;
+        let frame = set_frame(held)?;
+        state.send(frame);
+        Ok(())
+    }
+
     /// Ends one gateway's line of a lease.
     pub fn remove(&self, lease: u64, gateway: [u8; 32]) {
         self.state().remove((lease, gateway));
@@ -769,6 +790,26 @@ mod tests {
         setup.link.set_closed(false);
         setup.link.set(line(9, 7)).unwrap();
         assert_eq!(frame(&mut relay).await.unwrap()["op"], "set");
+    }
+
+    #[tokio::test]
+    async fn a_line_can_be_given_an_earlier_end_and_never_a_later_one() {
+        let setup = setup(me());
+        let held = line(9, 7);
+        setup.link.set(held.clone()).unwrap();
+        let mut relay = dial(&setup).await;
+        frame(&mut relay).await.unwrap();
+        let end = held.expires - 600;
+        setup.link.end_by(9, [7; 32], end).unwrap();
+        let sent = frame(&mut relay).await.unwrap();
+        assert_eq!(sent["op"], "set");
+        assert_eq!(sent["line"]["expires"], end);
+        // The same end, a later one and a line that is not held send nothing.
+        setup.link.end_by(9, [7; 32], end).unwrap();
+        setup.link.end_by(9, [7; 32], held.expires).unwrap();
+        setup.link.end_by(9, [8; 32], end).unwrap();
+        setup.link.remove(9, [7; 32]);
+        assert_eq!(frame(&mut relay).await.unwrap()["op"], "remove");
     }
 
     #[tokio::test]

@@ -57,6 +57,9 @@ func (f *fakeChain) PresentKeyAt(_ context.Context, _ string, account [32]byte) 
 		copy(k[:], f.tenantPub)
 		return k, nil
 	}
+	if account == f.consumer {
+		return account, nil // the consumer never changed its key
+	}
 	copy(k[:], f.pub)
 	return k, nil
 }
@@ -181,5 +184,25 @@ func TestWithEverySettingADeclarationOpensTheRoute(t *testing.T) {
 	}
 	if routed := f.app.builder.Routed(); len(routed) != 1 || routed[0] != 7 {
 		t.Fatalf("routed %v, want [7]", routed)
+	}
+}
+
+// TestADeclarationFollowsTheKeyInForce: with the command's own readers, the consumer's new key opens the
+// route after a key change and the replaced key is refused.
+func TestADeclarationFollowsTheKeyInForce(t *testing.T) {
+	f := newFixture(t)
+	next, err := compositesig.GenerateKey(compositesig.Composite65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.chain.tenantPub = next.PublicKey()[:32]
+	d := gateway.IngressDeclaration{Label: "shop", Lease: 7, Port: 443, Genesis: f.genesis,
+		Gateway: f.gwAcct, Revision: 1, Expiry: 1500}
+	if code := f.post(t, d); code == http.StatusNoContent {
+		t.Fatal("a declaration of the replaced key was accepted")
+	}
+	f.tenant = next
+	if code := f.post(t, d); code != http.StatusNoContent {
+		t.Fatalf("a declaration of the key in force answered %d, want 204", code)
 	}
 }

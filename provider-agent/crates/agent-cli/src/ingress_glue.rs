@@ -1020,8 +1020,28 @@ mod relay_tests {
         )
         .unwrap();
         let mut floors = SlotFloors::open(&floors_path).unwrap();
-        assert_eq!(floors.slot_floor(5, 0), 3);
-        assert_eq!(floors.gateway_floor(5, &[0u8; 32]), 3);
+        assert_eq!(
+            floors.slot_floor(
+                5,
+                0,
+                agent_chain::ingress_slots::Signing {
+                    account: [0u8; 32],
+                    signer: [0u8; 32]
+                }
+            ),
+            3
+        );
+        assert_eq!(
+            floors.gateway_floor(
+                5,
+                &[0u8; 32],
+                agent_chain::ingress_slots::Signing {
+                    account: [0u8; 32],
+                    signer: [0u8; 32]
+                }
+            ),
+            3
+        );
         let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").unwrap());
         let relay = RelayLink::listen(
             &folder.path().join("ingress").join("relay.sock"),
@@ -1033,8 +1053,28 @@ mod relay_tests {
         assert_eq!(leases_to_visit(vec![7], &ports, &relay), vec![5, 7]);
         end_lease(5, &relay, &mut ports, &mut floors).unwrap();
         assert_eq!(ports.get(5), None);
-        assert_eq!(floors.slot_floor(5, 0), 0);
-        assert_eq!(floors.gateway_floor(5, &[0u8; 32]), 0);
+        assert_eq!(
+            floors.slot_floor(
+                5,
+                0,
+                agent_chain::ingress_slots::Signing {
+                    account: [0u8; 32],
+                    signer: [0u8; 32]
+                }
+            ),
+            0
+        );
+        assert_eq!(
+            floors.gateway_floor(
+                5,
+                &[0u8; 32],
+                agent_chain::ingress_slots::Signing {
+                    account: [0u8; 32],
+                    signer: [0u8; 32]
+                }
+            ),
+            0
+        );
         assert_eq!(leases_to_visit(vec![7], &ports, &relay), vec![7]);
     }
 
