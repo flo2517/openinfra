@@ -118,3 +118,31 @@ func TestThePartIsPutOnTheLogGrantRoute(t *testing.T) {
 		t.Fatalf("the PUT goes to the log-grant route: %s %s sig=%s", gotMethod, gotPath, gotSig)
 	}
 }
+
+// The draw keeps every record and does not always start from the same one, so no customer is given the
+// first nodes of the listing every time.
+func TestShuffledRecordsKeepEveryRecordAndVaryTheOrder(t *testing.T) {
+	rec := func(b byte) storagerecord.Record { return storagerecord.Record{Account: [32]byte{b}} }
+	in := []storagerecord.Record{rec(1), rec(2), rec(3), rec(4), rec(5), rec(6)}
+	firsts := map[byte]bool{}
+	for i := 0; i < 40; i++ {
+		out, err := shuffledRecords(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen := map[byte]bool{}
+		for _, r := range out {
+			seen[r.Account[0]] = true
+		}
+		if len(seen) != len(in) {
+			t.Fatalf("a draw lost or repeated a record: %v", out)
+		}
+		firsts[out[0].Account[0]] = true
+	}
+	if len(firsts) < 3 {
+		t.Fatalf("40 draws started from only %d different records", len(firsts))
+	}
+	if in[0].Account[0] != 1 {
+		t.Fatal("the draw changed the caller's slice")
+	}
+}

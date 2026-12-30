@@ -119,9 +119,18 @@ func issueLogGrant(ctx context.Context, p logGrantPlan) error {
 		}
 		return putLogGrant(ctx, p, frame, signature)
 	}
-	nodes, err := chooseLogNodes(p.Records, p.Provider, p.Want)
+	// A lease keeps the nodes it already has: the logs written under an earlier grant are on them, and a
+	// renewal or a rerun must not move the lease to other operators. Only a lease with no nodes yet draws.
+	ordered, err := nodesForLease(p)
 	if err != nil {
 		return err
+	}
+	nodes, err := chooseLogNodes(ordered, p.Provider, p.Want)
+	if err != nil {
+		return err
+	}
+	for _, n := range nodes {
+		fmt.Fprintf(os.Stderr, "storage node for this grant: account %x\n", n.Account)
 	}
 	if err := writeLeaseRecord(p, nodes); err != nil {
 		return err
@@ -223,6 +232,44 @@ func putLogGrant(ctx context.Context, p logGrantPlan, frame, signature []byte) e
 // (entry 0, with the genesis it was read under) and the chosen nodes. A record that exists must name this
 // lease, provider, key and genesis; a node set that differs from its last one is appended, and nothing is overwritten
 // or shortened. A rerun that finds the same nodes writes nothing.
+// nodesForLease is the order the grant chooses its nodes from: the nodes the lease record already names, in
+// the record's order, the ones still listed; for a lease with no record of nodes, a random draw of the listing.
+func nodesForLease(p logGrantPlan) ([]storagerecord.Record, error) {
+	if p.RecordPath == "" {
+		return shuffledRecords(p.Records)
+	}
+	if _, err := os.Stat(p.RecordPath); errors.Is(err, os.ErrNotExist) {
+		return shuffledRecords(p.Records)
+	} else if err != nil {
+		return nil, fmt.Errorf("read the lease record %s: %w", p.RecordPath, err)
+	}
+	rec, err := tenantlogs.Load(p.RecordPath)
+	if err != nil {
+		return nil, fmt.Errorf("the lease record %s is not usable, no grant made: %w", p.RecordPath, err)
+	}
+	recorded, err := rec.AllNodes()
+	if err != nil {
+		return nil, err
+	}
+	if len(recorded) == 0 {
+		return shuffledRecords(p.Records)
+	}
+	byAccount := map[string]storagerecord.Record{}
+	for _, r := range p.Records {
+		byAccount[hex.EncodeToString(r.Account[:])] = r
+	}
+	var out []storagerecord.Record
+	for _, n := range recorded {
+		r, listed := byAccount[n.Account]
+		if !listed {
+			fmt.Fprintf(os.Stderr, "note: the node of account %s that holds this lease's logs is not listed now\n", n.Account)
+			continue
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
 func writeLeaseRecord(p logGrantPlan, nodes []storagerecord.Record) error {
 	if p.RecordPath == "" {
 		return errors.New("no lease record path: the record is written before the grant is sent")
