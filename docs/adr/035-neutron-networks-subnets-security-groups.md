@@ -412,11 +412,11 @@ number and no open PR claims it).
 
 Refs #170. Refs #25.
 
-## Amendment 1 (2026-12-30): security groups are enforced on the bridge, with connection state (Proposed)
+## Amendment 1 (2026-12-30): security groups are enforced on the bridge, with connection state (Accepted)
 
-Status: **Proposed**. It waits for the repository owner's decision. The Status section at the top is
-about the original text and is unchanged. No code for this amendment merges before the owner accepts
-it. If accepted, it replaces §3's "Concrete mechanics" points 1 and 3. The fail-closed default, the
+Status: **Accepted** by the repository owner on 2026-12-30 (explicit yes, relayed in-session through the
+coordinator). Code for this amendment may merge now. The Status section at the top is
+about the original text and is unchanged.  If accepted, it replaces §3's "Concrete mechanics" points 1 and 3. The fail-closed default, the
 rule vocabulary and the enforcement on the workload's own interface stay.
 
 ### The problem
