@@ -86,8 +86,16 @@ topup_validators() {
     [[ -f "$pub" ]] || continue
     account="$(tr -d '[:space:]' < "$pub")"
     echo "validator top-up: $(basename "$pub" -public.hex) (account $account) before the next suite"
-    "$repo_root/deployments/scripts/fund-dev-providers.sh" "$account:validator-topup" 2>&1 \
-      | grep -E "verification|funded|short|FAIL|fail" | sed 's/^/  /' || true
+    # A failed top-up stops the run here. The earlier form piped the script
+    # into grep with `|| true`, which hid a failed top-up until the next suite
+    # failed on fees.
+    local out
+    if ! out="$("$repo_root/deployments/scripts/fund-dev-providers.sh" "$account:validator-topup" 2>&1)"; then
+      printf '%s\n' "$out" | sed 's/^/  /' >&2
+      echo "validator top-up failed for $(basename "$pub" -public.hex)" >&2
+      return 1
+    fi
+    printf '%s\n' "$out" | grep -E "verification|funded|short|FAIL|fail" | sed 's/^/  /' || true
   done
 }
 
