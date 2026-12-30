@@ -386,7 +386,7 @@ volumes_before="$(docker volume ls -q | { grep -vE '^[0-9a-f]{64}$' || true; } |
 third_lease="$(grep -oE 'lease[ =:]+[0-9]+' "$work/off-create.txt" | grep -oE '[0-9]+' | head -1 || true)"
 [[ -n "$third_lease" ]] || fail "the new database's order names no lease (see $work/off-create.txt)"
 # The Agent received this order and refused it because of the switch, not for another reason.
-wait_until 180 3 "the Agent refuses the new database because of the switch" bash -c "grep -F 'the database path is not enabled on this Agent' '$agent_dir/start.log' | grep -q 'lease_id=$third_lease'" \
+wait_until 180 3 "the Agent refuses the new database because of the switch" bash -c "grep -F 'managed databases are off on this Agent' '$agent_dir/start.log' | grep -q 'lease_id=$third_lease'" \
   || fail "the Agent did not refuse the new database for the switch (lease $third_lease)"
 sleep 60
 third_status="$("$tenantctl" status --chain "$chain" --lease-id "$third_lease" 2>/dev/null)" \
@@ -399,6 +399,15 @@ if docker ps -aq --filter "label=openinfra.database-name=$third_wid" | grep -q .
 fi
 if [[ "$(docker volume ls -q | { grep -vE '^[0-9a-f]{64}$' || true; } | sort)" != "$volumes_before" ]]; then
   fail "a volume was made for the new database with the switch off"
+fi
+
+log "5c. with the switch off, the held database's own lease is not refused: its customer connects and no refusal names it"
+# The Agent does not deliver a lease again while it holds its record, so this row does not force a delivery: it checks
+# that no refusal names the held lease and that its customer still connects. Row 5 above proves the refusal's text.
+wait_until 180 5 "the customer connects with the switch off" read_row "$customer" \
+  || fail "the customer cannot read its row with the switch off"
+if grep -F 'managed databases are off on this Agent' "$agent_dir/start.log" | grep -q "lease_id=$db_lease"; then
+  fail "the held database's lease (lease $db_lease) is refused with the switch off"
 fi
 
 log "5b. removal is refused while the lease is open"
