@@ -915,8 +915,15 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
         // consumer before the deploy. The spec's commitment already binds the
         // key's bytes. An account whose key is not Ed25519 (sr25519, multisig)
         // cannot match and is refused with that reason.
+        // The key must be the one in force for the consumer. It is read
+        // from the finalized state now: the lease was read at the spec's head, and a read that fails
+        // refuses the spec.
         if !request.tenant_public_key.is_empty() {
-            verify_tenant_key(&request.tenant_public_key, &lease.consumer)?;
+            let signer =
+                agent_chain::rotation::present_key(self.verifier.as_ref(), &lease.consumer)
+                    .await
+                    .map_err(|error| DeployRefusal::from(format!("chain read failed: {error}")))?;
+            verify_tenant_key_in_force(&request.tenant_public_key, &lease.consumer, &signer)?;
         }
 
         // -- The provider's minimum terms, for a workload not yet started: a
@@ -1160,6 +1167,36 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
             prepare.abandoned(lease_id).await;
         }
     }
+}
+
+/// ADR-044 Amendment 10: a spec's composite tenant key is accepted when its Ed25519 half is the key in
+/// force for the lease's consumer. A spec ordered before a key change still carries the account's own half and
+/// is refused with its own reason: the customer orders again. The key bytes are returned for the record.
+pub fn verify_tenant_key_in_force(
+    key: &[u8],
+    consumer: &[u8; 32],
+    signer: &[u8; 32],
+) -> Result<Vec<u8>, String> {
+    let set = agent_core::composite::ParamSet::of_public_key(key).map_err(|_| {
+        format!(
+            "tenant_public_key is {} bytes, not a composite public key",
+            key.len()
+        )
+    })?;
+    if set != agent_core::composite::ParamSet::Composite65 {
+        return Err("tenant_public_key is not the Ed25519 + ML-DSA-65 composite key".into());
+    }
+    if key[..32] == signer[..] {
+        return Ok(key.to_vec());
+    }
+    if key[..32] == consumer[..] {
+        return Err(
+            "the tenant key was replaced after this spec was ordered: the spec carries the account's \
+             old key, so order again"
+                .into(),
+        );
+    }
+    Err("tenant_public_key's Ed25519 half is not the key in force for the lease's consumer".into())
 }
 
 /// ADR-057 Amendment 4, rule 5: the spec's tenant key must be the composite
@@ -3201,8 +3238,48 @@ mod tests {
 
 #[cfg(test)]
 mod tenant_key_tests {
-    use super::verify_tenant_key;
+    use super::{verify_tenant_key, verify_tenant_key_in_force};
     use agent_core::composite::{CompositeKeyPair, ParamSet};
+
+    #[test]
+    fn a_spec_under_the_key_in_force_is_accepted() {
+        let pair = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let key = pair.public_key();
+        let consumer = [0x22u8; 32];
+        let signer: [u8; 32] = key[..32].try_into().unwrap();
+        assert_eq!(
+            verify_tenant_key_in_force(&key, &consumer, &signer).unwrap(),
+            key
+        );
+    }
+
+    #[test]
+    fn a_spec_ordered_before_a_key_change_is_refused_with_its_own_reason() {
+        // The account's own key carried the spec; the consumer has since rotated to another key.
+        let pair = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let key = pair.public_key();
+        let consumer: [u8; 32] = key[..32].try_into().unwrap();
+        let new_key = [0x99u8; 32];
+        let err = verify_tenant_key_in_force(&key, &consumer, &new_key).unwrap_err();
+        assert!(
+            err.contains("replaced after this spec was ordered"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_spec_under_neither_the_account_nor_the_key_in_force_is_refused() {
+        let pair = CompositeKeyPair::generate(ParamSet::Composite65).unwrap();
+        let err =
+            verify_tenant_key_in_force(&pair.public_key(), &[1u8; 32], &[2u8; 32]).unwrap_err();
+        assert!(err.contains("not the key in force"), "{err}");
+    }
+
+    #[test]
+    fn a_key_of_the_wrong_length_is_refused_in_force_too() {
+        let err = verify_tenant_key_in_force(&[1u8; 40], &[0u8; 32], &[0u8; 32]).unwrap_err();
+        assert!(err.contains("not a composite public key"), "{err}");
+    }
 
     #[test]
     fn a_composite_key_whose_ed25519_half_is_the_consumer_is_accepted() {
