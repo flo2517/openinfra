@@ -2,5 +2,5 @@
 // The runtime's declared versions (read from its metadata, ADR-062 §5). The preflight
 // refuses to sign against any other pair.
 
-export const SPEC_VERSION = 48;
-export const TRANSACTION_VERSION = 29;
+export const SPEC_VERSION = 49;
+export const TRANSACTION_VERSION = 30;

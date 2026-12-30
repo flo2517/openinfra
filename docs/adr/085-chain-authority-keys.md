@@ -129,3 +129,29 @@ Given on 2026-12-30 with the acceptance, each as recommended:
 upgrade reads the two present lists from the chain, and governance then admits an operator account for each place. The
 number of the list starts at zero on a chain whose voters never changed. On a chain that went through a recovery, the
 upgrade has to be given the number that the nodes count.
+
+## Amendment 1: what the pallet does
+
+Status: Proposed, 2026-12-30. In force from runtime version 49 (`pallet-authorities`, index 28).
+
+1. **Governance adopts the present authorities with one call.** The upgrade changes no list. `adopt` names the operator of
+   each authority, repeats the keys the chain has now, and gives the number the nodes count for the list of voters. The
+   call fails when a key differs. The command reads that number from the proposer's own node, and each member's command
+   refuses to approve or to execute a proposal whose number differs from its own node's. Until `adopt` has passed, no key
+   can be replaced. Governance can repeat it to correct an operator or the number.
+2. **A used key never comes back**, for any place and in either of its two roles. The chain keeps every replaced or removed
+   key for good, not only those of the lists it keeps. The lists themselves are kept for the last 64 changes: a double vote
+   on an older list is no longer taken.
+3. **A change applies with the next block.** That block gives both consensus pallets the new list and moves the number.
+   Several calls in one block make one change. The voters take over once the old list has finalized that block. A later
+   change of the same authority starts from the list as it then is, so a removal is never undone by a replacement made
+   before it.
+4. **An operator waits one hour** between two replacements.
+5. **After a recovery** the places are empty again: the recovery runtime replaces both lists, retires the keys that
+   are no longer on them, and drops a change that waited. Governance then adopts the new authorities, with the number the nodes count
+   since.
+6. **The proof of a double vote is sent by hand.** The node that sees one writes the proof to its log, and anyone sends it
+   with `networkvalidator authority report-double-vote`. It costs nothing when the proof holds.
+7. **An operator account signs for itself.** The present key of an identity that rotated (ADR-049 Amendment 6) and a retired
+   key cannot be named as an operator, and no identity rotates onto an operator's account. An operator that rotated its key
+   signs through its identity as everywhere else.

@@ -283,6 +283,10 @@ fn an_old_storage_streak_is_no_breach() {
     let node = id(1);
     chain(std::slice::from_ref(&node)).execute_with(|| {
         register_provider(&node);
+        assert_ok!(ProviderRegistry::bond_stake(
+            signed(&node),
+            MinProviderStake::get()
+        ));
         for dimension in [ScoreDimension::Storage, ScoreDimension::Compute] {
             for round in 100..103_u64 {
                 pallet_network_validator::Rounds::<Runtime>::insert(

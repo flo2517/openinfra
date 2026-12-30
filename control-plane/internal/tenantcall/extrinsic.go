@@ -166,10 +166,10 @@ func init() {
 // neverCarriesCall reports whether no call of a pallet can contain another call
 // on a runtime with a block reader: the spec 32 list, plus the pallets added
 // since whose calls take plain values, each from the spec it joins at: the mesh
-// (22), bucket storage (23), the queue registry (24), the write epoch (25)
-// and the gateways (26).
+// (22), bucket storage (23), the queue registry (24), the write epoch (25),
+// the gateways (26) and the authorities (28).
 func neverCarriesCall(spec uint32, pallet uint8) bool {
-	return neverCarriesCall32_21[pallet] || (pallet == 22 && spec >= 37) || (pallet >= 23 && pallet <= 26 && spec >= 38)
+	return neverCarriesCall32_21[pallet] || (pallet == 22 && spec >= 37) || (pallet >= 23 && pallet <= 26 && spec >= 38) || (pallet == 28 && spec >= 49)
 }
 
 // isBare reports whether a raw extrinsic is a bare (unsigned) one: the length
@@ -187,7 +187,7 @@ func isBare(raw []byte) bool {
 // blockReaderRow reports the rows whose block reader has the pallet list above:
 // spec 32 and 33 with tx 21 (the list is the same; #720 changes no call).
 func blockReaderRow(spec, tx uint32) bool {
-	return (tx == 21 && (spec == 32 || spec == 33)) || (tx == 22 && (spec == 34 || spec == 35)) || (tx == 23 && spec == 36) || (tx == 24 && spec == 37) || (tx == 25 && spec == 38) || (tx == 26 && (spec == 39 || spec == 40 || spec == 41)) || (tx == 27 && (spec == 42 || spec == 43)) || (tx == 28 && spec == 44) || (tx == 29 && (spec == 45 || spec == 46 || spec == 47 || spec == 48))
+	return (tx == 21 && (spec == 32 || spec == 33)) || (tx == 22 && (spec == 34 || spec == 35)) || (tx == 23 && spec == 36) || (tx == 24 && spec == 37) || (tx == 25 && spec == 38) || (tx == 26 && (spec == 39 || spec == 40 || spec == 41)) || (tx == 27 && (spec == 42 || spec == 43)) || (tx == 28 && spec == 44) || (tx == 29 && (spec == 45 || spec == 46 || spec == 47 || spec == 48)) || (tx == 30 && spec == 49)
 }
 
 // ReadBlockFor turns a block's raw extrinsics into the reader's input for one

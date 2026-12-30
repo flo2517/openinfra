@@ -149,11 +149,16 @@ impl<AccountId, BlockNumber: Default> AvailabilityRoundOracle<AccountId, BlockNu
 /// `(amount_actually_slashed, force_suspended)`.
 pub trait ProviderStakeSlasher<AccountId, Balance> {
     fn slash(provider: &AccountId, amount: Balance) -> (Balance, bool);
+    /// Whether [`Self::slash`] would find anything to take.
+    fn has_bond(provider: &AccountId) -> bool;
 }
 
 impl<AccountId, Balance: Default> ProviderStakeSlasher<AccountId, Balance> for () {
     fn slash(_: &AccountId, _: Balance) -> (Balance, bool) {
         (Balance::default(), false)
+    }
+    fn has_bond(_: &AccountId) -> bool {
+        false
     }
 }
 
@@ -386,6 +391,8 @@ pub mod pallet {
         AppealWindowNotElapsed,
         /// The provider cannot pay [`Config::AppealDeposit`].
         InsufficientFreeBalance,
+        /// The provider has no bond, so no penalty can be opened against it.
+        NoBond,
     }
 
     #[pallet::call]
@@ -408,6 +415,10 @@ pub mod pallet {
             ensure!(
                 !PendingSlashes::<T>::contains_key((&provider, dimension)),
                 Error::<T>::SlashAlreadyPending
+            );
+            ensure!(
+                T::ProviderStakeSlasher::has_bond(&provider),
+                Error::<T>::NoBond
             );
 
             let last_slashed = LastSlashedRound::<T>::get((&provider, dimension));
