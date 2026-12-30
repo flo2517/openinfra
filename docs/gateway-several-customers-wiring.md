@@ -1,7 +1,8 @@
-# Several customers on one port: the wiring (proposed)
+# Several customers on one port: the wiring (accepted)
 
-Status: proposed, not in code. It sets out how the gateway command must change for the rules in
-`gateway-several-customers.md`. Nothing here is in force, and nothing listens publicly.
+Status: Accepted (2026-12-30, under the project owner's delegation for PRs), after security cleared it at eacc4340.
+It sets out how the gateway command must change for the rules in `gateway-several-customers.md`. The code
+is not in this document; nothing here opens a public listener, and nothing listens publicly.
 
 ## What the command does today
 
