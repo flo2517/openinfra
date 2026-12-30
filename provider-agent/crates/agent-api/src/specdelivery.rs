@@ -122,6 +122,18 @@ pub trait DatabaseAdmission: Send + Sync {
     fn accepting_new(&self) -> bool {
         true
     }
+
+    /// Whether this lease already holds a served database here: its record is kept, its container is
+    /// known and it is not withdrawn. Only such a delivery is answered while new databases are closed
+    /// (the switch is off, or a prerequisite is missing); it is then served from the record and nothing
+    /// is created. No default: an admission that wraps another one must pass the question on.
+    fn serves_held(&self, block: &DatabaseBlock, lease: &VerifiedDatabaseLease) -> bool;
+
+    /// The refusal of a new database while `accepting_new` is false. Says why it is closed.
+    fn closed_reason(&self) -> String {
+        "new managed databases are refused while a prerequisite is missing (ADR-058): nothing was created"
+            .into()
+    }
 }
 
 /// The decision for a spec's database block. `None` in the spec means nothing to decide. A block
@@ -146,11 +158,12 @@ pub async fn decide_database_block(
              enabled on this Agent, so nothing was created"
                 .into(),
         ),
-        (Some(admission), Some(_)) if !admission.accepting_new() => Err(
-            "new managed databases are refused while a prerequisite is missing (ADR-058): nothing \
-             was created"
-                .into(),
-        ),
+        // A closed admission refuses a new database, but serves a held one from its record.
+        (Some(admission), Some(block))
+            if !admission.accepting_new() && !admission.serves_held(block, lease) =>
+        {
+            Err(admission.closed_reason())
+        }
         (Some(admission), Some(block)) => admission.admit(block, lease, secrets).await.map(Some),
     }
 }
@@ -1815,6 +1828,9 @@ mod tests {
         async fn withdraw(&self, _lease: &VerifiedDatabaseLease) -> Result<(), String> {
             Ok(())
         }
+        fn serves_held(&self, _block: &DatabaseBlock, _lease: &VerifiedDatabaseLease) -> bool {
+            false
+        }
         fn accepting_new(&self) -> bool {
             false
         }
@@ -1869,6 +1885,91 @@ mod tests {
         assert!(!lease_is_active(&lease, head_number));
     }
 
+    /// ADR-058, switch off: the admission takes no new database, and serves a held one from its record.
+    struct SwitchOffFake {
+        admitted: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl DatabaseAdmission for SwitchOffFake {
+        async fn admit(
+            &self,
+            _block: &DatabaseBlock,
+            _lease: &VerifiedDatabaseLease,
+            _secrets: &[crate::proto::SecretFile],
+        ) -> Result<AdmittedDatabase, String> {
+            self.admitted
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(AdmittedDatabase {
+                created_here: false,
+                container_id: "managed-held".to_string(),
+            })
+        }
+        async fn withdraw(&self, _lease: &VerifiedDatabaseLease) -> Result<(), String> {
+            Ok(())
+        }
+        fn accepting_new(&self) -> bool {
+            false
+        }
+        fn serves_held(&self, _block: &DatabaseBlock, lease: &VerifiedDatabaseLease) -> bool {
+            lease.lease_id == "lease-held"
+        }
+        fn closed_reason(&self) -> String {
+            "managed databases are off on this Agent (ADR-058): nothing was created".into()
+        }
+    }
+
+    fn switch_off_lease(lease_id: &str) -> VerifiedDatabaseLease {
+        VerifiedDatabaseLease {
+            lease_id: lease_id.to_string(),
+            workload_id: "switch-off-workload".to_string(),
+            tenant: agent_core::TenantAccount::from_committed_lease([0x55; 32]),
+            lease_end_unix: i64::MAX,
+            lease_active: true,
+            resource_hash: [0x66; 32],
+        }
+    }
+
+    #[tokio::test]
+    async fn dp_switch_off_serves_a_held_database_and_refuses_a_new_one() {
+        let admission = SwitchOffFake {
+            admitted: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let block = DatabaseBlock::default();
+
+        // A held lease is answered from its record: the admission is asked, and its container comes back.
+        let held = decide_database_block(
+            Some(&admission),
+            Some(&block),
+            &switch_off_lease("lease-held"),
+            &[],
+        )
+        .await
+        .expect("a held database is served with the switch off")
+        .expect("its container");
+        assert_eq!(held.container_id, "managed-held");
+        assert!(!held.created_here);
+        assert_eq!(
+            admission.admitted.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        // A lease that holds nothing is refused with the switch off, and nothing is admitted.
+        let refused = decide_database_block(
+            Some(&admission),
+            Some(&block),
+            &switch_off_lease("lease-new"),
+            &[],
+        )
+        .await
+        .expect_err("a new database is refused with the switch off");
+        assert!(refused.contains("managed databases are off"), "{refused}");
+        assert_eq!(
+            admission.admitted.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+
     /// The managed database's admission in the delivery test: it names one container.
     struct FakeAdmission;
 
@@ -1887,6 +1988,9 @@ mod tests {
         }
         async fn withdraw(&self, _lease: &VerifiedDatabaseLease) -> Result<(), String> {
             Ok(())
+        }
+        fn serves_held(&self, _block: &DatabaseBlock, _lease: &VerifiedDatabaseLease) -> bool {
+            false
         }
     }
 

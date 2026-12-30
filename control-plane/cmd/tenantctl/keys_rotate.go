@@ -26,11 +26,11 @@ import (
 // read back before the call is sent. The old keystore is never deleted. Rerunning finishes an unfinished rotation or
 // says it is done.
 
-// The rotation's amounts, as the runtime has them: blockchain/runtime RotationFee and RotationFloat. Both are provisional
-// until the owner confirms them (ADR-049 Amendment 6).
+// The rotation's amounts, as the runtime has them: blockchain/runtime RotationFee and RotationFloat. The burn is provisional
+// until the owner confirms it (ADR-049 Amendment 6).
 const (
 	rotationBurn  = 10
-	rotationFloat = 100
+	rotationFloat = 250
 )
 
 // rotationDeadlineSeconds is how long a submitted rotation can land: the runtime's deadline is 200 blocks, about ten
@@ -97,7 +97,7 @@ func rotationCostText(balance uint64) string {
 	fmt.Fprintf(&b, "the rotation burns %d from it, and moves up to %d to the new key for its fees (what is there, if less).\n",
 		rotationBurn, rotationFloat)
 	b.WriteString("the old key's balance returns to the account, except at the first rotation.\n")
-	b.WriteString("the amounts are provisional until the owner confirms them (ADR-049 Amendment 6).\n")
+	b.WriteString("the burn is provisional until the owner confirms it (ADR-049 Amendment 6).\n")
 	return b.String()
 }
 
