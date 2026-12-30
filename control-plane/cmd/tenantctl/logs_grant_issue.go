@@ -190,11 +190,11 @@ func issueLogGrant(ctx context.Context, p logGrantPlan) error {
 	for _, n := range nodes {
 		cp.Nodes = append(cp.Nodes, logGrantNode{Account: hex.EncodeToString(n.Account[:]), Address: n.Address})
 	}
-	// SG128: a renewal replaces the copy, so the nodes the copy named before stay in it: the logs written under
+	// A renewal replaces the copy, so the nodes the copy named before stay in it: the logs written under
 	// the earlier grant are on those nodes, and their addresses must not be lost with the old copy.
 	if prior, found, err := readGrantCopy(p.CopyPath); err != nil {
 		return err
-	} else if found {
+	} else if found && prior.Lease == cp.Lease && prior.Genesis == cp.Genesis {
 		cp.Nodes = mergeCopyNodes(prior.Nodes, cp.Nodes)
 	}
 	blob, err := json.Marshal(cp)
@@ -363,16 +363,18 @@ func grantStreams(mask uint8) uint8 {
 }
 
 // mergeCopyNodes keeps every node of the earlier copy, in its order, and adds the nodes of the new grant that it
-// did not name. A node is the same when its account is the same.
+// did not name. A node is the same when its account is the same; its address is then the new grant's, because a
+// node may have moved since.
 func mergeCopyNodes(earlier, current []logGrantNode) []logGrantNode {
-	seen := make(map[string]bool, len(earlier)+len(current))
+	at := make(map[string]int, len(earlier)+len(current))
 	merged := make([]logGrantNode, 0, len(earlier)+len(current))
 	for _, group := range [][]logGrantNode{earlier, current} {
 		for _, n := range group {
-			if seen[n.Account] {
+			if i, seen := at[n.Account]; seen {
+				merged[i] = n
 				continue
 			}
-			seen[n.Account] = true
+			at[n.Account] = len(merged)
 			merged = append(merged, n)
 		}
 	}
