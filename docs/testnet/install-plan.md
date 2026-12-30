@@ -244,3 +244,31 @@ public chain cannot start with a test stack's clocks. So a rehearsal with short 
 cannot use `export-spec.sh` as it stands. It needs either a separate rehearsal-only export (a
 code change for security) or a development chain, which differs in more than the window
 length.
+
+## Two rehearsal chains: what differs (30 December)
+
+The rehearsal has two halves. Half A runs the real spec (public export, runtime 47,
+production node). Half B runs a short-window development chain (fast-governance node). A
+setting that differs between the two is listed here, so no result of one half is taken for
+the other without saying so.
+
+| Setting | Half A: public spec | Half B: short-window dev chain |
+|---|---|---|
+| Chain name (`system_chain`) | OpenInfra Public Testnet | a dev name (OpenInfra Development or Local Testnet) |
+| Node binary | production build, no test clocks | `--features fast-governance` build (test clocks) |
+| Voting period | 3 h of blocks (`GOVERNANCE_VOTING_PERIOD_BLOCKS`) | 30 blocks (`fast-governance`) |
+| Execution delay | 1 day (`GOVERNANCE_EXECUTION_DELAY_BLOCKS`) | 5 blocks |
+| Spec export | `export-spec.sh`, with the mailbox list, boot nodes (WebSocket) and a new chain nonce | not exported: built from the dev genesis |
+| Governance members | six keys in genesis `Members` (`governance-members.txt`) | the same six keys, or the dev members (to be stated when run) |
+| Proposing and voting | `networkvalidator governance` only, one member's key each | `controlplane-admin` (dev names accepted) or the same `networkvalidator governance` |
+| On-chain scheduling flag | off at genesis, changed only by a governance vote | the same rule; the dev tool may flip it |
+| First provider verified | a governance `set_status` vote | the same rule |
+| Fees and runtime | runtime 47 (about 210 units free per order) | runtime 47 |
+
+Commissioning time on the public spec: the two proposals run at the same time (a validator
+may hold four open proposals), so about one day plus three hours. The short-window chain
+shows the same order of steps in a few minutes; it does not show the real durations.
+
+**Independence, stated plainly.** In this level-one rehearsal all six governance members are
+Florian's own keys, on his own machines. A vote of six here proves the mechanism, not that
+six independent people agreed. Real commissioning needs members who hold their own keys.
