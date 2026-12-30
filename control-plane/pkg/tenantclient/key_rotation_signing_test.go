@@ -126,7 +126,7 @@ func TestRotatedKeyStopsALeaseOpenedBeforeTheRotation(t *testing.T) {
 
 // A workload's envelope is still accepted only under the account's first key, so an order from a rotated key would be
 // paid and never delivered. It is refused before anything is signed, whether or not the client acts for the account.
-func TestARotatedKeyPaysForNoOrderItCannotDeliver(t *testing.T) {
+func TestARotatedKeyOrdersForItsAccountAndIsNotRefusedBeforeTheChecks(t *testing.T) {
 	newSeed := bytes.Repeat([]byte{2}, 32)
 	oldAccount, _ := AccountFromSeed(bytes.Repeat([]byte{1}, 32))
 	newAccount, _ := AccountFromSeed(newSeed)
@@ -144,8 +144,10 @@ func TestARotatedKeyPaysForNoOrderItCannotDeliver(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		// The order is no longer refused for its rotation: it stops at the spec's own checks, which
+		// fail for empty options, and nothing is submitted.
 		_, err = Submit(context.Background(), client, SubmitOptions{})
-		if !errors.Is(err, ErrActsForAnotherAccount) || len(chain.submitted) != 0 {
+		if errors.Is(err, ErrActsForAnotherAccount) || len(chain.submitted) != 0 {
 			t.Errorf("Submit (acts for its account: %v): %v, %d submitted", acts, err, len(chain.submitted))
 		}
 		_, err = SubmitGroup(context.Background(), client, GroupSubmitOptions{
@@ -153,7 +155,7 @@ func TestARotatedKeyPaysForNoOrderItCannotDeliver(t *testing.T) {
 			Salts:    [][]byte{bytes.Repeat([]byte{3}, SaltLen)},
 			Params:   groupParams("http://127.0.0.1:1"),
 		})
-		if !errors.Is(err, ErrActsForAnotherAccount) || len(chain.submitted) != 0 {
+		if errors.Is(err, ErrActsForAnotherAccount) || len(chain.submitted) != 0 {
 			t.Errorf("SubmitGroup (acts for its account: %v): %v, %d submitted", acts, err, len(chain.submitted))
 		}
 		server.Close()

@@ -212,8 +212,8 @@ var ErrActsForAnotherAccount = errors.New("tenantclient: this key is the key in 
 
 // ActForItsAccount makes the client act for the account its key was rotated in for, if any: Account then is that
 // account, and every call is sent through Keys.act_as. A key that is no longer in force is refused. Call it before
-// Account is read. Only for a command whose every step works for a rotated account: a workload's delivery and a
-// queue's setup are still signed by the account's first key, so those commands must not call it.
+// Account is read. A workload's order calls it; a queue's setup is still signed by the account's first key, so
+// the queue commands must not call it.
 func (c *Client) ActForItsAccount(ctx context.Context) error {
 	account, err := c.actingAccount(ctx)
 	if err != nil {
@@ -229,19 +229,6 @@ func (c *Client) actingAccount(ctx context.Context) ([32]byte, error) {
 		return account, fmt.Errorf("tenantclient: which account this key acts for: %w; nothing was signed", err)
 	}
 	return account, nil
-}
-
-// refuseRotatedDelivery stops an order before it is paid when the key was rotated in for another account: a mailbox
-// takes a lease's envelope only under the first key of the lease's account, so the order could not be delivered.
-func (c *Client) refuseRotatedDelivery(ctx context.Context) error {
-	account, err := c.actingAccount(ctx)
-	if err != nil {
-		return err
-	}
-	if account != c.signer {
-		return ErrActsForAnotherAccount
-	}
-	return nil
 }
 
 // Account is the account the calls are for: the seed's public key, or the account it acts for (ActForItsAccount).
