@@ -511,7 +511,7 @@ and runs once.
 
 ## Amendment 7: the reward waits while the escrows are paused
 
-Status: Proposed, 2026-12-30. In force from runtime version 48.
+Status: Accepted, 2026-12-30, by the coordinator under the repository owner's delegation. In force from runtime version 48.
 
 §4 settles the reward once the payer can no longer contest the escrow. The payer's window stops while the
 escrows are paused and starts again when the pause ends (ADR-029). The reward now follows the same

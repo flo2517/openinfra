@@ -457,7 +457,7 @@ slashed for it: it loses only the income it did not earn (ADR-029 Amendment 2).
 
 ## Amendment 2 (2026-12-30): which rounds count, and when an appeal ends
 
-Status: Proposed, 2026-12-30. In force from runtime version 48. Changes §3, §4 and §6.
+Status: Accepted, 2026-12-30, by the coordinator under the repository owner's delegation. In force from runtime version 48. Changes §3, §4 and §6.
 
 ### Rounds
 

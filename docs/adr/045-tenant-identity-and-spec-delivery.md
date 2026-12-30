@@ -1033,7 +1033,7 @@ provider receives nothing; a paused escrow is refundable later; a disputed one i
 
 ## Amendment 13: a started lease that was never confirmed is its provider's to give up
 
-Status: Proposed, 2026-12-30. In force from runtime version 48. Changes who may call `abandon_unstarted_lease` (ADR-038 §2).
+Status: Accepted, 2026-12-30, by the coordinator under the repository owner's delegation. In force from runtime version 48. Changes who may call `abandon_unstarted_lease` (ADR-038 §2).
 
 The call still needs a scheduled lease, no confirmation of the deployment, and `DeploymentTimeout` blocks
 since the order. What it does now depends on the lease:

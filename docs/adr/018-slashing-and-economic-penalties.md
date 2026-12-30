@@ -206,7 +206,7 @@ provider's score and for one that lowers it. In force from runtime version 46.
 
 ## Amendment 4: no way back without a bond
 
-Status: Proposed, 2026-12-30. In force from runtime version 48.
+Status: Accepted, 2026-12-30, by the coordinator under the repository owner's delegation. In force from runtime version 48.
 
 `reinstate` refuses a validator whose bond is zero (`InsufficientStake`). A penalty that takes the
 whole bond leaves nothing that answers for the next score. Such a validator leaves (`request_exit`,

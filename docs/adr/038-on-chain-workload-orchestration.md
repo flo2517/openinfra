@@ -875,7 +875,7 @@ ADR-056 §1 says the group's spec is tenant-signed, and ADR-045 §3–§4 makes 
 
 ## Amendment 3: who is in the list of providers
 
-Status: Proposed, 2026-12-30. In force from runtime version 48.
+Status: Accepted, 2026-12-30, by the coordinator under the repository owner's delegation. In force from runtime version 48.
 
 A provider is in `SchedulableProviders` while it is active and has an offer, whatever part of the offer is
 reserved. One that lowers its offer below what its leases already hold stays in the list and is passed
