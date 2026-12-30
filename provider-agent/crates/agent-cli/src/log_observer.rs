@@ -36,15 +36,16 @@ pub const RETRY_MAX: Duration = Duration::from_secs(180);
 pub trait LogSink: Send {
     fn stop(self: Box<Self>);
 
-    /// Set for a session whose grant is under a replaced key (ADR-044 Amendment 10): it ends when that
-    /// key's period is over.
-    fn replaced(&self) -> Option<&Replaced> {
+    /// The key that signed the session's grant (ADR-044 Amendment 10): once it is replaced, the session
+    /// ends with that key's period. The key can be replaced while the session runs, so every session with
+    /// a grant has one.
+    fn signed_by(&self) -> Option<&SignedBy> {
         None
     }
 }
 
-/// A session under a replaced key. `still_open` says whether the key may still sign here, read now.
-pub struct Replaced {
+/// The key a session's grant is signed by. `still_open` says whether it may still sign here.
+pub struct SignedBy {
     pub lease_id: u64,
     pub still_open: Arc<dyn Fn() -> bool + Send + Sync>,
 }
@@ -125,8 +126,8 @@ impl LogObserver {
     pub fn check_replaced(&self) {
         for key in self.registry.running_keys() {
             let Some(Some((lease_id, still_open))) = self.registry.with_running(&key, |sink| {
-                sink.replaced()
-                    .map(|replaced| (replaced.lease_id, Arc::clone(&replaced.still_open)))
+                sink.signed_by()
+                    .map(|key| (key.lease_id, Arc::clone(&key.still_open)))
             }) else {
                 continue;
             };
@@ -402,15 +403,15 @@ mod tests {
 
     struct ReplacedSink {
         stops: Arc<AtomicUsize>,
-        replaced: Replaced,
+        signed_by: SignedBy,
     }
 
     impl LogSink for ReplacedSink {
         fn stop(self: Box<Self>) {
             self.stops.fetch_add(1, Ordering::SeqCst);
         }
-        fn replaced(&self) -> Option<&Replaced> {
-            Some(&self.replaced)
+        fn signed_by(&self) -> Option<&SignedBy> {
+            Some(&self.signed_by)
         }
     }
 
@@ -442,7 +443,7 @@ mod tests {
                     self.sessions.fetch_add(1, Ordering::SeqCst);
                     Ok(Some(Box::new(ReplacedSink {
                         stops,
-                        replaced: Replaced {
+                        signed_by: SignedBy {
                             lease_id: 5,
                             still_open: Arc::new(move || open.load(Ordering::SeqCst)),
                         },

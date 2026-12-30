@@ -6,6 +6,9 @@
 //! under the old key (fail closed). When the key in force changes, the digests applied under the previous
 //! key become that change's record, and its period runs from the first sight of the change (see
 //! [`crate::key_change_period`]). If the chain gives the block of the change, a later version may use it.
+//!
+//! The chain never gives a replaced key back to an account. So a read that shows one comes from an older
+//! head than the last read, and is an error: taken as a change, it would start a second period for that key.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -21,7 +24,7 @@ struct AccountRecord {
     current_key: Option<[u8; 32]>,
     /// Digests of the deliveries applied under `current_key`.
     applied_under_current: BTreeSet<[u8; 32]>,
-    /// Replaced keys, each with its period and its applied digests.
+    /// Replaced keys, each with its period and, while that is open, its applied digests.
     changes: Vec<KeyChange>,
 }
 
@@ -69,7 +72,7 @@ impl KeyChangeStore {
     }
 
     /// The standing of `signer` for `account`, as the key in force and the finalized `head` show it now. A
-    /// key that is not the key in force needs an open period; with no head, no period is taken to be open.
+    /// key that is not the key in force needs an open period. With no head that is not known: an error.
     pub fn standing(
         &self,
         account: &[u8; 32],
@@ -82,7 +85,7 @@ impl KeyChangeStore {
             return Ok(Standing::Current);
         }
         let Some(head) = head else {
-            return Ok(Standing::Closed);
+            return Err("the finalized head cannot be read".into());
         };
         let open = self.observe(account, key_in_force, head, now)?;
         Ok(match open.iter().find(|change| change.old_key == *signer) {
@@ -118,7 +121,8 @@ impl KeyChangeStore {
 
     /// Takes the key in force of `account` as read now. A different key from the last one seen starts a
     /// change, whose record takes the digests applied under the old key. Returns the changes whose period
-    /// is still open at `head` and `now`; their high-water marks are saved.
+    /// is still open at `head` and `now`; their high-water marks are saved, and the digests of the closed
+    /// ones are dropped.
     pub fn observe(
         &self,
         account: &[u8; 32],
@@ -129,6 +133,9 @@ impl KeyChangeStore {
         let _guard = self.guard();
         let mut record = self.load(account)?;
         let mut dirty = false;
+        if record.changes.iter().any(|c| c.old_key == *key_in_force) {
+            return Err("the key read was already replaced: it comes from an older head".into());
+        }
         match record.current_key {
             None => {
                 record.current_key = Some(*key_in_force);
@@ -148,6 +155,9 @@ impl KeyChangeStore {
             let before = change.high_water_unix;
             if change.observe(now, head) == Period::Open {
                 open.push(change.clone());
+            } else if !change.applied.is_empty() {
+                change.applied.clear();
+                dirty = true;
             }
             dirty |= change.high_water_unix != before;
         }
@@ -297,7 +307,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_key_and_an_unread_head_are_closed() {
+    fn an_unknown_key_is_closed_and_an_unread_head_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let store = KeyChangeStore::new(dir.path());
         store.observe(&ACCOUNT, &NEW, 510, T0).unwrap();
@@ -305,10 +315,35 @@ mod tests {
             store.standing(&ACCOUNT, &NEW, &OLD, Some(510), T0).unwrap(),
             Standing::Closed
         );
+        assert!(store.standing(&ACCOUNT, &NEW, &OLD, None, T0).is_err());
+    }
+
+    #[test]
+    fn a_replaced_key_read_again_from_an_older_head_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = KeyChangeStore::new(dir.path());
+        store.observe(&ACCOUNT, &OLD, 500, T0).unwrap();
+        store.record_applied(&ACCOUNT, &OLD, b"log grant").unwrap();
+        store.observe(&ACCOUNT, &NEW, 510, T0).unwrap();
+        assert!(store.observe(&ACCOUNT, &OLD, 509, T0 + 60).is_err());
+        let open = store.observe(&ACCOUNT, &NEW, 511, T0 + 120).unwrap();
+        assert_eq!(open.len(), 1);
         assert_eq!(
-            store.standing(&ACCOUNT, &NEW, &OLD, None, T0).unwrap(),
-            Standing::Closed
+            (open[0].changed_at_block, open[0].first_seen_unix),
+            (510, T0)
         );
+    }
+
+    #[test]
+    fn a_closed_period_keeps_no_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = KeyChangeStore::new(dir.path());
+        store.observe(&ACCOUNT, &OLD, 500, T0).unwrap();
+        store.record_applied(&ACCOUNT, &OLD, b"log grant").unwrap();
+        store.observe(&ACCOUNT, &NEW, 510, T0).unwrap();
+        let end = 510 + key_change_period::PERIOD_BLOCKS;
+        assert!(store.observe(&ACCOUNT, &NEW, end, T0).unwrap().is_empty());
+        assert!(store.load(&ACCOUNT).unwrap().changes[0].applied.is_empty());
     }
 
     #[test]
