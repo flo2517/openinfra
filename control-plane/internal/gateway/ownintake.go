@@ -129,8 +129,10 @@ type OwnIntake struct {
 	verified map[string]bool
 
 	mu       sync.Mutex
-	lookups  map[string][]time.Time // DN31: lookup starts per account, the last minute
-	inflight chan struct{}          // DN31: lookups running now
+	lookups  map[string][]time.Time   // DN31: lookup starts per account, the last minute
+	inflight chan struct{}            // DN31: lookups running now
+	keyReads map[[32]byte][]time.Time // DN66: chain reads per declared key, the last minute
+	allReads []time.Time              // DN66: chain reads of all keys, the last minute
 	// decideMu serializes the decision: the count of pairs, the open or replace of the name,
 	// and the record of the floor happen as one step (DN35). Network lookups run outside it.
 	decideMu sync.Mutex
@@ -241,7 +243,8 @@ func NewOwnIntake(cfg OwnIntakeConfig) (*OwnIntake, error) {
 		return nil, ErrOwnIntakeConfig
 	}
 	in := &OwnIntake{cfg: cfg, revisions: map[string]ownRev{}, decls: map[string]ownDecl{},
-		lookups: map[string][]time.Time{}, inflight: make(chan struct{}, maxLookupsInFlight)}
+		lookups: map[string][]time.Time{}, inflight: make(chan struct{}, maxLookupsInFlight),
+		keyReads: map[[32]byte][]time.Time{}}
 	in.v1 = map[uint64]ownV1Rec{}
 	if cfg.StatePath != "" {
 		in.load()
@@ -414,6 +417,10 @@ func (in *OwnIntake) serveBody(w http.ResponseWriter, r *http.Request, body []by
 	}
 	if err := ownname.ValidateFullName(d.FullName); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if code := in.takeChainRead(d.Key); code != 0 {
+		w.WriteHeader(code)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), intakeReqTimeout)
