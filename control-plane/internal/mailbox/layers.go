@@ -72,6 +72,8 @@ type heldLayers struct {
 	frame    []byte
 	notAfter uint64
 	consumer [32]byte
+	// signer is the key the part was put under (ADR-045 Amendment 12).
+	signer [32]byte
 }
 
 // LayersStore holds at most one layer part per lease, bounded by maxLeases leases and by
@@ -114,10 +116,16 @@ func NewLayersStoreFor(kind envelopesig.Kind, maxLeases, maxPerOwner int) *Layer
 // not_after (ErrLayersNotLater); a new lease counts against the store bound (ErrStoreFull)
 // and the consumer's share (ErrLayersConsumerLimit).
 func (s *LayersStore) Put(leaseID uint64, frame []byte, notAfter uint64, consumer [32]byte) error {
+	return s.PutFor(leaseID, frame, notAfter, consumer, [32]byte{})
+}
+
+// PutFor is Put for a part signed by signer (ADR-045 Amendment 12). A part held under another key, which the account
+// has since replaced, is replaced whatever its not_after, so the replaced key cannot block the new one.
+func (s *LayersStore) PutFor(leaseID uint64, frame []byte, notAfter uint64, consumer, signer [32]byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if held, exists := s.parts[leaseID]; exists {
-		if notAfter <= held.notAfter {
+		if held.signer == signer && notAfter <= held.notAfter {
 			return ErrLayersNotLater
 		}
 	} else {
@@ -131,7 +139,7 @@ func (s *LayersStore) Put(leaseID uint64, frame []byte, notAfter uint64, consume
 	}
 	stored := make([]byte, len(frame))
 	copy(stored, frame)
-	s.parts[leaseID] = heldLayers{frame: stored, notAfter: notAfter, consumer: consumer}
+	s.parts[leaseID] = heldLayers{frame: stored, notAfter: notAfter, consumer: consumer, signer: signer}
 	return nil
 }
 
@@ -248,7 +256,7 @@ func (s *Server) putLayers(w http.ResponseWriter, r *http.Request, store *Layers
 		writeError(w, http.StatusBadRequest, ErrLayersFrame.Error())
 		return
 	}
-	facts, exists, err := s.validator.Lease(r.Context(), leaseID)
+	facts, exists, signer, err := s.validator.LeaseSigner(r.Context(), leaseID)
 	if err != nil {
 		s.log.Warn("PutLayers validation failed (chain unavailable); refusing", "lease_id", leaseID, "err", err)
 		writeError(w, http.StatusServiceUnavailable, ErrChainUnavailable.Error())
@@ -274,12 +282,12 @@ func (s *Server) putLayers(w http.ResponseWriter, r *http.Request, store *Layers
 		writeError(w, http.StatusServiceUnavailable, ErrChainUnavailable.Error())
 		return
 	}
-	if !store.kind.VerifyPut(genesis, leaseID, body, facts.Consumer, signature) {
+	if !store.kind.VerifyPut(genesis, leaseID, body, signer, signature) {
 		s.log.Warn("PutLayers refused: the PUT signature does not verify against the lease's consumer", "lease_id", leaseID)
 		writeError(w, http.StatusForbidden, ErrSignatureInvalid.Error())
 		return
 	}
-	notAfter, _, ok := store.kind.VerifyFrame(genesis, leaseID, body, facts.Consumer)
+	notAfter, _, ok := store.kind.VerifyFrame(genesis, leaseID, body, signer)
 	if !ok {
 		writeError(w, http.StatusForbidden, ErrLayersSignature.Error())
 		return
@@ -293,7 +301,7 @@ func (s *Server) putLayers(w http.ResponseWriter, r *http.Request, store *Layers
 		writeError(w, http.StatusBadRequest, ErrLayersLifetime.Error())
 		return
 	}
-	if err := s.admit(len(body), func() error { return store.Put(leaseID, body, notAfter, facts.Consumer) }); err != nil {
+	if err := s.admit(len(body), func() error { return store.PutFor(leaseID, body, notAfter, facts.Consumer, signer) }); err != nil {
 		status := http.StatusConflict
 		switch {
 		case errors.Is(err, ErrStoreFull), errors.Is(err, ErrByteBudget):
