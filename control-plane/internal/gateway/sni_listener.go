@@ -116,7 +116,7 @@ type SNIListener struct {
 	liveBySrc   map[string]int
 	hellos      int
 	hellosBySrc map[string]int
-	// srcNew and totalNew count new connections per second (CF27).
+	// srcNew and totalNew count new connections per second.
 	srcNew   map[string]*sniWindow
 	totalNew sniWindow
 	helloQ   []*helloSlot // unfinished hellos, oldest first
