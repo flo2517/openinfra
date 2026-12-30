@@ -79,3 +79,56 @@ func TestAnIntakeKeepsNoIdleConnection(t *testing.T) {
 		t.Fatalf("the connection stayed open after the answer: %v", err)
 	}
 }
+
+// One source holds no more connections of an intake than its limit: its next connection is closed
+// at once, and a closed connection of that source gives its place back.
+func TestOneSourceHoldsNoMoreConnectionsOfAnIntakeThanItsLimit(t *testing.T) {
+	base, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln := &capListener{Listener: base, slots: make(chan struct{}, 8), done: make(chan struct{}),
+		perSource: map[string]int{}, maxPer: 2}
+	defer ln.Close()
+	accepted := make(chan net.Conn, 4)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- c
+		}
+	}()
+	dial := func() net.Conn {
+		c, err := net.Dial("tcp", base.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		return c
+	}
+	dial()
+	dial()
+	first := <-accepted
+	<-accepted
+	third := dial()
+	_ = third.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := third.Read(make([]byte, 1)); err == nil {
+		t.Fatal("a third connection of one source was served")
+	}
+	select {
+	case <-accepted:
+		t.Fatal("a third connection of one source was accepted")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dial()
+	select {
+	case <-accepted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("a closed connection of the source did not give its place back")
+	}
+}
