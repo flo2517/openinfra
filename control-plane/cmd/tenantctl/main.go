@@ -581,6 +581,11 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
+	// After a rotation the client acts for the lease's account, so the balance and the held rerun read the
+	// account, not the new key alone (ADR-045 Amendment 12).
+	if err := client.ActForItsAccount(ctx); err != nil {
+		return err
+	}
 	if heldRerun != nil {
 		return redeliverHeldRerun(ctx, client, *heldRerun, pendingDeliveryPath(*workloadID), *mailboxCA, *mailboxesRaw, grantLogs)
 	}
