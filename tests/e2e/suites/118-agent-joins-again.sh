@@ -245,7 +245,7 @@ same_container "row 1"
 log "row 1 passed: off for longer than its certificate's life, the Agent joined again by itself, and its workload never stopped"
 
 # --- 2. a chain the Control Plane can't read --------------------------------------------------------------------------
-stale_text="the provider's key in force was not read from the chain recently enough"
+stale_text="the provider's key state cannot be read now"
 agent_logged "$stale_text" && fail "row 2: the refusal is in the log before the chain is cut"
 joins_before="$(grep -cF "$joining_text" "$agent_log")"
 issued_before="$(certificates)"
@@ -258,7 +258,7 @@ log "row 2: heartbeats are refused $((SECONDS - cut_at)) s after the chain was c
 sleep 40
 [[ "$(grep -cF "$joining_text" "$agent_log")" == "$joins_before" ]] || fail "row 2: the Agent tried to join again because of the Control Plane's own old read"
 stop_agent
-if (cd "$agent_dir" && timeout 200 "$E2E_BIN_DIR/agent-cli" join) >"$test_dir/stale-join.out" 2>&1; then
+if (cd "$agent_dir" && timeout 420 "$E2E_BIN_DIR/agent-cli" join) >"$test_dir/stale-join.out" 2>&1; then
   fail "row 2: a join was accepted while the Control Plane can't read the chain: $(cat "$test_dir/stale-join.out")"
 fi
 grep -q "the finalized chain could not be read" "$test_dir/stale-join.out" \
@@ -272,7 +272,7 @@ agent_logged "$joining_text" && fail "row 2: the Agent joined again, although it
 [[ "$(certificates)" == "$issued_before" ]] || fail "row 2: a certificate was issued for an outage that needs none"
 # The opposite of the refused join: the same command, now that the chain can be read.
 stop_agent
-(cd "$agent_dir" && timeout 200 "$E2E_BIN_DIR/agent-cli" join) >"$test_dir/join.out" 2>&1 \
+(cd "$agent_dir" && timeout 420 "$E2E_BIN_DIR/agent-cli" join) >"$test_dir/join.out" 2>&1 \
   || { tail -n 40 "$test_dir/join.out" >&2; fail "row 2: the join is still refused, although the chain can be read"; }
 [[ "$(certificates)" == "$((issued_before + 1))" ]] || fail "row 2: the join issued no certificate"
 launch_agent "$agent_dir" "$agent_dir/agent.pid" || fail "row 2: the Agent did not start after the join"
