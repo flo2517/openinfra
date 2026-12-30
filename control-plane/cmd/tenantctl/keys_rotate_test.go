@@ -36,10 +36,10 @@ func TestRotationDecisionFollowsTheKeyInForce(t *testing.T) {
 	}
 }
 
-// The cost the owner sees names the burn, the float, and that the amounts are provisional.
+// The cost the owner sees names the burn, the float, and that the burn is provisional.
 func TestCostTextNamesTheBurnAndTheFloat(t *testing.T) {
 	text := rotationCostText(500)
-	for _, want := range []string{"free balance now: 500", "burns 10", "up to 100", "provisional"} {
+	for _, want := range []string{"free balance now: 500", "burns 10", "up to 250", "provisional"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("cost text lacks %q:\n%s", want, text)
 		}

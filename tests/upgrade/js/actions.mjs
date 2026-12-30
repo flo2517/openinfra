@@ -103,14 +103,8 @@ export async function rotate(api, who, next) {
 }
 export const as = (api, identity, tx) => api.tx.keys.actAs(identity.address, tx);
 export const REQ = { cpuMillicores: 1000, ramMb: 1024, storageGb: 10, gpuCount: 0 };
-export async function schedule(
-  api,
-  tenant,
-  name,
-  { gpu = 0, delivery = [], duration = 200000, wrap = (x) => x, by = tenant } = {},
-) {
-  if (state.get().leases?.[name]) return;
-  const tx = api.tx.scheduling.scheduleWorkload(
+export const scheduleCall = (api, name, { gpu = 0, delivery = [], duration = 200000 } = {}) =>
+  api.tx.scheduling.scheduleWorkload(
     h(name),
     1,
     { ...REQ, gpuCount: gpu },
@@ -119,7 +113,9 @@ export async function schedule(
     1,
     delivery,
   );
-  const res = await send(api, by, wrap(tx));
+export async function schedule(api, tenant, name, { wrap = (x) => x, by = tenant, ...order } = {}) {
+  if (state.get().leases?.[name]) return;
+  const res = await send(api, by, wrap(scheduleCall(api, name, order)));
   const ev = find(res, 'scheduling', 'WorkloadScheduled').data;
   state.put({
     leases: { ...state.get().leases, [name]: ev.leaseId.toString() },

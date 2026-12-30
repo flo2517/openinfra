@@ -9,7 +9,9 @@ use agent_core::challenge_gate::GatewayEntry;
 
 use crate::delivery::IngressSlotFetch;
 use crate::hybridkem::PrivateKey;
-use crate::ingress_slots::{read_slot_with_keys, DeclaredSlot, ReadOutcome, SlotFloors};
+use crate::ingress_slots::{
+    read_slot_with_keys, verify_frame, DeclaredSlot, ReadOutcome, Signing, SlotFloors,
+};
 use crate::published_ports::SlotLines;
 use crate::relay_link::RelayLink;
 use crate::relay_wire::RelayLine;
@@ -42,7 +44,16 @@ pub trait GatewayEntries: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelayAction {
     Set(Box<RelayLine>),
-    Remove { lease: u64, gateway: [u8; 32] },
+    Remove {
+        lease: u64,
+        gateway: [u8; 32],
+    },
+    /// The line the relay holds ends no later than this Unix second.
+    EndBy {
+        lease: u64,
+        gateway: [u8; 32],
+        expires: i64,
+    },
 }
 
 /// What the plan decided, and each slot it refused with the reason (for the logs).
@@ -130,12 +141,66 @@ pub async fn plan(
     // Gateways whose slot withdrew: their line is removed whether it is on record or not.
     let mut gone = std::collections::BTreeSet::new();
     let mut sets: Vec<Box<RelayLine>> = Vec::new();
+    // A line ends with the period of the key that opened it (ADR-044 Amendment 10), whatever the
+    // mailboxes serve. A line with no record was opened under the account's own key. Without a
+    // readable key-change record, no line ends on it.
+    if let Some(open) = &fetch.open_keys {
+        for slot in before.keys() {
+            let opener = floors.opener(lease, *slot).unwrap_or(fetch.consumer);
+            if opener != fetch.signer && !open.contains(&opener) {
+                after.remove(slot);
+                out.refused.push(format!(
+                    "slot {slot}: the key that opened its line has no period now; the line ends"
+                ));
+            }
+        }
+    }
+    // Who signed each frame: the key in force, or a replaced key whose period is open. Under a replaced key
+    // only the declaration this Agent already applied is read again.
+    let mut frames = Vec::new();
     for (i, frame) in fetch.frames.iter().enumerate() {
         let Some(frame) = frame else { continue };
         let slot = i as u8;
-        let ds = match read_slot_with_keys(
+        let signed_by = |key: &[u8; 32]| verify_frame(frame, key, &fetch.genesis, lease, slot);
+        let why = match signed_by(&fetch.signer) {
+            Ok(_) => {
+                frames.push((slot, fetch.signer, frame));
+                continue;
+            }
+            Err(why) => why,
+        };
+        let replaced = fetch
+            .open_keys
+            .iter()
+            .flatten()
+            .find_map(|key| signed_by(key).ok().map(|read| (*key, read)));
+        match replaced {
+            None => out.refused.push(format!("slot {slot}: {why}")),
+            Some((key, read)) => {
+                let who = Signing {
+                    account: fetch.consumer,
+                    signer: key,
+                };
+                if floors.already_applied(lease, slot, who, &read) {
+                    frames.push((slot, key, frame));
+                } else {
+                    out.refused.push(format!(
+                        "slot {slot}: a replaced key signed it and it was not applied before the change"
+                    ));
+                }
+            }
+        }
+    }
+    // The key in force first: what it declares in this pass is there before a replaced key's frame is read.
+    frames.sort_by_key(|(_, key, _)| *key != fetch.signer);
+    for (slot, used, frame) in frames {
+        let current = used == fetch.signer;
+        let read = read_slot_with_keys(
             frame,
-            &fetch.consumer,
+            Signing {
+                account: fetch.consumer,
+                signer: used,
+            },
             &fetch.genesis,
             lease,
             slot,
@@ -144,7 +209,25 @@ pub async fn plan(
             private_key,
             previous,
             floors,
-        ) {
+        );
+        if !current {
+            // A replaced key's frame never touches a line of the key in force: not its slot, not its gateway.
+            let named = match &read {
+                Ok(ReadOutcome::Withdrawn { gateway }) => Some(*gateway),
+                Ok(ReadOutcome::Declared(ds)) => Some(ds.declaration.gateway),
+                Err(_) => None,
+            };
+            if after.iter().any(|(held, gw)| {
+                (*held == slot || Some(*gw) == named)
+                    && floors.opener(lease, *held).unwrap_or(fetch.consumer) == fetch.signer
+            }) {
+                out.refused.push(format!(
+                    "slot {slot}: the key in force holds this line; the replaced key's frame is not used"
+                ));
+                continue;
+            }
+        }
+        let ds = match read {
             Err(e) => {
                 out.refused.push(format!("slot {slot}: {e}"));
                 continue;
@@ -199,7 +282,17 @@ pub async fn plan(
         };
         // AW9: a declaration takes a port only once the gateway and the container are known.
         // AW4 (AW11): a new C is compared only with the other gateways' lines. With none of them
-        // holding a line, this declaration sets the lease's C.
+        // holding a line, this declaration sets the lease's C. A replaced key's line does not hold C
+        // against the key in force: it ends instead.
+        if current
+            && ports
+                .container_port(lease)
+                .is_some_and(|held| held != ds.declaration.port)
+        {
+            after.retain(|held, _| {
+                floors.opener(lease, *held).unwrap_or(fetch.consumer) == fetch.signer
+            });
+        }
         if after.values().any(|held| *held != gw)
             && ports
                 .container_port(lease)
@@ -240,7 +333,22 @@ pub async fn plan(
             Some(&entry),
             Some(&container),
         ) {
-            Ok(line) => {
+            Ok(mut line) => {
+                // A line under a replaced key expires no later than that key's period ends, so the relay
+                // ends it even if the Agent is stopped (ADR-044 Amendment 10).
+                if !current {
+                    if let Some((_, end)) = fetch.open_period_ends.iter().find(|(k, _)| *k == used)
+                    {
+                        line.expires = line.expires.min(*end);
+                    }
+                }
+                // The key that opened the line is recorded with it, so the line ends with that key's period.
+                if let Err(e) = floors.set_opener(lease, slot, used) {
+                    forget(&mut after, &gw);
+                    sets.retain(|line| line.gateway != gw);
+                    out.refused.push(format!("slot {slot}: {e}"));
+                    continue;
+                }
                 // A gateway in two slots: the later revision is the one the floors let through.
                 forget(&mut after, &gw);
                 after.insert(slot, gw);
@@ -254,6 +362,28 @@ pub async fn plan(
             }
         }
     }
+    // The lines kept from an earlier pass were set with their own end: those of a replaced key now end by
+    // its period, also when no mailbox serves their frame any more.
+    let mut ends = Vec::new();
+    for (slot, gateway) in &after {
+        let opener = floors.opener(lease, *slot).unwrap_or(fetch.consumer);
+        if opener == fetch.signer {
+            continue;
+        }
+        if let Some((_, expires)) = fetch.open_period_ends.iter().find(|(k, _)| *k == opener) {
+            ends.push(RelayAction::EndBy {
+                lease,
+                gateway: *gateway,
+                expires: *expires,
+            });
+        }
+    }
+    // A slot with no line keeps no opener.
+    for slot in (0..crate::ingress_slots::SLOTS).filter(|slot| !after.contains_key(slot)) {
+        if let Err(e) = floors.clear_opener(lease, slot) {
+            out.refused.push(format!("slot {slot}: {e}"));
+        }
+    }
     gone.extend(before.values().copied());
     for held in after.values() {
         gone.remove(held);
@@ -263,6 +393,7 @@ pub async fn plan(
             .map(|gateway| RelayAction::Remove { lease, gateway }),
     );
     out.actions.extend(sets.into_iter().map(RelayAction::Set));
+    out.actions.extend(ends);
     out.lines = after;
     out
 }
@@ -317,6 +448,18 @@ pub async fn pass(
                 }
             }
             RelayAction::Remove { lease, gateway } => input.relay.remove(*lease, *gateway),
+            RelayAction::EndBy {
+                lease,
+                gateway,
+                expires,
+            } => {
+                if let Err(why) = input.relay.end_by(*lease, *gateway, *expires) {
+                    plan.refused
+                        .push(format!("the line's new end is not sent: {why}"));
+                    input.relay.remove(*lease, *gateway);
+                    plan.lines.retain(|_, held| held != gateway);
+                }
+            }
         }
     }
     // AW3: the record moves only after the relay's table has the change.
@@ -512,6 +655,9 @@ mod tests {
         let fetch = IngressSlotFetch {
             genesis: d.genesis,
             consumer: d.account,
+            signer: d.account,
+            open_keys: Some(Vec::new()),
+            open_period_ends: Vec::new(),
             frames: [Some(frame), None, None, None],
         };
         // Pass one: the registry is down. Nothing is sent, and the frame's floor has moved.
@@ -564,6 +710,9 @@ mod tests {
             let fetch = IngressSlotFetch {
                 genesis: d.genesis,
                 consumer: d.account,
+                signer: d.account,
+                open_keys: Some(Vec::new()),
+                open_period_ends: Vec::new(),
                 frames,
             };
             let input = PassInput {
@@ -616,8 +765,357 @@ mod tests {
         IngressSlotFetch {
             genesis: [0; 32],
             consumer: [0; 32],
+            signer: [0; 32],
+            open_keys: Some(Vec::new()),
+            open_period_ends: Vec::new(),
             frames: [Some(frame), None, None, None],
         }
+    }
+
+    /// The Agent applied the frame while the account signed for itself.
+    fn apply_before(
+        floors: &mut SlotFloors,
+        frame: &[u8],
+        d: &agent_core::gateway_ingress::IngressDeclaration,
+        private: &PrivateKey,
+    ) {
+        let who = Signing {
+            account: d.account,
+            signer: d.account,
+        };
+        crate::ingress_slots::read_slot(
+            frame, who, &d.genesis, d.lease, 0, 1_000, 100, private, floors,
+        )
+        .unwrap();
+    }
+
+    /// Plans one pass for a lease whose line was opened under the account's own key, with the given
+    /// key in force and open periods, and no frame served.
+    async fn pass_after_a_change(
+        open_keys: Option<Vec<[u8; 32]>>,
+        signer: [u8; 32],
+        frame: Option<Vec<u8>>,
+        d: &agent_core::gateway_ingress::IngressDeclaration,
+        private: &PrivateKey,
+    ) -> (SlotPlan, SlotFloors) {
+        let fetch = IngressSlotFetch {
+            genesis: d.genesis,
+            consumer: d.account,
+            signer,
+            open_keys,
+            open_period_ends: Vec::new(),
+            frames: [frame, None, None, None],
+        };
+        let mut floors = aw3_floors();
+        if let Some(frame) = &fetch.frames[0] {
+            apply_before(&mut floors, frame, d, private);
+        }
+        let mut ports = fresh_ports();
+        ports
+            .record_lines(d.lease, SlotLines::from([(0, d.gateway)]))
+            .unwrap();
+        let got = plan(
+            &fetch,
+            d.lease,
+            [3; 32],
+            1_000,
+            100,
+            private,
+            &[],
+            &mut floors,
+            "203.0.113.7",
+            &mut ports,
+            &Registry(Ok(Some(entry()))),
+            &Fixed(Some(container())),
+        )
+        .await;
+        (got, floors)
+    }
+
+    #[tokio::test]
+    async fn a_line_under_a_key_with_no_period_ends_with_that_period() {
+        let (d, _frame, private) = crate::ingress_slots::tests::sealed_frame(4_000_000_000);
+        let (got, _) = pass_after_a_change(Some(Vec::new()), [0x77; 32], None, &d, &private).await;
+        assert_eq!(
+            got.actions,
+            vec![RelayAction::Remove {
+                lease: d.lease,
+                gateway: d.gateway
+            }],
+            "{:?}",
+            got.refused
+        );
+    }
+
+    #[tokio::test]
+    async fn a_line_under_an_open_period_is_kept() {
+        let (d, _frame, private) = crate::ingress_slots::tests::sealed_frame(4_000_000_000);
+        let (got, _) =
+            pass_after_a_change(Some(vec![d.account]), [0x77; 32], None, &d, &private).await;
+        assert!(got.actions.is_empty(), "{:?}", got.actions);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_key_change_record_ends_no_line() {
+        let (d, _frame, private) = crate::ingress_slots::tests::sealed_frame(4_000_000_000);
+        let (got, _) = pass_after_a_change(None, [0x77; 32], None, &d, &private).await;
+        assert!(got.actions.is_empty(), "{:?}", got.actions);
+    }
+
+    #[tokio::test]
+    async fn a_frame_under_an_open_replaced_key_declares_and_records_that_key() {
+        let (d, frame, private) = crate::ingress_slots::tests::sealed_frame(4_000_000_000);
+        let (got, floors) =
+            pass_after_a_change(Some(vec![d.account]), [0x77; 32], Some(frame), &d, &private).await;
+        assert_eq!(got.lines.get(&0), Some(&d.gateway), "{:?}", got.refused);
+        assert_eq!(floors.opener(d.lease, 0), Some(d.account));
+    }
+
+    #[tokio::test]
+    async fn a_line_under_a_replaced_key_expires_no_later_than_its_period() {
+        let (d, frame, private) = crate::ingress_slots::tests::sealed_frame(4_000_000_000);
+        let mut fetch = one_frame(frame);
+        fetch.genesis = d.genesis;
+        fetch.consumer = d.account;
+        fetch.signer = [0x77; 32];
+        fetch.open_keys = Some(vec![d.account]);
+        fetch.open_period_ends = vec![(d.account, 2_000)];
+        let mut floors = aw3_floors();
+        apply_before(&mut floors, fetch.frames[0].as_ref().unwrap(), &d, &private);
+        let mut ports = fresh_ports();
+        let got = plan(
+            &fetch,
+            d.lease,
+            [3; 32],
+            1_000,
+            100,
+            &private,
+            &[],
+            &mut floors,
+            "203.0.113.7",
+            &mut ports,
+            &Registry(Ok(Some(entry()))),
+            &Fixed(Some(container())),
+        )
+        .await;
+        let line = got
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                RelayAction::Set(line) => Some(line.clone()),
+                _ => None,
+            })
+            .expect("the frame under the open key declares its line");
+        assert_eq!(line.expires, 2_000, "{:?}", got.refused);
+    }
+
+    #[tokio::test]
+    async fn a_restart_mid_period_keeps_the_recorded_key_and_reads_the_frame_again() {
+        let (d, frame, private) = crate::ingress_slots::tests::sealed_frame(4_000_000_000);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("floors.json");
+        let mut fetch = one_frame(frame);
+        fetch.genesis = d.genesis;
+        fetch.consumer = d.account;
+        fetch.signer = [0x77; 32];
+        fetch.open_keys = Some(vec![d.account]);
+        fetch.open_period_ends = vec![(d.account, 2_000)];
+        {
+            let mut floors = SlotFloors::open(&path).unwrap();
+            apply_before(&mut floors, fetch.frames[0].as_ref().unwrap(), &d, &private);
+            let mut ports = fresh_ports();
+            plan(
+                &fetch,
+                d.lease,
+                [3; 32],
+                1_000,
+                100,
+                &private,
+                &[],
+                &mut floors,
+                "203.0.113.7",
+                &mut ports,
+                &Registry(Ok(Some(entry()))),
+                &Fixed(Some(container())),
+            )
+            .await;
+        }
+        // The Agent restarts: the floors come back from disk, and the same frame is read again.
+        let mut floors = SlotFloors::open(&path).unwrap();
+        assert_eq!(floors.opener(d.lease, 0), Some(d.account));
+        let mut ports = fresh_ports();
+        let got = plan(
+            &fetch,
+            d.lease,
+            [3; 32],
+            1_000,
+            100,
+            &private,
+            &[],
+            &mut floors,
+            "203.0.113.7",
+            &mut ports,
+            &Registry(Ok(Some(entry()))),
+            &Fixed(Some(container())),
+        )
+        .await;
+        assert_eq!(got.lines.get(&0), Some(&d.gateway), "{:?}", got.refused);
+    }
+
+    /// A lease of an account that changed its key: the old key's period is open, up to Unix second 2 000.
+    struct Changed {
+        old: crate::ingress_slots::tests::Tenant,
+        new: crate::ingress_slots::tests::Tenant,
+        floors: SlotFloors,
+        ports: crate::published_ports::PublishedPorts,
+    }
+
+    impl Changed {
+        fn new() -> Self {
+            Self {
+                old: crate::ingress_slots::tests::Tenant::new(),
+                new: crate::ingress_slots::tests::Tenant::new(),
+                floors: aw3_floors(),
+                ports: fresh_ports(),
+            }
+        }
+
+        async fn pass(
+            &mut self,
+            changed: bool,
+            open: bool,
+            frames: [Option<Vec<u8>>; 4],
+        ) -> SlotPlan {
+            let old = self.old.account();
+            let open = changed && open;
+            let fetch = IngressSlotFetch {
+                genesis: self.old.genesis,
+                consumer: old,
+                signer: if changed { self.new.account() } else { old },
+                open_keys: Some(open.then_some(old).into_iter().collect()),
+                open_period_ends: open.then_some((old, 2_000)).into_iter().collect(),
+                frames,
+            };
+            let plan = plan(
+                &fetch,
+                7,
+                [3; 32],
+                1_000,
+                100,
+                &self.old.private,
+                std::slice::from_ref(&self.new.private),
+                &mut self.floors,
+                "203.0.113.7",
+                &mut self.ports,
+                &Registry(Ok(Some(entry()))),
+                &Fixed(Some(container())),
+            )
+            .await;
+            self.ports.record_lines(7, plan.lines.clone()).unwrap();
+            plan
+        }
+    }
+
+    fn sets(plan: &SlotPlan) -> Vec<([u8; 32], u16)> {
+        plan.actions
+            .iter()
+            .filter_map(|action| match action {
+                RelayAction::Set(line) => Some((line.gateway, line.container_port)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_new_frame_under_a_replaced_key_is_refused_in_its_period() {
+        let mut lease = Changed::new();
+        let applied = lease.old.frame(0, 5, [1; 32], 80);
+        lease
+            .pass(false, true, [Some(applied.clone()), None, None, None])
+            .await;
+        // Another declaration of the old key, never applied: refused, and the old line is kept.
+        let later = lease.old.frame(0, 6, [9; 32], 80);
+        let plan = lease
+            .pass(true, true, [Some(later), None, None, None])
+            .await;
+        assert_eq!(sets(&plan), Vec::new());
+        assert_eq!(plan.refused.len(), 1, "{:?}", plan.refused);
+        assert_eq!(plan.lines, SlotLines::from([(0, [1; 32])]));
+        // The one it applied is read again.
+        let plan = lease
+            .pass(true, true, [Some(applied), None, None, None])
+            .await;
+        assert_eq!(sets(&plan), vec![([1; 32], 80)], "{:?}", plan.refused);
+    }
+
+    #[tokio::test]
+    async fn a_line_no_mailbox_serves_any_more_gets_the_end_of_its_period() {
+        let mut lease = Changed::new();
+        let applied = lease.old.frame(0, 5, [1; 32], 80);
+        lease
+            .pass(false, true, [Some(applied), None, None, None])
+            .await;
+        let plan = lease.pass(true, true, [None, None, None, None]).await;
+        assert_eq!(
+            plan.actions,
+            vec![RelayAction::EndBy {
+                lease: 7,
+                gateway: [1; 32],
+                expires: 2_000
+            }]
+        );
+        let plan = lease.pass(true, false, [None, None, None, None]).await;
+        assert_eq!(
+            plan.actions,
+            vec![RelayAction::Remove {
+                lease: 7,
+                gateway: [1; 32]
+            }]
+        );
+        assert_eq!(lease.floors.opener(7, 0), None);
+    }
+
+    #[tokio::test]
+    async fn nothing_of_a_replaced_key_holds_back_the_key_in_force() {
+        let mut lease = Changed::new();
+        // The old key fills the four slots, four gateways, with the highest revision.
+        let old: [Option<Vec<u8>>; 4] = std::array::from_fn(|i| {
+            Some(lease.old.frame(i as u8, u64::MAX, [i as u8 + 1; 32], 80))
+        });
+        let plan = lease.pass(false, true, old.clone()).await;
+        assert_eq!(plan.lines.len(), 4, "{:?}", plan.refused);
+        // The new key declares another gateway, another container port, with a low revision.
+        let mut frames = old.clone();
+        frames[2] = Some(lease.new.frame(2, 1, [8; 32], 8080));
+        for _ in 0..2 {
+            let plan = lease.pass(true, true, frames.clone()).await;
+            assert_eq!(sets(&plan), vec![([8; 32], 8080)], "{:?}", plan.refused);
+            assert_eq!(plan.lines, SlotLines::from([(2, [8; 32])]));
+        }
+        // After the period the new key's line stays.
+        let plan = lease.pass(true, false, [None, None, None, None]).await;
+        assert_eq!(plan.actions, Vec::new());
+        assert_eq!(plan.lines, SlotLines::from([(2, [8; 32])]));
+    }
+
+    #[tokio::test]
+    async fn a_replaced_keys_frame_never_touches_a_line_of_the_key_in_force() {
+        let mut lease = Changed::new();
+        let old = lease.old.frame(1, 5, [1; 32], 80);
+        lease
+            .pass(false, true, [None, Some(old.clone()), None, None])
+            .await;
+        // The same gateway under the new key, in an earlier slot than the old frame.
+        let new = lease.new.frame(0, 1, [1; 32], 80);
+        let plan = lease
+            .pass(true, true, [Some(new), Some(old.clone()), None, None])
+            .await;
+        assert_eq!(plan.lines, SlotLines::from([(0, [1; 32])]));
+        assert_eq!(lease.floors.opener(7, 0), Some(lease.new.account()));
+        // The new frame isn't served in this pass: the old one still changes nothing.
+        let plan = lease.pass(true, true, [None, Some(old), None, None]).await;
+        assert_eq!(plan.actions, Vec::new());
+        assert_eq!(plan.lines, SlotLines::from([(0, [1; 32])]));
     }
 
     #[tokio::test]
@@ -628,6 +1126,7 @@ mod tests {
         let mut fetch = one_frame(frame);
         fetch.genesis = d.genesis;
         fetch.consumer = d.account;
+        fetch.signer = d.account;
         let mut floors = aw3_floors();
         let mut ports = fresh_ports();
         ports
@@ -665,6 +1164,7 @@ mod tests {
         let mut fetch = one_frame(frame);
         fetch.genesis = d.genesis;
         fetch.consumer = d.account;
+        fetch.signer = d.account;
         let mut floors = aw3_floors();
         let mut ports = fresh_ports();
         ports
@@ -700,6 +1200,7 @@ mod tests {
         let mut fetch = one_frame(frame);
         fetch.genesis = d.genesis;
         fetch.consumer = d.account;
+        fetch.signer = d.account;
         let mut floors = aw3_floors();
         let mut ports = fresh_ports();
         ports
@@ -734,6 +1235,7 @@ mod tests {
         let mut fetch = one_frame(frame);
         fetch.genesis = d.genesis;
         fetch.consumer = d.account;
+        fetch.signer = d.account;
         let mut floors = aw3_floors();
         let mut ports = fresh_ports();
         ports
@@ -768,6 +1270,7 @@ mod tests {
         let mut fetch = one_frame(frame);
         fetch.genesis = d.genesis;
         fetch.consumer = d.account;
+        fetch.signer = d.account;
         let mut floors = aw3_floors();
         let mut ports = fresh_ports();
         // C = 80 from an earlier declaration, then the withdrawal is recorded (last line gone).
@@ -806,6 +1309,7 @@ mod tests {
         let mut fetch = one_frame(frame);
         fetch.genesis = d.genesis;
         fetch.consumer = d.account;
+        fetch.signer = d.account;
         let mut floors = aw3_floors();
         let mut ports = fresh_ports();
         // The same gateway declared C = 80 earlier; its newer revision now names another port.
@@ -858,6 +1362,9 @@ mod tests {
         let fetch = IngressSlotFetch {
             genesis: d.genesis,
             consumer: d.account,
+            signer: d.account,
+            open_keys: Some(Vec::new()),
+            open_period_ends: Vec::new(),
             frames: [Some(frame), None, None, None],
         };
         let got = plan(
@@ -896,6 +1403,9 @@ mod tests {
         let mut fetch = IngressSlotFetch {
             genesis: tenant.genesis,
             consumer: tenant.account(),
+            signer: tenant.account(),
+            open_keys: Some(Vec::new()),
+            open_period_ends: Vec::new(),
             frames: [
                 Some(tenant.frame(0, 1, a, 80)),
                 Some(tenant.frame(1, 1, b, 80)),
@@ -943,7 +1453,7 @@ mod tests {
                 .iter()
                 .filter_map(|action| match action {
                     RelayAction::Remove { gateway, .. } => Some(*gateway),
-                    RelayAction::Set(_) => None,
+                    _ => None,
                 })
                 .collect::<Vec<_>>()
         };
@@ -977,6 +1487,7 @@ mod tests {
         let mut fetch = one_frame(frame);
         fetch.genesis = d.genesis;
         fetch.consumer = d.account;
+        fetch.signer = d.account;
         let mut floors = aw3_floors();
         let mut ports = fresh_ports();
         let got = plan(
@@ -1012,6 +1523,9 @@ mod tests {
         let fetch = IngressSlotFetch {
             genesis: [1; 32],
             consumer: [2; 32],
+            signer: [2; 32],
+            open_keys: Some(Vec::new()),
+            open_period_ends: Vec::new(),
             frames: [Some(vec![0u8; 100]), None, None, None],
         };
         let mut ports = fresh_ports();
@@ -1045,6 +1559,9 @@ mod tests {
         let fetch = IngressSlotFetch {
             genesis: [1; 32],
             consumer: [2; 32],
+            signer: [2; 32],
+            open_keys: Some(Vec::new()),
+            open_period_ends: Vec::new(),
             frames: [None, None, None, None],
         };
         let mut ports = fresh_ports();

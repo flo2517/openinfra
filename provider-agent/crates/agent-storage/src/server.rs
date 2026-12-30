@@ -212,7 +212,8 @@ pub(crate) fn node_certificate(
 
 /// The node's TLS configuration: a certificate over the Agent's `identity`
 /// key, whose public half is `public_key`, and `tenants` as the only client
-/// keys. With `readers`, any Ed25519 key gets through, to read under a grant.
+/// keys. With `readers`, any Ed25519 key gets through: to read under a grant,
+/// or to act for a listed account that rotated to it.
 pub fn tls_config(
     identity: Arc<Ed25519IdentityManager>,
     public_key: [u8; 32],

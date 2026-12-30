@@ -9,9 +9,9 @@
 #![allow(dead_code)]
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_chain::granted_store::{Backoff, Expiry, QuorumPutter};
 use agent_chain::hybridkem::PublicKey;
@@ -35,8 +35,10 @@ use bollard::Docker;
 use tokio::sync::oneshot;
 
 use crate::log_grant::{check_live, GrantRefusal, WRITE_QUORUM};
-use crate::log_observer::{LogSink, SessionStarter, StartError};
+use crate::log_observer::{LogSink, SessionStarter, SignedBy, StartError};
 use crate::metrics_sampler;
+use agent_chain::key_change_period::period_seconds;
+use agent_chain::key_change_store::Standing;
 
 /// Bytes a pump keeps for one line before it cuts it, and the cap on one read (bounded memory).
 const LINE_CAP: usize = 16 * 1024;
@@ -64,15 +66,21 @@ pub struct StorageNode {
 /// The real implementations come with the switch; tests use fakes.
 pub trait LogSources: Send + Sync {
     /// This lease's log-grant part, `Ok(None)` when none has been delivered yet.
-    fn grant_part(&self, lease_id: u64) -> Result<Option<LogGrantPart>, String>;
+    /// The grant and the key it was checked under: the key in force, or a replaced key within its period.
+    fn grant_part(&self, lease_id: u64) -> Result<Option<(LogGrantPart, [u8; 32])>, String>;
+
+    /// Whether `signer` may still sign for this lease's consumer, read now (ADR-044 Amendment 10).
+    fn standing(
+        &self,
+        lease_id: u64,
+        signer: [u8; 32],
+    ) -> Result<agent_chain::key_change_store::Standing, String>;
     /// The storage nodes listed at the finalized head, with their current keys.
     fn storage_nodes(&self) -> Result<Vec<StorageNode>, String>;
     /// The finalized height and its block hash, `None` when the chain cannot be read.
     fn finalized(&self) -> Option<(u64, [u8; 32])>;
     /// The genesis the grant is checked against (the signing genesis, as delivery uses it).
     fn genesis(&self) -> Result<[u8; 32], String>;
-    /// The lease's consumer: the account whose key signs the grant (SG53).
-    fn consumer(&self, lease_id: u64) -> Result<[u8; 32], String>;
     /// The clock, in seconds since the Unix epoch (a grant's `not_after_unix` may only shorten).
     fn now_unix(&self) -> u64;
 }
@@ -129,21 +137,97 @@ fn refusal(error: GrantRefusal) -> StartError {
     StartError::Refused(format!("{error:?}"))
 }
 
+/// Whether the key that signed a running session's grant may still sign here (ADR-044 Amendment 10).
+///
+/// A failed read does not end a period sooner, and must not make it longer: the last answer holds until the
+/// end of the period it gave. Without one, the session ends a whole period after the first failed read.
+struct KeyWatch {
+    sources: Arc<dyn LogSources>,
+    lease_id: u64,
+    signer: [u8; 32],
+    /// When the session ends if nothing more is read: an instant, so no change of the clock moves it,
+    /// and the period's last finalized block, once the key has been replaced.
+    end: Mutex<Option<(Instant, Option<u64>)>>,
+}
+
+impl KeyWatch {
+    fn new(sources: Arc<dyn LogSources>, lease_id: u64, signer: [u8; 32]) -> Self {
+        Self {
+            sources,
+            lease_id,
+            signer,
+            end: Mutex::new(None),
+        }
+    }
+
+    fn still_open(&self) -> bool {
+        let standing = self.sources.standing(self.lease_id, self.signer);
+        let mut end = self
+            .end
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let after = |seconds| Instant::now() + Duration::from_secs(seconds);
+        match standing {
+            Ok(Standing::Current) => {
+                *end = None;
+                return true;
+            }
+            Ok(Standing::Closed) => return false,
+            Ok(Standing::Open {
+                end_block,
+                end_unix,
+            }) => {
+                let left = end_unix.saturating_sub(self.sources.now_unix());
+                let ends = after(left.min(period_seconds()));
+                *end = match *end {
+                    Some((known, Some(_))) => Some((known.min(ends), Some(end_block))),
+                    _ => Some((ends, Some(end_block))),
+                };
+            }
+            Err(reason) => {
+                tracing::warn!(
+                    lease_id = self.lease_id,
+                    %reason,
+                    "the key in force cannot be read; the logs go on until the end already known"
+                );
+                end.get_or_insert_with(|| (after(period_seconds()), None));
+            }
+        }
+        let Some((until, end_block)) = *end else {
+            return true;
+        };
+        let head = self.sources.finalized().map(|(number, _)| number);
+        let past = end_block.zip(head).is_some_and(|(end, head)| head >= end);
+        Instant::now() < until && !past
+    }
+}
+
 impl SessionStarter for LogStarter {
     fn start(
         &self,
         lease_id: u64,
         container_id: &str,
     ) -> Result<Option<Box<dyn LogSink>>, StartError> {
-        let part = match self.sources.grant_part(lease_id) {
-            Ok(Some(part)) => part,
+        let (part, consumer) = match self.sources.grant_part(lease_id) {
+            Ok(Some(found)) => found,
             Ok(None) => return Ok(None),
             Err(reason) => return Err(StartError::Refused(reason)),
         };
-        let consumer = self
+        // ADR-044 Amendment 10: a grant under a replaced key ends with that key's period, at the period's
+        // block or its 24 hours, whichever comes first. A closed period refuses the start.
+        let standing = self
             .sources
-            .consumer(lease_id)
+            .standing(lease_id, consumer)
             .map_err(StartError::Refused)?;
+        let replaced_end = match standing {
+            Standing::Current => None,
+            Standing::Open { end_block, .. } => Some(end_block),
+            Standing::Closed => {
+                return Err(StartError::Refused(
+                    "the grant's key has no open period here: it may sign nothing more".to_string(),
+                ))
+            }
+        };
         let genesis = self.sources.genesis().map_err(StartError::Refused)?;
         let finalized = self.sources.finalized();
         let now = self.sources.now_unix();
@@ -157,6 +241,12 @@ impl SessionStarter for LogStarter {
             now,
         )
         .map_err(refusal)?;
+        let expiry = replaced_end.map_or(expiry, |end| expiry.min(end));
+        let watch = KeyWatch::new(Arc::clone(&self.sources), lease_id, consumer);
+        let signed_by = SignedBy {
+            lease_id,
+            still_open: Arc::new(move || watch.still_open()),
+        };
         // SG53: the grant's streams decide which streams are written; no other stream gets a writer.
         let granted_streams = agent_storage::write::verify_grant(&part.grant)
             .map(|verified| verified.body.streams)
@@ -300,6 +390,7 @@ impl SessionStarter for LogStarter {
             container_id.to_string(),
             self.engine.clone(),
             self.runtime.clone(),
+            Some(signed_by),
         ))))
     }
 }
@@ -375,6 +466,8 @@ fn now_ms() -> u64 {
 /// A running session with its container's log pump: the pump offers each line to the session, and
 /// a stop ends the pump, then drains the session.
 pub struct PumpedSession {
+    /// The key of the grant: the session ends with that key's period once it is replaced.
+    signed_by: Option<SignedBy>,
     session: Arc<LeaseLogSession>,
     stop: Option<oneshot::Sender<()>>,
     pump: Option<JoinHandle<()>>,
@@ -410,6 +503,7 @@ impl PumpedSession {
         container: String,
         engine: Option<Arc<dyn agent_executor::ContainerEngine>>,
         runtime: tokio::runtime::Handle,
+        signed_by: Option<SignedBy>,
     ) -> Self {
         let session = Arc::new(session);
         let (stop_tx, stop_rx) = oneshot::channel();
@@ -440,6 +534,7 @@ impl PumpedSession {
             (None, None)
         };
         Self {
+            signed_by,
             session,
             stop: Some(stop_tx),
             pump: Some(pump),
@@ -450,6 +545,10 @@ impl PumpedSession {
 }
 
 impl LogSink for PumpedSession {
+    fn signed_by(&self) -> Option<&SignedBy> {
+        self.signed_by.as_ref()
+    }
+
     fn stop(mut self: Box<Self>) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
@@ -922,20 +1021,25 @@ mod tests {
     }
 
     impl LogSources for FakeSources {
-        fn grant_part(&self, _lease_id: u64) -> Result<Option<LogGrantPart>, String> {
-            Ok(self.part.lock().unwrap_or_else(|p| p.into_inner()).clone())
+        fn grant_part(&self, _lease_id: u64) -> Result<Option<(LogGrantPart, [u8; 32])>, String> {
+            Ok(self
+                .part
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+                .map(|part| (part, crate::log_grant::tests::consumer())))
         }
         fn storage_nodes(&self) -> Result<Vec<StorageNode>, String> {
             Ok(self.nodes.clone())
+        }
+        fn standing(&self, _lease_id: u64, _signer: [u8; 32]) -> Result<Standing, String> {
+            Ok(Standing::Current)
         }
         fn finalized(&self) -> Option<(u64, [u8; 32])> {
             self.finalized
         }
         fn genesis(&self) -> Result<[u8; 32], String> {
             Ok([9; 32])
-        }
-        fn consumer(&self, _lease_id: u64) -> Result<[u8; 32], String> {
-            Ok(crate::log_grant::tests::consumer())
         }
         fn now_unix(&self) -> u64 {
             self.now
@@ -1124,8 +1228,11 @@ mod tests {
     fn a_grant_from_another_tenant_is_refused_so_it_is_tried_again() {
         struct OtherConsumer;
         impl LogSources for OtherConsumer {
-            fn grant_part(&self, _: u64) -> Result<Option<LogGrantPart>, String> {
-                Ok(Some(accepted_part()))
+            fn grant_part(&self, _: u64) -> Result<Option<(LogGrantPart, [u8; 32])>, String> {
+                Ok(Some((accepted_part(), [0xEE; 32])))
+            }
+            fn standing(&self, _: u64, _: [u8; 32]) -> Result<Standing, String> {
+                Ok(Standing::Current)
             }
             fn storage_nodes(&self) -> Result<Vec<StorageNode>, String> {
                 Ok(Vec::new())
@@ -1135,9 +1242,6 @@ mod tests {
             }
             fn genesis(&self) -> Result<[u8; 32], String> {
                 Ok([9; 32])
-            }
-            fn consumer(&self, _: u64) -> Result<[u8; 32], String> {
-                Ok([0xEE; 32])
             }
             fn now_unix(&self) -> u64 {
                 NOW
@@ -1149,6 +1253,99 @@ mod tests {
             starter.start(LEASE, "c1"),
             Err(StartError::Refused(_))
         ));
+    }
+
+    /// ADR-044 Amendment 10: a grant under a replaced key whose period has closed starts nothing and is tried
+    /// again, so a grant of the key in force can reopen the logs.
+    #[test]
+    fn a_grant_under_a_closed_key_period_is_refused_so_it_is_tried_again() {
+        struct ClosedKey;
+        impl LogSources for ClosedKey {
+            fn grant_part(&self, _: u64) -> Result<Option<(LogGrantPart, [u8; 32])>, String> {
+                Ok(Some((accepted_part(), crate::log_grant::tests::consumer())))
+            }
+            fn standing(&self, _: u64, _: [u8; 32]) -> Result<Standing, String> {
+                Ok(Standing::Closed)
+            }
+            fn storage_nodes(&self) -> Result<Vec<StorageNode>, String> {
+                Ok(Vec::new())
+            }
+            fn finalized(&self) -> Option<(u64, [u8; 32])> {
+                Some((1, [0; 32]))
+            }
+            fn genesis(&self) -> Result<[u8; 32], String> {
+                Ok([9; 32])
+            }
+            fn now_unix(&self) -> u64 {
+                NOW
+            }
+        }
+        let mut starter = starter(None, None);
+        starter.sources = Arc::new(ClosedKey);
+        assert!(matches!(
+            starter.start(LEASE, "c1"),
+            Err(StartError::Refused(reason)) if reason.contains("no open period")
+        ));
+    }
+
+    /// ADR-044 Amendment 10: the key of a running session is watched from its start, so a change made while
+    /// it runs ends it with the period; a failed read ends it neither sooner nor later.
+    #[test]
+    fn a_running_session_ends_with_its_key_s_period_and_not_on_a_failed_read() {
+        type Answer = Result<Standing, String>;
+        struct Script(Mutex<Answer>, Mutex<Option<u64>>);
+        impl LogSources for Script {
+            fn grant_part(&self, _: u64) -> Result<Option<(LogGrantPart, [u8; 32])>, String> {
+                Ok(None)
+            }
+            fn standing(&self, _: u64, _: [u8; 32]) -> Answer {
+                self.0.lock().unwrap().clone()
+            }
+            fn storage_nodes(&self) -> Result<Vec<StorageNode>, String> {
+                Ok(Vec::new())
+            }
+            fn finalized(&self) -> Option<(u64, [u8; 32])> {
+                self.1.lock().unwrap().map(|number| (number, [0; 32]))
+            }
+            fn genesis(&self) -> Result<[u8; 32], String> {
+                Ok([9; 32])
+            }
+            fn now_unix(&self) -> u64 {
+                NOW
+            }
+        }
+        let script = Arc::new(Script(Mutex::new(Ok(Standing::Current)), Mutex::new(None)));
+        let watch = |standing: Answer| {
+            *script.0.lock().unwrap() = standing;
+            KeyWatch::new(script.clone(), LEASE, [1; 32])
+        };
+        let open = |end_unix| {
+            Ok(Standing::Open {
+                end_block: 100,
+                end_unix,
+            })
+        };
+        let failed = || Err("the chain cannot be read".to_string());
+
+        // In force, then unreadable, then replaced, then unreadable again: it goes on.
+        let running = watch(Ok(Standing::Current));
+        for standing in [Ok(Standing::Current), failed(), open(NOW + 3600), failed()] {
+            *script.0.lock().unwrap() = standing;
+            assert!(running.still_open());
+        }
+        // The period's last block, seen while the key cannot be read.
+        *script.1.lock().unwrap() = Some(99);
+        assert!(running.still_open());
+        *script.1.lock().unwrap() = Some(100);
+        assert!(!running.still_open());
+        *script.1.lock().unwrap() = None;
+        // Its last second, with no read at all; and a closed period.
+        let ending = watch(open(NOW + 1));
+        assert!(ending.still_open());
+        *script.0.lock().unwrap() = failed();
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(!ending.still_open());
+        assert!(!watch(Ok(Standing::Closed)).still_open());
     }
 
     /// A real session with a store that accepts every object, for the pump's reopen tests (SG59).

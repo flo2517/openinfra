@@ -262,3 +262,35 @@ func TestANewKeysOrderTakesTheReplacedOrdersSlotInAFullStore(t *testing.T) {
 		t.Fatal("the replaced key's waiting order must be gone")
 	}
 }
+
+// An address slot's floors set under the replaced key do not hold back the key in force: its first frame starts again.
+func TestAnAddressSlotOfTheReplacedKeyDoesNotHoldBackTheNewKey(t *testing.T) {
+	st := NewIngressStore(4, 4)
+	account := [32]byte{0x60}
+	oldKey, newKey := [32]byte{0x61}, [32]byte{0x62}
+	if err := st.PutFor(90, 0, account, oldKey, 7, 1000, []byte("old")); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutFor(90, 0, account, newKey, 1, 900, []byte("new")); err != nil {
+		t.Fatalf("the new key's first frame was blocked by the replaced key's floors: %v", err)
+	}
+	if frame, _, held := st.Get(90, 0, 0); !held || string(frame) != "new" {
+		t.Fatalf("the new key's frame must be held, got %q %v", frame, held)
+	}
+}
+
+// A layer part held under the replaced key is replaced whatever its not_after.
+func TestALayerPartOfTheReplacedKeyIsReplaced(t *testing.T) {
+	st := NewLayersStore(4, 4)
+	account := [32]byte{0x70}
+	oldKey, newKey := [32]byte{0x71}, [32]byte{0x72}
+	if err := st.PutFor(91, []byte("old"), 5000, account, oldKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutFor(91, []byte("new"), 4000, account, newKey); err != nil {
+		t.Fatalf("the new key's part was blocked by the replaced key's not_after: %v", err)
+	}
+	if err := st.PutFor(91, []byte("again"), 4000, account, newKey); err != ErrLayersNotLater {
+		t.Fatalf("the same key at the same not_after: got %v, want ErrLayersNotLater", err)
+	}
+}

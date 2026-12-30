@@ -9,6 +9,7 @@ import {
   govern,
   execute,
   schedule,
+  scheduleCall,
   nameOf,
   fund,
   DIM,
@@ -378,5 +379,23 @@ export const life = {
     await step('46: a dispute opened before sets the score', () =>
       rule('the old round falls', K.p2.address, state.get().badRounds[0], DIM, 8800),
     );
+  },
+  async 47(api) {
+    const paid = (res) => find(res, 'transactionPayment', 'TransactionFeePaid').data.actualFee.toNumber();
+    await step('47: the proposal of the version before goes', () =>
+      send(api, K.any, api.tx.governance.expire(state.get().left[46] ?? state.get().left[38])),
+    );
+    await step('47: an order pays for the providers it read, and its bound is what it needs at signing', async () => {
+      const listed = (await api.query.scheduling.schedulableProviders()).length;
+      const tx = scheduleCall(api, 'priced', { delivery: [h('a'), h('b')].map((x) => x + '00'.repeat(96)) });
+      const res = await send(api, K.t1, tx);
+      const bound = find(res, 'balances', 'Withdraw').data.amount.toNumber();
+      log(`  ${listed} providers listed: ${paid(res)} paid of ${bound} withdrawn`);
+      equal('the bound', bound > 200 && bound <= 211, true);
+      equal('the price', paid(res), 8 + Math.round(listed / 5));
+      const lease = find(res, 'scheduling', 'WorkloadScheduled').data.leaseId;
+      const cancelled = await send(api, K.t1, api.tx.scheduling.cancelUnstartedLease(lease));
+      equal('its cancel', paid(cancelled), 6);
+    });
   },
 };

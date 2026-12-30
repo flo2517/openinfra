@@ -15,7 +15,7 @@ use agent_inventory::{InventoryManager, SystemResources};
 use agent_storage::{
     attend::Responder,
     commitments::Records,
-    lease::{Leases, Seen},
+    lease::{Leases, Replaced, Seen, Signer, MAX_REPLACED_KEYS, REPLACED_KEY_BLOCKS},
     server::{serve, tls_config},
     service::{Service, Timeouts},
     store::{held_bytes, Limits, Store, TenantKey},
@@ -116,8 +116,56 @@ pub(crate) fn host_inventory(
     Ok(resources)
 }
 
-/// The Agent's chain source, as the storage node checks a grant's lease.
+/// The Agent's chain source, as the storage node checks a grant's lease and
+/// the keys that sign for a listed account.
 struct ChainLeases(Arc<dyn ChainVerifier>);
+
+/// How many times a read is redone when the finalized head moved under it.
+const HEAD_TRIES: usize = 3;
+const HEAD_MOVED: &str = "the finalized head kept moving while the chain was read";
+
+/// The verified finalized head, as its number and hash.
+async fn head(chain: &dyn ChainVerifier) -> Result<(u64, [u8; 32]), String> {
+    let head = chain
+        .finalized_head()
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok((head.number, head.hash))
+}
+
+/// What signs for `account`, as of the block `finalized`.
+async fn signer(
+    chain: &dyn ChainVerifier,
+    account: &[u8; 32],
+    finalized: u64,
+) -> Result<Signer, String> {
+    let key = agent_chain::rotation::present_key(chain, account)
+        .await
+        .map_err(|error| error.to_string())?;
+    let retired = agent_chain::rotation::is_retired(chain, account)
+        .await
+        .map_err(|error| error.to_string())?;
+    let replaced = agent_chain::rotation::replaced_keys(
+        chain,
+        account,
+        finalized,
+        REPLACED_KEY_BLOCKS,
+        MAX_REPLACED_KEYS,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    Ok(Signer {
+        key,
+        retired,
+        replaced: replaced
+            .into_iter()
+            .map(|past| Replaced {
+                key: past.key,
+                at: past.replaced_at,
+            })
+            .collect(),
+    })
+}
 
 #[tonic::async_trait]
 impl Leases for ChainLeases {
@@ -165,23 +213,61 @@ impl Leases for ChainLeases {
         if own != *genesis {
             return Ok(None);
         }
-        let lease = chain
-            .read_lease(id)
+        // The lease and the keys that sign under it are one finalized head's.
+        for _ in 0..HEAD_TRIES {
+            let before = head(chain.as_ref()).await?;
+            let lease = chain
+                .read_lease(id)
+                .await
+                .map_err(|error| error.to_string())?;
+            let (provider_key, consumer) = match &lease {
+                Some(lease) => (
+                    Some(
+                        agent_chain::rotation::present_key(chain.as_ref(), &lease.provider)
+                            .await
+                            .map_err(|error| error.to_string())?,
+                    ),
+                    Some((
+                        lease.consumer,
+                        signer(chain.as_ref(), &lease.consumer, before.0).await?,
+                    )),
+                ),
+                None => (None, None),
+            };
+            if head(chain.as_ref()).await? == before {
+                return Ok(Some(Seen {
+                    lease: lease.map(|lease| (lease.provider, u64::from(lease.end))),
+                    provider_key,
+                    consumer,
+                    finalized: before.0,
+                }));
+            }
+        }
+        Err(HEAD_MOVED.to_owned())
+    }
+
+    async fn identity_of(&self, key: &[u8; 32]) -> Result<Option<[u8; 32]>, String> {
+        let chain = &self.0;
+        chain.readiness().await.map_err(|error| error.to_string())?;
+        agent_chain::rotation::identity_of(chain.as_ref(), key)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn signs_for_itself(&self, key: &[u8; 32]) -> Result<bool, String> {
+        let chain = &self.0;
+        chain.readiness().await.map_err(|error| error.to_string())?;
+        // Neither record is ever taken back, so the two reads need no one head.
+        let present = agent_chain::rotation::present_key(chain.as_ref(), key)
             .await
             .map_err(|error| error.to_string())?;
-        let provider_key = match &lease {
-            Some(lease) => Some(
-                agent_chain::rotation::present_key(chain.as_ref(), &lease.provider)
-                    .await
-                    .map_err(|error| error.to_string())?,
-            ),
-            None => None,
-        };
-        Ok(Some(Seen {
-            lease: lease.map(|lease| (lease.provider, u64::from(lease.end))),
-            provider_key,
-            finalized: self.finalized_height().await?,
-        }))
+        if present != *key {
+            return Ok(false);
+        }
+        agent_chain::rotation::is_retired(chain.as_ref(), key)
+            .await
+            .map(|retired| !retired)
+            .map_err(|error| error.to_string())
     }
 
     async fn finalized_height(&self) -> Result<u64, String> {
@@ -220,8 +306,9 @@ pub(crate) async fn start(
     let mut public_key = [0; 32];
     hex::decode_to_slice(identity.get_public_key().await?, &mut public_key)
         .context("the identity public key")?;
-    // Unknown keys get through TLS only if some tenant may grant them a read,
-    // and the node can check the grant's lease.
+    // Unknown keys get through TLS only if the node reads the chain: a listed
+    // account may sign with a key it rotated to, and a tenant with a
+    // grant_key_id may grant reads (ADR-068 Amendment 5, point 8).
     let granting = !limits.grant_keys.is_empty();
     if granting && chain.is_none() {
         warn!(
@@ -229,7 +316,7 @@ pub(crate) async fn start(
              no read grant is served, as no lease can be checked"
         );
     }
-    let readers = granting && chain.is_some();
+    let readers = chain.is_some();
     let tls = tls_config(Arc::clone(identity), public_key, tenants, readers)?;
     let path = directory(config);
     let store = Store::open(&path, limits)
@@ -511,6 +598,68 @@ mod tests {
         );
         // Rotated: the new key, and no longer the old one.
         assert_eq!(reader(storage).await, Some([4; 32]));
+    }
+
+    #[tokio::test]
+    async fn a_tenants_keys_and_the_lease_are_read_together() {
+        use agent_chain::codec::map_storage_key;
+        use agent_chain::rotation::key_history_storage_key;
+        let lease = Lease {
+            provider: [1; 32],
+            consumer: [2; 32],
+            resource_hash: [3; 32],
+            start: 10,
+            end: 100,
+            state: LeaseState::Active,
+        };
+        // The consumer rotated to 5 at block 40. 6 signed for another account
+        // and was replaced.
+        let mut past = vec![2; 32];
+        past.extend_from_slice(&0u32.to_le_bytes());
+        past.extend_from_slice(&40u32.to_le_bytes());
+        let storage = std::collections::HashMap::from([
+            (agent_chain::codec::leases_storage_key(7), lease.encode()),
+            (map_storage_key("Keys", "CurrentKey", &[2; 32]), vec![5; 32]),
+            (
+                map_storage_key("Keys", "Rotations", &[2; 32]),
+                1u32.to_le_bytes().to_vec(),
+            ),
+            (key_history_storage_key(&[2; 32], 0), past),
+            (
+                map_storage_key("Keys", "IdentityOfKey", &[5; 32]),
+                vec![2; 32],
+            ),
+            (
+                map_storage_key("Keys", "RetiredKeys", &[6; 32]),
+                30u32.to_le_bytes().to_vec(),
+            ),
+        ]);
+        let chain = ChainLeases(Arc::new(Chain(storage)));
+        let rotated = Signer {
+            key: [5; 32],
+            retired: false,
+            replaced: vec![Replaced {
+                key: [2; 32],
+                at: 40,
+            }],
+        };
+        assert_eq!(chain.identity_of(&[5; 32]).await.unwrap(), Some([2; 32]));
+        assert_eq!(chain.identity_of(&[4; 32]).await.unwrap(), None);
+        // 2 rotated, 6 was replaced, 4 neither.
+        for (key, own) in [(2, false), (6, false), (4, true)] {
+            assert_eq!(
+                chain.signs_for_itself(&[key; 32]).await.unwrap(),
+                own,
+                "key {key}"
+            );
+        }
+        let seen = chain.observed_lease(&[9; 32], 7).await.unwrap().unwrap();
+        assert_eq!(seen.lease, Some(([1; 32], 100)));
+        assert_eq!(seen.provider_key, Some([1; 32]));
+        assert_eq!(seen.consumer, Some(([2; 32], rotated)));
+        assert_eq!(seen.finalized, 50);
+        let unknown = chain.observed_lease(&[9; 32], 8).await.unwrap().unwrap();
+        assert_eq!((unknown.lease, unknown.consumer), (None, None));
     }
 
     #[test]

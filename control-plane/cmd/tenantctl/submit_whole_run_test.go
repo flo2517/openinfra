@@ -25,8 +25,13 @@ func stubChain(t *testing.T) *httptest.Server {
 			Method string `json:"method"`
 		}
 		_ = json.Unmarshal(raw, &q)
-		if q.Method == "chain_getBlockHash" {
+		if q.Method == "chain_getBlockHash" || q.Method == "chain_getFinalizedHead" {
 			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%v,"result":"0x%s"}`, q.ID, strings.Repeat("11", 32))
+			return
+		}
+		// No key has been rotated on this chain: an empty storage read, so the key acts for itself.
+		if q.Method == "state_getStorage" {
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%v,"result":null}`, q.ID)
 			return
 		}
 		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%v,"error":{"code":1,"message":"stub chain stops at %s"}}`, q.ID, q.Method)

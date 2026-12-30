@@ -116,7 +116,9 @@ func Submit(ctx context.Context, c *Client, opts SubmitOptions) (SubmitResult, e
 		return result, err
 	}
 
-	if err := c.refuseRotatedDelivery(ctx); err != nil {
+	// A key rotated in for another account orders for that account (ADR-045 Amendment 12): the mailboxes take
+	// its envelopes under the key in force, so the order is no longer refused here.
+	if err := c.ActForItsAccount(ctx); err != nil {
 		return result, err
 	}
 
@@ -147,54 +149,20 @@ func Submit(ctx context.Context, c *Client, opts SubmitOptions) (SubmitResult, e
 	if err != nil {
 		return result, err
 	}
-	version, err := c.RuntimeVersion(ctx)
-	if err != nil {
-		return result, err
-	}
 	genesis, err := c.signingGenesis(ctx)
 	if err != nil {
 		return result, err
 	}
-	nonce, err := c.AccountNonce(ctx)
+	// An order the chain has already placed is resumed without a second signature or fee.
+	leaseID, consumer, placed, err := c.ScheduledWorkload(ctx, result.SpecHash)
 	if err != nil {
 		return result, err
 	}
-	// The finalized head before the submit: the extrinsic can only land after it.
-	startBlock, err := blockchainbridge.FinalizedEraAnchor(ctx, c.rpc)
-	if err != nil {
-		return result, fmt.Errorf("read the finalized head before the submit: %w", err)
-	}
-	submitted, err := c.SignAndSubmit(ctx, call, nonce, version, genesis)
-	if err != nil {
-		return result, fmt.Errorf("submit schedule_workload: %w", err)
-	}
-
-	// -- Step 2: the finalized decision (the evidence is the finalized
-	// index, never the relay's acknowledgement).
-	timeout := opts.WaitTimeout
-	if timeout <= 0 {
-		timeout = 120 * time.Second
-	}
-	poll := opts.PollInterval
-	if poll <= 0 {
-		poll = time.Second
-	}
-	leaseID, consumer, err := c.WaitForScheduledWorkload(ctx, result.SpecHash, timeout, poll)
-	if errors.Is(err, ErrTimedOut) {
-		if reason := c.refusalReason(ctx, submitted, startBlock.Number); reason != "" {
-			// Read the order once more: an order that is placed is never called refused, or the customer would
-			// order and pay twice.
-			placedLease, placedFor, placed, readErr := c.ScheduledWorkload(ctx, result.SpecHash)
-			if readErr == nil && !placed {
-				return result, errors.New(RefusalMessage(reason))
-			}
-			if readErr == nil {
-				leaseID, consumer, err = placedLease, placedFor, nil
-			}
+	if !placed {
+		leaseID, consumer, err = c.placeOrder(ctx, call, result.SpecHash, genesis, opts)
+		if err != nil {
+			return result, err
 		}
-	}
-	if err != nil {
-		return result, fmt.Errorf("wait for the scheduling decision: %w (the request was submitted; re-running with the SAME spec bytes is the same request -- ADR-038 §2's idempotency returns the same decision)", err)
 	}
 	if consumer != c.Account() {
 		return result, fmt.Errorf("%w: the lease names %x, this client's account is %x",
@@ -277,6 +245,59 @@ func Submit(ctx context.Context, c *Client, opts SubmitOptions) (SubmitResult, e
 		result.Locators = append(result.Locators, locatorResult)
 	}
 	return result, nil
+}
+
+// placeOrder signs and submits a schedule_workload call, then waits for the finalized decision.
+func (c *Client) placeOrder(ctx context.Context, call []byte, specHash, genesis [32]byte, opts SubmitOptions) (leaseID uint64, consumer [32]byte, err error) {
+	if err := c.checkOrderBalance(ctx, RequiredOrderBalance(len(opts.Params.DeliveryLocators))); err != nil {
+		return 0, consumer, err
+	}
+	version, err := c.RuntimeVersion(ctx)
+	if err != nil {
+		return 0, consumer, err
+	}
+	nonce, err := c.AccountNonce(ctx)
+	if err != nil {
+		return 0, consumer, err
+	}
+	// The finalized head before the submit: the extrinsic can only land after it.
+	startBlock, err := blockchainbridge.FinalizedEraAnchor(ctx, c.rpc)
+	if err != nil {
+		return 0, consumer, fmt.Errorf("read the finalized head before the submit: %w", err)
+	}
+	submitted, err := c.SignAndSubmit(ctx, call, nonce, version, genesis)
+	if err != nil {
+		return 0, consumer, fmt.Errorf("submit schedule_workload: %w", err)
+	}
+
+	// -- Step 2: the finalized decision (the evidence is the finalized
+	// index, never the relay's acknowledgement).
+	timeout := opts.WaitTimeout
+	if timeout <= 0 {
+		timeout = 120 * time.Second
+	}
+	poll := opts.PollInterval
+	if poll <= 0 {
+		poll = time.Second
+	}
+	leaseID, consumer, err = c.WaitForScheduledWorkload(ctx, specHash, timeout, poll)
+	if errors.Is(err, ErrTimedOut) {
+		if reason := c.refusalReason(ctx, submitted, startBlock.Number); reason != "" {
+			// Read the order once more: an order that is placed is never called refused, or the customer would
+			// order and pay twice.
+			placedLease, placedFor, placed, readErr := c.ScheduledWorkload(ctx, specHash)
+			if readErr == nil && !placed {
+				return 0, consumer, errors.New(RefusalMessage(reason))
+			}
+			if readErr == nil {
+				leaseID, consumer, err = placedLease, placedFor, nil
+			}
+		}
+	}
+	if err != nil {
+		return 0, consumer, fmt.Errorf("wait for the scheduling decision: %w (the request was submitted; re-running with the SAME spec bytes is the same request -- ADR-038 §2's idempotency returns the same decision)", err)
+	}
+	return leaseID, consumer, nil
 }
 
 // PutEnvelope PUTs an envelope to one mailbox locator (ADR-045 §4's
