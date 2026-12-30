@@ -63,3 +63,11 @@ Connections of a closed route close with it, at once.
 - Mailbox https must be verified for every mailbox before a real network.
 - A tenant that wants protection from a dishonest gateway needs its own domain with a CAA record (see `gateway-public-names.md`). Without it the gateway can obtain a certificate for the name.
 - Gateway pins and revisions are local files. A gateway that loses them starts from first sight again. Back them up with the gateway.
+
+## Proposed: the visitor's address and the take-down list
+
+Status: proposed, not in force. It describes the rules the public listener must keep, and the take-down list that exists now in code.
+
+- **The visitor's address is the socket's.** The listener takes a visitor's address from the connection, never from a header or a PROXY line. Every limit is keyed on it.
+- **Do not listen publicly inside a bridged container.** Behind Docker's bridge, a NAT or a proxy, every visitor arrives from one address, so one visitor's limit locks everyone out, or no limit applies. Listen on the host's own address, or run on the host network. A listener inside a bridged container refuses a public address at start.
+- **Take a name down at once.** `--take-down-file` names a list of host names, one per line, with `#` for comments. The list is read again every 30 seconds. A name on it gets no route, and its live connections close at once. A line that is not a plain lower-case host name keeps the list in force, so the typo takes nothing down silently. Restart is not needed.
