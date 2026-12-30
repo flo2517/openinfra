@@ -135,7 +135,10 @@ pub async fn plan(
         let slot = i as u8;
         let ds = match read_slot_with_keys(
             frame,
-            &fetch.consumer,
+            crate::ingress_slots::Signing {
+                account: fetch.consumer,
+                signer: fetch.signer,
+            },
             &fetch.genesis,
             lease,
             slot,
@@ -512,6 +515,7 @@ mod tests {
         let fetch = IngressSlotFetch {
             genesis: d.genesis,
             consumer: d.account,
+            signer: d.account,
             frames: [Some(frame), None, None, None],
         };
         // Pass one: the registry is down. Nothing is sent, and the frame's floor has moved.
@@ -564,6 +568,7 @@ mod tests {
             let fetch = IngressSlotFetch {
                 genesis: d.genesis,
                 consumer: d.account,
+                signer: d.account,
                 frames,
             };
             let input = PassInput {
@@ -616,6 +621,7 @@ mod tests {
         IngressSlotFetch {
             genesis: [0; 32],
             consumer: [0; 32],
+            signer: [0; 32],
             frames: [Some(frame), None, None, None],
         }
     }
@@ -628,6 +634,7 @@ mod tests {
         let mut fetch = one_frame(frame);
         fetch.genesis = d.genesis;
         fetch.consumer = d.account;
+        fetch.signer = d.account;
         let mut floors = aw3_floors();
         let mut ports = fresh_ports();
         ports
@@ -665,6 +672,7 @@ mod tests {
         let mut fetch = one_frame(frame);
         fetch.genesis = d.genesis;
         fetch.consumer = d.account;
+        fetch.signer = d.account;
         let mut floors = aw3_floors();
         let mut ports = fresh_ports();
         ports
@@ -700,6 +708,7 @@ mod tests {
         let mut fetch = one_frame(frame);
         fetch.genesis = d.genesis;
         fetch.consumer = d.account;
+        fetch.signer = d.account;
         let mut floors = aw3_floors();
         let mut ports = fresh_ports();
         ports
@@ -734,6 +743,7 @@ mod tests {
         let mut fetch = one_frame(frame);
         fetch.genesis = d.genesis;
         fetch.consumer = d.account;
+        fetch.signer = d.account;
         let mut floors = aw3_floors();
         let mut ports = fresh_ports();
         ports
@@ -768,6 +778,7 @@ mod tests {
         let mut fetch = one_frame(frame);
         fetch.genesis = d.genesis;
         fetch.consumer = d.account;
+        fetch.signer = d.account;
         let mut floors = aw3_floors();
         let mut ports = fresh_ports();
         // C = 80 from an earlier declaration, then the withdrawal is recorded (last line gone).
@@ -806,6 +817,7 @@ mod tests {
         let mut fetch = one_frame(frame);
         fetch.genesis = d.genesis;
         fetch.consumer = d.account;
+        fetch.signer = d.account;
         let mut floors = aw3_floors();
         let mut ports = fresh_ports();
         // The same gateway declared C = 80 earlier; its newer revision now names another port.
@@ -858,6 +870,7 @@ mod tests {
         let fetch = IngressSlotFetch {
             genesis: d.genesis,
             consumer: d.account,
+            signer: d.account,
             frames: [Some(frame), None, None, None],
         };
         let got = plan(
@@ -896,6 +909,7 @@ mod tests {
         let mut fetch = IngressSlotFetch {
             genesis: tenant.genesis,
             consumer: tenant.account(),
+            signer: tenant.account(),
             frames: [
                 Some(tenant.frame(0, 1, a, 80)),
                 Some(tenant.frame(1, 1, b, 80)),
@@ -977,6 +991,7 @@ mod tests {
         let mut fetch = one_frame(frame);
         fetch.genesis = d.genesis;
         fetch.consumer = d.account;
+        fetch.signer = d.account;
         let mut floors = aw3_floors();
         let mut ports = fresh_ports();
         let got = plan(
@@ -1012,6 +1027,7 @@ mod tests {
         let fetch = IngressSlotFetch {
             genesis: [1; 32],
             consumer: [2; 32],
+            signer: [2; 32],
             frames: [Some(vec![0u8; 100]), None, None, None],
         };
         let mut ports = fresh_ports();
@@ -1045,6 +1061,7 @@ mod tests {
         let fetch = IngressSlotFetch {
             genesis: [1; 32],
             consumer: [2; 32],
+            signer: [2; 32],
             frames: [None, None, None, None],
         };
         let mut ports = fresh_ports();

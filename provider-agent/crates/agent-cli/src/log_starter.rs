@@ -177,9 +177,11 @@ impl SessionStarter for LogStarter {
         )
         .map_err(refusal)?;
         let expiry = replaced_end.map_or(expiry, |end| expiry.min(end));
-        let replaced = replaced_end.map(|_| {
+        // Every session is watched, not only one started under a replaced key: a key that is in force when the
+        // session starts is replaced later, and its period then ends the session.
+        let replaced = {
             let sources = Arc::clone(&self.sources);
-            Replaced {
+            Some(Replaced {
                 lease_id,
                 still_open: Arc::new(move || {
                     matches!(
@@ -187,8 +189,8 @@ impl SessionStarter for LogStarter {
                         Ok(Standing::Current | Standing::Open { .. })
                     )
                 }),
-            }
-        });
+            })
+        };
         // SG53: the grant's streams decide which streams are written; no other stream gets a writer.
         let granted_streams = agent_storage::write::verify_grant(&part.grant)
             .map(|verified| verified.body.streams)

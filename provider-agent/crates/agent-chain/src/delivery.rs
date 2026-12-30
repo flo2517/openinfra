@@ -305,6 +305,8 @@ enum Fetched {
 pub struct IngressSlotFetch {
     pub genesis: [u8; 32],
     pub consumer: [u8; 32],
+    /// The key in force for the consumer at the lease's head: the key that signs the frames (ADR-044 Amendment 10).
+    pub signer: [u8; 32],
     pub frames: [Option<Vec<u8>>; 4],
 }
 
@@ -913,12 +915,13 @@ impl SpecDelivery {
     ) -> Result<Option<IngressSlotFetch>, ChainError> {
         let genesis = self.verifier.signing_genesis_hash().await?;
         // RW7: a failed read is an error, not "not live": the caller must not close lines on it.
-        let view =
-            match crate::callerauth_leases::read_finalized_lease(self.verifier.as_ref(), lease_id)
+        // The lease and the key in force for its consumer, at one head (ADR-044 Amendment 10).
+        let (view, signer) =
+            match crate::callerauth_leases::read_lease_and_signer(self.verifier.as_ref(), lease_id)
                 .await
                 .map_err(|e| ChainError::Rpc(format!("lease read for the ingress slots: {e}")))?
             {
-                Some(view) => view,
+                Some(pair) => pair,
                 None => return Ok(None),
             };
         if view.provider != this_provider
@@ -962,11 +965,7 @@ impl SpecDelivery {
                         // RW6: a frame counts only once its signature checks out for this lease
                         // and slot; then the newest of the checked frames is kept.
                         let revision = match crate::ingress_slots::verify_frame(
-                            &frame,
-                            &view.consumer,
-                            &genesis,
-                            lease_id,
-                            slot,
+                            &frame, &signer, &genesis, lease_id, slot,
                         ) {
                             Ok(f) => f.revision,
                             Err(reason) => {
@@ -993,6 +992,7 @@ impl SpecDelivery {
         Ok(Some(IngressSlotFetch {
             genesis,
             consumer: view.consumer,
+            signer,
             frames,
         }))
     }
