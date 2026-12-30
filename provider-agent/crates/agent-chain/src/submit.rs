@@ -280,6 +280,7 @@ impl ConfirmationSubmitter {
             account,
             timing,
             in_flight: Arc::clone(&in_flight),
+            requeue: tx.clone(),
         };
         tokio::spawn(async move {
             worker.run(rx).await;
@@ -441,6 +442,7 @@ pub(crate) async fn sign_and_submit(
     let chain_nonce = verifier.account_nonce(account).await?;
     let last_submitted = ledger.as_ref().and_then(|map| map.get(account).copied());
     let nonce = select_nonce(chain_nonce, last_submitted, Instant::now());
+    let submitted_at = Instant::now();
     let genesis = verifier.signing_genesis_hash().await?;
     let version = verifier.runtime_version().await?;
     // ADR-046/#230 (the #277 review note): the mortal era, anchored at
@@ -496,7 +498,8 @@ pub(crate) async fn sign_and_submit(
     // separate RPC client exists on either path (design §4.2).
     verifier.submit_extrinsic(&extrinsic).await?;
     if let Some(map) = ledger.as_mut() {
-        map.insert(*account, (nonce, Instant::now()));
+        let previous = map.get(account).copied();
+        map.insert(*account, ledger_after_submit(previous, nonce, submitted_at));
     }
     Ok(())
 }
@@ -556,6 +559,25 @@ pub(crate) fn select_nonce(
     }
 }
 
+/// The ledger entry after a submission with `nonce` at `now`.
+///
+/// While an earlier submission is still inside its window, the new entry
+/// keeps that submission's clock. The skipped nonces are only dead together:
+/// a lost extrinsic leaves a gap the chain never fills, and a clock that
+/// restarts on every retry would keep the gap open for as long as the retries
+/// last. Anchored to the first, the window ends one mortal era after the
+/// first submission, the chain's nonce shows again, and the gap is refilled.
+pub(crate) fn ledger_after_submit(
+    previous: Option<(u64, Instant)>,
+    nonce: u64,
+    now: Instant,
+) -> (u64, Instant) {
+    match previous {
+        Some((_, at)) if now.saturating_duration_since(at) < SUBMITTED_NONCE_TTL => (nonce, at),
+        _ => (nonce, now),
+    }
+}
+
 /// The sequential worker behind [`ConfirmationSubmitter`]: one confirmation
 /// processed at a time (sequential nonces by construction), bounded attempts
 /// per confirmation, loud logging on every outcome.
@@ -565,12 +587,26 @@ struct ConfirmationWorker {
     account: [u8; 32],
     timing: SubmitTiming,
     in_flight: Arc<Mutex<HashSet<u64>>>,
+    /// The worker's own queue: a lease whose attempts ran out is queued
+    /// again once the nonce window has ended (see [`MAX_CONFIRMATION_ROUNDS`]).
+    requeue: mpsc::UnboundedSender<u64>,
 }
+
+/// How many rounds of bounded attempts a lease gets in this process. A round
+/// is a few attempts over about three minutes; between rounds the worker waits
+/// out [`SUBMITTED_NONCE_TTL`], the window in which a lost extrinsic's nonce
+/// still counts as taken. Six rounds cover about half an hour; after that the
+/// restart rescan is the recovery, as before.
+pub(crate) const MAX_CONFIRMATION_ROUNDS: u32 = 6;
 
 impl ConfirmationWorker {
     async fn run(self, mut rx: mpsc::UnboundedReceiver<u64>) {
+        let mut rounds: HashMap<u64, u32> = HashMap::new();
         while let Some(lease_id) = rx.recv().await {
             let outcome = self.process(lease_id).await;
+            if !matches!(outcome, Outcome::Pending(_)) {
+                rounds.remove(&lease_id);
+            }
             match outcome {
                 Outcome::Confirmed(block) => {
                     info!(
@@ -592,14 +628,37 @@ impl ConfirmationWorker {
                     );
                 }
                 Outcome::Pending(last_error) => {
-                    warn!(
-                        lease_id,
-                        error = ?last_error,
-                        attempts = self.timing.max_attempts,
-                        "lease activation / deploy confirmation still pending after bounded \
-                         attempts; the restart rescan resumes it (the workload keeps running -- \
-                         a slow finality never fails a deploy, design J4)"
-                    );
+                    let round = rounds.entry(lease_id).or_insert(0);
+                    *round += 1;
+                    if *round < MAX_CONFIRMATION_ROUNDS {
+                        // A lost extrinsic leaves its nonce taken for one
+                        // mortal era; queued again after that window, the
+                        // chain's nonce is free and the retry fills the gap.
+                        warn!(
+                            lease_id,
+                            error = ?last_error,
+                            round = *round,
+                            "lease activation / deploy confirmation still pending after bounded \
+                             attempts; queued again once the submitted nonce window has ended \
+                             (the workload keeps running -- a slow finality never fails a deploy, \
+                             design J4)"
+                        );
+                        let requeue = self.requeue.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(SUBMITTED_NONCE_TTL).await;
+                            let _ = requeue.send(lease_id);
+                        });
+                    } else {
+                        rounds.remove(&lease_id);
+                        warn!(
+                            lease_id,
+                            error = ?last_error,
+                            "lease activation / deploy confirmation still pending after {} rounds; \
+                             the restart rescan resumes it (the workload keeps running -- a slow \
+                             finality never fails a deploy, design J4)",
+                            MAX_CONFIRMATION_ROUNDS
+                        );
+                    }
                 }
                 Outcome::NotConfirmable(reason) => {
                     warn!(
@@ -2139,8 +2198,27 @@ mod tests {
 
 #[cfg(test)]
 mod nonce_selection_tests {
-    use super::{select_nonce, SUBMITTED_NONCE_TTL};
-    use std::time::Instant;
+    use super::{ledger_after_submit, select_nonce, SUBMITTED_NONCE_TTL};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_gap_left_by_a_lost_submission_is_refilled_when_its_window_ends() {
+        // Nonce 7 is submitted at t0 and never lands. The next attempt, 100 s
+        // later, signs 8 (the chain still reads 7). Once nonce 7's window has
+        // ended (t0 + TTL), the chain's nonce 7 must be used again. A clock
+        // restarted by the retry would keep skipping it.
+        let t0 = Instant::now();
+        let first = ledger_after_submit(None, 7, t0);
+        let retry_at = t0 + Duration::from_secs(100);
+        assert_eq!(select_nonce(7, Some(first), retry_at), 8);
+        let second = ledger_after_submit(Some(first), 8, retry_at);
+        let after_window = t0 + SUBMITTED_NONCE_TTL + Duration::from_secs(1);
+        assert_eq!(
+            select_nonce(7, Some(second), after_window),
+            7,
+            "the lost nonce is free again"
+        );
+    }
 
     #[test]
     fn without_a_recent_submission_the_chain_view_is_the_nonce() {
