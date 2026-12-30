@@ -500,9 +500,9 @@ When a provider holds a tenant's volume, only the Agent has the data, so the Age
 - A node that does not list the grant's key refuses the write, as it does for logs.
 - Until the owner decides, a volume on a provider cannot be snapshotted; the Agent refuses the order.
 
-## Amendment 5: a storage node follows a customer's key (Proposed, 2026-12-26)
+## Amendment 5: a storage node follows a customer's key (Accepted, 2026-12-26)
 
-Status: **Proposed**. Merged with the code that uses it, once the repository owner accepts it.
+Status: **Accepted** by the repository owner on 2026-12-30. Merged with the code that uses it (slice 2).
 
 **Why.** An operator lists a customer by a key (`public_key` and `grant_key_id`). After a change of key (ADR-045 Amendment 12), the customer signs with another key. Without this amendment, the customer's logs would stop, and could not be read back, until every operator had changed its list by hand.
 

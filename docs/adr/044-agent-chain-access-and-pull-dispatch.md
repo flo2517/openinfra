@@ -751,9 +751,9 @@ Status: Accepted by the repository owner, 2026-12-25, after the security review.
 - A head older than the bound refuses the call, with the old and with the new key.
 - After a rotation, the function handler receives the lease's `consumer` as the account.
 
-## Amendment 10 — reading a customer's current key for deliveries (Proposed, 2026-12-26)
+## Amendment 10 — reading a customer's current key for deliveries (Accepted, 2026-12-26)
 
-Status: Proposed. Not accepted. No code uses this read before the repository owner accepts it. This text is merged with the code that uses it.
+Status: Accepted by the repository owner on 2026-12-30. This text merges with the code that uses it (slice 2), not before.
 
 **Why.** ADR-045 Amendment 12 says that a customer's deliveries (an image layers part, a public address declaration, a log grant, and the customer's composite key in a new spec or declaration) are signed by the key in force for the customer's account, not by the account's first key. To check such a delivery, the Agent must read the key in force, as Amendment 9 already lets it do for function calls.
 
