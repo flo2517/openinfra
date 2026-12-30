@@ -292,3 +292,70 @@ shows the same order of steps in a few minutes; it does not show the real durati
 **Independence, stated plainly.** At level one all six governance members are the
 operator's own keys. A vote of six here proves the mechanism, not that
 six independent people agreed. Real commissioning needs members who hold their own keys.
+
+## Half B results and what the installation must do (30 December)
+
+Run on a short-window development chain (fast-governance node, dev genesis with the six
+throwaway member keys), one Agent, one Control Plane, PostgreSQL and Redis in containers.
+Every step below is one the installation must reproduce or check.
+
+**Done and read back**
+
+- Scheduling flag: proposed, two approvals, executed by the tool, read as true (block 57).
+- Provider verification: proposed, two approvals, executed, read as Verified (block 425).
+- Agent registered and joined; ACTIVE with heartbeats.
+- One order (httpd image pinned by digest): escrow funded, spec delivered and verified,
+  container running, deploy confirmed on chain (block 838 for the same kind of lease),
+  stopped by the tenant (`tenantctl stop`, lease Completed), container stopped by the Agent.
+- Balances (plain units, read from `System.Account` at the finalized head):
+
+| | Tenant free | Tenant reserved | Provider free | Provider reserved |
+|---|---|---|---|---|
+| before the stop (block ~941) | 13899 | 6048 | 18946 | 1010 |
+| after the stop (block ~956) | 13905 | 6036 | 18946 | 1010 |
+
+- **Money back is not complete.** The escrow of this lease (2000) is still held: `tenantctl escrow
+  refund` says the refund window runs until block 29744 (about one day). The 12 units that left
+  "reserved" are the lease's own deposit and fee lines, not the escrow. The tenant can claim the
+  escrow back after that block; a first claim before it is refused. Rerun the refund then and
+  record the final balances here.
+
+**Findings the installation must cover (each one stopped the rehearsal once)**
+
+1. **The Agent's state folder is per chain.** A folder kept from another chain gave
+   `Invalid transaction: BadProof` on `register_provider`. Before the first start on a new
+   chain, move `.openinfra-state` aside (the step in section 3), or the join never finishes.
+2. **Mailboxes: a tenant's locator is refused when it is not public, an operator's is not.**
+   The Agent refuses an on-chain locator that names a loopback or private address (ADR-048
+   posture, #300). It exempts the mailboxes in its own configuration (`chain.mailboxes`).
+   On one VM the installation sets `chain.mailboxes` to the local mailbox over `http://` on
+   loopback, and never relies on a tenant's locator. This is not a weakening: the operator
+   chooses the mailbox, the tenant does not. Level (a) cannot pass without this setting.
+3. **`chain.payment` is mandatory.** Without it the Agent starts leases without checking they are
+   paid (the warning in its log). The installation sets it, and the check below fails when it is
+   missing. The rehearsal used price floors of 0 with `min_funded_secs: 3600`; an operator sets
+   real prices.
+4. **Network isolation must be loaded before any container starts.** Without it the deploy is
+   refused ("network isolation is not in place on the Docker host"). Run
+   `openinfra-agent network-policy apply` after Docker starts, and again after a reboot.
+5. **Disk quota.** This host's Docker uses overlayfs, so it cannot enforce a disk quota and every
+   deploy is refused. Level (a) needs XFS with `pquota` under the Docker data directory. The
+   rehearsal used the development waiver `OPENINFRA_AGENT_ALLOW_UNENFORCED_DISK_QUOTA_DEV=true`,
+   which is for test chains only and must not be on a network that holds money.
+6. **Images must be pinned by digest** (`name@sha256:…`); the tenant CLI refuses a tag. An image
+   whose default command exits (busybox) ends at once; an image that needs `chown` at start
+   (nginx) fails under the Agent's restrictions. The httpd image ran.
+
+**Checks for the installation steps (fail when missing)**
+
+```bash
+# Section 3, before the Agent starts: the payment settings must be present
+grep -q '^  payment:' config.yaml || { echo 'chain.payment is missing'; exit 1; }
+grep -q 'mailboxes:' config.yaml && grep -q '^  - http://127.0.0.1:' config.yaml \
+  || { echo 'chain.mailboxes names no local mailbox'; exit 1; }
+# Before the first container: isolation loaded on the Docker host
+openinfra-agent network-policy apply
+```
+
+**Not yet tested here**: the Compose stack for the same order; a real price list; the final
+escrow refund after block 29744.
