@@ -57,7 +57,8 @@ Redis, IPFS), `deployments/testnet/.env.example`, `deployments/testnet/README.md
    network's operator only.
 3. Log rotation for containers: in `/etc/docker/daemon.json` set
    `{"log-driver": "json-file", "log-opts": {"max-size": "10m", "max-file": "3"}}`,
-   or the chain's logs fill the 80 GB.
+   or the chain's logs fill the 80 GB. The provider's Agent needs two more settings in this file
+   and an XFS disk under Docker: do that now, before any image is pulled (section 3a, point 1).
 4. Firewall (ufw or nftables): default deny inbound; allow SSH (key login only, no
    password) from the operator's address only. Docker publishes ports through its own
    rules and bypasses the host firewall, so the check after each start is `ss -ltnup` and
@@ -124,7 +125,41 @@ Rules:
 5. Check: the two commands of section 1, point 4; `docker network inspect` shows
    `data` as internal; the Control Plane's health probe passes.
 6. Fund and register the governance members as the README says, then take the two votes of
-   "Commissioning on the real network" below.
+   "Commissioning on the real network" below. The vote that verifies the first provider comes
+   after section 3a.
+
+## 3a. The first provider's Agent
+
+It runs directly on the VM, not in a container: inside one, `127.0.0.1` would not be the VM's
+mailboxes. The files of `deployments/testnet/` do not start it.
+
+1. **Disk quota.** Docker enforces it only with the `overlay2` driver on XFS mounted with
+   `pquota`. XFS alone is not enough: the containerd image store, the default of new Docker 29
+   installs (`docker info` shows `overlayfs`), accepts the limit and ignores it there too. Follow
+   "Disk quota" in `deployments/provider-agent.md`, and keep the log settings of section 1 in the
+   same `daemon.json`. What Docker already holds is hidden by the new mount, so do this first.
+2. **Network isolation.** Run `openinfra-agent network-policy apply --watch 10` as root, as a
+   service that starts after Docker and always restarts (`Restart=always` in systemd). Loading the
+   rules once is not enough: a firewall reload can remove them, and containers that already run
+   would then reach the VM's own services.
+3. **State folder.** On a new chain the Agent starts with no `.openinfra-state`. If one is there
+   from another chain, move it aside first.
+4. **Configuration** (`config.yaml`, `chain:`): `mailboxes` lists both local mailboxes, and
+   `payment` holds the provider's prices.
+5. **Checks**, from the Agent's folder, as the user that runs it. Start the Agent only when all pass:
+
+```bash
+fail() { echo "$1" >&2; exit 1; }
+grep -Eq '^    min_price_[a-z_]+: [1-9]' config.yaml || fail 'chain.payment is missing, or every price is 0'
+[ "$(grep -c '^  - http://127\.0\.0\.1:' config.yaml)" -ge 2 ] || fail 'chain.mailboxes does not list both local mailboxes'
+report=$(openinfra-agent doctor) || fail 'doctor did not run'
+grep -qx 'Network isolation: OK' <<<"$report" || fail 'network isolation is not in place'
+grep -qx 'Disk quota: OK' <<<"$report" || fail 'the disk quota is not enforced'
+```
+
+The `Payment:` line of `doctor` only looks at `chain_mode`: it says OK without `chain.payment`.
+The disk quota check matters most here: the Agent ignores the development waiver only when a Control
+Plane is not local, and on one VM it is local. Never set the waiver on this network.
 
 ## 4. Backup
 
@@ -324,38 +359,28 @@ Every step below is one the installation must reproduce or check.
 
 1. **The Agent's state folder is per chain.** A folder kept from another chain gave
    `Invalid transaction: BadProof` on `register_provider`. Before the first start on a new
-   chain, move `.openinfra-state` aside (the step in section 3), or the join never finishes.
+   chain, move `.openinfra-state` aside (section 3a, point 3), or the join never finishes.
 2. **Mailboxes: a tenant's locator is refused when it is not public, an operator's is not.**
    The Agent refuses an on-chain locator that names a loopback or private address (ADR-048
    posture, #300). It exempts the mailboxes in its own configuration (`chain.mailboxes`).
-   On one VM the installation sets `chain.mailboxes` to the local mailbox over `http://` on
-   loopback, and never relies on a tenant's locator. This is not a weakening: the operator
+   On one VM the installation sets `chain.mailboxes` to the local mailboxes over `http://` on
+   loopback, and never relies on a tenant's locator. The Agent accepts `http://` for any address
+   given there, so the operator keeps it to loopback; mailboxes on other machines use `https://`. This is not a weakening: the operator
    chooses the mailbox, the tenant does not. Level (a) cannot pass without this setting.
 3. **`chain.payment` is mandatory.** Without it the Agent starts leases without checking they are
-   paid (the warning in its log). The installation sets it, and the check below fails when it is
-   missing. The rehearsal used price floors of 0 with `min_funded_secs: 3600`; an operator sets
+   paid (only a warning in its log). The installation sets it, and the check in section 3a fails when it
+   is missing. The rehearsal used price floors of 0 with `min_funded_secs: 3600`; an operator sets
    real prices.
 4. **Network isolation must be loaded before any container starts.** Without it the deploy is
-   refused ("network isolation is not in place on the Docker host"). Run
-   `openinfra-agent network-policy apply` after Docker starts, and again after a reboot.
+   refused ("network isolation is not in place on the Docker host"). On the VM it is a permanent
+   service (section 3a, point 2).
 5. **Disk quota.** This host's Docker uses overlayfs, so it cannot enforce a disk quota and every
-   deploy is refused. Level (a) needs XFS with `pquota` under the Docker data directory. The
+   deploy is refused. Level (a) needs `overlay2` on XFS with `pquota` (section 3a, point 1). The
    rehearsal used the development waiver `OPENINFRA_AGENT_ALLOW_UNENFORCED_DISK_QUOTA_DEV=true`,
    which is for test chains only and must not be on a network that holds money.
 6. **Images must be pinned by digest** (`name@sha256:…`); the tenant CLI refuses a tag. An image
    whose default command exits (busybox) ends at once; an image that needs `chown` at start
    (nginx) fails under the Agent's restrictions. The httpd image ran.
 
-**Checks for the installation steps (fail when missing)**
-
-```bash
-# Section 3, before the Agent starts: the payment settings must be present
-grep -q '^  payment:' config.yaml || { echo 'chain.payment is missing'; exit 1; }
-grep -q 'mailboxes:' config.yaml && grep -q '^  - http://127.0.0.1:' config.yaml \
-  || { echo 'chain.mailboxes names no local mailbox'; exit 1; }
-# Before the first container: isolation loaded on the Docker host
-openinfra-agent network-policy apply
-```
-
-**Not yet tested here**: the Compose stack for the same order; a real price list; the final
-escrow refund after block 29744.
+**Not yet tested here**: the Compose stack for the same order; a real price list; an order on a
+disk that enforces the quota, without the waiver; the final escrow refund after block 29744.
