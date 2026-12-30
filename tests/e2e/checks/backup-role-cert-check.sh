@@ -78,7 +78,7 @@ expect refused "scram requirement with a certificate login" "$BIN/pg_basebackup"
 expect refused "a certificate signed by an authority, as a root the server does not present" "$BIN/pg_basebackup" -d "host=127.0.0.1 port=$PORT dbname=replication user=openinfra_backup sslmode=verify-full sslrootcert=$W/srv.crt sslcert=$W/valid.crt sslkey=$W/valid.key require_auth=none" -D - -Ft -X fetch -w
 expect refused "another database's authority as the trust root" "$BIN/pg_basebackup" -d "host=127.0.0.1 port=$PORT dbname=replication user=openinfra_backup sslmode=verify-full sslrootcert=$W/other.crt sslcert=$W/valid.crt sslkey=$W/valid.key require_auth=none" -D - -Ft -X fetch -w
 expect refused "-X stream with a tar on stdout" "$BIN/pg_basebackup" -d "$C sslcert=$W/valid.crt sslkey=$W/valid.key require_auth=none" -D - -Ft -X stream -w
-expect refused "normal connection to tenantdb with a valid certificate" env PGSSLMODE=verify-full PGSSLROOTCERT="$W/ca.crt" PGSSLCERT="$W/valid.crt" PGSSLKEY="$W/valid.key" "$BIN/psql" "host=127.0.0.1 port=$PORT dbname=tenantdb user=openinfra_backup" -Atc "select 1"
-# The access file the server runs with has no trust line: a trust line would skip the password (BR-check).
-if grep -q "trust" "$W/hba.conf"; then echo "FAIL the access file has a trust line"; fails=$((fails+1)); else echo "PASS the access file has no trust line"; fi
+expect refused "normal connection to tenantdb with a valid certificate" env PGSSLMODE=verify-full PGSSLROOTCERT="$W/tsrv.crt" PGSSLCERT="$W/valid.crt" PGSSLKEY="$W/valid.key" "$BIN/psql" "host=127.0.0.1 port=$PORT dbname=tenantdb user=openinfra_backup" -Atc "select 1"
+# Refused by the access file, not by a client setting that is wrong: only then does the case prove the rule.
+if grep -q 'pg_hba.conf rejects connection' "$W/err"; then echo "PASS the access file is what refuses it"; else echo "FAIL not refused by the access file: $(tail -1 "$W/err")"; fails=$((fails+1)); fi
 if [ $fails -eq 0 ]; then echo "all cases passed"; else echo "$fails case(s) failed"; exit 1; fi
