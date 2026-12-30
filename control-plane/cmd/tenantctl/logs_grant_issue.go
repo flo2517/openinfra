@@ -228,18 +228,19 @@ func putLogGrant(ctx context.Context, p logGrantPlan, frame, signature []byte) e
 	return nil
 }
 
-// writeLeaseRecord makes the lease record durable before the grant is sent. A new record gets the lease
-// (entry 0, with the genesis it was read under) and the chosen nodes. A record that exists must name this
-// lease, provider, key and genesis; a node set that differs from its last one is appended, and nothing is overwritten
-// or shortened. A rerun that finds the same nodes writes nothing.
-// nodesForLease is the order the grant chooses its nodes from: the nodes the lease record already names, in
-// the record's order, the ones still listed; for a lease with no record of nodes, a random draw of the listing.
+// nodesForLease is the order the grant chooses its nodes from: the lease's present nodes, then those of its
+// earlier grants, both while still listed, then a random draw of the others, which replaces a node that is
+// gone or fills a grant that wants more. A lease with no recorded node is all draw.
 func nodesForLease(p logGrantPlan) ([]storagerecord.Record, error) {
+	drawn, err := shuffledRecords(p.Records)
+	if err != nil {
+		return nil, err
+	}
 	if p.RecordPath == "" {
-		return shuffledRecords(p.Records)
+		return drawn, nil
 	}
 	if _, err := os.Stat(p.RecordPath); errors.Is(err, os.ErrNotExist) {
-		return shuffledRecords(p.Records)
+		return drawn, nil
 	} else if err != nil {
 		return nil, fmt.Errorf("read the lease record %s: %w", p.RecordPath, err)
 	}
@@ -247,29 +248,41 @@ func nodesForLease(p logGrantPlan) ([]storagerecord.Record, error) {
 	if err != nil {
 		return nil, fmt.Errorf("the lease record %s is not usable, no grant made: %w", p.RecordPath, err)
 	}
-	recorded, err := rec.AllNodes()
+	earlier, err := rec.AllNodes()
 	if err != nil {
 		return nil, err
 	}
-	if len(recorded) == 0 {
-		return shuffledRecords(p.Records)
+	if len(earlier) == 0 {
+		return drawn, nil
+	}
+	present, err := rec.Nodes()
+	if err != nil {
+		return nil, err
 	}
 	byAccount := map[string]storagerecord.Record{}
 	for _, r := range p.Records {
 		byAccount[hex.EncodeToString(r.Account[:])] = r
 	}
 	var out []storagerecord.Record
-	for _, n := range recorded {
-		r, listed := byAccount[n.Account]
-		if !listed {
-			fmt.Fprintf(os.Stderr, "note: the node of account %s that holds this lease's logs is not listed now\n", n.Account)
-			continue
+	for _, n := range present.Nodes {
+		if r, listed := byAccount[n.Account]; listed {
+			out = append(out, r)
+		} else {
+			fmt.Fprintf(os.Stderr, "note: the node of account %s, which holds logs of this lease, is not listed now; another takes its place in this grant\n", n.Account)
 		}
-		out = append(out, r)
 	}
-	return out, nil
+	for _, n := range earlier {
+		if r, listed := byAccount[n.Account]; listed {
+			out = append(out, r)
+		}
+	}
+	return append(out, drawn...), nil // chooseLogNodes takes each account once
 }
 
+// writeLeaseRecord makes the lease record durable before the grant is sent. A new record gets the lease
+// (entry 0, with the genesis it was read under) and the chosen nodes. A record that exists must name this
+// lease, provider, key and genesis; a node set that differs from its last one is appended, and nothing is overwritten
+// or shortened. A rerun that finds the same nodes writes nothing.
 func writeLeaseRecord(p logGrantPlan, nodes []storagerecord.Record) error {
 	if p.RecordPath == "" {
 		return errors.New("no lease record path: the record is written before the grant is sent")
