@@ -14,9 +14,9 @@ type LeaseFacts struct {
 	// Over is the clear answer that the finalized chain says the lease has ended. The
 	// own-domain sweep ends a lease's names only on this answer (DN29).
 	Over     bool
-	Consumer [32]byte // the lease's tenant account (Ed25519 half of its key)
-	// CompositeKey is the consumer's current composite key on the finalized head. The
-	// own-domain intake requires the declaration's key to be exactly this (DN23).
+	Consumer [32]byte // the lease's tenant account
+	// CompositeKey is the consumer's key in force on the finalized head. A declaration's key must be
+	// exactly this (DN23).
 	CompositeKey []byte
 }
 
@@ -101,9 +101,10 @@ func (c *IngressCaller) Decide(ctx context.Context, d IngressDeclaration, head u
 		return closed("lease does not exist at the finalized head")
 	}
 
-	// 1. The key's Ed25519 half is the lease's consumer account, read at finalized state.
-	if len(d.CompositeKey) < 32 || !bytes.Equal(d.CompositeKey[:32], facts.Consumer[:]) {
-		return refused("the key is not the lease's consumer", ErrIngressRefused)
+	// 1. The declaration's key is the key in force for the lease's consumer at the finalized head,
+	// the same head as the lease (ADR-044 Amendment 10). A key the consumer has replaced is refused.
+	if len(facts.CompositeKey) == 0 || !bytes.Equal(d.CompositeKey, facts.CompositeKey) {
+		return refused("the key is not the key in force for the lease's consumer", ErrIngressRefused)
 	}
 	// 2 and 3. Suffix and signature.
 	if err := VerifyDeclaration(d); err != nil {

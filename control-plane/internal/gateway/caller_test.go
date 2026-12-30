@@ -46,6 +46,10 @@ func callerFixture(t *testing.T, facts LeaseFacts) (*IngressCaller, *fakeLeases,
 	if facts.Consumer == ([32]byte{}) {
 		facts.Consumer = d.Account
 	}
+	if len(facts.CompositeKey) == 0 {
+		// The key in force for the consumer is the declaration's own key unless a test says otherwise.
+		facts.CompositeKey = d.CompositeKey
+	}
 	reader := &fakeLeases{facts: facts, found: true}
 	clk := &storeClock{t: time.Unix(1, 0)}
 	store, err := OpenRevisionStore(filepath.Join(t.TempDir(), "rev.log"), clk.now)
@@ -79,7 +83,9 @@ func TestAnAuthenticDeclarationOpensTheRoute(t *testing.T) {
 
 // A key that is not the lease's consumer is refused before anything is recorded.
 func TestAKeyThatIsNotTheConsumerChangesNothing(t *testing.T) {
-	c, _, d, store, _ := callerFixture(t, LeaseFacts{Active: true, Consumer: [32]byte{0xAA}})
+	c, reader, d, store, _ := callerFixture(t, LeaseFacts{Active: true, Consumer: [32]byte{0xAA}})
+	// The key in force is another key: its first byte differs from the declared key.
+	reader.facts.CompositeKey = append([]byte{d.CompositeKey[0] ^ 0xFF}, d.CompositeKey[1:]...)
 	if _, err := c.Decide(context.Background(), d, 100); !errors.Is(err, ErrIngressRefused) {
 		t.Fatalf("want refusal, got %v", err)
 	}

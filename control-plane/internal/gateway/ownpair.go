@@ -186,7 +186,7 @@ func (in *OwnIntake) checkV1(ctx context.Context, d1 IngressDeclaration, d2 ownn
 	if !found {
 		return http.StatusConflict, "the lease does not exist at the finalized head", false
 	}
-	if facts.Consumer != d1.Account || len(d1.CompositeKey) < 32 || !bytes.Equal(d1.CompositeKey[:32], facts.Consumer[:]) {
+	if facts.Consumer != d1.Account || len(facts.CompositeKey) == 0 || !bytes.Equal(d1.CompositeKey, facts.CompositeKey) {
 		return http.StatusBadRequest, "the declaration is not the lease's account", false
 	}
 	if in.cfg.GroupConsumer != ([32]byte{}) && facts.Consumer == in.cfg.GroupConsumer {
