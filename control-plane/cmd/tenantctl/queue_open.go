@@ -15,6 +15,7 @@ import (
 	"github.com/openinfra/network/internal/hybridkem"
 	"github.com/openinfra/network/internal/queueentry"
 	"github.com/openinfra/network/internal/queuepayload"
+	"github.com/openinfra/network/internal/tenantkeystore"
 	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
 )
 
@@ -85,8 +86,10 @@ func readPinnedProducerKey(path string) ([]byte, error) {
 	return b, nil
 }
 
-// readConsumerPrivateKey reads the consumer's hybrid private key: hex in a file
-// that no group or other user can read, like the wallet.
+// readConsumerPrivateKey reads the consumer's hybrid private key. The file is
+// normally sealed under a passphrase (queue consumer-key). A plain-hex key from
+// before CR30-32 still opens; on a terminal it is sealed in place at this use,
+// and otherwise it stays as it is, with a warning.
 func readConsumerPrivateKey(path string) (*hybridkem.PrivateKey, error) {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -99,11 +102,45 @@ func readConsumerPrivateKey(path string) (*hybridkem.PrivateKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	b, err := hex.DecodeString(strings.Join(strings.Fields(string(raw)), ""))
-	if err != nil {
-		return nil, errors.New("--consumer-private-file must hold hex")
+	if tenantkeystore.IsEncrypted(raw) {
+		pass, err := promptPassphrase("consumer private key passphrase: ")
+		if err != nil {
+			return nil, err
+		}
+		defer zeroBytes(pass)
+		seed, err := tenantkeystore.Open(raw, pass)
+		if err != nil {
+			return nil, fmt.Errorf("open --consumer-private-file: %w", err)
+		}
+		defer zeroBytes(seed)
+		return hybridkem.NewPrivateKey(seed)
 	}
-	return hybridkem.NewPrivateKey(b)
+	seed, err := hex.DecodeString(strings.Join(strings.Fields(string(raw)), ""))
+	if err != nil {
+		return nil, errors.New("--consumer-private-file must hold hex or a sealed keystore")
+	}
+	defer zeroBytes(seed)
+	sk, err := hybridkem.NewPrivateKey(seed)
+	if err != nil {
+		return nil, err
+	}
+	sealLegacyConsumerKey(path, seed)
+	return sk, nil
+}
+
+// sealLegacyConsumerKey seals a plain-hex consumer key in place when a person
+// can type the passphrase. Without a terminal no prompt runs, because a prompt
+// would read a script's stdin; the key stays as it is, with a warning.
+func sealLegacyConsumerKey(path string, seed []byte) {
+	if !stdinIsTerminal() {
+		fmt.Fprintf(os.Stderr, "tenantctl: warning: %s is a plaintext consumer key; open it from a terminal once to seal it under a passphrase\n", path)
+		return
+	}
+	if err := sealAndWrite(seed, path, true); err != nil {
+		fmt.Fprintf(os.Stderr, "tenantctl: warning: %s stays plaintext: %v\n", path, err)
+		return
+	}
+	fmt.Fprintf(os.Stderr, "tenantctl: sealed the consumer key at %s under a passphrase\n", path)
 }
 
 // writeOpened prints the plaintext only after openReceived succeeded.

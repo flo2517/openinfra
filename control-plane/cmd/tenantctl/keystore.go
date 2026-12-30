@@ -232,6 +232,11 @@ func readLine(r *bufio.Reader) ([]byte, error) {
 	return []byte(strings.TrimRight(line, "\r\n")), nil
 }
 
+// stdinIsTerminal reports whether a person can type a passphrase on stdin.
+func stdinIsTerminal() bool {
+	return term.IsTerminal(int(os.Stdin.Fd()))
+}
+
 func zeroBytes(b []byte) {
 	for i := range b {
 		b[i] = 0
