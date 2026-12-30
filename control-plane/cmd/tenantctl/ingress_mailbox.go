@@ -209,9 +209,8 @@ func checkHTTPSOrLoopback(raw string) error {
 	return errors.New("the mailbox must be https, or loopback http for tests")
 }
 
-// errHeldUnderOtherKey says a held frame does not verify under this wallet's key: it was signed under a key the
-// customer replaced. The slot is not refused for it: its revision still counts as the floor (a replaced key's
-// frame stays held for its period), and a new declaration must be above it.
+// errHeldUnderOtherKey says a held frame does not verify under this wallet's key. After a key change it can be a
+// frame of the replaced key (ignoreReplacedKeyFrame).
 var errHeldUnderOtherKey = errors.New("the frame is held under a key other than this wallet's")
 
 // verifyIngressView checks a frame the mailbox returned, against this wallet, before its
@@ -228,6 +227,17 @@ func verifyIngressView(v ingressSlotView, genesis [32]byte, lease uint64, consum
 		return errors.New("the frame is signed for another slot")
 	}
 	return nil
+}
+
+// ignoreReplacedKeyFrame lets a slot held under another key pass once the account changed its key, and leaves its
+// revision out: the mailbox and the Agent count revisions per key, and whoever held the replaced key may have
+// written any number there. While the account signs for itself, such a frame stays an error.
+func ignoreReplacedKeyFrame(v *ingressSlotView, err error, keyChanged bool) error {
+	if keyChanged && errors.Is(err, errHeldUnderOtherKey) {
+		v.Revision = 0
+		return nil
+	}
+	return err
 }
 
 // ingressSlotView is what the mailbox holds in one slot. Its gateway is sealed and not shown.
@@ -526,7 +536,8 @@ func planIngressSend(ctx context.Context, cf ingressChainFlags, s ingressSend) (
 		if err != nil {
 			return ingressPlan{}, err
 		}
-		if err := verifyIngressView(views[n], chain.genesis, s.lease, consumer); err != nil && !errors.Is(err, errHeldUnderOtherKey) {
+		err := verifyIngressView(views[n], chain.genesis, s.lease, consumer)
+		if err := ignoreReplacedKeyFrame(&views[n], err, chain.lease.Consumer != consumer); err != nil {
 			return ingressPlan{}, fmt.Errorf("slot %d: %w; nothing is sent", n, err)
 		}
 	}

@@ -105,6 +105,27 @@ func findSubmitRecordSalt(dir, workloadID string) ([]byte, bool, error) {
 	return salt, salt != nil, nil
 }
 
+// checkGroupRecords compares each replica of a group with its record beside the wallet, and refuses a changed spec. It
+// returns the records that do not exist yet, by path.
+func checkGroupRecords(walletPath string, ids []string, salts [][]byte, hashes [][32]byte) (map[string]submitRecord, error) {
+	missing := map[string]submitRecord{}
+	for i, id := range ids {
+		path := submitRecordPath(walletPath, salts[i])
+		stored, found, err := loadSubmitRecord(path, salts[i])
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			missing[path] = submitRecord{Salt: hex.EncodeToString(salts[i]), SpecHash: hexOf32(hashes[i]), WorkloadID: id}
+			continue
+		}
+		if err := checkSubmitRecord(stored, hashes[i]); err != nil {
+			return nil, fmt.Errorf("replica %d (workload %s): %w", i, id, err)
+		}
+	}
+	return missing, nil
+}
+
 // submitRecordPath places the record beside the wallet, whatever the folder the command runs from. Its name
 // holds sha256 of the salt, not the salt, which is what hides the spec behind the public hash.
 func submitRecordPath(walletPath string, salt []byte) string {

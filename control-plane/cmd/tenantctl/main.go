@@ -587,7 +587,7 @@ func run(args []string) error {
 		return err
 	}
 	if heldRerun != nil {
-		return redeliverHeldRerun(ctx, client, *heldRerun, pendingDeliveryPath(*workloadID), *mailboxCA, *mailboxesRaw, grantLogs)
+		return redeliverHeldRerun(ctx, client, genesis, ed25519.NewKeyFromSeed(seed), *heldRerun, pendingDeliveryPath(*workloadID), *mailboxCA, *mailboxesRaw, grantLogs)
 	}
 	ownAccount, err := tenantclient.AccountFromSeed(seed)
 	if err != nil {

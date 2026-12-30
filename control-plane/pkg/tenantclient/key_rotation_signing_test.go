@@ -124,8 +124,8 @@ func TestRotatedKeyStopsALeaseOpenedBeforeTheRotation(t *testing.T) {
 	}
 }
 
-// A workload's envelope is still accepted only under the account's first key, so an order from a rotated key would be
-// paid and never delivered. It is refused before anything is signed, whether or not the client acts for the account.
+// The mailboxes take an envelope under the account's key in force, so an order from it is no longer refused for the key
+// change, whether or not the client acts for the account already.
 func TestARotatedKeyOrdersForItsAccountAndIsNotRefusedBeforeTheChecks(t *testing.T) {
 	newSeed := bytes.Repeat([]byte{2}, 32)
 	oldAccount, _ := AccountFromSeed(bytes.Repeat([]byte{1}, 32))

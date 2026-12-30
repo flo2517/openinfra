@@ -616,12 +616,22 @@ func TestAWithdrawalByGatewayFindsASettledOne(t *testing.T) {
 	}
 }
 
-// A slot held under a key this wallet does not hold is not refused: it is marked, so its revision still counts as the floor.
+// After a key change, a slot held under another key is not refused, and its revision is not counted: the replaced key
+// may have written the highest one. With no key change, such a frame is an error.
 func TestAHeldSlotUnderAReplacedKeyIsNotARefusal(t *testing.T) {
-	view := ingressSlotView{Slot: 0, Held: true, Revision: 7, Frame: []byte{1, 2, 3}}
+	view := ingressSlotView{Slot: 0, Held: true, Revision: 1<<64 - 1, Frame: []byte{1, 2, 3}}
 	err := verifyIngressView(view, [32]byte{}, 9, [32]byte{})
 	if !errors.Is(err, errHeldUnderOtherKey) {
 		t.Fatalf("a held frame this wallet cannot verify: got %v, want errHeldUnderOtherKey", err)
+	}
+	if ignoreReplacedKeyFrame(&view, err, false) == nil || view.Revision == 0 {
+		t.Fatal("a frame that does not verify was taken with no key change")
+	}
+	if err := ignoreReplacedKeyFrame(&view, err, true); err != nil || view.Revision != 0 || !view.Held {
+		t.Fatalf("after a key change: %v, revision %d, held %v", err, view.Revision, view.Held)
+	}
+	if ignoreReplacedKeyFrame(&view, errors.New("the frame is signed for another slot"), true) == nil {
+		t.Fatal("another fault was hidden by the key change")
 	}
 	if err := verifyIngressView(ingressSlotView{Slot: 0, Held: false}, [32]byte{}, 9, [32]byte{}); err != nil {
 		t.Fatalf("an empty slot: %v", err)
