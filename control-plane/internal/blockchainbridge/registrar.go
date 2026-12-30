@@ -633,9 +633,11 @@ type Registrar struct {
 	account    [ed25519.PublicKeySize]byte
 	// actsFor is the identity this key was rotated in for, set by
 	// ResolveIdentity (keyrotation.go).
-	actsFor      *[ed25519.PublicKeySize]byte
-	pollInterval time.Duration
-	mu           fairLock
+	actsFor *[ed25519.PublicKeySize]byte
+	// expectGenesis is the only chain this Registrar signs for, set by ExpectGenesis.
+	expectGenesis *[32]byte
+	pollInterval  time.Duration
+	mu            fairLock
 	// inflight holds, per call key, the transaction this Registrar submitted that is not final yet
 	// (CP-21, NL3). Guarded by mu.
 	inflight map[string]inflightSubmission

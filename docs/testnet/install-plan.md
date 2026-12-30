@@ -106,24 +106,25 @@ Rules:
 
 ## 3. Build and start
 
-1. Build the chain from the same tree as the Control Plane (`cargo run -p openinfra-node
-   -- export-chain-spec --chain public-testnet --raw`, with the variables and through
-   `mark-new-chain.py` as README step 2 says). The node and the Control Plane must come from
-   one commit.
-2. Write the chain spec to `material/chain-spec.json` and record its hash in the
-   operator's notes.
-3. Create `.env` from `.env.example` (mode 0600) and fill in the passwords. Start the boot
-   node alone (`docker compose -f docker-compose.yml up -d --build bootnode`), read its peer id
-   from its log, put `OPENINFRA_TESTNET_BOOTNODE=/dns4/bootnode/tcp/30333/p2p/<peer id>` in
-   `.env`, then start the rest of the chain:
-   `docker compose -f docker-compose.yml up -d --build --wait`.
+1. Build the chain from the same tree as the Control Plane. The node and the Control Plane
+   must come from one commit.
+2. Read the boot node's peer id from its key (`openinfra-node key inspect-node-key --file
+   material/bootnode.key`), then write the chain spec with
+   `deployments/testnet/scripts/export-spec.sh` (README step 2) and record the hash it
+   prints in the operator's notes.
+3. Create `.env` from `.env.example` (mode 0600), fill in the passwords and
+   `OPENINFRA_TESTNET_BOOTNODE=/dns4/bootnode/tcp/30333/ws/p2p/<peer id>`, then start the chain:
+   `docker compose -f docker-compose.yml up -d --build --wait`. Go on only when the boot node
+   counts its three peers (`system_health`) and the finalized head moves
+   (`chain_getFinalizedHead`, twice, a minute apart).
 4. Start the Control Plane layer:
    `docker compose -f docker-compose.yml -f control-plane.yml up -d --build --wait`.
    PostgreSQL, Redis and IPFS are on the `data` network only, and the Control Plane is
    the only container that joins it.
 5. Check: the two commands of section 1, point 4; `docker network inspect` shows
    `data` as internal; the Control Plane's health probe passes.
-6. Fund and register the governance members as the README says.
+6. Fund and register the governance members as the README says, then take the two votes of
+   "Commissioning on the real network" below.
 
 ## 4. Backup
 
@@ -166,8 +167,9 @@ Rules:
 1. The go-ahead for the VM and for the first start (separate, explicit).
 2. Which services run: the minimum is boot node, three authorities, Control Plane,
    PostgreSQL, Redis. The faucet and IPFS are optional for this level.
-3. On-chain scheduling, metering and the event-log switches: off by default in
-   `.env.example`. Turning one on is a separate decision with its own checks.
+3. Metering and the event-log switches: off by default in `.env.example`. Turning one on is
+   a separate decision with its own checks. On-chain scheduling is on there, and does nothing
+   until governance has turned on the chain's own flag.
 4. The dashboard: stays inside the container; read it through the forwarder in the README. Publishing it needs its own authentication design first.
 5. Whether the test should include the mailbox list with two operators. On one VM it
    cannot be real; the level-(b) plan covers it.
@@ -197,24 +199,41 @@ and the data services in Docker. Findings, in the order a new operator meets the
    `bootNodes` must hold `/ip4/<host>/tcp/<port>/ws/p2p/<peer id>`. Without this the light
    client starts but never gets a finalized head. Found and fixed in the rehearsal.
    `export-spec.sh` refuses a list that is not WebSocket.
-4b. **The provider's account must be funded** before its registration: the bridge account
-   can transfer funds with `controlplane-admin fund-account <account-hex> <amount>`. The
-   Agent's account is the Ed25519 key of its `identity.key` (32-byte seed).
+4b. **The provider's account must be funded** before its registration, with
+   `controlplane-admin fund-account <account-hex> <amount>`. The Agent's account is the public
+   half of its `identity.key`. That file is the private seed: never copy or print it.
 4c. **A provider is verified by the validators** before its join completes (a governance
    proposal, two thirds of the active validators, then a delay). The governance members must
    be registered as network validators first. Not yet rehearsed.
 5. **Turning on on-chain scheduling is a governance act.** The chain flag
    (`OnChainSchedulingEnabled`) can only be changed by governance (`EnsureGovernance`), not
-   by sudo. The Control Plane's own flag does nothing without it. Commissioning command:
-   `controlplane-admin set-on-chain-scheduling --enable --i-know-this-is-not-dev`, with
-   `--validator-key <pem>` for each governance member, and `SUBSTRATE_RPC_URL` set.
+   by sudo. The Control Plane's own flag does nothing without it. Each member votes with
+   their own key, on their own machine: see "Commissioning on the real network".
+   Do not use `controlplane-admin set-on-chain-scheduling` here: it needs every member's
+   private key on one machine.
    Timing on the public runtime: voting lasts 3 hours of blocks, then the proposal waits one
-   day (execution delay). The command waits at most 10 minutes by default, so it stops after
-   the vote; the execution is a later call once the timelock has passed. Plan one day.
+   day (execution delay). Plan one day.
 6. **Fees and the new runtime.** Runtime 47 changes the fees (about 210 units free for an
    order) and gives a new key 250 units. The real network must start on runtime 47.
 
 ## Commissioning on the real network (what the code says, 30 December)
+
+**One member, one key, one machine.** The members' keys never reach the VM. Each member opens a
+tunnel to the chain's RPC (`ssh -L 9944:127.0.0.1:9944 <operator>@<vm>`) and runs, with
+`SUBSTRATE_RPC_URL=http://127.0.0.1:9944` and `VALIDATOR_SIGNER_KEY_FILE=<their own key>`:
+
+```bash
+networkvalidator governance propose-scheduling on --expect-genesis <0x hex>          # one member
+networkvalidator governance propose-verify <provider hex> --expect-genesis <0x hex>  # one member
+networkvalidator governance vote <proposal id> approve --expect-genesis <0x hex>     # every member
+networkvalidator governance execute <proposal id> --expect-genesis <0x hex>          # one member, a day later
+```
+
+`vote` prints what the proposal does before it signs; add `--dry-run` to read it and stop.
+Each member compares the provider's account with the one its operator gave them directly.
+`--expect-genesis` is the genesis hash (`chain_getBlockHash` with `[0]`) of a node started from
+the published spec file, once that file's SHA-256 was checked. Never copy it from the message
+of a refused command: that is the hash of the chain being refused.
 
 **Votes at the same time.** A validator may have up to four live proposals
 (`GovernanceMaxActiveProposalsPerValidator = 4`, runtime lib.rs). So the two proposals,
@@ -228,22 +247,22 @@ parallel. Commissioning therefore takes about one day plus three hours, not two 
 - On-chain scheduling flag: no genesis setting. It starts off and changes only by governance.
 - First verified provider: no genesis setting. `Registered -> Verified` is a governance
   `set_status`.
-Putting any of the last two in genesis is a code change to a pallet's genesis config. It would
-bypass the vote for that first record only. **Not implemented here: a proposal for security
-to decide.**
+Neither is put in the genesis: the first votes then prove, before anyone depends on them, that
+the members can reach two thirds and that a proposal executes.
 
 **Funding the first provider on the real network.** The genesis allocation funds the founding
-accounts (the faucet and the bridge are in `allocation.txt`). The first provider's account is
-funded from one of them with `controlplane-admin fund-account <account-hex> <amount>`, signed
-by that account's key. Fund enough for the bond (`MinStake`) and the fees (about 250 units
+accounts (the faucet and the bridge are in `allocation.txt`). Add one more there, used only
+to fund other accounts, with its key off the VM. The first provider's account is funded from it
+with `controlplane-admin fund-account <account-hex> <amount>`. Do not use the bridge's or the
+faucet's key: a running service signs with it, and the two would take each other's place in
+the queue. Fund enough for the bond (`MinStake`) and the fees (about 250 units
 for a new key under runtime 47). Do this before the provider's `register_provider`.
 
 **Rehearsal difference, stated plainly.** The spec export refuses a node built with
 `fast-governance` (blockchain/node/src/chain_spec.rs, `refuse_test_clocks`): by design, a
 public chain cannot start with a test stack's clocks. So a rehearsal with short windows
-cannot use `export-spec.sh` as it stands. It needs either a separate rehearsal-only export (a
-code change for security) or a development chain, which differs in more than the window
-length.
+cannot use `export-spec.sh`. That refusal stays, with no rehearsal-only exception: the
+short-window rehearsal uses a development chain, which differs in more than the window length.
 
 ## Two rehearsal chains: what differs (30 December)
 
@@ -269,6 +288,6 @@ Commissioning time on the public spec: the two proposals run at the same time (a
 may hold four open proposals), so about one day plus three hours. The short-window chain
 shows the same order of steps in a few minutes; it does not show the real durations.
 
-**Independence, stated plainly.** In this level-one rehearsal all six governance members are
-Florian's own keys, on his own machines. A vote of six here proves the mechanism, not that
+**Independence, stated plainly.** At level one all six governance members are the
+operator's own keys. A vote of six here proves the mechanism, not that
 six independent people agreed. Real commissioning needs members who hold their own keys.

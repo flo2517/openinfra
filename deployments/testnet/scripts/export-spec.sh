@@ -15,7 +15,10 @@
 #
 # Env: NODE (default blockchain/target/release/openinfra-node), BOOTNODES (comma-separated
 # multiaddrs, required), TREASURY (32-byte hex,
-# required), ALLOCATION_CAP (default: the sum of the allocation file's amounts).
+# required), ALLOCATION_CAP (required: the most units the genesis may create, written by
+# hand so that a slip in the allocation file is refused).
+#
+# Refuses to replace a chain-spec.json: each export is another chain.
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -30,9 +33,14 @@ for f in authorities.txt governance-members.txt allocation.txt; do
   [[ -s "$material/$f" ]] || die "$material/$f is missing or empty (README step 1)"
 done
 [[ -s "$material/mailboxes.json" ]] || die "$material/mailboxes.json is missing: the published mailbox list is required. Write two or more entries, from two operators, as the header of this script says. Without it the spec is refused, not written."
-[[ -n "${BOOTNODES:-}" ]] || die "BOOTNODES is required: the boot node's multiaddr(s), comma-separated, e.g. /ip4/<host>/tcp/30333/p2p/<peer id>. Without them no Agent can sync the chain (its light client finds no peer)."
+[[ -n "${BOOTNODES:-}" ]] || die "BOOTNODES is required: the boot node's multiaddr(s), comma-separated, e.g. /ip4/<host>/tcp/30333/ws/p2p/<peer id>. Without them no Agent can sync the chain (its light client finds no peer)."
 [[ "$BOOTNODES" != *quic* && "$BOOTNODES" != *webrtc* ]] || die "BOOTNODES may use TCP or WebSocket only (ADR-048): no quic, no webrtc"
-[[ "$BOOTNODES" == */ws/* || "$BOOTNODES" == */ws ]] || die "BOOTNODES must be WebSocket addresses (/ip4/<host>/tcp/<port>/ws/p2p/<peer id>): the Agent's light client dials WebSocket only, and the boot node must listen on it (--listen-addr=/ip4/<host>/tcp/<port>/ws)"
+IFS=, read -ra boot_list <<< "$BOOTNODES"
+for b in "${boot_list[@]}"; do
+  [[ "$b" =~ ^/[^/]+/[^/]+/tcp/[0-9]+/wss?/p2p/[A-Za-z0-9]+$ ]] || die "BOOTNODES: '$b' is not a WebSocket address with its peer id (/ip4/<host>/tcp/<port>/ws/p2p/<peer id>): the Agent's light client dials WebSocket only, and the boot node must listen on it (--listen-addr=/ip4/<host>/tcp/<port>/ws)"
+done
+[[ "${ALLOCATION_CAP:-}" =~ ^[1-9][0-9]*$ ]] || die "ALLOCATION_CAP is required: the most units the genesis may create"
+[[ ! -e "$material/chain-spec.json" ]] || die "$material/chain-spec.json exists: a new export is another chain, which the nodes of the first one cannot join. Remove it on purpose first."
 [[ -n "${TREASURY:-}" ]] || die "TREASURY is required: the 32-byte hex account that receives the protocol fees"
 [[ -x "$node_bin" ]] || die "node binary not found at $node_bin: build it with cargo build --release -p openinfra-node in blockchain/"
 
@@ -49,21 +57,23 @@ operators = {e["operator"] for e in entries}
 hosts = {urllib.parse.urlsplit(e["url"]).hostname for e in entries}
 if len(operators) < 2 or len(hosts) < 2:
     sys.exit("the mailboxes must come from at least two operators, on two hosts")
+if any(urllib.parse.urlsplit(e["url"]).scheme != "https" for e in entries):
+    sys.exit("a mailbox url starts with https://")
+if len({e["ca"].strip() for e in entries}) < 2:
+    sys.exit("the mailboxes must not all share one CA")
 PY
 
-allocation_cap="${ALLOCATION_CAP:-$(awk '{s+=$2} END {print s+0}' "$material/allocation.txt")}"
-
-tmp=$(mktemp)
-trap 'rm -f "$tmp"' EXIT
+tmp=$(mktemp) listed=$(mktemp) marked=$(mktemp)
+trap 'rm -f "$tmp" "$listed" "$marked"' EXIT
 OPENINFRA_PUBLIC_TESTNET_AUTHORITIES_FILE="$material/authorities.txt" \
 OPENINFRA_PUBLIC_TESTNET_GOVERNANCE_MEMBERS_FILE="$material/governance-members.txt" \
 OPENINFRA_PUBLIC_TESTNET_ALLOCATION_FILE="$material/allocation.txt" \
-OPENINFRA_PUBLIC_TESTNET_ALLOCATION_CAP="$allocation_cap" \
+OPENINFRA_PUBLIC_TESTNET_ALLOCATION_CAP="$ALLOCATION_CAP" \
 OPENINFRA_PUBLIC_TESTNET_TREASURY="$TREASURY" \
   "$node_bin" export-chain-spec --chain public-testnet --raw > "$tmp" \
   || die "the node refused to export the spec (see its message above)"
 
-python3 - "$tmp" "$material/mailboxes.json" "$material/chain-spec.json" "$BOOTNODES" <<'PY'
+python3 - "$tmp" "$material/mailboxes.json" "$listed" "$BOOTNODES" <<'PY'
 import json, sys
 spec = json.load(open(sys.argv[1]))
 spec.setdefault("properties", {})["endpointMailboxes"] = json.load(open(sys.argv[2]))
@@ -71,10 +81,13 @@ spec["bootNodes"] = [b for b in sys.argv[4].split(",") if b]
 json.dump(spec, open(sys.argv[3], "w"), indent=2)
 PY
 
-"$script_dir/../mark-new-chain.py" < "$material/chain-spec.json" > "$tmp" \
-  && mv "$tmp" "$material/chain-spec.json"
-trap - EXIT
+"$script_dir/../mark-new-chain.py" < "$listed" > "$marked" \
+  || die "the spec could not be marked as a new chain; nothing was written"
+# Written only now, whole. The file is public, and the nodes' own account reads it.
+chmod 0644 "$marked"
+mv "$marked" "$material/chain-spec.json"
 
 echo "wrote $material/chain-spec.json"
 echo "sha256: $(sha256sum "$material/chain-spec.json" | cut -d' ' -f1)"
+echo "Check the list and read its hash with: networkvalidator mailboxes $material/chain-spec.json"
 echo "Publish this hash and the mailbox list's hash before any operator joins."

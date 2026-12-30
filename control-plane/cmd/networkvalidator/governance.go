@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/openinfra/network/internal/blockchainbridge"
 )
@@ -108,6 +109,8 @@ func checkExecutable(p blockchainbridge.FinalizedProposal) error {
 // runGovernance runs one governance subcommand. chain and registrar are the
 // caller's; the signer is registrar's account.
 func runGovernance(ctx context.Context, chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Registrar, args []string) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
 	opts, rest, err := parseGovernanceFlags(args)
 	if err != nil {
 		return err
@@ -126,6 +129,8 @@ func runGovernance(ctx context.Context, chain *blockchainbridge.RPCClient, regis
 	if err := checkGenesis(genesis, opts.expectGenesis); err != nil {
 		return err
 	}
+	// The signature reads the genesis again: it must be this one there too.
+	registrar.ExpectGenesis(opts.expectGenesis)
 	signer := registrar.Account()
 	fmt.Printf("chain: %s\ngenesis: 0x%x (checked)\nsigner: 0x%x (this member's own key)\n", chainName, genesis, signer)
 
@@ -160,8 +165,8 @@ func runGovernance(ctx context.Context, chain *blockchainbridge.RPCClient, regis
 		if !found {
 			return errors.New("the provider has no record at the finalized head: it must register first")
 		}
-		if status == blockchainbridge.ProviderVerifiedStatus {
-			return errors.New("the provider is already verified")
+		if status != blockchainbridge.ProviderStatusRegistered {
+			return fmt.Errorf("the provider is %s: only a Registered provider can be verified", blockchainbridge.ProviderStatusName(status))
 		}
 		inner := blockchainbridge.EncodeVerifyProviderCall(provider)
 		fmt.Printf("will propose set_status(provider 0x%x, Verified), call 0x%x\n", provider, inner)
@@ -192,7 +197,10 @@ func runGovernance(ctx context.Context, chain *blockchainbridge.RPCClient, regis
 		if p.Proposal.HasVoted(signer) {
 			return fmt.Errorf("this member already voted on proposal %d", id)
 		}
-		effect, err := blockchainbridge.DescribeGovernanceCall(p.Proposal.Call)
+		effect, err := describeEffect(ctx, chain, p.Proposal.Call)
+		if errors.Is(err, errUnknownCall) && rest[2] == "reject" {
+			effect, err = "UNKNOWN to this tool; a rejection is still possible", nil
+		}
 		if err != nil {
 			return fmt.Errorf("proposal %d: %w", id, err)
 		}
@@ -200,7 +208,7 @@ func runGovernance(ctx context.Context, chain *blockchainbridge.RPCClient, regis
 		if opts.dryRun {
 			return nil
 		}
-		proposal, included, err := registrar.VoteGovernanceProposal(ctx, id, rest[2] == "approve", false)
+		proposal, included, err := registrar.VoteGovernanceProposal(ctx, id, p.Proposal.Call, rest[2] == "approve", false)
 		if err != nil {
 			return fmt.Errorf("vote on proposal %d: %w", id, err)
 		}
@@ -222,7 +230,7 @@ func runGovernance(ctx context.Context, chain *blockchainbridge.RPCClient, regis
 		if err := checkExecutable(p); err != nil {
 			return fmt.Errorf("proposal %d: %w", id, err)
 		}
-		effect, err := blockchainbridge.DescribeGovernanceCall(p.Proposal.Call)
+		effect, err := describeEffect(ctx, chain, p.Proposal.Call)
 		if err != nil {
 			return fmt.Errorf("proposal %d: %w", id, err)
 		}
@@ -230,11 +238,11 @@ func runGovernance(ctx context.Context, chain *blockchainbridge.RPCClient, regis
 		if opts.dryRun {
 			return nil
 		}
-		included, err := registrar.ExecuteGovernanceProposal(ctx, id, false)
+		included, err := registrar.ExecuteGovernanceProposal(ctx, id, p.Proposal.Call, false)
 		if err != nil {
 			return fmt.Errorf("execute proposal %d: %w", id, err)
 		}
-		return printIncluded(fmt.Sprintf("proposal %d executed; read it back with `governance show %d` once it is final", id, id), included)
+		return printIncluded(fmt.Sprintf("proposal %d executed, and the chain shows its effect", id), included)
 
 	case "show":
 		if len(rest) < 2 || len(rest) > 3 {
@@ -257,7 +265,7 @@ func runGovernance(ctx context.Context, chain *blockchainbridge.RPCClient, regis
 			if p.Proposal.Approved {
 				state = fmt.Sprintf("approved, executable from block %d until block %d", p.Proposal.ExecutableAt, p.Proposal.ExpiresAt)
 			}
-			effect, err := blockchainbridge.DescribeGovernanceCall(p.Proposal.Call)
+			effect, err := describeEffect(ctx, chain, p.Proposal.Call)
 			if err != nil {
 				effect = err.Error()
 			}
@@ -277,18 +285,43 @@ func runGovernance(ctx context.Context, chain *blockchainbridge.RPCClient, regis
 			if err != nil {
 				return fmt.Errorf("read the provider's status: %w", err)
 			}
-			switch {
-			case !found:
+			if !found {
 				fmt.Printf("provider 0x%x: no record\n", provider)
-			case status == blockchainbridge.ProviderVerifiedStatus:
-				fmt.Printf("provider 0x%x: verified\n", provider)
-			default:
-				fmt.Printf("provider 0x%x: status %d (not verified)\n", provider, status)
+			} else {
+				fmt.Printf("provider 0x%x: %s\n", provider, blockchainbridge.ProviderStatusName(status))
 			}
 		}
 		return nil
 	}
 	return errors.New(governanceUsage)
+}
+
+// errUnknownCall: this tool cannot say what the call does.
+var errUnknownCall = errors.New("this tool does not know what the call does, so it neither approves nor executes it")
+
+// describeEffect says what call does and, for a provider's status, what that
+// status is now and whether the change can still succeed.
+func describeEffect(ctx context.Context, chain *blockchainbridge.RPCClient, call []byte) (string, error) {
+	effect, err := blockchainbridge.DescribeGovernanceCall(call)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", errUnknownCall, err)
+	}
+	provider, to, ok := blockchainbridge.GovernanceCallProvider(call)
+	if !ok {
+		return effect, nil
+	}
+	from, found, err := blockchainbridge.ReadFinalizedProviderStatus(ctx, chain, provider)
+	if err != nil {
+		return "", fmt.Errorf("read the provider's status: %w", err)
+	}
+	if !found {
+		return effect + "\nWARNING: this provider has no record, so the call would fail", nil
+	}
+	effect += "\nthe provider is now: " + blockchainbridge.ProviderStatusName(from)
+	if !blockchainbridge.StatusChangeIsValid(from, to) {
+		effect += "\nWARNING: from that status the call would fail"
+	}
+	return effect, nil
 }
 
 // parseProposalID reads a proposal id as the chain numbers it (u32).
