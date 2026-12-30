@@ -64,10 +64,25 @@ Connections of a closed route close with it, at once.
 - A tenant that wants protection from a dishonest gateway needs its own domain with a CAA record (see `gateway-public-names.md`). Without it the gateway can obtain a certificate for the name.
 - Gateway pins and revisions are local files. A gateway that loses them starts from first sight again. Back them up with the gateway.
 
-## Proposed: the visitor's address and the take-down list
+## The take-down list
 
-Status: proposed, not in force. It describes the rules the public listener must keep, and the take-down list that exists now in code.
+`--take-down-file` (with `--sni-listen`) names a file of what this gateway must not serve, one entry per line, `#` for comments:
 
-- **The visitor's address is the socket's.** The listener takes a visitor's address from the connection, never from a header or a PROXY line. Every limit is keyed on it.
-- **Do not listen publicly inside a bridged container.** Behind Docker's bridge, a NAT or a proxy, every visitor arrives from one address, so one visitor's limit locks everyone out, or no limit applies. Listen on the host's own address, or run on the host network. A listener inside a bridged container refuses a public address at start.
-- **Take a name down at once.** `--take-down-file` names a list of host names, one per line, with `#` for comments. The list is read again every 30 seconds. A name on it gets no route, and its live connections close at once. A line that is not a plain lower-case host name keeps the list in force, so the typo takes nothing down silently. Restart is not needed.
+```
+shop.example.com        # this exact host name, not the names under it
+account <32-byte hex>   # every name of this customer
+```
+
+- The list is read before the gateway serves anything. A file that is missing or has a wrong line stops the start; an empty file takes nothing down.
+- It is read again every 30 seconds, without a restart. What is on a new list is refused, and its live connections close at once. What comes off the list is served again. The log says how many names and accounts are in force each time the list changes.
+- If the file is missing or has a wrong line while the gateway runs, the log says so and the list in force stays. Look at the log after each edit.
+- Write a new list beside the old one and rename it over it, so a half-written file is never read.
+- It covers the listener that routes by name only. The plain route (`--listen`) serves one group and reads no name: to take that group down, stop the gateway.
+
+## Proposed: the visitor's address on a public listener
+
+Status: proposed, not in code. Today every listener refuses an address that is not loopback. These are rules the public listener must keep.
+
+- **The visitor's address is the socket's.** The listener takes it from the connection, never from a header or a PROXY line. Every limit is keyed on it.
+- **No public listener inside a bridged container.** Behind Docker's bridge, a NAT or a proxy, every visitor can arrive from one address, so one visitor's limit locks everyone out. Listen on the host's own address, or run on the host network. The code of the public listener must refuse, at start, a public address inside a bridged container.
+- **The site behind the gateway sees the gateway's address, not the visitor's.** The connection is passed on still encrypted, so the gateway can add no header. A customer who limits or logs by visitor address must know this.
