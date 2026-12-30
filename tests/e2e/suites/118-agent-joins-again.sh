@@ -6,13 +6,15 @@
 #   1. it was off for longer than its certificate's life: it joins again by itself, gets a new certificate, and its
 #      heartbeat is accepted;
 #   2. the Control Plane can't read the chain for more than 5 minutes: its heartbeats are refused for that reason, it
-#      does not try to join for it, and a join is refused. Once the chain can be read, the same certificate is accepted;
+#      does not try to join for it, and a join is refused. Once the chain can be read, the running Agent's heartbeat is
+#      accepted again with the same certificate, and a join is accepted;
 #   3. its operator has asked for the bond back, and then its certificate runs out: the automatic join stops at the
 #      operator's step, and nothing is sent to the chain (status, bond and account nonce stay as they were).
 # The workload's container is the same one, never restarted, through all of it.
 #
 # A certificate lives for 12 hours at least, so rows 1 and 3 put an expired one in the stopped Agent's state: made
-# with the dev authority, with an end date in the past. The Agent judges its certificate by that date, on its own clock.
+# with the dev authority, with an end date in the past. The suite first checks that the Control Plane refuses it, and
+# accepts one made the same way that is still good. The Agent judges its certificate by that date, on its own clock.
 # The chain is cut in row 2 for the Control Plane alone: it reads the node through a TCP proxy that the suite ends.
 # The Agent and the suite read the node directly.
 #
@@ -41,6 +43,7 @@ chain_rpc="http://127.0.0.1:${chain_rpc_port}"
 agent_port="$(e2e_port E2E_JOINS_AGAIN_AGENT_PORT 50118)"
 proxy_port="$(e2e_port E2E_CHAIN_PROXY_PORT 50119)"
 certs="$repo_root/deployments/local/certs"
+cp_grpc="127.0.0.1:$(e2e_port CONTROL_PLANE_GRPC_PORT 50051)"
 test_dir="$(mktemp -d)"
 register_cleanup "rm -rf \"$test_dir\""
 
@@ -170,9 +173,10 @@ launch_agent "$agent_dir" "$agent_dir/agent.pid" || fail "the Agent did not star
 wait_log 300 "heartbeat accepted"
 log "the Agent rotated its key, and its heartbeat is accepted"
 
-# expire_certificate -- the stopped Agent's certificate becomes one that ran out an hour ago.
-expire_certificate() {
-  local dir="$test_dir/expired" expiry
+# make_certificate <folder> <start> <end> -- a certificate for this provider, signed by the dev authority. The dates are
+# `date -d` texts.
+make_certificate() {
+  local dir="$1"
   mkdir -p "$dir"
   openssl req -newkey ed25519 -nodes -subj "/CN=$provider_id" -keyout "$dir/key.pem" -out "$dir/leaf.csr" >/dev/null 2>&1 || return 1
   : >"$dir/index.txt"
@@ -190,11 +194,39 @@ policy = any
 commonName = supplied
 EOF
   openssl ca -batch -notext -config "$dir/ca.cnf" -cert "$certs/ca.crt" -keyfile "$certs/ca.key" -in "$dir/leaf.csr" \
-    -out "$dir/leaf.pem" -startdate "$(date -u -d '25 hours ago' +%Y%m%d%H%M%SZ)" -enddate "$(date -u -d '1 hour ago' +%Y%m%d%H%M%SZ)" \
+    -out "$dir/leaf.pem" -startdate "$(date -u -d "$2" +%Y%m%d%H%M%SZ)" -enddate "$(date -u -d "$3" +%Y%m%d%H%M%SZ)" \
     >"$dir/ca.log" 2>&1 || { cat "$dir/ca.log" >&2; return 1; }
-  expiry="$(date -d "$(openssl x509 -in "$dir/leaf.pem" -noout -enddate | cut -d= -f2)" +%s)"
+}
+
+# control_plane_answer <folder> -- "refused" when the Control Plane ends the TLS connection over this certificate,
+# "accepted" when it keeps it open for the 5 seconds the client stays, else "no answer".
+control_plane_answer() {
+  local out="$1/s_client.out"
+  sleep 5 | timeout 20 openssl s_client -connect "$cp_grpc" -servername control-plane -alpn h2 -tls1_3 -groups X25519 \
+    -CAfile "$certs/ca.crt" -verify_return_error -cert "$1/leaf.pem" -key "$1/key.pem" >"$out" 2>&1 || true
+  if grep -q "alert bad certificate" "$out"; then
+    echo refused
+  elif grep -q "Verify return code: 0 (ok)" "$out" && ! grep -qi "alert\|error" "$out"; then
+    echo accepted
+  else
+    echo "no answer"
+  fi
+}
+
+# expire_certificate -- the stopped Agent's certificate becomes one that ran out an hour ago. The Control Plane itself
+# must refuse it for its dates: it accepts one made the same way that is still good.
+expire_certificate() {
+  local expired="$test_dir/expired" good="$test_dir/good" expiry answer
+  make_certificate "$expired" "25 hours ago" "1 hour ago" || return 1
+  make_certificate "$good" "1 hour ago" "1 hour" || return 1
+  answer="$(control_plane_answer "$good")"
+  [[ "$answer" == accepted ]] || { log "the Control Plane's answer to a good certificate: $answer"; tail -n 20 "$good/s_client.out" >&2; return 1; }
+  answer="$(control_plane_answer "$expired")"
+  [[ "$answer" == refused ]] || { log "the Control Plane's answer to an expired certificate: $answer"; tail -n 20 "$expired/s_client.out" >&2; return 1; }
+  log "the Control Plane refuses the expired certificate, and accepts its twin that is still good"
+  expiry="$(date -d "$(openssl x509 -in "$expired/leaf.pem" -noout -enddate | cut -d= -f2)" +%s)"
   ((expiry < $(date +%s))) || { log "the made certificate has not run out"; return 1; }
-  "$store_leaf" "$state_path" "$dir/leaf.pem" "$dir/key.pem" "118$expiry" "$expiry"
+  "$store_leaf" "$state_path" "$expired/leaf.pem" "$expired/key.pem" "118$expiry" "$expiry"
 }
 
 # --- 1. off for longer than the certificate's life ------------------------------------------------------------------
@@ -238,8 +270,15 @@ start_chain_proxy || fail "the proxy to the chain did not start again"
 wait_log 180 "heartbeat accepted"
 agent_logged "$joining_text" && fail "row 2: the Agent joined again, although its certificate was good"
 [[ "$(certificates)" == "$issued_before" ]] || fail "row 2: a certificate was issued for an outage that needs none"
+# The opposite of the refused join: the same command, now that the chain can be read.
+stop_agent
+(cd "$agent_dir" && timeout 200 "$E2E_BIN_DIR/agent-cli" join) >"$test_dir/join.out" 2>&1 \
+  || { tail -n 40 "$test_dir/join.out" >&2; fail "row 2: the join is still refused, although the chain can be read"; }
+[[ "$(certificates)" == "$((issued_before + 1))" ]] || fail "row 2: the join issued no certificate"
+launch_agent "$agent_dir" "$agent_dir/agent.pid" || fail "row 2: the Agent did not start after the join"
+wait_log 90 "heartbeat accepted"
 same_container "row 2"
-log "row 2 passed: no heartbeat and no join while the chain can't be read, then the same certificate accepted"
+log "row 2 passed: no heartbeat and no join while the chain can't be read; then the running Agent's heartbeat is accepted, and a join too"
 
 # --- 3. the bond is on its way out when the certificate runs out --------------------------------------------------------
 "$E2E_BIN_DIR/killchain" provider-unbond -rpc "$chain_rpc" -identity "$agent_dir/identity.key" || fail "row 3: request_unbond was not included"
