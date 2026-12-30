@@ -558,6 +558,16 @@ const RESERVED_MOUNT_PATHS: [&str; 6] = [
     "/var/run/openinfra",
 ];
 
+/// Those an image may not declare as a volume either. `/etc` is left out: what an
+/// image has there is its own, and some declare a directory under it.
+const RESERVED_IMAGE_VOLUMES: [&str; 5] = [
+    "/sys",
+    "/proc",
+    "/dev",
+    "/run/openinfra",
+    "/var/run/openinfra",
+];
+
 /// Normalises a requested volume mount path (repeated separators, `.` and
 /// `..`) and refuses `/` and anything at or under a reserved directory.
 fn volume_mount_path(requested: &str) -> Result<String, ExecutorError> {
@@ -566,8 +576,39 @@ fn volume_mount_path(requested: &str) -> Result<String, ExecutorError> {
             "volumes[].mount_path must be a non-empty absolute path".to_string(),
         ));
     }
+    let path = normalised(requested);
+    if path == "/" || is_under(&path, &RESERVED_MOUNT_PATHS) {
+        return Err(ExecutorError::InvalidRequest(format!(
+            "volumes[].mount_path {path} is a reserved directory"
+        )));
+    }
+    Ok(path)
+}
+
+/// Refuses an image that declares a volume where the container's own kernel
+/// interfaces or the Agent's mounts are.
+fn check_image_volumes(declared: &[String]) -> Result<(), ExecutorError> {
+    for volume in declared {
+        let path = normalised(volume);
+        if path == "/" || is_under(&path, &RESERVED_IMAGE_VOLUMES) {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "the image declares a volume at {path}, a reserved directory"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn is_under(path: &str, directories: &[&str]) -> bool {
+    directories
+        .iter()
+        .any(|directory| Path::new(path).starts_with(directory))
+}
+
+/// An absolute path without repeated separators, `.` or `..`.
+fn normalised(path: &str) -> String {
     let mut parts = Vec::new();
-    for part in requested.split('/') {
+    for part in path.split('/') {
         match part {
             "" | "." => {}
             ".." => {
@@ -576,16 +617,7 @@ fn volume_mount_path(requested: &str) -> Result<String, ExecutorError> {
             name => parts.push(name),
         }
     }
-    let path = format!("/{}", parts.join("/"));
-    let reserved = RESERVED_MOUNT_PATHS
-        .iter()
-        .any(|reserved| Path::new(&path).starts_with(reserved));
-    if path == "/" || reserved {
-        return Err(ExecutorError::InvalidRequest(format!(
-            "volumes[].mount_path {path} is a reserved directory"
-        )));
-    }
-    Ok(path)
+    format!("/{}", parts.join("/"))
 }
 
 /// ADR-035 §3: validates and converts one wire `agent_api::proto::
@@ -2559,10 +2591,12 @@ impl ContainerEngine for BollardEngine {
         if let Some(dir) = spec.init_dir.as_ref() {
             mounts.push(init_script_mount(dir));
         }
+        let image_volumes = self.image_volumes(&spec.image).await?;
+        check_image_volumes(&image_volumes)?;
         // ADR-079 §4: a directory the image declares as a volume would
         // otherwise get an anonymous one with no limit.
         if let Some(quota) = spec.disk_quota {
-            for path in self.image_volumes(&spec.image).await? {
+            for path in image_volumes {
                 let covered = mounts.iter().any(|mount| {
                     mount
                         .target
@@ -7619,7 +7653,18 @@ impl DockerExecutor {
             self.erase_secrets(&record.workload_id);
             return Err(error.into());
         }
-        let observation = self.engine.inspect(container_id).await?;
+        let observation = match self.engine.inspect(container_id).await {
+            Ok(observation) => observation,
+            // It may run, and its security rules are not there yet.
+            Err(error) if record.security_group_rules.is_some() => {
+                self.abandon_failed_start(record).await;
+                record.phase = WorkloadPhase::Failed;
+                self.save_workload(record)?;
+                self.erase_secrets(&record.workload_id);
+                return Err(error.into());
+            }
+            Err(error) => return Err(error.into()),
+        };
         if !observation.running {
             self.abandon_failed_start(record).await;
             record.phase = WorkloadPhase::Failed;
@@ -7633,10 +7678,9 @@ impl DockerExecutor {
         // See apply_rate_limit_if_needed's doc comment for why a failure
         // here does not fail deploy() or mark the workload Failed.
         self.apply_rate_limit_if_needed(record, container_id).await;
-        // ADR-035 §3: installed at the same point, same ordering
-        // guarantee (container start + confirmed running observation) --
-        // "There is no window where the interface exists with an implicit
-        // allow" (ADR-035 §3 point 1). Unlike the rate limit immediately
+        // ADR-035 §3: installed at the same point. The container already runs,
+        // so for a moment it has no rules (ADR-035, amendment of 2026-12-30).
+        // Unlike the rate limit immediately
         // above, a failure here is fatal to this deploy() call -- see
         // apply_security_groups_or_fail's own doc comment for the full
         // reasoning.
@@ -18980,6 +19024,53 @@ mod tests {
         assert_eq!(record.phase, WorkloadPhase::Failed);
         assert_eq!(record.container_id.as_deref(), Some("container-1"));
         assert!(!record.security_groups_applied);
+    }
+
+    #[tokio::test]
+    async fn a_started_container_that_cannot_be_inspected_is_stopped_if_it_has_security_groups() {
+        for ruled in [true, false] {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            set(&engine.fail_inspect, true);
+            let executor = executor(engine.clone(), directory.path(), 1);
+            let request = if ruled {
+                ruled_request()
+            } else {
+                new_request()
+            };
+            let workload_id = request.workload_id.clone();
+
+            executor.deploy(request).await.expect_err("no answer");
+
+            let stopped = engine.stopped.lock().expect("stopped").len();
+            assert_eq!(stopped, usize::from(ruled));
+            let failed = phase(&executor, &workload_id) == WorkloadPhase::Failed;
+            assert_eq!(failed, ruled);
+        }
+    }
+
+    #[test]
+    fn an_image_may_not_declare_a_volume_over_a_reserved_directory() {
+        for path in [
+            "/",
+            "/sys",
+            "//sys/",
+            "/data/../sys/class/net",
+            "/proc",
+            "/dev/shm",
+            "/run/openinfra/secrets",
+            "/var/run/openinfra",
+        ] {
+            check_image_volumes(&["/data".to_string(), path.to_string()]).expect_err(path);
+        }
+        let usual = [
+            "/data",
+            "/var/lib/postgresql/data",
+            "/etc/letsencrypt",
+            "/run/app",
+            "/system",
+        ];
+        check_image_volumes(&usual.map(String::from)).expect("usual images");
     }
 
     #[tokio::test]
