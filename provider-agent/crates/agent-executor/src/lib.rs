@@ -8593,7 +8593,7 @@ impl DockerExecutor {
     /// so the groups are owed again, even after a restart by Docker or by the Agent. A failure leaves
     /// the tenant record Failed: the start loop does not start it again, and the container is stopped
     /// with its data kept.
-    pub async fn managed_started(&self, container_id: &str) -> Result<(), String> {
+    pub async fn managed_started(&self, container_id: &str) -> Result<String, String> {
         let mut record = self.owe_managed_groups(container_id).await?;
         if let Err(error) = self
             .apply_security_groups_or_fail(&mut record, container_id)
@@ -8604,7 +8604,9 @@ impl DockerExecutor {
         }
         record.phase = WorkloadPhase::Running;
         self.save_workload(&record)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        // The lease whose database has now started: the caller confirms it (ADR-058 Amendment 7).
+        Ok(record.lease_id.clone())
     }
 
     /// Records, before a managed database's container starts, that its groups are owed: Starting, not applied.

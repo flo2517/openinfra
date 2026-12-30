@@ -3005,6 +3005,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                             let state = Arc::clone(&local_state);
                             let board = Arc::clone(&epoch_board);
                             let pause = pause_gate.clone();
+                            let confirmations = confirmation_submitter.clone();
                             tokio::spawn(async move {
                                 loop {
                                     match managed_database_admission(
@@ -3016,6 +3017,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                                         account,
                                         pause.clone(),
                                         Arc::clone(&board),
+                                        confirmations.clone(),
                                     )
                                     .await
                                     {
@@ -7818,7 +7820,10 @@ fn missing_chown_right() -> Option<&'static str> {
 
 /// The security-group step of a managed database start: the tenant's groups, then Running (agent-pgdb
 /// `started`, executor `managed_started`).
-struct TenantGroupsHook(Arc<DockerExecutor>);
+struct TenantGroupsHook(
+    Arc<DockerExecutor>,
+    Option<Arc<agent_chain::submit::ConfirmationSubmitter>>,
+);
 
 #[async_trait::async_trait]
 impl agent_pgdb::started::StartedHook for TenantGroupsHook {
@@ -7826,7 +7831,13 @@ impl agent_pgdb::started::StartedHook for TenantGroupsHook {
         self.0.owe_managed_groups(container_id).await.map(|_| ())
     }
     async fn started(&self, container_id: &str) -> Result<(), String> {
-        self.0.managed_started(container_id).await
+        let lease_id = self.0.managed_started(container_id).await?;
+        // ADR-058 Amendment 7: the first successful start confirms the lease. The submitter dedupes
+        // in flight and the chain refuses a second confirmation, so a later start only repeats a no-op.
+        if let (Some(submitter), Ok(lease)) = (self.1.as_ref(), lease_id.parse::<u64>()) {
+            submitter.enqueue(lease);
+        }
+        Ok(())
     }
 }
 
@@ -7843,6 +7854,7 @@ async fn managed_database_admission(
     account: [u8; 32],
     pause_gate: agent_core::gate::Gate,
     board: Arc<agent_pgdb::epoch_source::EpochBoard>,
+    confirmations: Option<Arc<agent_chain::submit::ConfirmationSubmitter>>,
 ) -> Result<Arc<dyn agent_api::specdelivery::DatabaseAdmission>> {
     // a database's server key goes to the image's user, which needs chown: root or CAP_CHOWN.
     // Checked here, so a missing right is named at start, not at the first database.
@@ -7889,7 +7901,7 @@ async fn managed_database_admission(
     // Every start of a managed database goes through the tenant's groups (fail closed: the hook is set).
     let engine = agent_pgdb::started::GuardedEngine::new(
         Arc::new(engine),
-        Some(Arc::new(TenantGroupsHook(executor))),
+        Some(Arc::new(TenantGroupsHook(executor, confirmations))),
     );
     let admission = Arc::new(agent_pgdb::epoch_source::PgDatabaseAdmission {
         engine: Arc::new(engine),
