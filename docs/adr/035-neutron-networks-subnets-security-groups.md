@@ -465,8 +465,10 @@ fails closed: it is not a leak.
 7. **Teardown is no longer implicit.** §3 point 3 relied on the chains going with the interface. A
    bridge chain matches an interface by name and stays. Once the interface is gone it matches nothing.
    Each application of rules removes the chains, of both families, whose interface no longer exists.
-8. **Restore.** The periodic check counts the rules as present only if both bridge chains exist and no
-   `netdev` chain of an earlier Agent is left on the interface. Otherwise it applies them again.
+8. **Restore.** The periodic check counts the rules as present only if both bridge chains exist with
+   their final drop and no `netdev` chain of an earlier Agent is left on the interface. Otherwise it
+   applies them again. A chain that was emptied lets everything through, where the old one, with its
+   drop policy, stayed closed; so its presence alone proves nothing.
 
 ### Privilege
 
@@ -482,12 +484,18 @@ the real Agent service needs nothing more is **untested**: the CI test runs as r
   connection opened in that moment is `established` and stays open; the old chains would have cut it.
   For the same reason, a rule removed from a running workload would not close connections it had
   accepted. Today rules are only set at deploy.
+- **Connections of an earlier workload with the same address.** The host keeps its record of a
+  connection for a while after the workload that made it has ended, and Docker can give the address to
+  a new workload. Packets of that old connection then count as `established` and reach the new one.
+  **Before security groups are offered to customers**, the Agent must delete the host's records for the
+  workload's address once, just after it first installs the rules on the interface, and not when it
+  applies them again. This also ends the connections older than the rules, the previous point.
 - **A refused connection routed by the host.** The host records a connection that it routes to the
   workload, such as one to a published port, before the bridge refuses it. If the workload then sends
   from that same port to that same peer, this counts as a reply and passes. So a workload and an
   outside peer that cooperate can get past the rules for that pair of ports. Between two containers on
-  one bridge this does not happen: a refused connection is never recorded. This comes from reading how
-  the kernel works, not from a test.
+  one bridge this does not happen: a refused connection is never recorded. The first part was seen in a
+  test between network namespaces; the second comes from reading how the kernel works.
 - **More than one Docker network.** A container with security groups must be on exactly one, or its
   rules are refused.
 
