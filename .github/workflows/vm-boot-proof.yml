@@ -10,10 +10,14 @@ permissions:
   contents: read
 jobs:
   boot:
+    # Runs with sudo, so it executes the code of the PR it tests. Only a
+    # manual run and a branch of this repository may do that: a fork's PR
+    # gets no run (it is skipped, not failed).
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Install the tools
         run: |
           sudo apt-get -qq update
