@@ -172,7 +172,7 @@ Rules:
    until governance has turned on the chain's own flag.
 4. The dashboard: stays inside the container; read it through the forwarder in the README. Publishing it needs its own authentication design first.
 5. The mailbox list is required at level one too: `export-spec.sh` refuses a spec without two
-   operator entries. On one VM both mailboxes run under two accounts, both Florian's, so this
+   operator entries. On one VM both mailboxes run under two accounts, both the operator's, so this
    gives no independence; the level-(b) plan covers real operators.
 
 ## Open points (not blocking level one)
