@@ -345,6 +345,7 @@ type fakeChain struct {
 	submitted   []string
 	methods     []string
 	pool        uint64 // the pool's next index for the account
+	free        uint64 // the free balance of every account without a storage entry of its own
 	expectSS58  string // the only account system_accountNextIndex accepts
 	specVersion uint32
 	txVersion   uint32
@@ -360,9 +361,13 @@ type fakeChain struct {
 // systemEventsKey is System.Events' storage key.
 const systemEventsKey = "0x26aa394eea5630e07c48ae0c9558cef780d41e5e16056765bc8461851072c9d7"
 
+// accountPrefix starts the storage key of every System.Account entry.
+const accountPrefix = "0x26aa394eea5630e07c48ae0c9558cef7b99d880ec681799c0cf30e8886371da9"
+
 func newFakeChain() *fakeChain {
 	return &fakeChain{
 		storage:     map[string][]byte{},
+		free:        10_000,
 		specVersion: SupportedSpecVersion,
 		txVersion:   SupportedTransactionVersion,
 	}
@@ -431,6 +436,9 @@ func (f *fakeChain) handler() http.HandlerFunc {
 			value, ok := f.storage[key]
 			if key == systemEventsKey && f.blockEvents != nil {
 				value, ok = f.blockEvents, true
+			}
+			if !ok && strings.HasPrefix(key, accountPrefix) {
+				value, ok = binary.LittleEndian.AppendUint64(make([]byte, 16), f.free), true
 			}
 			f.mu.Unlock()
 			if !ok {
@@ -548,7 +556,9 @@ func TestFlowEndToEndOverFakeChainAndFakeMailboxes(t *testing.T) {
 	decision := make([]byte, 40)
 	binary.LittleEndian.PutUint64(decision[:8], 4294967305)
 	copy(decision[8:], account[:])
-	chain.storage[blockchainbridge.MapStorageKey("Scheduling", "ScheduledWorkloads", specHash[:])] = decision
+	chain.onSubmit = func(f *fakeChain) {
+		f.storage[blockchainbridge.MapStorageKey("Scheduling", "ScheduledWorkloads", specHash[:])] = decision
+	}
 	lease := make([]byte, 105)
 	copy(lease[:32], provider[:])
 	copy(lease[32:64], account[:])

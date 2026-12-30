@@ -26,11 +26,11 @@ import (
 // read back before the call is sent. The old keystore is never deleted. Rerunning finishes an unfinished rotation or
 // says it is done.
 
-// The rotation's amounts, as the runtime has them: blockchain/runtime RotationFee and RotationFloat. Both are provisional
-// until the owner confirms them (ADR-049 Amendment 6).
+// The rotation's amounts, as the runtime has them: blockchain/runtime RotationFee and RotationFloat. The burn is provisional
+// until the owner confirms it (ADR-049 Amendment 6).
 const (
 	rotationBurn  = 10
-	rotationFloat = 100
+	rotationFloat = 250
 )
 
 // rotationDeadlineSeconds is how long a submitted rotation can land: the runtime's deadline is 200 blocks, about ten
@@ -97,7 +97,7 @@ func rotationCostText(balance uint64) string {
 	fmt.Fprintf(&b, "the rotation burns %d from it, and moves up to %d to the new key for its fees (what is there, if less).\n",
 		rotationBurn, rotationFloat)
 	b.WriteString("the old key's balance returns to the account, except at the first rotation.\n")
-	b.WriteString("the amounts are provisional until the owner confirms them (ADR-049 Amendment 6).\n")
+	b.WriteString("the burn is provisional until the owner confirms it (ADR-049 Amendment 6).\n")
 	return b.String()
 }
 
@@ -331,6 +331,11 @@ func rotateWith(ctx context.Context, chain rotationChain, opts keysRotateOptions
 	if len(pending) > 0 && opts.abandonPending {
 		fmt.Fprintf(out, "a pending queue send (sequence %s) is left as it is; it was not sent again, and it will not be sent by this command.\n", pending.sequences())
 	}
+	// The public address name is computed from the key, so the rotation changes it. Addresses published
+	// before the rotation carry the old name.
+	fmt.Fprintln(out, "the public address name is computed from your key: the rotation changes it. Addresses you published before the rotation carry the old name.")
+	fmt.Fprintln(out, "for 24 hours after the rotation, or 28,800 finalized blocks if that comes first, what the old key signed keeps working: its addresses, its storage layers and its log grants. Then it stops. Sign them again with the new key before then: the addresses (own domain names: tenantctl own-domain resign), the layers of each lease (tenantctl images publish-part), and the log grant of each lease (tenantctl logs-grant).")
+	fmt.Fprintln(out, "an order not yet deployed that carries a composite tenant key is refused after the rotation, with its own reason. Cancel it to get the money back.")
 	fmt.Fprint(out, rotationCostText(balance))
 	if !opts.yes && !confirm(in, out) {
 		fmt.Fprintln(out, "not rotated.")

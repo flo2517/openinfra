@@ -79,6 +79,9 @@ func IngressPath(path string) (leaseID uint64, slot uint8, ok bool) {
 }
 
 type ingressSlot struct {
+	// signer is the key the slot's floors were set under (ADR-045 Amendment 12): a replaced key's floors do not
+	// hold back the key in force, whose first frame starts anew.
+	signer [32]byte
 	// revision is the slot's floor: the highest revision accepted, kept until the lease ends.
 	revision uint64
 	// lastNotAfter is the latest not_after the slot has accepted; a later frame may not be shorter.
@@ -110,6 +113,12 @@ func NewIngressStore(maxLeases, maxPerConsumer int) *IngressStore {
 // Put holds a frame in its slot. The revision must be later than the slot's floor, and the
 // consumer must be the lease's consumer. Refusals leave the store unchanged.
 func (st *IngressStore) Put(leaseID uint64, slot uint8, consumer [32]byte, revision, notAfter uint64, frame []byte) error {
+	return st.PutFor(leaseID, slot, consumer, [32]byte{}, revision, notAfter, frame)
+}
+
+// PutFor is Put for a frame signed by signer (ADR-045 Amendment 12). A slot's floors set under another key are the
+// replaced key's: they start again at zero for the key in force.
+func (st *IngressStore) PutFor(leaseID uint64, slot uint8, consumer, signer [32]byte, revision, notAfter uint64, frame []byte) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	lease := st.leases[leaseID]
@@ -133,6 +142,9 @@ func (st *IngressStore) Put(leaseID uint64, slot uint8, consumer [32]byte, revis
 		return ErrIngressConsumer
 	}
 	s := &lease.slots[slot]
+	if s.signer != signer {
+		*s = ingressSlot{signer: signer}
+	}
 	if revision <= s.revision {
 		return ErrIngressRevision
 	}
@@ -238,7 +250,7 @@ func (s *Server) putIngress(w http.ResponseWriter, r *http.Request, leaseID uint
 		writeError(w, http.StatusBadRequest, ErrIngressFrame.Error())
 		return
 	}
-	facts, exists, err := s.validator.Lease(r.Context(), leaseID)
+	facts, exists, signer, err := s.validator.LeaseSigner(r.Context(), leaseID)
 	if err != nil {
 		s.log.Warn("PutIngress validation failed (chain unavailable); refusing", "lease_id", leaseID, "err", err)
 		writeError(w, http.StatusServiceUnavailable, ErrChainUnavailable.Error())
@@ -264,12 +276,12 @@ func (s *Server) putIngress(w http.ResponseWriter, r *http.Request, leaseID uint
 		writeError(w, http.StatusServiceUnavailable, ErrChainUnavailable.Error())
 		return
 	}
-	if !envelopesig.IngressDeclaration.VerifyPut(genesis, leaseID, body, facts.Consumer, signature) {
+	if !envelopesig.IngressDeclaration.VerifyPut(genesis, leaseID, body, signer, signature) {
 		s.log.Warn("PutIngress refused: the PUT signature does not verify against the lease's consumer", "lease_id", leaseID)
 		writeError(w, http.StatusForbidden, ErrIngressConsumer.Error())
 		return
 	}
-	frame, ok := envelopesig.VerifyIngressFrame(genesis, leaseID, facts.Consumer, body)
+	frame, ok := envelopesig.VerifyIngressFrame(genesis, leaseID, signer, body)
 	if !ok {
 		writeError(w, http.StatusForbidden, ErrIngressSignature.Error())
 		return
@@ -288,7 +300,7 @@ func (s *Server) putIngress(w http.ResponseWriter, r *http.Request, leaseID uint
 		return
 	}
 	if err := s.admit(len(body), func() error {
-		return s.ingress.Put(leaseID, slot, facts.Consumer, frame.Revision, frame.NotAfter, body)
+		return s.ingress.PutFor(leaseID, slot, facts.Consumer, signer, frame.Revision, frame.NotAfter, body)
 	}); err != nil {
 		status := http.StatusConflict
 		switch {

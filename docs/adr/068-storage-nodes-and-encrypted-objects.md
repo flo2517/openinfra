@@ -499,3 +499,22 @@ When a provider holds a tenant's volume, only the Agent has the data, so the Age
 - A provider's Agent can write a tenant's snapshot objects without holding the tenant's key, and only for one order.
 - A node that does not list the grant's key refuses the write, as it does for logs.
 - Until the owner decides, a volume on a provider cannot be snapshotted; the Agent refuses the order.
+
+## Amendment 5: a storage node follows a customer's key (Accepted, 2026-12-26)
+
+Status: **Accepted** by the repository owner on 2026-12-30. Merged with the code that uses it (slice 2).
+
+**Why.** An operator lists a customer by a key (`public_key` and `grant_key_id`). After a change of key (ADR-045 Amendment 12), the customer signs with another key. Without this amendment, the customer's logs would stop, and could not be read back, until every operator had changed its list by hand.
+
+**Rule.** For a node that reads the chain, the listed `public_key` names an account, and the key in force for that account acts for it.
+
+1. **Log grants (Amendment 2, point 2).** The account is the `consumer` of the lease that the grant names, read on the finalized chain, never an account taken from the grant. The node must list that account with a `grant_key_id`. The Ed25519 half of the grant's key must be the account's key in force at the same finalized head as the lease. The ML-DSA half must be the one the operator listed: the short id of the listed `public_key` joined to that half equals `grant_key_id`. So the operator changes nothing, and a customer who changes the key keeps the same ML-DSA key for grants.
+2. **The customer's own calls** (put, read, list, delete). The key of the connection must be the key in force for a listed account. A replaced key is refused, also when it is the listed one. A listed storage key that is no account's key stays what it is.
+3. **Read grants (Amendment 1).** The same rule for the key that signs: the key in force for a listed account, with the listed ML-DSA half, or a listed storage key that was never replaced.
+4. **The replaced key's grants.** A log grant or a read grant signed by a replaced key is still taken until 28,800 finalized blocks after that key's own change, as the chain records it (`KeyHistory`), so that the logs and a restart do not stop while the customer signs again. A later change neither extends nor shortens it. The lease it names must be one of that account's own (`consumer`), and only the Agent it names can use it. It gives nothing else.
+5. **One customer.** Names, quota and limits stay those of the listed account. A change of key gives no second allowance and hides no object.
+6. **Reads.** The lease and the key are read at one finalized head. As in Amendment 1, an answer is reused for at most 6 seconds and a failed read for 1. A read that fails, or an entry that does not decode, is a refusal that the caller retries. It never means "never changed". So on a node that reads the chain, the customer's own calls now depend on the chain source too, and wait while it cannot be read.
+7. **A node that does not read the chain** takes no grant (Amendments 1 and 2) and keeps to the listed keys: its operator changes the list by hand.
+8. **Connections.** A node that reads the chain lets keys it does not list open a connection, within the limits of readers (Amendment 1, point 4), also when no customer has a `grant_key_id`. Once a call has shown that such a key acts for a listed account, its calls count against that account's limits.
+
+**Tests required.** New key accepted and replaced key refused for each call of point 2, from the first finalized head that holds the change. A grant by the new key with the listed ML-DSA half is accepted; with another ML-DSA half, refused. The replaced key's grant is taken before 28,800 blocks and refused after, also after a restart and a second change. A replaced key's grant for a lease of another customer is refused. A listed storage key that is no account's key works as before. A failed read is refused. The quota is the same before and after the change. Logs written before the change are read with the new key.

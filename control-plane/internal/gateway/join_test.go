@@ -288,7 +288,7 @@ func TestRestartWithTheRealCallerAndStore(t *testing.T) {
 			t.Fatal(err)
 		}
 		store.minInterval = 0
-		c, err := NewIngressCaller(callerGateway, ingressDraft().Genesis, &fakeLeases{facts: facts, found: true}, store)
+		c, err := NewIngressCaller(callerGateway, ingressDraft().Genesis, &fakeLeases{facts: facts, found: true}, store, signsForItself)
 		if err != nil {
 			t.Fatal(err)
 		}

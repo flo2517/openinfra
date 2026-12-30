@@ -68,6 +68,11 @@ func (c *cachingValidator) Lease(ctx context.Context, leaseID uint64) (LeaseFact
 	return facts, exists, nil
 }
 
+// LeaseSigner is not cached: the key in force must be read fresh, at the head the lease is read at.
+func (c *cachingValidator) LeaseSigner(ctx context.Context, leaseID uint64) (LeaseFacts, bool, [32]byte, error) {
+	return c.inner.LeaseSigner(ctx, leaseID)
+}
+
 func (c *cachingValidator) Confirmed(ctx context.Context, leaseID uint64) (bool, error) {
 	c.mu.Lock()
 	held, ok := c.confirmed[leaseID]

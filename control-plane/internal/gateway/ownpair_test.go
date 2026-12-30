@@ -5,12 +5,15 @@ import (
 	"context"
 	"encoding/hex"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/openinfra/network/internal/compositesig"
 )
 
 // pairOf builds the pair of one customer's version 1 declaration and version 2 declaration of the
@@ -421,5 +424,37 @@ func TestAWithdrawalWithAnExpiryOfOneIsWithdrawnAtAnyHead(t *testing.T) {
 	}
 	if _, _, _, ok := in.OwnDeclaration(name, 7); ok {
 		t.Fatal("the name is open after the withdrawal with an expiry of 1")
+	}
+}
+
+// After the customer changed its key, a pair of the new key opens from its first revisions, whatever the
+// replaced key left; a pair of the replaced key is refused.
+func TestAPairFollowsTheKeyInForce(t *testing.T) {
+	f := newOwnFixture(t)
+	f.pairOn = true
+	in := f.intake(t, true)
+	name := "shop.example.com"
+	if code := postTo(t, in.Handler(), "/v2/pair", pairOf(t, f, name, math.MaxUint64, 4000, math.MaxUint64, 5000)); code != http.StatusNoContent {
+		t.Fatalf("pair before the change: want 204, got %d", code)
+	}
+	old := pairOf(t, f, name, math.MaxUint64, 4000, math.MaxUint64, 5000)
+	next, err := compositesig.GenerateKey(compositesig.Composite65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.priv = next
+	copy(f.presentKey[:], next.PublicKey()[:32])
+	if code := postTo(t, in.Handler(), "/v2/pair", old); code != http.StatusBadRequest {
+		t.Fatalf("a pair of the replaced key: want 400, got %d", code)
+	}
+	if code := postTo(t, in.Handler(), "/v2/pair", pairOf(t, f, name, 1, 4000, 1, 5000)); code != http.StatusNoContent {
+		t.Fatalf("a pair of the key in force: want 204, got %d", code)
+	}
+	// Its own floor holds from there.
+	if code := postTo(t, in.Handler(), "/v2/pair", pairOf(t, f, name, 3, 100, 3, 5000)); code != http.StatusAccepted {
+		t.Fatalf("withdrawal: want 202, got %d", code)
+	}
+	if code := postTo(t, in.Handler(), "/v2/pair", pairOf(t, f, name, 2, 4000, 4, 5000)); code != http.StatusConflict {
+		t.Fatalf("below the new key's floor: want 409, got %d", code)
 	}
 }

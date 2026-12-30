@@ -527,7 +527,8 @@ const (
 	// spec_version 44 -> 45, transaction_version 28 -> 29: resolve_dispute takes the corrected score (ADR-018
 	// Amendment 2), an ended lease says why (ADR-045 Amendment 10), and close_unstarted_lease (Amendment 11).
 	// spec_version 45 -> 46: a ruling that upholds a dispute sets the provider's score (ADR-018 Amendment 3).
-	supportedSpecVersion        = 46
+	// spec_version 46 -> 47: what a signed call costs (ADR-046 Amendment 3).
+	supportedSpecVersion        = 47
 	supportedTransactionVersion = 29
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
@@ -632,9 +633,11 @@ type Registrar struct {
 	account    [ed25519.PublicKeySize]byte
 	// actsFor is the identity this key was rotated in for, set by
 	// ResolveIdentity (keyrotation.go).
-	actsFor      *[ed25519.PublicKeySize]byte
-	pollInterval time.Duration
-	mu           fairLock
+	actsFor *[ed25519.PublicKeySize]byte
+	// expectGenesis is the only chain this Registrar signs for, set by ExpectGenesis.
+	expectGenesis *[32]byte
+	pollInterval  time.Duration
+	mu            fairLock
 	// inflight holds, per call key, the transaction this Registrar submitted that is not final yet
 	// (CP-21, NL3). Guarded by mu.
 	inflight map[string]inflightSubmission

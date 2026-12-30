@@ -369,9 +369,21 @@ func (r *Registrar) signingChain(ctx context.Context) (RuntimeVersion, [32]byte,
 	if err != nil {
 		return version, genesis, err
 	}
-	genesis, err = fixedHash(genesisHex)
-	return version, genesis, err
+	if genesis, err = fixedHash(genesisHex); err != nil {
+		return version, genesis, err
+	}
+	if r.expectGenesis != nil && genesis != *r.expectGenesis {
+		return version, genesis, fmt.Errorf("%w: its genesis is 0x%x, not 0x%x", ErrOtherChain, genesis, *r.expectGenesis)
+	}
+	return version, genesis, nil
 }
+
+// ErrOtherChain refuses to sign for a chain other than the one the operator named.
+var ErrOtherChain = errors.New("the node answers for another chain")
+
+// ExpectGenesis makes every later call of this Registrar refuse to sign unless
+// the genesis its signature covers is this one. Call it before the first call.
+func (r *Registrar) ExpectGenesis(genesis [32]byte) { r.expectGenesis = &genesis }
 
 // ValidatorRecord mirrors pallet_network_validator::pallet::ValidatorRecord.
 type ValidatorRecord struct {

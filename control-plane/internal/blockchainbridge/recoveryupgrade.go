@@ -35,8 +35,8 @@ func encodeApplyAuthorizedUpgradeCall(code []byte) []byte {
 	return append(call, code...)
 }
 
-// ErrAlreadyProposed refuses a second proposal of a code that has one.
-var ErrAlreadyProposed = errors.New("this code is already proposed")
+// ErrAlreadyProposed refuses a second proposal of a call that has one.
+var ErrAlreadyProposed = errors.New("this is already proposed")
 
 // ProposeUpgrade proposes System.authorize_upgrade(codeHash) and returns the
 // proposal's id. The signer must be an active validator. Unless again is set,
