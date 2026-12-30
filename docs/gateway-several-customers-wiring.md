@@ -1,0 +1,35 @@
+# Several customers on one port: the wiring (proposed)
+
+Status: proposed, not in code. It sets out how the gateway command must change for the rules in
+`gateway-several-customers.md`. Nothing here is in force, and nothing listens publicly.
+
+## What the command does today
+
+- One group per process. `wire` builds one route builder with one `Group` (the consumer and its
+  commitment), one shared head, one declared set and one `Joined` source.
+- The gateway serves one route. The SNI listener gets it under one name (`--sni-name`).
+- The caller that dials the leases is told the one served consumer (`SetServedConsumer`), and only
+  that consumer's leases can be declared.
+
+## What the wiring must do
+
+1. A customer list (see the customer-list change) names each served name and its account. At start,
+   each account in the list gets its own route builder and gateway, built from that account's group.
+2. The finalized head, the chain reads and the caller are shared by all customers, as the rules
+   require. Each customer's time budget, proofs and mailbox reads are its own (rule 3).
+3. The listener gets `gatewayFor(account)`, which returns that customer's gateway. Names are set and
+   moved through the customer-list apply, which closes a moved name's connections first.
+4. The caller's served consumer becomes a set: a lease is declared only for a consumer in the set.
+   A lease of an account not in the set is refused, as it is today for the one consumer.
+
+## Open decisions for review
+
+- How the caller's served set is read: from the same customer list, or from a separate file? The
+  list is the only place that names a customer, so the proposal is the same list.
+- A customer that appears in the list at a restart: its builder is built at start. A customer added
+  without a restart needs its builder built at apply time, with the same checks as at start. The
+  proposal is: built at apply time, and an error keeps the list in force.
+- Rule 3 is per customer. Its timers and its failure modes are each builder's own; a slow proof for
+  one customer must not hold another customer's route. This needs a test with two builders.
+
+Code follows as its own change, after this text is accepted.
