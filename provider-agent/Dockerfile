@@ -13,7 +13,7 @@ FROM debian:bookworm-slim@sha256:362e64223cc0da95422b3b13c045186fc0a81250e765d31
 
 # `nft`, for the `network-policy` command (ADR-079).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends nftables \
+    && apt-get install -y --no-install-recommends nftables conntrack \
     && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd --gid 65532 nonroot \

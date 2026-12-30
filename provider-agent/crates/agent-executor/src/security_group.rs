@@ -107,6 +107,30 @@ impl Side {
     }
 }
 
+/// Removes every connection record that names `ip`: as its source, its destination, or the
+/// source of a reply. `conntrack` says "0 flow entries have been deleted" and exits 1 when there
+/// is none, which is not an error.
+fn forget_connections(runner: &dyn CommandRunner, ip: &str) -> Result<(), ExecutorError> {
+    for flag in ["-s", "-d", "-r"] {
+        let args = ["-D".to_string(), flag.to_string(), ip.to_string()];
+        let output = runner
+            .run("conntrack", &args)
+            .map_err(|error| ExecutorError::Engine(format!("run conntrack: {error}")))?;
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if !output.status.success() && !text.contains("0 flow entries have been deleted") {
+            return Err(ExecutorError::Engine(format!(
+                "conntrack could not forget the connections of {ip}: {}",
+                text.trim()
+            )));
+        }
+    }
+    Ok(())
+}
+
 const REPLIES: &str = "ether type ip ct state established,related accept";
 
 /// Everything `iface` needs, as one nft transaction: all of it is installed or
@@ -234,7 +258,27 @@ impl SecurityGroupEnforcer {
             )));
         }
         self.check_host()?;
+        // SG197: a connection record outlives its workload, and Docker reuses addresses. A record
+        // made by an earlier workload would let that workload's replies through to the next one.
+        // So the first installation on an interface forgets every record that names the address,
+        // once the rules are in. A re-application does not: it would cut live connections.
+        let first = !self.chains("bridge").iter().any(|chain| {
+            Side::BOTH
+                .iter()
+                .any(|side| *chain == format!("{}{veth}", side.prefix()))
+        });
         self.run(&[&install_script(&veth, address, rules)])?;
+        if first {
+            if let Err(error) = forget_connections(self.runner.as_ref(), &address.ip.to_string()) {
+                // The chains go too, so the workload stays closed and the next check tries again.
+                let own: Vec<String> = Side::BOTH
+                    .iter()
+                    .map(|side| format!("{}{veth}", side.prefix()))
+                    .collect();
+                let _ = self.run(&[&delete_script("bridge", &own)]);
+                return Err(error);
+            }
+        }
 
         // Only now: until the new rules are in, the old ones keep it closed.
         let old = self.chains("netdev");
@@ -346,6 +390,10 @@ mod tests {
         flushed: bool,
         /// A call that contains the first text fails with the second.
         refuses: Option<(&'static str, &'static str)>,
+        /// Every `conntrack` call, and the answer it gets: `None` deletes, `Some(text)` says that
+        /// there is nothing to delete (exit 1, as conntrack does) or fails with that text.
+        conntrack: StdMutex<Vec<String>>,
+        conntrack_answer: Option<&'static str>,
     }
 
     impl FakeNft {
@@ -363,10 +411,32 @@ mod tests {
         fn chains(&self) -> Vec<String> {
             self.chains.lock().expect("chains").clone()
         }
+
+        fn conntrack_calls(&self) -> Vec<String> {
+            self.conntrack.lock().expect("conntrack").clone()
+        }
     }
 
     impl CommandRunner for FakeNft {
         fn run(&self, program: &str, args: &[String]) -> std::io::Result<Output> {
+            if program == "conntrack" {
+                self.conntrack
+                    .lock()
+                    .expect("conntrack")
+                    .push(args.join(" "));
+                let (code, text) = match self.conntrack_answer {
+                    None => (0, ""),
+                    Some("0 flow entries have been deleted") => {
+                        (1, "0 flow entries have been deleted.")
+                    }
+                    Some(text) => (1, text),
+                };
+                return Ok(Output {
+                    status: ExitStatus::from_raw(code << 8),
+                    stdout: Vec::new(),
+                    stderr: text.as_bytes().to_vec(),
+                });
+            }
             assert_eq!(program, "nft");
             let call = args.join(" ");
             self.calls.lock().expect("calls").push(call.clone());
@@ -583,6 +653,57 @@ mod tests {
         let error = apply(&nft, &[]).expect_err("the workload is still cut off");
 
         assert!(error.to_string().contains("busy"));
+    }
+
+    #[test]
+    fn the_first_installation_forgets_the_records_that_name_the_address() {
+        let nft = Arc::new(FakeNft::default());
+
+        apply(&nft, &[]).expect("apply");
+
+        assert_eq!(
+            nft.conntrack_calls(),
+            ["-D -s 172.17.0.2", "-D -d 172.17.0.2", "-D -r 172.17.0.2"]
+        );
+        assert_eq!(nft.chains(), ["bridge from_vethab12", "bridge to_vethab12"]);
+    }
+
+    #[test]
+    fn a_re_application_forgets_nothing_so_live_connections_are_kept() {
+        let nft = Arc::new(FakeNft::with(&[
+            "bridge from_vethab12",
+            "bridge to_vethab12",
+        ]));
+
+        apply(&nft, &[]).expect("apply");
+
+        assert!(nft.conntrack_calls().is_empty());
+    }
+
+    #[test]
+    fn no_records_to_forget_is_not_an_error() {
+        let nft = Arc::new(FakeNft {
+            conntrack_answer: Some("0 flow entries have been deleted"),
+            ..Default::default()
+        });
+
+        apply(&nft, &[]).expect("apply");
+
+        assert_eq!(nft.conntrack_calls().len(), 3);
+    }
+
+    #[test]
+    fn a_failed_forget_closes_the_workload_again_and_is_reported() {
+        let nft = Arc::new(FakeNft {
+            conntrack_answer: Some("netlink error: Operation not permitted"),
+            ..Default::default()
+        });
+
+        let error = apply(&nft, &[]).expect_err("refused").to_string();
+
+        assert!(error.contains("conntrack could not forget the connections of 172.17.0.2"));
+        // The chains are gone too, so the next check finds the interface without rules and tries again.
+        assert!(nft.chains().is_empty());
     }
 
     #[test]
