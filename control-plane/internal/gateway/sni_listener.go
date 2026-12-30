@@ -46,6 +46,9 @@ type SNIConfig struct {
 	OtherConns int
 	// MaxConnsPerName bounds live connections to one name. Zero means 64.
 	MaxConnsPerName int
+	// MaxConnsPerCustomer bounds live connections of one customer over all its names (SetRouteFor).
+	// Zero means 128. It is smaller than MaxConns, so one customer cannot fill the listener.
+	MaxConnsPerCustomer int
 }
 
 // Lifetime, idle and dial policy come from each route's Gateway configuration, so
@@ -69,6 +72,9 @@ const defaultSNIMaxLifetime = 15 * time.Minute
 type sniRoute struct {
 	gw    *Gateway
 	conns map[*sniConn]struct{}
+	// owned marks a name served for one customer (SetRouteFor); owner is that customer.
+	owned bool
+	owner [32]byte
 	// own marks a route made for an own-domain name: its targets are the name's
 	// proven leases, chosen per connection, and the route is dropped when idle.
 	own bool
@@ -82,6 +88,8 @@ type sniConn struct {
 	// before the dial, so a cut of that lease can close the connection at once.
 	backend net.Conn
 	closed  bool
+	// counted says the connection is in its customer's count (liveByAccount).
+	counted bool
 	lease   uint64
 	leased  bool
 	// account is the customer the connection is served for; known says whether it was read. Set
@@ -111,18 +119,20 @@ type SNIListener struct {
 	cfg    SNIConfig
 	panics panicLog
 
-	mu          sync.Mutex
-	routes      map[string]*sniRoute
-	ln          net.Listener
-	stopped     bool
-	live        int
-	liveBySrc   map[string]int
-	hellos      int
-	hellosBySrc map[string]int
-	helloQ      []*helloSlot // unfinished hellos, oldest first
-	serving     bool
-	own         OwnRoutes // nil: no own-domain names
-	ownGW       *Gateway  // the group gateway that holds the own targets
+	mu        sync.Mutex
+	routes    map[string]*sniRoute
+	ln        net.Listener
+	stopped   bool
+	live      int
+	liveBySrc map[string]int
+	// liveByAccount counts live connections per customer over all its owned names.
+	liveByAccount map[[32]byte]int
+	hellos        int
+	hellosBySrc   map[string]int
+	helloQ        []*helloSlot // unfinished hellos, oldest first
+	serving       bool
+	own           OwnRoutes // nil: no own-domain names
+	ownGW         *Gateway  // the group gateway that holds the own targets
 	// denied is what the operator has taken down: no connection is admitted for it.
 	denied TakeDown
 	// group is the customer of the plain routes; zero means not said.
@@ -156,6 +166,9 @@ func NewSNIListener(cfg SNIConfig) (*SNIListener, error) {
 	if cfg.MaxConnsPerName == 0 {
 		cfg.MaxConnsPerName = 64
 	}
+	if cfg.MaxConnsPerCustomer == 0 {
+		cfg.MaxConnsPerCustomer = 128
+	}
 	host, _, err := net.SplitHostPort(cfg.ListenAddr)
 	if err != nil {
 		return nil, err
@@ -171,11 +184,12 @@ func NewSNIListener(cfg SNIConfig) (*SNIListener, error) {
 		return nil, err
 	}
 	return &SNIListener{
-		cfg:         cfg,
-		panics:      panicLog{lines: newRefusalLog(nil)},
-		routes:      map[string]*sniRoute{},
-		liveBySrc:   map[string]int{},
-		hellosBySrc: map[string]int{},
+		cfg:           cfg,
+		panics:        panicLog{lines: newRefusalLog(nil)},
+		routes:        map[string]*sniRoute{},
+		liveBySrc:     map[string]int{},
+		hellosBySrc:   map[string]int{},
+		liveByAccount: map[[32]byte]int{},
 	}, nil
 }
 
@@ -243,10 +257,45 @@ func (l *SNIListener) SetRoute(name string, gw *Gateway) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if rt, ok := l.routes[name]; ok {
+		if rt.owned {
+			return ErrNameOwned
+		}
 		rt.gw = gw
 		return nil
 	}
 	l.routes[name] = &sniRoute{gw: gw, conns: map[*sniConn]struct{}{}}
+	return nil
+}
+
+// ErrNameOwned: the name is served for a customer, and only that customer's SetRouteFor may change it.
+var ErrNameOwned = errors.New("the name is served for another customer")
+
+// ErrNoCustomer: a route for a name must name the customer it serves.
+var ErrNoCustomer = errors.New("a route must name its customer")
+
+// SetRouteFor serves name for one customer. While the name is served, a second customer is refused
+// and the first keeps it; the same customer may set a new gateway. To move a name to another customer,
+// RemoveRoute it first: that closes its live connections.
+func (l *SNIListener) SetRouteFor(name string, account [32]byte, gw *Gateway) error {
+	if account == ([32]byte{}) {
+		return ErrNoCustomer
+	}
+	if gw == nil || !gw.fromNew {
+		return ErrGatewayNotBuilt
+	}
+	if !plainHostName([]byte(name)) {
+		return ErrHostNameRefused
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if rt, ok := l.routes[name]; ok {
+		if !rt.owned || rt.owner != account {
+			return ErrNameOwned
+		}
+		rt.gw = gw
+		return nil
+	}
+	l.routes[name] = &sniRoute{gw: gw, conns: map[*sniConn]struct{}{}, owned: true, owner: account}
 	return nil
 }
 
@@ -458,7 +507,13 @@ func (l *SNIListener) admitRoute(name, src string, client net.Conn) (*sniConn, *
 	sc := &sniConn{src: src, rt: rt, client: client}
 	if !rt.own {
 		sc.account, sc.known = l.group, l.group != [32]byte{}
+		if rt.owned {
+			sc.account, sc.known = rt.owner, true
+		}
 		if l.denied.account(sc.account, sc.known) {
+			return nil, nil, false
+		}
+		if rt.owned && l.liveByAccount[sc.account] >= l.cfg.MaxConnsPerCustomer {
 			return nil, nil, false
 		}
 	}
@@ -471,6 +526,10 @@ func (l *SNIListener) admitRoute(name, src string, client net.Conn) (*sniConn, *
 	}
 	l.live++
 	l.liveBySrc[src]++
+	if rt.owned {
+		l.liveByAccount[sc.account]++
+		sc.counted = true
+	}
 	rt.conns[sc] = struct{}{}
 	return sc, rt.gw, true
 }
@@ -489,6 +548,12 @@ func (l *SNIListener) release(sc *sniConn) {
 	l.live--
 	if l.liveBySrc[sc.src]--; l.liveBySrc[sc.src] == 0 {
 		delete(l.liveBySrc, sc.src)
+	}
+	if sc.counted {
+		sc.counted = false
+		if l.liveByAccount[sc.account]--; l.liveByAccount[sc.account] == 0 {
+			delete(l.liveByAccount, sc.account)
+		}
 	}
 }
 
