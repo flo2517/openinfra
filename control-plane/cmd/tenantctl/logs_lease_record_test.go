@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -386,5 +387,53 @@ func TestAStatementBelowTheRecordsHighestCounterIsRefused(t *testing.T) {
 	bodies, err := mustLoad(t, p.RecordPath).StatementBodies()
 	if err != nil || len(bodies) != 1 {
 		t.Fatalf("the refused statement was written: %v %+v", err, bodies)
+	}
+}
+
+// A renewal keeps the lease's nodes whatever the listing's order, and a node that is gone is replaced: the
+// lease must not be left without a grant because one operator stopped.
+func TestARenewalKeepsTheLeasesNodesAndReplacesOneThatIsGone(t *testing.T) {
+	p := testPlanWithNoPut(t, testPlan(t, nil))
+	first := p.Records
+	if err := issueLogGrant(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	rec := func(b byte) storagerecord.Record {
+		r := first[0]
+		r.Account, r.Address = [32]byte{b}, fmt.Sprintf("192.0.2.%d:443", b)
+		return r
+	}
+	accounts := func() map[string]bool {
+		t.Helper()
+		if err := issueLogGrant(context.Background(), p); err != nil {
+			t.Fatal(err)
+		}
+		last, err := mustLoad(t, p.RecordPath).Nodes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]bool{}
+		for _, n := range last.Nodes {
+			out[n.Account] = true
+		}
+		return out
+	}
+	key := func(r storagerecord.Record) string { return hex.EncodeToString(r.Account[:]) }
+
+	p.Records = []storagerecord.Record{rec(41), rec(42), first[1], rec(43), first[0]}
+	for i := 0; i < 5; i++ {
+		if got := accounts(); len(got) != 2 || !got[key(first[0])] || !got[key(first[1])] {
+			t.Fatalf("the renewal moved the lease to %v", got)
+		}
+	}
+	p.Records = []storagerecord.Record{rec(41), rec(42), first[1]}
+	got := accounts()
+	if len(got) != 2 || !got[key(first[1])] {
+		t.Fatalf("one node gone: the grant names %v, want the one left and another", got)
+	}
+	// The one that came back does not push the present ones out.
+	p.Records = append(p.Records, first[0])
+	if again := accounts(); fmt.Sprint(again) != fmt.Sprint(got) {
+		t.Fatalf("a node that came back moved the lease from %v to %v", got, again)
 	}
 }

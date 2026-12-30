@@ -368,11 +368,13 @@ func keyInForceAt(ctx context.Context, rpc *blockchainbridge.RPCClient, head str
 // the block argument of every read).
 type RPCValidator struct {
 	rpc *blockchainbridge.RPCClient
+	// lookups holds and bounds what LeaseSigner reads.
+	lookups leaseLookups
 }
 
 // NewRPCValidator builds the chain validator over the bridge's RPC client.
 func NewRPCValidator(rpc *blockchainbridge.RPCClient) *RPCValidator {
-	return &RPCValidator{rpc: rpc}
+	return &RPCValidator{rpc: rpc, lookups: leaseLookups{perSecond: DefaultLeaseLookupsPerSecond}}
 }
 
 // Lease reads pallet_lease::Leases[lease_id] at the finalized head and
@@ -389,21 +391,31 @@ func (v *RPCValidator) Lease(ctx context.Context, leaseID uint64) (LeaseFacts, b
 }
 
 // LeaseSigner reads the lease and the key in force for its consumer at one finalized head (ADR-045 Amendment 12).
-// The key starts from the lease's consumer, never from the request.
+// The key starts from the lease's consumer, never from the request. The head's read starts after the call; the
+// lease and its key are read once per head, and within the bound of leaselookups.go. A failed read is not kept.
 func (v *RPCValidator) LeaseSigner(ctx context.Context, leaseID uint64) (LeaseFacts, bool, [32]byte, error) {
-	head, err := v.rpc.FinalizedHead(ctx)
+	head, err := v.lookups.head.get(ctx, v.rpc.FinalizedHead)
 	if err != nil {
 		return LeaseFacts{}, false, [32]byte{}, fmt.Errorf("%w: finalized head: %v", ErrChainUnavailable, err)
 	}
-	facts, found, err := leaseAt(ctx, v.rpc, head, leaseID)
-	if err != nil || !found {
-		return facts, found, [32]byte{}, err
+	if held, ok := v.lookups.held(head, leaseID); ok {
+		return held.facts, held.exists, held.key, nil
 	}
-	key, err := keyInForceAt(ctx, v.rpc, head, facts.Consumer)
+	if !v.lookups.take(time.Now()) {
+		return LeaseFacts{}, false, [32]byte{}, ErrTooManyLookups
+	}
+	var read leaseSigner
+	read.facts, read.exists, err = leaseAt(ctx, v.rpc, head, leaseID)
 	if err != nil {
-		return facts, true, [32]byte{}, err
+		return read.facts, read.exists, [32]byte{}, err
 	}
-	return facts, true, key, nil
+	if read.exists {
+		if read.key, err = keyInForceAt(ctx, v.rpc, head, read.facts.Consumer); err != nil {
+			return read.facts, true, [32]byte{}, err
+		}
+	}
+	v.lookups.keep(head, leaseID, read)
+	return read.facts, read.exists, read.key, nil
 }
 
 func leaseAt(ctx context.Context, rpc *blockchainbridge.RPCClient, head string, leaseID uint64) (LeaseFacts, bool, error) {
@@ -535,8 +547,10 @@ type Server struct {
 	mesh      MeshValidator
 	validator ChainValidator
 	log       Logger
-	// puts limits the PUTs of each source, maxHeld the bytes of all stores.
+	// puts limits the PUTs of each source, unproven those without a valid signature (leaselookups.go),
+	// maxHeld the bytes of all stores.
 	puts     putLimit
+	unproven putLimit
 	budgetMu sync.Mutex
 	maxHeld  int
 }
@@ -549,7 +563,9 @@ func NewServer(store *Store, validator ChainValidator, log Logger) *Server {
 		validator: validator,
 		log:       log,
 		puts:      putLimit{max: DefaultPutsPerSourcePerMinute},
-		maxHeld:   DefaultMaxHeldBytes,
+		unproven: putLimit{max: DefaultUnprovenPutsPerSourcePerMinute,
+			sourcesPer48: unprovenSourcesPer48, sourcesPer32: unprovenSourcesPer32},
+		maxHeld: DefaultMaxHeldBytes,
 	}
 }
 
@@ -684,6 +700,10 @@ func (s *Server) putEnvelope(w http.ResponseWriter, r *http.Request, leaseID uin
 		writeError(w, http.StatusBadRequest, ErrTooSmall.Error())
 		return
 	}
+	proven, ok := s.provePut(w, r)
+	if !ok {
+		return
+	}
 	facts, exists, signer, err := s.validator.LeaseSigner(r.Context(), leaseID)
 	if err != nil {
 		s.log.Warn("PutEnvelope validation failed (chain unavailable); refusing",
@@ -729,6 +749,7 @@ func (s *Server) putEnvelope(w http.ResponseWriter, r *http.Request, leaseID uin
 		writeError(w, http.StatusForbidden, ErrSignatureInvalid.Error())
 		return
 	}
+	proven()
 	if err := s.admit(len(body), func() error { return s.store.PutFor(leaseID, body, signer) }); err != nil {
 		status := http.StatusConflict
 		if errors.Is(err, ErrStoreFull) || errors.Is(err, ErrByteBudget) {

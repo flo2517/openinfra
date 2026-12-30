@@ -46,13 +46,28 @@ type putLimit struct {
 	per48    map[string]int
 	per32    map[string]int
 	overflow int
+	// sourcesPer48 and sourcesPer32 are how many entries a prefix may have, 0 for the defaults.
+	sourcesPer48, sourcesPer32 int
 }
 
 func (l *putLimit) allow(source string) bool {
+	_, ok := l.take(source)
+	return ok
+}
+
+// take counts one PUT of the source, and returns what takes it off the count again.
+func (l *putLimit) take(source string) (giveBack func(), ok bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.max == 0 {
-		return true
+		return func() {}, true
+	}
+	most48, most32 := l.sourcesPer48, l.sourcesPer32
+	if most48 == 0 {
+		most48 = maxSourcesPer48
+	}
+	if most32 == 0 {
+		most32 = maxSourcesPer32
 	}
 	if l.counts == nil || time.Since(l.since) >= time.Minute {
 		l.since, l.overflow = time.Now(), 0
@@ -60,23 +75,23 @@ func (l *putLimit) allow(source string) bool {
 	}
 	count, known := l.counts[source]
 	site, block := prefixOf(source, 48), prefixOf(source, 32)
-	if !known && site != "" && l.per48[site] >= maxSourcesPer48 {
+	if !known && site != "" && l.per48[site] >= most48 {
 		source, site = site, ""
 		count, known = l.counts[source]
 	}
-	if !known && block != "" && l.per32[block] >= maxSourcesPer32 {
+	if !known && block != "" && l.per32[block] >= most32 {
 		source, site, block = block, "", ""
 		count, known = l.counts[source]
 	}
 	if !known && len(l.counts) >= maxPutSources {
 		if l.overflow >= putOverflowShare*l.max {
-			return false
+			return nil, false
 		}
 		l.overflow++
-		return true
+		return l.giveBack(func() { l.overflow-- }), true
 	}
 	if count >= l.max {
-		return false
+		return nil, false
 	}
 	if !known && site != "" {
 		l.per48[site]++
@@ -85,7 +100,19 @@ func (l *putLimit) allow(source string) bool {
 		l.per32[block]++
 	}
 	l.counts[source] = count + 1
-	return true
+	return l.giveBack(func() { l.counts[source]-- }), true
+}
+
+// giveBack is undo, unless the minute has passed: a new one has forgotten the PUT already. The caller holds mu.
+func (l *putLimit) giveBack(undo func()) func() {
+	since := l.since
+	return func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if l.since.Equal(since) {
+			undo()
+		}
+	}
 }
 
 // prefixOf is the prefix of that length of an IPv6 source, or "" for any other
