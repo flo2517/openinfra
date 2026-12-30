@@ -4,8 +4,8 @@ package main
 // signed by the tenant's own wallet key, like `submit`. Each replica is a
 // workload with its own lease, funded and committed by the chain as a single
 // lease is. The command prints the plan (commitment, replicas, deposits, free
-// balance) before it signs anything, refuses when the balance cannot hold the
-// deposits, and reports success only once the group record is finalized and
+// balance) before it signs anything, refuses when the balance cannot cover the
+// highest fee and the deposits, and reports success only once the group record is finalized and
 // every replica's envelope is delivered.
 
 import (
@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -143,10 +144,23 @@ func runScheduleGroup(args []string, out, errOut io.Writer) error {
 	if err != nil {
 		return err
 	}
+	// After a key change the client acts for the account, so the balance and the group already placed are the
+	// account's (ADR-045 Amendment 12).
+	if err := client.ActForItsAccount(ctx); err != nil {
+		return err
+	}
+	ownAccount, err := tenantclient.AccountFromSeed(seed)
+	if err != nil {
+		return err
+	}
+	resolvedWallet, err := filepath.EvalSymlinks(*walletPath)
+	if err != nil {
+		return fmt.Errorf("resolve the wallet path: %w", err)
+	}
 	specs := make([]tenantclient.SpecInputs, n)
 	salts := make([][]byte, n)
 	for i, id := range ids {
-		salt, err := tenantclient.DeriveSpecSalt(seed, genesis, id)
+		salt, err := resolveSubmitSalt(nil, seed, genesis, id, *workloadIDsRaw != "", resolvedWallet, client.Account() != ownAccount, errOut)
 		if err != nil {
 			return err
 		}
@@ -160,6 +174,10 @@ func runScheduleGroup(args []string, out, errOut io.Writer) error {
 		}
 	}
 	hashes, err := tenantclient.GroupSpecHashes(specs, salts)
+	if err != nil {
+		return err
+	}
+	missingRecords, err := checkGroupRecords(resolvedWallet, ids, salts, hashes)
 	if err != nil {
 		return err
 	}
@@ -197,6 +215,7 @@ func runScheduleGroup(args []string, out, errOut io.Writer) error {
 	}
 	perReplica := tenantclient.GroupDepositPerReplica(len(locators))
 	total := perReplica * uint64(n)
+	needed := tenantclient.RequiredGroupBalance(n, len(locators))
 
 	fmt.Fprintf(out, "replica group: %d replica(s), commitment %x\n", n, commitment)
 	for i := range ids {
@@ -206,11 +225,23 @@ func runScheduleGroup(args []string, out, errOut io.Writer) error {
 	fmt.Fprintf(out, "locators:      %s\n", strings.Join(locators, ", "))
 	fmt.Fprintf(out, "deposit:       %d per replica, %d in total (held per lease, released when the lease ends)\n", perReplica, total)
 	fmt.Fprintf(out, "free balance:  %d\n", free)
-	fmt.Fprintln(out, "transaction fee: added by the chain on top of the deposit; not shown (this client does not compute it)")
+	fmt.Fprintf(out, "at signing:    %d free are needed: the highest fee the chain can ask, most of which it gives back in the same block, and the deposit\n", needed)
 	if placed {
 		fmt.Fprintln(out, "already placed: this request is on chain; resuming delivery (no deposit check, no second signature or fee)")
-	} else if free < total {
-		return fmt.Errorf("the free balance %d cannot hold the %d deposit: fund the account first (tenantctl balance; deployments/scripts/fund-dev-providers.sh)", free, total)
+	} else if err := tenantclient.CheckOrderBalance(free, needed); err != nil {
+		return err
+	}
+
+	// Every replica is recorded before the group is paid, so a rerun with the same ids is the same group after a key
+	// change too.
+	for path, record := range missingRecords {
+		won, err := publishSubmitRecord(path, record)
+		if err != nil {
+			return err
+		}
+		if !won {
+			return errors.New("another submit saved a record of these ids at the same moment: nothing was paid by this run; run again with the same flags and --workload-ids " + strings.Join(ids, ","))
+		}
 	}
 
 	result, err := tenantclient.SubmitGroup(ctx, client, submit)

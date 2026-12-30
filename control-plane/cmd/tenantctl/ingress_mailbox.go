@@ -209,6 +209,10 @@ func checkHTTPSOrLoopback(raw string) error {
 	return errors.New("the mailbox must be https, or loopback http for tests")
 }
 
+// errHeldUnderOtherKey says a held frame does not verify under this wallet's key. After a key change it can be a
+// frame of the replaced key (ignoreReplacedKeyFrame).
+var errHeldUnderOtherKey = errors.New("the frame is held under a key other than this wallet's")
+
 // verifyIngressView checks a frame the mailbox returned, against this wallet, before its
 // revision is used: a frame that does not verify is not counted.
 func verifyIngressView(v ingressSlotView, genesis [32]byte, lease uint64, consumer [32]byte) error {
@@ -217,12 +221,23 @@ func verifyIngressView(v ingressSlotView, genesis [32]byte, lease uint64, consum
 	}
 	parsed, ok := envelopesig.VerifyIngressFrame(genesis, lease, consumer, v.Frame)
 	if !ok {
-		return errors.New("the frame does not verify against this wallet")
+		return errHeldUnderOtherKey
 	}
 	if int(parsed.Slot) != v.Slot {
 		return errors.New("the frame is signed for another slot")
 	}
 	return nil
+}
+
+// ignoreReplacedKeyFrame lets a slot held under another key pass once the account changed its key, and leaves its
+// revision out: the mailbox and the Agent count revisions per key, and whoever held the replaced key may have
+// written any number there. While the account signs for itself, such a frame stays an error.
+func ignoreReplacedKeyFrame(v *ingressSlotView, err error, keyChanged bool) error {
+	if keyChanged && errors.Is(err, errHeldUnderOtherKey) {
+		v.Revision = 0
+		return nil
+	}
+	return err
 }
 
 // ingressSlotView is what the mailbox holds in one slot. Its gateway is sealed and not shown.
@@ -384,7 +399,6 @@ func readIngressChain(ctx context.Context, f ingressChainFlags, leaseID uint64) 
 		out.wipe()
 		return out, err
 	}
-	consumer := out.consumer.Public().(ed25519.PublicKey)
 	out.headHash, err = client.FinalizedHead(ctx)
 	if err != nil {
 		return out, fmt.Errorf("read the finalized head: %w", err)
@@ -401,7 +415,12 @@ func readIngressChain(ctx context.Context, f ingressChainFlags, leaseID uint64) 
 	if !found {
 		return out, fmt.Errorf("lease %d does not exist at the finalized head: nothing is sent", leaseID)
 	}
-	if !bytes.Equal(out.lease.Consumer[:], consumer) {
+	// After a rotation the wallet acts for its account: the lease's consumer is that account (ADR-045 Amendment 12).
+	if err := client.ActForItsAccount(ctx); err != nil {
+		out.wipe()
+		return out, err
+	}
+	if out.lease.Consumer != client.Account() {
 		out.wipe()
 		return out, errors.New("the wallet is not this lease's consumer: nothing is sent")
 	}
@@ -517,7 +536,8 @@ func planIngressSend(ctx context.Context, cf ingressChainFlags, s ingressSend) (
 		if err != nil {
 			return ingressPlan{}, err
 		}
-		if err := verifyIngressView(views[n], chain.genesis, s.lease, consumer); err != nil {
+		err := verifyIngressView(views[n], chain.genesis, s.lease, consumer)
+		if err := ignoreReplacedKeyFrame(&views[n], err, chain.lease.Consumer != consumer); err != nil {
 			return ingressPlan{}, fmt.Errorf("slot %d: %w; nothing is sent", n, err)
 		}
 	}

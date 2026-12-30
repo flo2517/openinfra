@@ -275,15 +275,14 @@ mod scheduling {
     }
 
     /// ADR-038 Amendments 1 and 2: the replica-group extrinsic, measured at N
-    /// replicas (`Linear<1, MAX_REPLICAS>`) over the FULL candidate mirror,
-    /// which every replica scans, each carrying the max-shape delivery (two
+    /// replicas over C candidates, which every replica scans, each carrying the max-shape delivery (two
     /// locators). The group's own writes (N leases, N reverse-index entries,
     /// N delivery entries, the group record) are inside the measured
     /// dispatch. Tenant-signed (v2): the heavier read set and the delivery
     /// writes.
     #[benchmark]
-    fn schedule_replica_group(n: Linear<1, MAX_REPLICAS>) {
-        setup_candidates::<T>(MAX_CANDIDATES);
+    fn schedule_replica_group(n: Linear<1, MAX_REPLICAS>, c: Linear<MAX_REPLICAS, MAX_CANDIDATES>) {
+        setup_candidates::<T>(c);
         let caller = whitelisted_caller::<T::AccountId>();
         T::endow_account(&caller, BENCH_ENDOWMENT);
         let hashes: Vec<[u8; 32]> = (1..=n).map(|seed| workload_id_hash(seed as u8)).collect();

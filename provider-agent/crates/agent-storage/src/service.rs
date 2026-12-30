@@ -146,7 +146,8 @@ impl Service {
     /// Serves read grants, checking each one's lease with `leases`. Without
     /// this the node serves no grant.
     pub fn with_leases(mut self, leases: Arc<dyn Leases>) -> Self {
-        self.leases = Arc::new(Gate::new(leases));
+        let listed = self.store.tenants().copied().collect();
+        self.leases = Arc::new(Gate::new(leases, listed));
         self
     }
 
@@ -172,25 +173,87 @@ impl Service {
         self.timeouts
     }
 
-    fn tenant<T>(&self, request: &Request<T>) -> Result<TenantKey, Status> {
-        request
-            .extensions()
-            .get::<Peer>()
-            .map(|peer| peer.key)
-            .filter(|key| self.store.allows(key))
-            .ok_or_else(|| Status::permission_denied("no listed tenant key was presented"))
+    /// The listed account a call is made for. A node that reads the chain
+    /// takes the key in force for a listed account, and no replaced key
+    /// (ADR-068 Amendment 5); one that does not takes the listed keys.
+    async fn tenant(&self, peer: Option<Peer>) -> Result<TenantKey, Status> {
+        let denied = || Status::permission_denied("no listed tenant key was presented");
+        let peer = peer.ok_or_else(denied)?;
+        if !self.leases.reads_chain() {
+            return Some(peer.key)
+                .filter(|key| self.store.allows(key))
+                .ok_or_else(denied);
+        }
+        // A connection that was refused has no other call looked at.
+        if peer.reader.as_ref().is_some_and(|state| state.is_refused()) {
+            return Err(Status::permission_denied("the connection is closing"));
+        }
+        // A key the node does not list has at most as many calls waiting on the
+        // chain as a reader has at once.
+        let _waiting = match &peer.reader {
+            Some(_) => Some(
+                self.calls_of_reader
+                    .take(peer.key)
+                    .ok_or_else(|| Status::resource_exhausted("too many calls at once"))?,
+            ),
+            None => None,
+        };
+        let account = self
+            .leases
+            .account_of(&peer.key)
+            .await
+            .map_err(keys_unreadable)?;
+        match account {
+            Some(account) => {
+                if let Some(state) = &peer.reader {
+                    state.granted();
+                }
+                Ok(account)
+            }
+            // The connection stays: the key may act for an account a moment
+            // later, and one that shows nothing is closed in any case.
+            None => Err(denied()),
+        }
+    }
+
+    /// Whose a read grant is (ADR-068 Amendment 5): the listed account that
+    /// its signer is the key in force for, or, for a key replaced a short time
+    /// ago, that account if it is the consumer of the grant's lease. A grant
+    /// that was honestly signed and is stale does not end the connection.
+    async fn granted_by(&self, presented: &grant::Presented) -> Result<Granted, Status> {
+        let in_force = self
+            .leases
+            .account_of(&presented.signer)
+            .await
+            .map_err(keys_unreadable)?;
+        if let Some(granted) = in_force.and_then(|account| presented.of(&account)) {
+            return Ok(granted);
+        }
+        let seen = self
+            .leases
+            .observe(&presented.genesis(), presented.lease())
+            .await
+            .map_err(lease_refusal)?;
+        seen.and_then(|seen| {
+            let (consumer, signer) = seen.consumer?;
+            signer
+                .still_takes(&presented.signer, seen.finalized)
+                .then(|| presented.of(&consumer))
+                .flatten()
+        })
+        .ok_or_else(|| Status::permission_denied(GrantError::UnknownKey.to_string()))
     }
 
     /// Who may read `blob`: its tenant, or the holder of a grant for it whose
     /// lease runs.
-    async fn reader<T>(
+    async fn reader(
         &self,
-        request: &Request<T>,
+        peer: Option<Peer>,
         grant: Option<&ReadGrant>,
         blob: &Hash,
     ) -> Result<Read, Status> {
         let Some(grant) = grant else {
-            let tenant = self.tenant(request)?;
+            let tenant = self.tenant(peer).await?;
             return Ok(Read {
                 tenant,
                 granted: None,
@@ -198,15 +261,12 @@ impl Service {
                 permit: self.permit(tenant)?,
             });
         };
-        let peer = request
-            .extensions()
-            .get::<Peer>()
-            .ok_or_else(|| Status::permission_denied("no client key was presented"))?;
+        let peer = peer.ok_or_else(|| Status::permission_denied("no client key was presented"))?;
         // A connection that forged a grant has no other looked at.
         if peer.reader.as_ref().is_some_and(|state| state.is_refused()) {
             return Err(Status::permission_denied("the connection is closing"));
         }
-        let granted = grant::check(grant, &peer.key, blob, self.store.grant_keys(), now())
+        let presented = grant::check(grant, &peer.key, blob, self.store.grant_keys(), now())
             .map_err(|error| {
                 if let Some(state) = peer.reader.as_ref().filter(|_| error.is_forged()) {
                     state.refuse();
@@ -227,9 +287,10 @@ impl Service {
                 .map_err(|_| busy())?,
         };
         self.leases
-            .check(&granted.genesis, granted.lease, &peer.key)
+            .check(&presented.genesis(), presented.lease(), &peer.key)
             .await
             .map_err(lease_refusal)?;
+        let granted = self.granted_by(&presented).await?;
         Ok(Read {
             tenant: granted.tenant,
             granted: Some(granted),
@@ -316,11 +377,13 @@ impl Service {
                 state.refuse();
             }
         };
-        let terms = write::check(grant, &account, self.store.grant_keys()).map_err(|error| {
-            forged(&error);
-            Status::permission_denied(error.to_string())
-        })?;
-        write::check_name(&terms, &header.name)
+        let presented =
+            write::check(grant, &account, self.store.grant_keys()).map_err(|error| {
+                forged(&error);
+                Status::permission_denied(error.to_string())
+            })?;
+        let terms = &presented.terms;
+        write::check_name(terms, &header.name)
             .map_err(|error| Status::permission_denied(error.to_string()))?;
         let id = hash(&header.blob_id)?;
         let seen = self
@@ -344,6 +407,15 @@ impl Service {
                 WriteError::OtherWriter.to_string(),
             ));
         }
+        // Whose grant it is: the lease's consumer, never a name the grant
+        // gives (ADR-068 Amendment 5). Its key in force signed, or one it
+        // replaced a short time ago.
+        let terms = seen
+            .consumer
+            .as_ref()
+            .filter(|(account, signer)| signer.takes(account, &presented.signer, seen.finalized))
+            .and_then(|(account, _)| presented.terms_of(account))
+            .ok_or_else(|| Status::permission_denied(WriteError::UnknownKey.to_string()))?;
         let until = terms
             .expiry_height
             .min(end.saturating_add(write::END_MARGIN_BLOCKS));
@@ -484,6 +556,16 @@ fn refusal(error: GrantError) -> Status {
     }
 }
 
+/// The connection of a call. Taken from the request before anything is
+/// awaited, as a request with its stream cannot be held across it.
+fn peer_of<T>(request: &Request<T>) -> Option<Peer> {
+    request.extensions().get::<Peer>().cloned()
+}
+
+fn keys_unreadable(_: LeaseError) -> Status {
+    Status::unavailable("the account of this key cannot be read on the chain")
+}
+
 fn lease_refusal(error: LeaseError) -> Status {
     match error {
         LeaseError::NoChain => {
@@ -572,7 +654,7 @@ impl StorageNodeService for Service {
         &self,
         request: Request<Streaming<PutBlobRequest>>,
     ) -> Result<Response<PutBlobResponse>, Status> {
-        let tenant = self.tenant(&request)?;
+        let tenant = self.tenant(peer_of(&request)).await?;
         let _permit = self.permit(tenant)?;
         tokio::time::timeout(
             self.timeouts.upload,
@@ -591,7 +673,7 @@ impl StorageNodeService for Service {
     ) -> Result<Response<Self::GetBlobStream>, Status> {
         let id = hash(&request.get_ref().blob_id)?;
         let read = self
-            .reader(&request, request.get_ref().grant.as_ref(), &id)
+            .reader(peer_of(&request), request.get_ref().grant.as_ref(), &id)
             .await?;
         let mut blob = self
             .store
@@ -648,7 +730,7 @@ impl StorageNodeService for Service {
     ) -> Result<Response<ChallengeBlobResponse>, Status> {
         let id = hash(&request.get_ref().blob_id)?;
         let read = self
-            .reader(&request, request.get_ref().grant.as_ref(), &id)
+            .reader(peer_of(&request), request.get_ref().grant.as_ref(), &id)
             .await?;
         let index = request.get_ref().leaf_index;
         // Charged before the leaf is read, so that a spent grant reads nothing.
@@ -674,7 +756,7 @@ impl StorageNodeService for Service {
         &self,
         request: Request<DeleteBlobRequest>,
     ) -> Result<Response<DeleteBlobResponse>, Status> {
-        let tenant = self.tenant(&request)?;
+        let tenant = self.tenant(peer_of(&request)).await?;
         let _permit = self.permit(tenant)?;
         let id = hash(&request.into_inner().blob_id)?;
         let deleted = self.store.delete(&tenant, &id).map_err(status)?;
@@ -722,7 +804,7 @@ impl StorageNodeService for Service {
         &self,
         request: Request<RecordCommitmentRequest>,
     ) -> Result<Response<RecordCommitmentResponse>, Status> {
-        let tenant = self.tenant(&request)?;
+        let tenant = self.tenant(peer_of(&request)).await?;
         let _permit = self.permit(tenant)?;
         let records = self
             .commitments
@@ -762,7 +844,7 @@ impl StorageNodeService for Service {
         &self,
         request: Request<ListNamedBlobsRequest>,
     ) -> Result<Response<ListNamedBlobsResponse>, Status> {
-        let tenant = self.tenant(&request)?;
+        let tenant = self.tenant(peer_of(&request)).await?;
         let _permit = self.permit(tenant)?;
         self.count_listing(tenant)?;
         let ListNamedBlobsRequest {

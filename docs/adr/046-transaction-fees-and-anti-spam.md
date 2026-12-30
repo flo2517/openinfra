@@ -266,3 +266,61 @@ ADR-047 §3 removed `submit_response` with the challenges it answered, its Amend
 A duty that is refused, or repeats one already recorded, keeps its fee.
 `blockchain/runtime/src/tests/duties.rs` runs each row through the fee extension and checks what the
 signer's balance lost: nothing the first time, the fee for each refusal and repeat.
+
+## Amendment 3 (2026-12-26): the price of an order
+
+**Status:** Accepted by the project owner, 2026-12-30.
+
+A fee is what §1 says: 1 unit for the base, 1 unit per 100 bytes, and 1 unit plus 1 unit per millisecond of the
+declared execution time. The multiplier is one in every block. The heaviest call of a tenant is `schedule_workload`,
+which reads every schedulable provider. It is declared for `MaxSchedulableProviders` (1,024), so that a block never
+holds more work than it can do.
+
+**An order pays for the providers it read.** `schedule_workload` and `schedule_replica_group` return the weight of the
+candidates they really scanned, and the chain gives back the rest of the fee in the same block. A refused order pays
+the same way, since it did the same work. A replay scans nothing and pays for nothing but itself. An order sent through
+`act_as` is treated alike.
+
+| Call | Fee |
+|---|---|
+| `schedule_workload`, two locators, 3 providers listed | 9 |
+| the same, 100 providers listed | 28 |
+| the same, 1,024 providers listed (the bound) | 210 |
+| `fund_escrow` | 6 |
+| `request_completion` | 6 |
+| a transfer | 4 |
+| `governance.vote` | 19 |
+| `close_round`, refused or repeated | 14 |
+| `submit_evidence`, refused | 5 |
+
+A validator's first valid evidence for a round, and the first closing of a round, stay free.
+
+About one unit is added for every five providers listed. An order, its escrow and its stop cost 21 units together on a
+small network, 2% of `MinProviderStake`, which is the small fraction §6 asks for.
+
+**The bound has to be free at signing.** The fee is withdrawn before the call runs, from the key that signs. The
+deposit is held on the account the order belongs to. So an order needs 211 units free on the signing key, even if it
+costs 9, and its deposit free on the account. A group of eight replicas needs 590 and its deposits. Until its first key
+change an account signs with its own key, and one balance covers both. After one, the new key has to hold the fee
+itself. `sdk/vectors/order-fees.json` holds these figures. The runtime's tests compute them from the calls, and
+`tenantctl` checks the account's balance against them before it signs. It also stops signing again for an order that is
+already placed, so a rerun needs no free balance.
+
+**A new key gets 250 units** from its account when it takes over (`RotationFloat`), or what is there. It covers the 211
+of an order, so a customer can place one right after a key change. A group needs more, and each call uses some of it:
+the customer tops the key up from the account, with a transfer through `act_as`.
+
+**Refused:** charging the bound. Every order would cost 210 units, more than many leases, for work the chain did not do.
+
+`MaxSchedulableProviders` stays as it is. Lowering it would lower the amount needed at signing, but it also limits how many
+providers the network can list.
+
+The Provider Agent's own limits still hold: each call it sends costs less than the 20 units under which it reports a
+low balance, and a partial statement costs no more than the 10 units it must collect to be sent.
+
+No call encoding changes and no migration runs. Rollback is a runtime upgrade that charges the declared weight.
+
+**Tests** (`blockchain/runtime/src/tests/fees.rs`): the multiplier after each block and the fee of a weight; each price
+of the table, read from the fee event of a call the executive applied; an order and a group at several candidate counts,
+refused, replayed, and through a rotated key; an order by a new key that holds only what the rotation gave it; the
+balance needed at signing, to the unit.

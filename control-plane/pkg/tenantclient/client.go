@@ -212,8 +212,8 @@ var ErrActsForAnotherAccount = errors.New("tenantclient: this key is the key in 
 
 // ActForItsAccount makes the client act for the account its key was rotated in for, if any: Account then is that
 // account, and every call is sent through Keys.act_as. A key that is no longer in force is refused. Call it before
-// Account is read. Only for a command whose every step works for a rotated account: a workload's delivery and a
-// queue's setup are still signed by the account's first key, so those commands must not call it.
+// Account is read. A workload's order calls it; a queue's setup is still signed by the account's first key, so
+// the queue commands must not call it.
 func (c *Client) ActForItsAccount(ctx context.Context) error {
 	account, err := c.actingAccount(ctx)
 	if err != nil {
@@ -231,17 +231,14 @@ func (c *Client) actingAccount(ctx context.Context) ([32]byte, error) {
 	return account, nil
 }
 
-// refuseRotatedDelivery stops an order before it is paid when the key was rotated in for another account: a mailbox
-// takes a lease's envelope only under the first key of the lease's account, so the order could not be delivered.
-func (c *Client) refuseRotatedDelivery(ctx context.Context) error {
-	account, err := c.actingAccount(ctx)
+// AccountAt is the account this key acts for at the finalized head the caller pinned. A command that reads a lease at
+// that head compares the lease's consumer with it, so the key and the lease describe one block (ADR-045 Amendment 12).
+func (c *Client) AccountAt(ctx context.Context, head string) ([32]byte, error) {
+	account, err := blockchainbridge.ActingAccountAt(ctx, c.rpc, c.signer, head)
 	if err != nil {
-		return err
+		return account, fmt.Errorf("tenantclient: which account this key acts for: %w; nothing was signed", err)
 	}
-	if account != c.signer {
-		return ErrActsForAnotherAccount
-	}
-	return nil
+	return account, nil
 }
 
 // Account is the account the calls are for: the seed's public key, or the account it acts for (ActForItsAccount).
@@ -672,11 +669,21 @@ func trimHexPrefix(value string) string {
 // (System::Account, AccountData.free: the bytes after the four u32 counters).
 // An absent account has no balance.
 func (c *Client) FreeBalance(ctx context.Context) (uint64, error) {
+	return c.freeBalanceOf(ctx, c.account)
+}
+
+// SigningFreeBalance reads the signing key's free balance at the finalized head. After a rotation the key pays
+// the fees of the calls it signs, while the account holds the deposit.
+func (c *Client) SigningFreeBalance(ctx context.Context) (uint64, error) {
+	return c.freeBalanceOf(ctx, c.signer)
+}
+
+func (c *Client) freeBalanceOf(ctx context.Context, account [32]byte) (uint64, error) {
 	head, err := c.rpc.FinalizedHead(ctx)
 	if err != nil {
 		return 0, err
 	}
-	key := blockchainbridge.MapStorageKey("System", "Account", c.account[:])
+	key := blockchainbridge.MapStorageKey("System", "Account", account[:])
 	value, found, err := c.rpc.Storage(ctx, key, head)
 	if err != nil {
 		return 0, err

@@ -1800,6 +1800,10 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     };
     let allow_non_public_dev = config.chain.allow_non_public_locators_dev;
     warn_if_unpaid(config.chain.chain_mode, "start");
+    if let Some(notice) = agent_chain::key_change_period::period_override_notice() {
+        warn!("{notice}");
+        eprintln!("WARNING (start): {notice}");
+    }
     // ADR-079: refused before anything starts.
     disk_waiver::check_vm_backend(
         config.executor.vm_enabled,
@@ -3034,8 +3038,15 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                                  host reboot in this build, because its encrypted copy is not in it yet"
                             );
                         } else {
+                            // ADR-058: off means no new one. The held ones are served from their records, so the
+                            // admission stays attached for them; SwitchOffAdmission refuses every other lease.
+                            let inner: Arc<dyn agent_api::specdelivery::DatabaseAdmission> =
+                                deferred;
+                            handler = handler.with_database_admission(Arc::new(
+                                agent_pgdb::epoch_source::SwitchOffAdmission { inner },
+                            ));
                             info!(
-                                "managed databases are off: no new one is admitted; the held ones keep their maintenance"
+                                "managed databases are off: no new one is admitted; the held ones are served and kept"
                             );
                         }
                     }
@@ -3139,7 +3150,17 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                             },
                         )
                         .map_err(|error| anyhow::anyhow!("operator-configured mailboxes: {error}"))?
-                        .with_previous_keys(previous_encryption_keys.clone()),
+                        .with_previous_keys(previous_encryption_keys.clone())
+                        .with_key_changes(
+                            agent_chain::key_change_store::KeyChangeStore::new(
+                                config
+                                    .executor
+                                    .state_path
+                                    .parent()
+                                    .unwrap_or_else(|| std::path::Path::new("."))
+                                    .join("key-changes"),
+                            ),
+                        ),
                     ))
                 }
                 None => None,
@@ -3165,8 +3186,16 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                         resolver: None,
                         operator_ca: config.chain.mailbox_ca_bundles()?,
                     },
+                    agent_chain::key_change_store::KeyChangeStore::new(
+                        config
+                            .executor
+                            .state_path
+                            .parent()
+                            .unwrap_or_else(|| std::path::Path::new("."))
+                            .join("key-changes"),
+                    ),
                 ));
-                let observer = log_wiring::build_observer(log_wiring::ObserverInputs {
+                let observer = Arc::new(log_wiring::build_observer(log_wiring::ObserverInputs {
                     sources,
                     docker: agent_executor::connect_docker()?,
                     engine: Some(docker_for_resume.engine()),
@@ -3176,8 +3205,13 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     base_dir: config.executor.state_path.with_file_name("tenant-logs"),
                     runtime: tokio::runtime::Handle::current(),
                     metrics: log_wiring::metrics_enabled_from_env(),
-                });
-                log_late.set(Arc::new(observer));
+                }));
+                // ADR-044 Amendment 10: a session whose key is replaced ends with that key's period, within a minute.
+                crate::log_observer::spawn_replaced_check(
+                    Arc::clone(&observer),
+                    std::time::Duration::from_secs(60),
+                );
+                log_late.set(observer);
                 // SG78: a container already running at this start is told again, and the observer
                 // gets it now; a remembered call is not told twice (the executor's own record decides).
                 docker_for_resume

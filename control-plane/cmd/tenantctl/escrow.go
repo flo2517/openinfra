@@ -423,13 +423,16 @@ func decode32Hex(value string) ([32]byte, error) {
 	return out, nil
 }
 
+// fundEscrowFee is above what a fund_escrow call costs (6 units, ADR-046 Amendment 3).
+const fundEscrowFee = 10
+
 // checkEscrowBalance refuses a cap the tenant cannot reserve. fund_escrow
 // reserves max_charge from the payer's free balance; when it cannot, the call
 // is still included in a block and fails there, which no finalized-state read
 // reports. Refusing here names the cause instead of a timeout.
 func checkEscrowBalance(free, maxCharge uint64) error {
-	if free < maxCharge {
-		return fmt.Errorf("the tenant's free balance is %d, below the max charge %d: fund_escrow reserves the max charge, and the chain fails the call inside its block (no error is reported to this command); fund the tenant or lower --max-charge", free, maxCharge)
+	if free < maxCharge || free-maxCharge < fundEscrowFee {
+		return fmt.Errorf("the tenant's free balance is %d, below the max charge %d and the fee of the call (at most %d): fund_escrow reserves the max charge, and the chain fails the call inside its block (no error is reported to this command); fund the tenant or lower --max-charge", free, maxCharge, fundEscrowFee)
 	}
 	return nil
 }

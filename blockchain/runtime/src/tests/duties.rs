@@ -47,7 +47,7 @@ fn refused_and_charged(
 }
 
 /// An active provider with an offer, and `tenant`'s leases on it.
-fn provider_with_leases(
+pub(super) fn provider_with_leases(
     provider: &interface::AccountId,
     tenant: &interface::AccountId,
     leases: u8,

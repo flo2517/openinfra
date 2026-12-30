@@ -69,13 +69,19 @@ fn the_node_agrees_with_the_tenant_library() {
                 hash(case, "listed_grant_key_id"),
             );
         }
+        // The signer of the vectors is the listed account.
         let verdict = grant::check(
             &presented,
             &hash(case, "reader_key"),
             &hash(case, "blob_id"),
             &listed,
             case["now_unix"].as_u64().unwrap(),
-        );
+        )
+        .and_then(|signed| {
+            signed
+                .of(&hash(&vectors, "tenant_key"))
+                .ok_or(GrantError::UnknownKey)
+        });
         match expected(text(case, "expect")) {
             None => {
                 let granted = verdict.unwrap_or_else(|error| panic!("{name}: {error}"));

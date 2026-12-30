@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/openinfra/network/internal/envelopesig"
 	"github.com/openinfra/network/pkg/tenantclient"
 )
 
@@ -74,6 +76,15 @@ func (p pendingDelivery) redeliver(ctx context.Context, clients map[string]*http
 	return out
 }
 
+// signUnderKeyInForce signs the saved envelope again when the account changed its key since it was saved: the
+// mailboxes take a PUT only under the key in force. The envelope itself is the same.
+func (p *pendingDelivery) signUnderKeyInForce(genesis [32]byte, wallet ed25519.PrivateKey) {
+	key := [32]byte(wallet.Public().(ed25519.PublicKey))
+	if !envelopesig.Verify(genesis, p.LeaseID, p.Envelope, key, p.Signature) {
+		p.Signature = envelopesig.Sign(wallet, genesis, p.LeaseID, p.Envelope)
+	}
+}
+
 // deliveredAll reports whether every outcome holds the envelope.
 func deliveredAll(results []tenantclient.LocatorResult) bool {
 	for _, r := range results {
@@ -109,7 +120,7 @@ const (
 // redeliverHeldRerun is the rerun of a --logs submit whose lease is already scheduled. It reads the lease first:
 // an ended or foreign lease is refused with nothing sent. Otherwise it delivers the saved envelope, and only that,
 // and then issues the log grant. Nothing is paid and no second lease is scheduled.
-func redeliverHeldRerun(ctx context.Context, client *tenantclient.Client, held heldLeaseError, pendingPath, caFile, mailboxes string, grant func(uint64) error) error {
+func redeliverHeldRerun(ctx context.Context, client *tenantclient.Client, genesis [32]byte, wallet ed25519.PrivateKey, held heldLeaseError, pendingPath, caFile, mailboxes string, grant func(uint64) error) error {
 	p, ok, err := loadPendingDelivery(pendingPath)
 	if err != nil {
 		return err
@@ -122,6 +133,10 @@ func redeliverHeldRerun(ctx context.Context, client *tenantclient.Client, held h
 		return fmt.Errorf("read lease %d: %w", held.lease, err)
 	}
 	if err := checkLeaseDeliverable(lease, found, client.Account(), held.lease); err != nil {
+		return err
+	}
+	p.signUnderKeyInForce(genesis, wallet)
+	if err := savePendingDelivery(pendingPath, p); err != nil {
 		return err
 	}
 	return redeliverHeldLease(held, pendingPath, caFile, mailboxes, grant)

@@ -97,6 +97,33 @@ pub async fn read_authority(
     ))
 }
 
+/// The lease, and the key in force for its consumer, both read at one finalized head (ADR-044 Amendment 10): the
+/// head is read before and after the two reads, and they are kept only when the head did not move. An absent key
+/// entry is the consumer's own account; a failed read is an error, never that.
+pub async fn read_lease_and_signer(
+    chain: &dyn ChainVerifier,
+    lease_id: u64,
+) -> Result<Option<(LeaseView, [u8; 32])>, CallerAuthError> {
+    for _ in 0..HEAD_TRIES {
+        let before = chain.finalized_head().await.map_err(chain_error)?;
+        let read = match read_finalized_lease(chain, lease_id).await? {
+            None => None,
+            Some(view) => {
+                let key = rotation::present_key(chain, &view.consumer)
+                    .await
+                    .map_err(chain_error)?;
+                Some((view, key))
+            }
+        };
+        if chain.finalized_head().await.map_err(chain_error)? == before {
+            return Ok(read);
+        }
+    }
+    Err(CallerAuthError::ChainRead(
+        "the finalized head moved during the lease and key reads".to_string(),
+    ))
+}
+
 /// Reads finalized leases through a borrowed [`ChainVerifier`].
 pub struct ChainLeases<'a> {
     chain: &'a dyn ChainVerifier,
@@ -370,6 +397,46 @@ mod tests {
             .expect("lease is finalized");
         // The fixture's consumer is 0x22; with no entry, that account acts for itself.
         assert_eq!(authority.key_in_force, Some([0x22; 32]));
+    }
+
+    #[tokio::test]
+    async fn a_lease_and_signer_read_gives_the_account_before_any_rotation() {
+        let chain = TestChain::new();
+        chain.with_lease(7, &chain.lease([0x11; 32], LeaseState::Active));
+        let (view, signer) = read_lease_and_signer(&chain, 7)
+            .await
+            .unwrap()
+            .expect("lease is finalized");
+        assert_eq!(view.consumer, [0x22; 32]);
+        assert_eq!(signer, [0x22; 32]);
+    }
+
+    #[tokio::test]
+    async fn a_lease_and_signer_read_gives_the_new_key_after_a_rotation() {
+        let chain = TestChain::new();
+        chain.with_lease(7, &chain.lease([0x11; 32], LeaseState::Active));
+        with_key(&chain, &[0x99; 32]);
+        let (view, signer) = read_lease_and_signer(&chain, 7)
+            .await
+            .unwrap()
+            .expect("lease is finalized");
+        assert_eq!(view.consumer, [0x22; 32]);
+        assert_eq!(signer, [0x99; 32]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_lease_and_signer_read_is_an_error_not_the_account() {
+        let chain = TestChain::new();
+        chain.with_lease(7, &chain.lease([0x11; 32], LeaseState::Active));
+        chain.fail_reads.store(true, Ordering::SeqCst);
+        let err = read_lease_and_signer(&chain, 7).await.unwrap_err();
+        assert!(matches!(err, CallerAuthError::ChainRead(_)), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_missing_lease_has_no_signer_and_no_error() {
+        let chain = TestChain::new();
+        assert!(read_lease_and_signer(&chain, 7).await.unwrap().is_none());
     }
 
     /// The customer's key entry: `value` as the chain holds it.

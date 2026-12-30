@@ -235,7 +235,12 @@ func SubmitGroup(ctx context.Context, c *Client, opts GroupSubmitOptions) (Group
 	if err != nil {
 		return plan.result, err
 	}
-	if err := c.refuseRotatedDelivery(ctx); err != nil {
+	// A key rotated in for another account orders for that account (ADR-045 Amendment 12). The group is
+	// planned again once the client acts for the account, so the plan is made for it.
+	if err := c.ActForItsAccount(ctx); err != nil {
+		return plan.result, err
+	}
+	if plan, err = c.planGroup(ctx, opts); err != nil {
 		return plan.result, err
 	}
 	result, specs, hashes, call, version := plan.result, plan.specs, plan.hashes, plan.call, plan.version
@@ -261,6 +266,9 @@ func SubmitGroup(ctx context.Context, c *Client, opts GroupSubmitOptions) (Group
 		return result, err
 	}
 	if !placed {
+		if err := c.checkOrderBalance(ctx, RequiredGroupBalance(n, len(opts.Params.DeliveryLocators))); err != nil {
+			return result, err
+		}
 		nonce, err := c.AccountNonce(ctx)
 		if err != nil {
 			return result, err

@@ -35,6 +35,19 @@ pub const RETRY_MAX: Duration = Duration::from_secs(180);
 /// One live log session of a lease. Stopping it drains what it holds (bounded) and closes it.
 pub trait LogSink: Send {
     fn stop(self: Box<Self>);
+
+    /// The key that signed the session's grant (ADR-044 Amendment 10): once it is replaced, the session
+    /// ends with that key's period. The key can be replaced while the session runs, so every session with
+    /// a grant has one.
+    fn signed_by(&self) -> Option<&SignedBy> {
+        None
+    }
+}
+
+/// The key a session's grant is signed by. `still_open` says whether it may still sign here.
+pub struct SignedBy {
+    pub lease_id: u64,
+    pub still_open: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// Why a start did not produce a session.
@@ -106,6 +119,50 @@ impl LogObserver {
             state: Arc::new(Mutex::new(State::default())),
         }
     }
+
+    /// Ends the sessions whose replaced key's period is over, and starts the lease again: the start is
+    /// tried while the container runs, so a grant of the key in force reopens the logs. The lines
+    /// already queued are drained before the old session closes.
+    pub fn check_replaced(&self) {
+        for key in self.registry.running_keys() {
+            let Some(Some((lease_id, still_open))) = self.registry.with_running(&key, |sink| {
+                sink.signed_by()
+                    .map(|key| (key.lease_id, Arc::clone(&key.still_open)))
+            }) else {
+                continue;
+            };
+            if still_open() {
+                continue;
+            }
+            let ended = {
+                let mut state = lock(&self.state);
+                let Some(sink) = self.registry.end(&key) else {
+                    continue;
+                };
+                let container = state.leases.get_mut(&lease_id).and_then(|lease| {
+                    lease.ticket = None;
+                    lease.container.take()
+                });
+                if let Some(container) = container {
+                    self.begin_start(&mut state, lease_id, &container);
+                }
+                sink
+            };
+            tracing::warn!(
+                lease_id,
+                "tenant logs ended: the replaced key's period is over; they resume under a grant of the key in force"
+            );
+            thread::spawn(move || ended.stop());
+        }
+    }
+}
+
+/// Runs [`LogObserver::check_replaced`] every `every`, for the life of the Agent.
+pub fn spawn_replaced_check(observer: Arc<LogObserver>, every: Duration) {
+    thread::spawn(move || loop {
+        thread::sleep(every);
+        observer.check_replaced();
+    });
 }
 
 impl LogObserver {
@@ -322,6 +379,8 @@ mod tests {
         Final,
         /// A start that panics.
         Panic,
+        /// A session under a replaced key, whose period is open while the flag is set.
+        Replaced(Arc<AtomicUsize>, Arc<std::sync::atomic::AtomicBool>),
     }
 
     struct FakeStarter {
@@ -341,6 +400,20 @@ mod tests {
     }
 
     struct CountingSink(Arc<AtomicUsize>);
+
+    struct ReplacedSink {
+        stops: Arc<AtomicUsize>,
+        signed_by: SignedBy,
+    }
+
+    impl LogSink for ReplacedSink {
+        fn stop(self: Box<Self>) {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+        }
+        fn signed_by(&self) -> Option<&SignedBy> {
+            Some(&self.signed_by)
+        }
+    }
 
     impl LogSink for CountingSink {
         fn stop(self: Box<Self>) {
@@ -365,6 +438,16 @@ mod tests {
                 Some(Step::Start(stops)) => {
                     self.sessions.fetch_add(1, Ordering::SeqCst);
                     Ok(Some(Box::new(CountingSink(stops))))
+                }
+                Some(Step::Replaced(stops, open)) => {
+                    self.sessions.fetch_add(1, Ordering::SeqCst);
+                    Ok(Some(Box::new(ReplacedSink {
+                        stops,
+                        signed_by: SignedBy {
+                            lease_id: 5,
+                            still_open: Arc::new(move || open.load(Ordering::SeqCst)),
+                        },
+                    })))
                 }
                 None => Ok(None),
             }
@@ -395,6 +478,31 @@ mod tests {
             starter.starts.load(Ordering::SeqCst),
             1,
             "one start for the lease"
+        );
+    }
+
+    /// ADR-044 Amendment 10: a session under a replaced key ends when its period is over, and the lease is
+    /// started again, so the logs resume under a grant of the key in force. A session whose period is open
+    /// is left alone.
+    #[test]
+    fn a_session_under_a_closed_key_period_ends_and_the_lease_starts_again() {
+        let stops = Arc::new(AtomicUsize::new(0));
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let starter = FakeStarter::new(vec![Step::Replaced(Arc::clone(&stops), Arc::clone(&open))]);
+        let observer = LogObserver::new(starter.clone());
+        observer.running("w1", 5, "c1");
+        wait_until(|| starter.sessions.load(Ordering::SeqCst) == 1);
+        observer.check_replaced();
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(stops.load(Ordering::SeqCst), 0, "the period is still open");
+        open.store(false, Ordering::SeqCst);
+        observer.check_replaced();
+        wait_until(|| stops.load(Ordering::SeqCst) == 1);
+        assert_eq!(stops.load(Ordering::SeqCst), 1, "drained and closed once");
+        wait_until(|| starter.starts.load(Ordering::SeqCst) >= 2);
+        assert!(
+            starter.starts.load(Ordering::SeqCst) >= 2,
+            "the lease is started again while the container runs"
         );
     }
 
