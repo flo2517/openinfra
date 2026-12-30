@@ -589,12 +589,13 @@ func run(args []string) error {
 	if heldRerun != nil {
 		return redeliverHeldRerun(ctx, client, *heldRerun, pendingDeliveryPath(*workloadID), *mailboxCA, *mailboxesRaw, grantLogs)
 	}
-	salt := explicitSalt
-	if salt == nil {
-		salt, err = tenantclient.DeriveSpecSalt(seed, genesis, workload)
-		if err != nil {
-			return err
-		}
+	ownAccount, err := tenantclient.AccountFromSeed(seed)
+	if err != nil {
+		return err
+	}
+	salt, err := resolveSubmitSalt(explicitSalt, seed, genesis, workload, *workloadID != "", *walletPath, client.Account() != ownAccount, os.Stderr)
+	if err != nil {
+		return err
 	}
 	if len(salt) != tenantclient.SaltLen {
 		return fmt.Errorf("the spec salt must be %d bytes", tenantclient.SaltLen)
@@ -619,7 +620,7 @@ func run(args []string) error {
 	if err := refuseRerunWithoutImageKey(recordPath, *imageKeyPath != ""); err != nil {
 		return err
 	}
-	record = submitRecord{Salt: hex.EncodeToString(salt)}
+	record = submitRecord{Salt: hex.EncodeToString(salt), WorkloadID: workload}
 	// Every submit looks for the record, so a plain rerun after a --logs submit is checked too.
 	stored, storedFound, err = loadSubmitRecord(recordPath, salt)
 	if err != nil {
@@ -643,7 +644,7 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		record = submitRecord{Salt: hex.EncodeToString(salt), ImageSignature: encoded}
+		record = submitRecord{Salt: hex.EncodeToString(salt), ImageSignature: encoded, WorkloadID: workload}
 		imageSignatures = append(imageSignatures, signature)
 	}
 

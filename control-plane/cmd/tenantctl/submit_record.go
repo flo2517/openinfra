@@ -1,15 +1,19 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
+	"github.com/openinfra/network/pkg/tenantclient"
 	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
 	"google.golang.org/protobuf/proto"
 )
@@ -24,6 +28,81 @@ type submitRecord struct {
 	Salt           string `json:"salt"`
 	SpecHash       string `json:"spec_hash"`
 	ImageSignature string `json:"image_signature,omitempty"`
+	// WorkloadID is the id the submit was made with. A rerun with the same id finds the record whatever the
+	// key that made the salt (resolveSubmitSalt). Records written before it have no id and are found by salt only.
+	WorkloadID string `json:"workload_id,omitempty"`
+}
+
+// resolveSubmitSalt returns the salt a submit uses. An explicit salt is used as given. Otherwise the salt is
+// derived from the wallet key, the genesis and the workload id. A key rotation changes the derived salt, so a
+// rerun with the same --workload-id would build another spec and the chain would take it as a second order. When
+// a record of that id sits beside the wallet, its salt is used instead: the rerun is then the same request, and
+// the record's spec check refuses a rerun whose spec differs. Records of two salts under one id are refused.
+func resolveSubmitSalt(explicit, seed []byte, genesis [32]byte, workload string, idGiven bool, walletPath string, keyChanged bool, notice io.Writer) ([]byte, error) {
+	if explicit != nil {
+		return explicit, nil
+	}
+	derived, err := tenantclient.DeriveSpecSalt(seed, genesis, workload)
+	if err != nil {
+		return nil, err
+	}
+	if !idGiven {
+		return derived, nil
+	}
+	resolved, err := filepath.EvalSymlinks(walletPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve the wallet path: %w", err)
+	}
+	found, ok, err := findSubmitRecordSalt(filepath.Dir(resolved), workload)
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		if !bytes.Equal(found, derived) {
+			fmt.Fprintln(notice, "notice: an earlier submit with this --workload-id was made with another key. Its salt is used, so the spec is the same and nothing is paid twice.")
+		}
+		return found, nil
+	}
+	if keyChanged {
+		fmt.Fprintln(notice, "warning: this key acts for an account rotated since the key was made, and no submit record of this --workload-id sits beside the wallet. An earlier order with this id may exist under another salt, made from another folder. If one does, run again with that order's --salt-hex; otherwise this is a new order.")
+	}
+	return derived, nil
+}
+
+// findSubmitRecordSalt looks in dir for the submit records that hold workloadID. It returns their salt, or none when
+// no record holds the id. Two different salts under one id are an error: the caller cannot tell which order it is.
+func findSubmitRecordSalt(dir, workloadID string) ([]byte, bool, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, false, fmt.Errorf("read the wallet folder for submit records: %w", err)
+	}
+	var salt []byte
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.Contains(name, ".submit-") || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			return nil, false, fmt.Errorf("read the submit record %s: %w", name, err)
+		}
+		var record submitRecord
+		if err := json.Unmarshal(raw, &record); err != nil {
+			return nil, false, fmt.Errorf("the submit record %s is not valid: %w", name, err)
+		}
+		if record.WorkloadID != workloadID {
+			continue
+		}
+		recordSalt, err := hex.DecodeString(record.Salt)
+		if err != nil || len(recordSalt) != tenantclient.SaltLen {
+			return nil, false, fmt.Errorf("the submit record %s holds no valid salt", name)
+		}
+		if salt != nil && !bytes.Equal(salt, recordSalt) {
+			return nil, false, fmt.Errorf("two submit records of --workload-id %s hold different salts: refused before paying (nothing was paid by this run)", workloadID)
+		}
+		salt = recordSalt
+	}
+	return salt, salt != nil, nil
 }
 
 // submitRecordPath places the record beside the wallet, whatever the folder the command runs from. Its name
