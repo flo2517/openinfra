@@ -46,6 +46,17 @@ type SNIConfig struct {
 	OtherConns int
 	// MaxConnsPerName bounds live connections to one name. Zero means 64.
 	MaxConnsPerName int
+	// MaxConnsPerCustomer bounds live connections of one customer over all its names: the names
+	// set for it, and its own-domain names. Zero means a quarter of MaxConns. It must stay below
+	// MaxConns, so one customer cannot fill the listener.
+	MaxConnsPerCustomer int
+	// MaxNewPerSecond bounds connections admitted per second in total, for every name of the
+	// listener; MaxNewPerSecondPerSource per source (an IPv4 address or an IPv6 /64), and
+	// MaxNewPerSecondPerWidePrefix per IPv6 /48. Zero means 500, 10 and 40. The total is far
+	// above one source's share, so a few sources cannot use it up and shut the others out.
+	MaxNewPerSecond, MaxNewPerSecondPerSource, MaxNewPerSecondPerWidePrefix int
+	// MaxConnsPerWidePrefix bounds live connections per IPv6 /48. Zero means 64.
+	MaxConnsPerWidePrefix int
 }
 
 // Lifetime, idle and dial policy come from each route's Gateway configuration, so
@@ -69,6 +80,9 @@ const defaultSNIMaxLifetime = 15 * time.Minute
 type sniRoute struct {
 	gw    *Gateway
 	conns map[*sniConn]struct{}
+	// owned marks a name served for one customer (SetRouteFor); owner is that customer.
+	owned bool
+	owner [32]byte
 	// own marks a route made for an own-domain name: its targets are the name's
 	// proven leases, chosen per connection, and the route is dropped when idle.
 	own bool
@@ -82,8 +96,12 @@ type sniConn struct {
 	// before the dial, so a cut of that lease can close the connection at once.
 	backend net.Conn
 	closed  bool
-	lease   uint64
-	leased  bool
+	// counted says the connection is in the count of customer (liveByCustomer). customer is read
+	// when the connection is admitted and does not change; account below follows the lease.
+	counted  bool
+	customer [32]byte
+	lease    uint64
+	leased   bool
 	// account is the customer the connection is served for; known says whether it was read. Set
 	// with the route on a plain name, with the lease on an own name. Guarded by SNIListener.mu.
 	account [32]byte
@@ -111,18 +129,25 @@ type SNIListener struct {
 	cfg    SNIConfig
 	panics panicLog
 
-	mu          sync.Mutex
-	routes      map[string]*sniRoute
-	ln          net.Listener
-	stopped     bool
-	live        int
-	liveBySrc   map[string]int
-	hellos      int
-	hellosBySrc map[string]int
-	helloQ      []*helloSlot // unfinished hellos, oldest first
-	serving     bool
-	own         OwnRoutes // nil: no own-domain names
-	ownGW       *Gateway  // the group gateway that holds the own targets
+	mu        sync.Mutex
+	routes    map[string]*sniRoute
+	ln        net.Listener
+	stopped   bool
+	live      int
+	liveBySrc map[string]int
+	// liveByCustomer counts live connections per customer over all its names.
+	liveByCustomer map[[32]byte]int
+	hellos         int
+	hellosBySrc    map[string]int
+	liveByWide     map[string]int
+	// srcNew, wideNew and totalNew count new connections per second.
+	srcNew   map[string]*sniWindow
+	wideNew  map[string]*sniWindow
+	totalNew sniWindow
+	helloQ   []*helloSlot // unfinished hellos, oldest first
+	serving  bool
+	own      OwnRoutes // nil: no own-domain names
+	ownGW    *Gateway  // the group gateway that holds the own targets
 	// denied is what the operator has taken down: no connection is admitted for it.
 	denied TakeDown
 	// group is the customer of the plain routes; zero means not said.
@@ -156,6 +181,23 @@ func NewSNIListener(cfg SNIConfig) (*SNIListener, error) {
 	if cfg.MaxConnsPerName == 0 {
 		cfg.MaxConnsPerName = 64
 	}
+	if cfg.MaxConnsPerCustomer == 0 {
+		cfg.MaxConnsPerCustomer = max(1, cfg.MaxConns/4)
+	} else if cfg.MaxConnsPerCustomer >= cfg.MaxConns {
+		return nil, ErrCustomerFillsListener
+	}
+	if cfg.MaxNewPerSecond == 0 {
+		cfg.MaxNewPerSecond = 500
+	}
+	if cfg.MaxNewPerSecondPerSource == 0 {
+		cfg.MaxNewPerSecondPerSource = 10
+	}
+	if cfg.MaxNewPerSecondPerWidePrefix == 0 {
+		cfg.MaxNewPerSecondPerWidePrefix = 40
+	}
+	if cfg.MaxConnsPerWidePrefix == 0 {
+		cfg.MaxConnsPerWidePrefix = 64
+	}
 	host, _, err := net.SplitHostPort(cfg.ListenAddr)
 	if err != nil {
 		return nil, err
@@ -171,22 +213,28 @@ func NewSNIListener(cfg SNIConfig) (*SNIListener, error) {
 		return nil, err
 	}
 	return &SNIListener{
-		cfg:         cfg,
-		panics:      panicLog{lines: newRefusalLog(nil)},
-		routes:      map[string]*sniRoute{},
-		liveBySrc:   map[string]int{},
-		hellosBySrc: map[string]int{},
+		cfg:            cfg,
+		panics:         panicLog{lines: newRefusalLog(nil)},
+		routes:         map[string]*sniRoute{},
+		liveBySrc:      map[string]int{},
+		hellosBySrc:    map[string]int{},
+		liveByCustomer: map[[32]byte]int{},
+		liveByWide:     map[string]int{},
+		srcNew:         map[string]*sniWindow{},
+		wideNew:        map[string]*sniWindow{},
 	}, nil
 }
 
 // checkOpenFiles refuses a process whose open-file limit cannot hold every live connection
-// (client and backend) of all its listeners and every hello in flight, with a margin.
+// (client and backend) of all its listeners, every hello in flight and every connection of its
+// intakes, with a margin.
 func checkOpenFiles(limit uint64, cfg SNIConfig) error {
 	conns := cfg.MaxConns + cfg.OtherConns
-	need := uint64(2*conns + cfg.MaxHellos + openFilesMargin)
+	intakes := intakeListeners * intakeMaxConns
+	need := uint64(2*conns + cfg.MaxHellos + intakes + openFilesMargin)
 	if limit < need {
-		return fmt.Errorf("%w: the limit is %d, the gateway needs %d (2 x %d connections + %d hellos + %d)",
-			ErrOpenFileLimit, limit, need, conns, cfg.MaxHellos, openFilesMargin)
+		return fmt.Errorf("%w: the limit is %d, the gateway needs %d (2 x %d connections + %d hellos + %d on the intakes + %d)",
+			ErrOpenFileLimit, limit, need, conns, cfg.MaxHellos, intakes, openFilesMargin)
 	}
 	return nil
 }
@@ -240,13 +288,63 @@ func (l *SNIListener) SetRoute(name string, gw *Gateway) error {
 	if !plainHostName([]byte(name)) {
 		return ErrHostNameRefused
 	}
+	if l.provenElsewhere(name) {
+		return ErrNameOwned
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if rt, ok := l.routes[name]; ok {
+		if rt.owned || rt.own {
+			return ErrNameOwned
+		}
 		rt.gw = gw
 		return nil
 	}
 	l.routes[name] = &sniRoute{gw: gw, conns: map[*sniConn]struct{}{}}
+	return nil
+}
+
+// ErrNameOwned: the name is served for a customer, and only that customer's SetRouteFor may change it.
+var ErrNameOwned = errors.New("the name is served for another customer")
+
+// ErrCustomerFillsListener: the limit per customer leaves no place for a second one.
+var ErrCustomerFillsListener = errors.New("the limit per customer must be below the listener's total")
+
+// provenElsewhere says whether a customer has proved the name as its own domain: no route set by
+// the operator may take it. The table is read outside the listener's lock.
+func (l *SNIListener) provenElsewhere(name string) bool {
+	return len(l.ownCandidates(name)) != 0
+}
+
+// ErrNoCustomer: a route for a name must name the customer it serves.
+var ErrNoCustomer = errors.New("a route must name its customer")
+
+// SetRouteFor serves name for one customer. While the name is served, a second customer is refused
+// and the first keeps it; the same customer may set a new gateway. To move a name to another customer,
+// RemoveRoute it first: that closes its live connections.
+func (l *SNIListener) SetRouteFor(name string, account [32]byte, gw *Gateway) error {
+	if account == ([32]byte{}) {
+		return ErrNoCustomer
+	}
+	if gw == nil || !gw.fromNew {
+		return ErrGatewayNotBuilt
+	}
+	if !plainHostName([]byte(name)) {
+		return ErrHostNameRefused
+	}
+	if l.provenElsewhere(name) {
+		return ErrNameOwned
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if rt, ok := l.routes[name]; ok {
+		if !rt.owned || rt.owner != account {
+			return ErrNameOwned
+		}
+		rt.gw = gw
+		return nil
+	}
+	l.routes[name] = &sniRoute{gw: gw, conns: map[*sniConn]struct{}{}, owned: true, owner: account}
 	return nil
 }
 
@@ -339,6 +437,10 @@ func (l *SNIListener) Serve(ctx context.Context) error {
 			continue
 		}
 		backoff = 5 * time.Millisecond
+		if !l.admitNew(sourceKey(conn.RemoteAddr().String()), time.Now()) {
+			_ = conn.Close() // refused before a byte is read
+			continue
+		}
 		go l.handleSafely(conn)
 	}
 }
@@ -433,11 +535,18 @@ func (l *SNIListener) releaseHello(h *helloSlot) {
 func (l *SNIListener) admitRoute(name, src string, client net.Conn) (*sniConn, *Gateway, bool) {
 	l.mu.Lock()
 	own, ownGW := l.own, l.ownGW
-	_, plain := l.routes[name]
+	held := l.routes[name]
+	plain := held != nil && !held.own
 	l.mu.Unlock()
-	// The own-domain table is read outside the listener's lock (its callbacks take it).
-	if !plain && own != nil && len(own.ServeAll(name)) == 0 {
-		return nil, nil, false
+	// The own-domain table is read outside the listener's lock (its callbacks take it). A name's
+	// proven leases are one customer's. One whose account cannot be read counts with the others like it.
+	var ownCustomer [32]byte
+	if !plain && own != nil {
+		leases := own.ServeAll(name)
+		if len(leases) == 0 {
+			return nil, nil, false
+		}
+		ownCustomer, _ = own.OwnAccount(name, leases[0])
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -455,14 +564,22 @@ func (l *SNIListener) admitRoute(name, src string, client net.Conn) (*sniConn, *
 		rt = &sniRoute{gw: ownGW, conns: map[*sniConn]struct{}{}, own: true}
 		l.routes[name] = rt
 	}
-	sc := &sniConn{src: src, rt: rt, client: client}
+	sc := &sniConn{src: src, rt: rt, client: client, counted: true, customer: ownCustomer}
 	if !rt.own {
 		sc.account, sc.known = l.group, l.group != [32]byte{}
+		if rt.owned {
+			sc.account, sc.known = rt.owner, true
+		}
 		if l.denied.account(sc.account, sc.known) {
 			return nil, nil, false
 		}
+		sc.counted, sc.customer = sc.known, sc.account
 	}
-	if l.live >= l.cfg.MaxConns || l.liveBySrc[src] >= l.cfg.MaxConnsPerSource {
+	if sc.counted && l.liveByCustomer[sc.customer] >= l.cfg.MaxConnsPerCustomer {
+		return nil, nil, false
+	}
+	if l.live >= l.cfg.MaxConns || l.liveBySrc[src] >= l.cfg.MaxConnsPerSource ||
+		l.liveByWide[wideKey(src)] >= l.cfg.MaxConnsPerWidePrefix {
 		return nil, nil, false
 	}
 	// One name cannot take every connection of the listener: its live connections are capped too.
@@ -471,6 +588,10 @@ func (l *SNIListener) admitRoute(name, src string, client net.Conn) (*sniConn, *
 	}
 	l.live++
 	l.liveBySrc[src]++
+	if sc.counted {
+		l.liveByCustomer[sc.customer]++
+	}
+	l.liveByWide[wideKey(src)]++
 	rt.conns[sc] = struct{}{}
 	return sc, rt.gw, true
 }
@@ -489,6 +610,16 @@ func (l *SNIListener) release(sc *sniConn) {
 	l.live--
 	if l.liveBySrc[sc.src]--; l.liveBySrc[sc.src] == 0 {
 		delete(l.liveBySrc, sc.src)
+	}
+	if sc.counted {
+		sc.counted = false
+		if l.liveByCustomer[sc.customer]--; l.liveByCustomer[sc.customer] == 0 {
+			delete(l.liveByCustomer, sc.customer)
+		}
+	}
+	wide := wideKey(sc.src)
+	if l.liveByWide[wide]--; l.liveByWide[wide] == 0 {
+		delete(l.liveByWide, wide)
 	}
 }
 

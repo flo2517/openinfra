@@ -93,7 +93,7 @@ func TestAPanicWhileCopyingEndsOnlyThatConnection(t *testing.T) {
 
 func TestTheListenerRefusesAnOpenFileLimitBelowItsConnections(t *testing.T) {
 	cfg := SNIConfig{MaxConns: 256, MaxHellos: 128, OtherConns: 256}
-	need := uint64(2*256 + 2*256 + 128 + openFilesMargin)
+	need := uint64(2*256 + 2*256 + 128 + 2*intakeMaxConns + openFilesMargin)
 	if err := checkOpenFiles(need, cfg); err != nil {
 		t.Fatalf("a limit of %d holds the listener's connections: %v", need, err)
 	}

@@ -256,6 +256,10 @@ func (s *Server) putLayers(w http.ResponseWriter, r *http.Request, store *Layers
 		writeError(w, http.StatusBadRequest, ErrLayersFrame.Error())
 		return
 	}
+	proven, ok := s.provePut(w, r)
+	if !ok {
+		return
+	}
 	facts, exists, signer, err := s.validator.LeaseSigner(r.Context(), leaseID)
 	if err != nil {
 		s.log.Warn("PutLayers validation failed (chain unavailable); refusing", "lease_id", leaseID, "err", err)
@@ -287,6 +291,7 @@ func (s *Server) putLayers(w http.ResponseWriter, r *http.Request, store *Layers
 		writeError(w, http.StatusForbidden, ErrSignatureInvalid.Error())
 		return
 	}
+	proven()
 	notAfter, _, ok := store.kind.VerifyFrame(genesis, leaseID, body, signer)
 	if !ok {
 		writeError(w, http.StatusForbidden, ErrLayersSignature.Error())
