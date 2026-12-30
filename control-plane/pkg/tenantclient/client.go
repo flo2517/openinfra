@@ -659,11 +659,21 @@ func trimHexPrefix(value string) string {
 // (System::Account, AccountData.free: the bytes after the four u32 counters).
 // An absent account has no balance.
 func (c *Client) FreeBalance(ctx context.Context) (uint64, error) {
+	return c.freeBalanceOf(ctx, c.account)
+}
+
+// SigningFreeBalance reads the signing key's free balance at the finalized head. After a rotation the key pays
+// the fees of the calls it signs, while the account holds the deposit.
+func (c *Client) SigningFreeBalance(ctx context.Context) (uint64, error) {
+	return c.freeBalanceOf(ctx, c.signer)
+}
+
+func (c *Client) freeBalanceOf(ctx context.Context, account [32]byte) (uint64, error) {
 	head, err := c.rpc.FinalizedHead(ctx)
 	if err != nil {
 		return 0, err
 	}
-	key := blockchainbridge.MapStorageKey("System", "Account", c.account[:])
+	key := blockchainbridge.MapStorageKey("System", "Account", account[:])
 	value, found, err := c.rpc.Storage(ctx, key, head)
 	if err != nil {
 		return 0, err
