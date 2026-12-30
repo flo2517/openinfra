@@ -213,3 +213,34 @@ and the data services in Docker. Findings, in the order a new operator meets the
    the vote; the execution is a later call once the timelock has passed. Plan one day.
 6. **Fees and the new runtime.** Runtime 47 changes the fees (about 210 units free for an
    order) and gives a new key 250 units. The real network must start on runtime 47.
+
+## Commissioning on the real network (what the code says, 30 December)
+
+**Votes at the same time.** A validator may have up to four live proposals
+(`GovernanceMaxActiveProposalsPerValidator = 4`, runtime lib.rs). So the two proposals,
+`set_on_chain_scheduling(true)` and `verify_provider(first provider)`, can be opened and
+voted together. Each waits its own three hours of voting and the one-day delay, both in
+parallel. Commissioning therefore takes about one day plus three hours, not two of each.
+
+**What the genesis can already do, and what it cannot.**
+- Governance members: admitted at genesis (`Members`, from `governance-members.txt`). They
+  still register as network validators (`register_validator`, a funded account): not in genesis.
+- On-chain scheduling flag: no genesis setting. It starts off and changes only by governance.
+- First verified provider: no genesis setting. `Registered -> Verified` is a governance
+  `set_status`.
+Putting any of the last two in genesis is a code change to a pallet's genesis config. It would
+bypass the vote for that first record only. **Not implemented here: a proposal for security
+to decide.**
+
+**Funding the first provider on the real network.** The genesis allocation funds the founding
+accounts (the faucet and the bridge are in `allocation.txt`). The first provider's account is
+funded from one of them with `controlplane-admin fund-account <account-hex> <amount>`, signed
+by that account's key. Fund enough for the bond (`MinStake`) and the fees (about 250 units
+for a new key under runtime 47). Do this before the provider's `register_provider`.
+
+**Rehearsal difference, stated plainly.** The spec export refuses a node built with
+`fast-governance` (blockchain/node/src/chain_spec.rs, `refuse_test_clocks`): by design, a
+public chain cannot start with a test stack's clocks. So a rehearsal with short windows
+cannot use `export-spec.sh` as it stands. It needs either a separate rehearsal-only export (a
+code change for security) or a development chain, which differs in more than the window
+length.
