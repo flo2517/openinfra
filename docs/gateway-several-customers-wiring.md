@@ -21,6 +21,11 @@ Status: proposed, not in code. It sets out how the gateway command must change f
    moved through the customer-list apply, which closes a moved name's connections first.
 4. The caller's served consumer becomes a set: a lease is declared only for a consumer in the set.
    A lease of an account not in the set is refused, as it is today for the one consumer.
+   A lease is declared only by the builder of its own account: customer A's builder refuses a lease
+   of customer B, even though B is in the set.
+5. An account leaves the set only after its names are closed. Removals and moves are applied first
+   and always; an error while building one customer's builder concerns that customer only, so a
+   broken customer never keeps a withdrawn name open.
 
 ## Open decisions for review
 
