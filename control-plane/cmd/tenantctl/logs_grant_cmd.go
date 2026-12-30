@@ -207,8 +207,22 @@ func issueLeaseLogGrant(ctx context.Context, o logsGrantOptions, pin genesisOpti
 	if err != nil {
 		return err
 	}
-	if lease.Consumer != consumer {
-		return fmt.Errorf("lease %d belongs to account %x, not to --wallet: no grant made", o.lease, lease.Consumer)
+	// The lease belongs to an account. The wallet must be that account's key in force at the finalized
+	// head, which after a rotation is not the account itself (ADR-045 Amendment 12).
+	reader, err := blockchainbridge.NewReadOnlyRegistrar(rpc)
+	if err != nil {
+		return err
+	}
+	head, err := rpc.FinalizedHead(ctx)
+	if err != nil {
+		return fmt.Errorf("read the finalized head: %w", err)
+	}
+	inForce, err := reader.PresentKeyAt(ctx, head, lease.Consumer)
+	if err != nil {
+		return fmt.Errorf("read the key in force for lease %d's account: %w", o.lease, err)
+	}
+	if inForce != consumer {
+		return fmt.Errorf("lease %d belongs to account %x, and --wallet is not its key in force: no grant made", o.lease, lease.Consumer)
 	}
 	finalized, err := queueregistry.NewChainReader(queueregistry.NewHTTPRPC(endpoints[0]), "").FinalizedHeight()
 	if err != nil {

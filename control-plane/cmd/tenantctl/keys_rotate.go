@@ -331,6 +331,9 @@ func rotateWith(ctx context.Context, chain rotationChain, opts keysRotateOptions
 	if len(pending) > 0 && opts.abandonPending {
 		fmt.Fprintf(out, "a pending queue send (sequence %s) is left as it is; it was not sent again, and it will not be sent by this command.\n", pending.sequences())
 	}
+	// The public address name is computed from the key, so the rotation changes it. Addresses published
+	// before the rotation carry the old name.
+	fmt.Fprintln(out, "the public address name is computed from your key: the rotation changes it. Addresses you published before the rotation carry the old name.")
 	fmt.Fprint(out, rotationCostText(balance))
 	if !opts.yes && !confirm(in, out) {
 		fmt.Fprintln(out, "not rotated.")
