@@ -26,7 +26,7 @@ on:
       suites:
         description: >-
           Single mode: suite numbers to run, in order, separated by spaces.
-          Allowed: 40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 93 94 95 96 97 98 99 105 106 107 110 111 112 113.
+          Allowed: 40 60 70 71 75 76 80 84 85 86 88 89 90 91 92 93 94 95 96 97 98 99 105 106 107 110 111 112 113 117.
           Suites 60, 70, 86, 90, 91 and 99 need the on-chain scheduling flag, which
           this workflow sets for the whole run. Suite 90 also puts the Compose
           Agent in pull mode. Suite 105 needs a chain of its own: give it alone,
