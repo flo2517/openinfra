@@ -732,7 +732,7 @@ pub fn spec_hash_v2(spec_bytes: &[u8]) -> [u8; 32] {
 
 /// Fields whose absence from an old Agent would silently drop a block (ADR-045 Amendment 6):
 /// 17 (image layers), 18 (serverless function block), 19 (database block).
-pub const MUST_UNDERSTAND_FIELDS: &[u32] = &[17, 18, 19, 20];
+pub const MUST_UNDERSTAND_FIELDS: &[u32] = &[14, 17, 18, 19, 20];
 
 /// The commitment of a spec (ADR-045 Amendment 6). The domain is chosen from the spec's own
 /// top-level fields: v3 when any must-understand field is present, v2 otherwise. Only the
@@ -788,6 +788,31 @@ pub fn check_must_understand(present_fields: &[u32], supported: &[u32]) -> Resul
 /// drop unknown fields, so the Agent checks the wire bytes itself. `proto` is the encoded
 /// message with the salt already removed. Malformed bytes are an error.
 pub fn top_level_fields(proto: &[u8]) -> Result<Vec<u32>, String> {
+    Ok(scan_fields(proto)?.into_iter().map(|f| f.number).collect())
+}
+
+/// One field of a proto message as read from its wire bytes. A length-delimited field's
+/// payload is its byte range within the message that was scanned.
+#[derive(Debug, Clone)]
+pub struct ScannedField {
+    pub number: u32,
+    pub wire: u64,
+    pub payload: std::ops::Range<usize>,
+}
+
+/// Field numbers found inside every occurrence of the length-delimited field `outer` of a
+/// proto message. Nested bytes that do not scan are an error.
+pub fn nested_field_numbers(proto: &[u8], outer: u32) -> Result<Vec<u32>, String> {
+    let mut out = Vec::new();
+    for f in scan_fields(proto)? {
+        if f.number == outer && f.wire == 2 {
+            out.extend(top_level_fields(&proto[f.payload])?);
+        }
+    }
+    Ok(out)
+}
+
+fn scan_fields(proto: &[u8]) -> Result<Vec<ScannedField>, String> {
     fn varint(b: &[u8], i: &mut usize) -> Result<u64, String> {
         let mut v: u64 = 0;
         for shift in (0..64).step_by(7) {
@@ -800,7 +825,7 @@ pub fn top_level_fields(proto: &[u8]) -> Result<Vec<u32>, String> {
         }
         Err("varint too long".into())
     }
-    let mut out = Vec::new();
+    let mut out: Vec<ScannedField> = Vec::new();
     let mut i = 0usize;
     while i < proto.len() {
         let tag = varint(proto, &mut i)?;
@@ -808,7 +833,7 @@ pub fn top_level_fields(proto: &[u8]) -> Result<Vec<u32>, String> {
         if field == 0 {
             return Err("field number 0".into());
         }
-        out.push(field);
+        let mut payload: std::ops::Range<usize> = 0..0;
         match tag & 7 {
             0 => {
                 varint(proto, &mut i)?;
@@ -822,10 +847,12 @@ pub fn top_level_fields(proto: &[u8]) -> Result<Vec<u32>, String> {
             2 => {
                 let len =
                     usize::try_from(varint(proto, &mut i)?).map_err(|_| "length too large")?;
+                let start = i;
                 i = i
                     .checked_add(len)
                     .filter(|&n| n <= proto.len())
                     .ok_or("truncated bytes")?;
+                payload = start..i;
             }
             5 => {
                 i = i
@@ -835,6 +862,11 @@ pub fn top_level_fields(proto: &[u8]) -> Result<Vec<u32>, String> {
             }
             _ => return Err("group or reserved wire type".into()),
         }
+        out.push(ScannedField {
+            number: field,
+            wire: tag & 7,
+            payload,
+        });
     }
     Ok(out)
 }
@@ -952,6 +984,20 @@ mod spec_commitment_tests {
             "a different key is a different spec, so the commitment refuses an altered key"
         );
         assert!(!needs_v3(&top_level_fields(&plain).unwrap()));
+    }
+
+    /// The database block (field 19) that tenantctl sends carries field 14 = 1. Admission on the
+    /// delivery path must not refuse it on the list alone: specdelivery owns the switch and refuses
+    /// the block there, with a named reason, unless the managed database switch is on.
+    #[test]
+    fn a_database_block_spec_is_admitted_to_specdelivery_by_this_build() {
+        let mut spec = vec![0xa5u8; SPEC_SALT_BYTES];
+        spec.extend_from_slice(&[0x9a, 0x01, 0x02, 0x70, 0x01]); // field 19 holding field 14 = 1
+        assert_eq!(
+            admit_spec_fields(&spec, crate::delivery::SUPPORTED_DEPLOY_FIELDS),
+            Ok(()),
+            "a build with the database path must pass field 19 on to specdelivery"
+        );
     }
 
     /// Field 20 is admitted only by a build that supports it: an Agent whose supported list
@@ -1150,6 +1196,56 @@ pub enum CodecError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// DP18: a database block (field 19) holding field 1 and an undefined field 14 must
+    /// expose both sub-field numbers, so the admission can refuse the unknown one.
+    /// Bytes: 0x9a 0x01 = tag 19/wire 2; 0x04 = length; 0x08 0x01 = field 1; 0x70 0x01 = field 14.
+    #[test]
+    fn dp18_nested_database_block_fields_are_read_from_the_wire() {
+        let bytes = [0x9a, 0x01, 0x04, 0x08, 0x01, 0x70, 0x01];
+        assert_eq!(nested_field_numbers(&bytes, 19).unwrap(), vec![1, 14]);
+        assert_eq!(top_level_fields(&bytes).unwrap(), vec![19]);
+    }
+
+    #[test]
+    fn dp18_a_message_without_the_block_has_no_sub_fields() {
+        let bytes = [0x08, 0x01];
+        assert!(nested_field_numbers(&bytes, 19).unwrap().is_empty());
+    }
+
+    #[test]
+    fn dp18_a_truncated_block_is_an_error_not_an_empty_list() {
+        // Length 5 but only 2 payload bytes.
+        let bytes = [0x9a, 0x01, 0x05, 0x08, 0x01];
+        assert!(nested_field_numbers(&bytes, 19).is_err());
+    }
+
+    /// DP18: the shared database-block vectors (testdata/database-block-vectors.json), read by
+    /// Rust and Go alike. Each case's nested field numbers must match exactly, or both must fail.
+    #[test]
+    fn dp18_shared_database_block_vectors_match_the_go_scan() {
+        #[derive(serde::Deserialize)]
+        struct Case {
+            name: String,
+            payload_hex: String,
+            nested: Option<Vec<u32>>,
+        }
+        #[derive(serde::Deserialize)]
+        struct File {
+            outer_field: u32,
+            cases: Vec<Case>,
+        }
+        let doc: File =
+            serde_json::from_str(include_str!("../testdata/database-block-vectors.json")).unwrap();
+        for c in doc.cases {
+            let payload = hex::decode(&c.payload_hex).unwrap();
+            let got = nested_field_numbers(&payload, doc.outer_field);
+            match c.nested {
+                Some(want) => assert_eq!(got.unwrap(), want, "{}", c.name),
+                None => assert!(got.is_err(), "{}: a truncated block must fail", c.name),
+            }
+        }
+    }
 
     // --- compact encoding (Go compactUint parity) -------------------------
     // GO vectors generated by the govec program running registrar.go's
@@ -1708,4 +1804,24 @@ mod tests {
         "c50184000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20004d4a108976676687a8af50d7dbb2c34dd9ae3b079ba6689da35d3e18c0f17405106fed1929788999203e3c7bf2e953fa257695914315dab30abe89841393cb0585021c0013040100000000000000";
     const GO_HASHED_PAYLOAD_HEX: &str =
         "8a0d1414f3755e2e8634c58a5678f7461511c85d1f7d3459d915c6c8196375d0";
+}
+
+#[cfg(test)]
+mod field_17_admission_tests {
+    use super::*;
+
+    /// ADR-077 (field 17): a spec carrying image layers passes the spec check with the list the
+    /// delivery admits, and is refused as unsupported without field 17 in that list. The refusal
+    /// while the image layers source is off is tested in specdelivery.
+    #[test]
+    fn a_spec_with_image_layers_passes_the_check_only_with_field_17_supported() {
+        // The salt prefix, then one top-level field 17 (wire type 2) of one byte.
+        let mut spec = vec![0u8; SPEC_SALT_BYTES];
+        spec.extend_from_slice(&[0x8a, 0x01, 0x01, 0x00]);
+        assert!(
+            admit_spec_fields(&spec, crate::delivery::SUPPORTED_DEPLOY_FIELDS).is_ok(),
+            "field 17 is not admitted by the supported list"
+        );
+        assert!(admit_spec_fields(&spec, &[1, 2, 16, 18, 20]).is_err());
+    }
 }

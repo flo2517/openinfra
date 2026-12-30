@@ -179,3 +179,10 @@ func EnsureOnChainScheduling(ctx context.Context, rpc *RPCClient, enabled bool, 
 	}
 	return false, state, nil
 }
+
+// OnChainSchedulingEnabledStorageKey is the finalized storage key of the
+// scheduling switch (pallet-scheduling's OnChainSchedulingEnabled), for tests
+// that plant the flag.
+func OnChainSchedulingEnabledStorageKey() string {
+	return onChainSchedulingEnabledStorageKey()
+}

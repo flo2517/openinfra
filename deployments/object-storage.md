@@ -33,7 +33,7 @@ tenantctl object prune  $base --root root.seed
 An S3 client can use the same storage through a gateway on your machine: see [S3 compatibility](../docs/s3-compatibility.md).
 
 - `<account>` is the provider's account. The client reads that account's key from the finalized registry and accepts no other certificate; a suspended or removed provider is refused.
-- `put` writes three copies on three accounts and succeeds with two. Objects are at most 256 MiB. A node gives an upload 15 minutes, so a 256 MiB object needs about 2.4 Mbit/s for each copy. A download that runs past that bound is finished one leaf at a time.
+- `put` writes three copies on three accounts and succeeds with two. Each holder gets a ciphertext of its own, so one copy kept under three accounts no longer answers for all three ([ADR-080](../docs/adr/080-storage-possession-challenges.md), whose Amendment 1 lists where that does not hold: image layers keep one ciphertext, and a provider you grant a read can rebuild the copies). An object put by an earlier `tenantctl` has one ciphertext on its holders and stays readable; `object repair --reencrypt --name N` (or `--all`) with `--nodes` gives each holder its own, image layers excepted. It needs room for both forms on a node while it runs, a published bucket is published again afterwards, and read grants are issued again. An earlier `tenantctl` refuses an index or a manifest that lists such copies. Objects are at most 256 MiB. A node gives an upload 15 minutes, so a 256 MiB object needs about 2.4 Mbit/s for each copy. A download that runs past that bound is finished one leaf at a time.
 - **Back up the index.** It holds the only copy of each object's wrapped key: without it the objects are lost, even with the secrets root, unless the bucket is [published](#publish-a-bucket-adr-074).
 - Nodes see ciphertext, its padded size, your storage public key and your address.
 - `audit` asks each holder for one random part of the object. It catches a lost copy, but a partly damaged one only by chance. `repair` reads every copy in full, and replaces those that are missing or wrong.
@@ -42,6 +42,20 @@ An S3 client can use the same storage through a gateway on your machine: see [S3
 - A holder that did not confirm a deletion, or an upload that was interrupted, is remembered in the index. `prune` asks again, so that the bytes stop counting against your quota.
 - A `get` that is killed outright leaves a partial plaintext file `.download-*` beside `--out`.
 - The S3 gateway writes what it is about to send to a private temporary directory beside the bucket indexes and deletes it after the answer. Deleted is not overwritten: the plaintext may stay on the disk until the space is reused, so keep that disk encrypted.
+
+## Have a node challenged (ADR-080)
+
+A commitment records on chain what a node holds for you, and validators then ask the node to prove that it still does. It is for test networks: nothing pays the node yet. The deposit is 10 per node and 3 for each change of size, returned 90 days later.
+
+```bash
+tenantctl object commit $base --root root.seed --nodes $nodes --wallet wallet.key --max-deposit <units>
+```
+
+- For each node of `--nodes`, the command downloads every object the index has on it, computes the terms of the commitment from those bytes, has the node record the same list, and proposes the terms on chain. The wallet pays the fee and a deposit; the command stops if the deposit is above `--max-deposit`, which has no default.
+- The node operator has to give your account in its tenant list. The node accepts within a round if the commitment reaches its minimum size.
+- After storing or removing objects, run it again with `--replace`. While a commitment stands, `rm` and `prune` cannot delete the objects it covers.
+- A node has one commitment per wallet, over the objects of one index. `commit` with another index for the same node and wallet is refused without `--replace`, which puts its list in the place of the first.
+- `tenantctl object uncommit --key storage.key --chain $chain --nodes $nodes --wallet wallet.key` ends the commitments from the next window, or withdraws a proposal that is still pending. Run it again after that window to get the deposit back, then `prune`.
 
 ## Repair without being there
 
@@ -122,6 +136,19 @@ tenantctl object grant $base --root root.seed \
 - The file does not contain the data keys: without them the reader gets ciphertext. Passing them sealed to the reader is the work of the client that deploys the workload, not of this command.
 - Keep `storage.key.mldsa` with `storage.key`. It is not encrypted, even when the key is a password-protected keystore. It signs nothing without the storage key. If you lose it, run `grant-key` again and give operators the new id.
 - The genesis hash in the grant is read from `--chain`; `--genesis` makes the command refuse any other.
+
+## After you change your key
+
+A storage node that reads the chain follows `tenantctl keys rotate` by itself ([ADR-068 Amendment 5](../docs/adr/068-storage-nodes-and-encrypted-objects.md)): when your storage key is your account's key, use the new key with `--key` once the change is finalized. The operators keep listing your account, and your objects and quota stay. The replaced key makes no more calls; grants it signed are still taken for 28,800 blocks, about one day.
+
+To keep signing grants, copy the ML-DSA half next to the new key, so that the id the operators list still matches:
+
+```sh
+cp old.key.mldsa new.key.mldsa
+tenantctl object grant-key --key new.key --account <your account>   # prints the same id as before
+```
+
+A storage key of its own, made with `keystore new`, is not your account's key and does not change with it. Ask the operator of a node that reads no chain to list your new key.
 
 ## Upgrading
 

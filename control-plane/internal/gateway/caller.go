@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log"
@@ -10,8 +11,11 @@ import (
 
 // LeaseFacts is what the chain says about one lease at a finalized block.
 type LeaseFacts struct {
-	Active   bool
-	Consumer [32]byte // the lease's tenant account (Ed25519 half of its key)
+	Active bool
+	// Over is the clear answer that the finalized chain says the lease has ended. The
+	// own-domain sweep ends a lease's names only on this answer (DN29).
+	Over     bool
+	Consumer [32]byte // the lease's tenant account
 }
 
 // LeaseReader reads a lease at the finalized head. The pallet-backed reader is
@@ -44,6 +48,8 @@ type IngressCaller struct {
 	ownGenesis [32]byte
 	reader     LeaseReader
 	store      *RevisionStore
+	// present reads the key that signs for an account at the head pinned to ctx, the lease's head.
+	present OwnPresentKey
 	// served is the consumer of the group this gateway serves (GC16). Zero means not set,
 	// and then every declaration is refused.
 	served [32]byte
@@ -55,12 +61,26 @@ type IngressCaller struct {
 func (c *IngressCaller) SetServedConsumer(consumer [32]byte) { c.served = consumer }
 
 // NewIngressCaller returns a caller for one gateway account on one chain, named
-// by its genesis hash.
-func NewIngressCaller(gateway, ownGenesis [32]byte, reader LeaseReader, store *RevisionStore) (*IngressCaller, error) {
-	if reader == nil || store == nil {
-		return nil, errors.New("ingress caller needs a lease reader and a revision store")
+// by its genesis hash. present reads the key in force of the lease's consumer.
+func NewIngressCaller(gateway, ownGenesis [32]byte, reader LeaseReader, store *RevisionStore, present OwnPresentKey) (*IngressCaller, error) {
+	if reader == nil || store == nil || present == nil {
+		return nil, errors.New("ingress caller needs a lease reader, a revision store and a key reader")
 	}
-	return &IngressCaller{gateway: gateway, ownGenesis: ownGenesis, reader: reader, store: store}, nil
+	return &IngressCaller{gateway: gateway, ownGenesis: ownGenesis, reader: reader, store: store, present: present}, nil
+}
+
+// floorID names the revision floor of one gateway under one signing key. The account's own key has the
+// gateway's floor itself, so the floors stored before a key change stay; every later key has its own,
+// so a revision a replaced key left never refuses the key in force.
+func floorID(gateway, account, signer [32]byte) [32]byte {
+	if signer == account {
+		return gateway
+	}
+	h := sha256.New()
+	h.Write([]byte("openinfra-ingress-floor-v1\x00"))
+	h.Write(gateway[:])
+	h.Write(signer[:])
+	return [32]byte(h.Sum(nil))
 }
 
 // Decide runs the checks of ADR-069 Amendment 2 §3, in the order the amendment
@@ -95,9 +115,15 @@ func (c *IngressCaller) Decide(ctx context.Context, d IngressDeclaration, head u
 		return closed("lease does not exist at the finalized head")
 	}
 
-	// 1. The key's Ed25519 half is the lease's consumer account, read at finalized state.
-	if len(d.CompositeKey) < 32 || !bytes.Equal(d.CompositeKey[:32], facts.Consumer[:]) {
-		return refused("the key is not the lease's consumer", ErrIngressRefused)
+	// 1. The key's Ed25519 half is the key in force for the lease's consumer at the finalized head, the
+	// same head as the lease (ADR-044 Amendment 10). A key the consumer has replaced is refused. The
+	// chain holds the Ed25519 key only; the composite signature binds the other half to it below.
+	present, err := c.present(ctx, facts.Consumer)
+	if err != nil {
+		return Decision{}, fmt.Errorf("%w: %v", ErrIngressDecision, err)
+	}
+	if len(d.CompositeKey) < 32 || !bytes.Equal(d.CompositeKey[:32], present[:]) {
+		return refused("the key is not the key in force for the lease's consumer", ErrIngressRefused)
 	}
 	// 2 and 3. Suffix and signature.
 	if err := VerifyDeclaration(d); err != nil {
@@ -117,7 +143,7 @@ func (c *IngressCaller) Decide(ctx context.Context, d IngressDeclaration, head u
 	if c.served == ([32]byte{}) || facts.Consumer != c.served {
 		return refused("the lease is not in the group this gateway serves", ErrIngressRefused)
 	}
-	if err := c.store.Accept(d.Lease, c.gateway, d.Revision, digest); err != nil {
+	if err := c.store.Accept(d.Lease, floorID(c.gateway, facts.Consumer, present), d.Revision, digest); err != nil {
 		return refused("revision is not newer than the last recorded, or the store is broken", err)
 	}
 	recorded = true

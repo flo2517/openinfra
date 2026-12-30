@@ -3,11 +3,14 @@ package workloadapi
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -225,7 +228,7 @@ func (r *PostgresRepository) CreateOrGet(ctx context.Context, candidate Workload
 	}
 
 	var active int64
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM workloads WHERE owner_id=$1 AND state NOT IN ('STOPPED','COMPLETED','FAILED')`, candidate.OwnerID).Scan(&active); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM workloads WHERE owner_id=$1 AND (state NOT IN ('STOPPED','COMPLETED','FAILED') OR `+holdsOpenLeaseSQL+`)`, candidate.OwnerID).Scan(&active); err != nil {
 		return Workload{}, err
 	}
 	if active >= int64(maxActive) {
@@ -323,6 +326,13 @@ func (r *PostgresRepository) ListByProject(ctx context.Context, projectID string
 	return workloads, rows.Err()
 }
 
+// holdsOpenLeaseSQL is the one rule for when a workload still holds its owner's
+// quota place and its provider's reserved capacity: its lease is open on the
+// chain (not yet released), which is the case for a FAILED workload, and for a
+// STOPPED one whose close was deferred. Every quota count and capacity sum uses
+// this rule, so they cannot drift apart.
+const holdsOpenLeaseSQL = `((state = 'FAILED' OR (state = 'STOPPED' AND lease_close_deferred)) AND lease_id IS NOT NULL AND lease_released_at IS NULL)`
+
 // ProviderReservedTotals sums reserved_cpu_millicores/ram_mb/storage_gb/
 // ingress_mbps/egress_mbps across every currently-open workload assigned
 // to providerID -- the exact aggregate AssignLease's own atomic capacity
@@ -336,7 +346,7 @@ func (r *PostgresRepository) ProviderReservedTotals(ctx context.Context, provide
 		SELECT COALESCE(SUM(reserved_cpu_millicores), 0), COALESCE(SUM(reserved_ram_mb), 0), COALESCE(SUM(reserved_storage_gb), 0),
 		       COALESCE(SUM(reserved_ingress_mbps), 0), COALESCE(SUM(reserved_egress_mbps), 0)
 		FROM workloads
-		WHERE provider_id = $1 AND state IN ('LEASE_PENDING', 'LEASED', 'DEPLOYING', 'RUNNING')`,
+		WHERE provider_id = $1 AND (state IN ('LEASE_PENDING', 'LEASED', 'DEPLOYING', 'RUNNING') OR `+holdsOpenLeaseSQL+`)`,
 		providerID).Scan(&cpuMillicores, &ramMB, &storageGB, &ingressMbps, &egressMbps)
 	return
 }
@@ -366,7 +376,7 @@ func (r *PostgresRepository) RequestStop(ctx context.Context, workloadID, reques
 		default:
 			state = "STOPPING"
 		}
-		command, updateErr := tx.Exec(ctx, `UPDATE workloads SET stop_request_id=$2, stop_requested_at=$3, state=$4, version=version+1, updated_at=$3, next_attempt_at=NULL, error_code=NULL, last_error=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND stop_request_id IS NULL`, workloadID, requestID, now, state)
+		command, updateErr := tx.Exec(ctx, `UPDATE workloads SET stop_request_id=$2, stop_requested_at=$3, state=$4, keep_data_stop_due_at=CASE WHEN state='FAILED' AND provider_id IS NOT NULL THEN now() END, version=version+1, updated_at=$3, attempt_count=0, next_attempt_at=NULL, first_refusal_at=NULL, error_code=NULL, last_error=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND stop_request_id IS NULL`, workloadID, requestID, now, state)
 		if updateErr != nil {
 			var postgresError *pgconn.PgError
 			if errors.As(updateErr, &postgresError) && postgresError.Code == "23505" {
@@ -380,6 +390,7 @@ func (r *PostgresRepository) RequestStop(ctx context.Context, workloadID, reques
 		stored.State = state
 		stored.StopRequestID = requestID
 		stored.UpdatedAt = now
+		stored.AttemptCount = 0
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return Workload{}, err
@@ -415,7 +426,7 @@ func (r *PostgresRepository) RequestStopByProject(ctx context.Context, workloadI
 		default:
 			state = "STOPPING"
 		}
-		command, updateErr := tx.Exec(ctx, `UPDATE workloads SET stop_request_id=$2, stop_requested_at=$3, state=$4, version=version+1, updated_at=$3, next_attempt_at=NULL, error_code=NULL, last_error=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND stop_request_id IS NULL`, workloadID, requestID, now, state)
+		command, updateErr := tx.Exec(ctx, `UPDATE workloads SET stop_request_id=$2, stop_requested_at=$3, state=$4, keep_data_stop_due_at=CASE WHEN state='FAILED' AND provider_id IS NOT NULL THEN now() END, version=version+1, updated_at=$3, attempt_count=0, next_attempt_at=NULL, first_refusal_at=NULL, error_code=NULL, last_error=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND stop_request_id IS NULL`, workloadID, requestID, now, state)
 		if updateErr != nil {
 			var postgresError *pgconn.PgError
 			if errors.As(updateErr, &postgresError) && postgresError.Code == "23505" {
@@ -429,6 +440,7 @@ func (r *PostgresRepository) RequestStopByProject(ctx context.Context, workloadI
 		stored.State = state
 		stored.StopRequestID = requestID
 		stored.UpdatedAt = now
+		stored.AttemptCount = 0
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return Workload{}, err
@@ -492,7 +504,7 @@ func (r *PostgresRepository) MarkDeploying(ctx context.Context, item Workload, l
 	return tx.Commit(ctx)
 }
 
-const markRunningSQL = `UPDATE workloads SET state='RUNNING',container_id=$2,version=version+1,updated_at=now(),next_attempt_at=NULL,error_code=NULL,last_error=NULL,worker_id=NULL,worker_lease_until=NULL WHERE workload_id=$1 AND state='DEPLOYING' AND version=$3 AND worker_id=$4 AND worker_lease_until>now()`
+const markRunningSQL = `UPDATE workloads SET state='RUNNING',container_id=$2,version=version+1,updated_at=now(),next_attempt_at=NULL,first_refusal_at=NULL,error_code=NULL,last_error=NULL,worker_id=NULL,worker_lease_until=NULL WHERE workload_id=$1 AND state='DEPLOYING' AND version=$3 AND worker_id=$4 AND worker_lease_until>now()`
 
 func (r *PostgresRepository) MarkRunning(ctx context.Context, item Workload, containerID string) error {
 	if containerID == "" {
@@ -526,24 +538,29 @@ func (r *PostgresRepository) MarkRunning(ctx context.Context, item Workload, con
 	return tx.Commit(ctx)
 }
 
-const markStoppedSQL = `UPDATE workloads SET state='STOPPED',version=version+1,updated_at=now(),next_attempt_at=NULL,error_code=NULL,last_error=NULL,worker_id=NULL,worker_lease_until=NULL WHERE workload_id=$1 AND state='STOPPING' AND lease_id IS NOT DISTINCT FROM $2 AND version=$3 AND worker_id=$4 AND worker_lease_until>now()`
+// The worker has just seen the lease end, so the janitor has nothing left to do.
+const markStoppedSQL = `UPDATE workloads SET state='STOPPED',version=version+1,updated_at=now(),lease_released_at=now(),next_attempt_at=NULL,error_code=NULL,last_error=NULL,worker_id=NULL,worker_lease_until=NULL WHERE workload_id=$1 AND state='STOPPING' AND lease_id IS NOT DISTINCT FROM $2 AND version=$3 AND worker_id=$4 AND worker_lease_until>now()`
+
+// markStoppedDeferredSQL is markStoppedSQL for a stop whose lease the chain still reads
+// as Created: the workload is STOPPED and the lease is marked for the janitor to close.
+const markStoppedDeferredSQL = `UPDATE workloads SET state='STOPPED',lease_close_deferred=true,version=version+1,updated_at=now(),next_attempt_at=NULL,error_code=NULL,last_error=NULL,worker_id=NULL,worker_lease_until=NULL WHERE workload_id=$1 AND state='STOPPING' AND lease_id IS NOT DISTINCT FROM $2 AND version=$3 AND worker_id=$4 AND worker_lease_until>now()`
 
 func (r *PostgresRepository) MarkStopped(ctx context.Context, item Workload, leaseID uint64) error {
-	return r.markStopped(ctx, item, &leaseID)
+	return r.markStopped(ctx, item, &leaseID, markStoppedSQL)
 }
 
 // MarkStoppedWithoutLease completes a stop requested before a lease was
 // recorded. It applies only while the row's lease_id is still NULL, and
 // records the same events as MarkStopped.
 func (r *PostgresRepository) MarkStoppedWithoutLease(ctx context.Context, item Workload) error {
-	return r.markStopped(ctx, item, nil)
+	return r.markStopped(ctx, item, nil, markStoppedSQL)
 }
 
 // markStopped is the shared STOPPING -> STOPPED transition; a nil leaseID
 // matches only a row with no lease.
-func (r *PostgresRepository) markStopped(ctx context.Context, item Workload, leaseID *uint64) error {
+func (r *PostgresRepository) markStopped(ctx context.Context, item Workload, leaseID *uint64, stopSQL string) error {
 	if r.eventLog == nil {
-		command, err := r.pool.Exec(ctx, markStoppedSQL, item.WorkloadID, leaseID, item.Version, item.WorkerID)
+		command, err := r.pool.Exec(ctx, stopSQL, item.WorkloadID, leaseID, item.Version, item.WorkerID)
 		if err != nil {
 			return err
 		}
@@ -557,7 +574,7 @@ func (r *PostgresRepository) markStopped(ctx context.Context, item Workload, lea
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	command, err := tx.Exec(ctx, markStoppedSQL, item.WorkloadID, leaseID, item.Version, item.WorkerID)
+	command, err := tx.Exec(ctx, stopSQL, item.WorkloadID, leaseID, item.Version, item.WorkerID)
 	if err != nil {
 		return err
 	}
@@ -582,7 +599,16 @@ const (
 	// dual-write path (tx) run byte-identical SQL from one definition --
 	// see reconcileFromAgentExec.
 	reconcileFailedSQL = `UPDATE workloads SET state=$1, error_code=$2, last_error=$3, version=version+1, updated_at=now(), next_attempt_at=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$4 AND provider_id=$5 AND state=ANY($6)`
-	reconcileSQL       = `UPDATE workloads SET state=$1, container_id=COALESCE(NULLIF($2,''), container_id), error_code=NULL, last_error=NULL, version=version+1, updated_at=now(), next_attempt_at=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$3 AND provider_id=$4 AND state=ANY($5)`
+	//
+	// A FAILED row leaves that state only as runsAgainSQL allows. Its attempts
+	// start from zero, since the orchestrator may have to deploy it again.
+	reconcileSQL = `UPDATE workloads SET state=$1, container_id=COALESCE(NULLIF($2,''), container_id), error_code=NULL, last_error=NULL, attempt_count=CASE WHEN state='FAILED' THEN 0 ELSE attempt_count END, version=version+1, updated_at=now(), next_attempt_at=NULL, first_refusal_at=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$3 AND provider_id=$4 AND state=ANY($5) AND (state<>'FAILED' OR ` + runsAgainSQL + `)`
+
+	// runsAgainSQL is a workload that only its Agent reported failed or lost, so
+	// it may run again: nobody asked for its stop and its lease was not given
+	// back. The delay bounds how many signed events a provider whose reports
+	// keep changing can cause.
+	runsAgainSQL = `(state='FAILED' AND error_code IN ('AGENT_REPORTED_FAILED','AGENT_REPORTED_LOST') AND stop_request_id IS NULL AND lease_id IS NOT NULL AND lease_released_at IS NULL AND updated_at <= now() - interval '3 minutes')`
 )
 
 // workloadExecer is the Exec surface both *pgxpool.Pool and pgx.Tx satisfy,
@@ -737,7 +763,9 @@ func (r *PostgresRepository) BeginScheduling(ctx context.Context, item Workload)
 // Serializable transaction: two concurrent AssignLease calls racing to
 // fill the same provider's last slot will not both read "capacity still
 // free" before either commits -- Postgres aborts the loser with a
-// serialization failure, surfaced here as ErrConflict so the worker
+// serialization failure. An aborted transaction left nothing behind (no
+// lease id on the row, no event), so the whole transaction runs again here,
+// up to assignLeaseTries times. After that it is ErrConflict, so the worker
 // retries the whole scheduling step (a different, or by-then-recovered,
 // provider may be chosen next attempt).
 //
@@ -748,7 +776,25 @@ func (r *PostgresRepository) BeginScheduling(ctx context.Context, item Workload)
 // reconstructible), and mixing an eventually-consistent Redis read into
 // an atomicity argument would not actually prevent overcommit, only look
 // like it did.
-func (r *PostgresRepository) AssignLease(ctx context.Context, item Workload, providerID string, resourceHash [32]byte, capacity ProviderCapacity) (leaseID uint64, err error) {
+func (r *PostgresRepository) AssignLease(ctx context.Context, item Workload, providerID string, resourceHash [32]byte, capacity ProviderCapacity) (uint64, error) {
+	for try := 1; ; try++ {
+		leaseID, err := r.assignLeaseOnce(ctx, item, providerID, resourceHash, capacity)
+		if !isSerializationFailure(err) {
+			return leaseID, err
+		}
+		if try == assignLeaseTries {
+			return 0, ErrConflict
+		}
+	}
+}
+
+// assignLeaseTries bounds how often AssignLease runs its transaction.
+const assignLeaseTries = 3
+
+// assignLeaseOnce is one run of AssignLease's transaction. It returns a
+// serialization failure as it is, from whichever statement reported it: the
+// event's own statements run in this transaction too.
+func (r *PostgresRepository) assignLeaseOnce(ctx context.Context, item Workload, providerID string, resourceHash [32]byte, capacity ProviderCapacity) (leaseID uint64, err error) {
 	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 	if err != nil {
 		return 0, err
@@ -764,12 +810,9 @@ func (r *PostgresRepository) AssignLease(ctx context.Context, item Workload, pro
 		SELECT COALESCE(SUM(reserved_cpu_millicores), 0), COALESCE(SUM(reserved_ram_mb), 0), COALESCE(SUM(reserved_storage_gb), 0),
 		       COALESCE(SUM(reserved_ingress_mbps), 0), COALESCE(SUM(reserved_egress_mbps), 0)
 		FROM workloads
-		WHERE provider_id = $1 AND state IN ('LEASE_PENDING', 'LEASED', 'DEPLOYING', 'RUNNING')`,
+		WHERE provider_id = $1 AND (state IN ('LEASE_PENDING', 'LEASED', 'DEPLOYING', 'RUNNING') OR `+holdsOpenLeaseSQL+`)`,
 		providerID,
 	).Scan(&reservedCPU, &reservedRAM, &reservedStorage, &reservedIngress, &reservedEgress)
-	if isSerializationFailure(err) {
-		return 0, ErrConflict
-	}
 	if err != nil {
 		return 0, err
 	}
@@ -781,15 +824,19 @@ func (r *PostgresRepository) AssignLease(ctx context.Context, item Workload, pro
 		return 0, ErrCapacityExceeded
 	}
 
+	number, err := freeLeaseID(ctx, tx)
+	if err != nil {
+		return 0, err
+	}
 	err = tx.QueryRow(ctx, `
 		UPDATE workloads
-		SET state='LEASE_PENDING', provider_id=$2, lease_id=nextval('workload_lease_id_seq'), resource_hash=$3,
+		SET state='LEASE_PENDING', provider_id=$2, lease_id=$6, resource_hash=$3,
 		    version=version+1, updated_at=now(), worker_id=NULL, worker_lease_until=NULL
 		WHERE workload_id=$1 AND state='SCHEDULING' AND version=$4 AND worker_id=$5 AND worker_lease_until>now()
 		RETURNING lease_id`,
-		item.WorkloadID, providerID, resourceHash[:], item.Version, item.WorkerID,
+		item.WorkloadID, providerID, resourceHash[:], item.Version, item.WorkerID, number,
 	).Scan(&leaseID)
-	if errors.Is(err, pgx.ErrNoRows) || isSerializationFailure(err) {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, ErrConflict
 	}
 	if err != nil {
@@ -803,16 +850,10 @@ func (r *PostgresRepository) AssignLease(ctx context.Context, item Workload, pro
 	// storage (the provider's own activate_lease follows the deploy). So this event's chain_anchor is nil (item.LeaseID is still
 	// "" at this point, see chainAnchorFromItem); MarkLeased below is the
 	// first WorkloadLifecycle event with a real anchor.
-	if err := r.appendEvent(ctx, tx, item, "LEASE_PENDING", []byte(providerID)); err != nil {
-		if errors.Is(err, ErrConflict) {
-			return 0, ErrConflict
-		}
+	if err = r.appendEvent(ctx, tx, item, "LEASE_PENDING", []byte(providerID)); err != nil {
 		return 0, err
 	}
 	if err = tx.Commit(ctx); err != nil {
-		if isSerializationFailure(err) {
-			return 0, ErrConflict
-		}
 		return 0, err
 	}
 	return leaseID, nil
@@ -828,7 +869,7 @@ func (r *PostgresRepository) AssignLease(ctx context.Context, item Workload, pro
 // for the workload's LIFECYCLE state, not for which provider it runs on.
 //
 // leaseID is the chain-assigned id (pallet-scheduling's partitioned space),
-// not a nextval of workload_lease_id_seq; resourceHash is the lease's
+// not one the Control Plane drew; resourceHash is the lease's
 // resource_hash as finalized on-chain. The transition is the same
 // SCHEDULING -> LEASE_PENDING CAS AssignLease performs, guarded by the claim
 // (version, worker id, unexpired lease), so a worker that lost its claim
@@ -869,57 +910,193 @@ func (r *PostgresRepository) AssignOnChainLease(ctx context.Context, item Worklo
 // hard-codes the same number.
 const OnChainLeaseFirstID uint64 = 1 << 32
 
-// FailedLease is a FAILED workload whose on-chain scheduling reservation has
-// not yet been released.
-type FailedLease struct {
-	WorkloadID string
-	LeaseID    uint64
+// A lease id this Control Plane chooses is drawn at random for each lease, in
+// 1..2^32-1. The chain keys leases by id across all accounts and Portals that
+// share it do not coordinate (ADR-064), so an id that follows from earlier ones
+// could be taken ahead of time, and a database restored from a backup would
+// give out ids of its own newer leases.
+
+// leaseIDDraws bounds how often a draw this database already uses is redone.
+const leaseIDDraws = 8
+
+func randomLeaseID() (int64, error) {
+	offset, err := rand.Int(rand.Reader, big.NewInt(int64(OnChainLeaseFirstID-1)))
+	if err != nil {
+		return 0, fmt.Errorf("draw a lease id: %w", err)
+	}
+	return offset.Int64() + 1, nil
 }
 
-// ListFailedOnChainLeases returns up to limit FAILED workloads holding a
-// chain-allocated lease whose capacity reservation the janitor has not
-// finished with (lease_released_at IS NULL), oldest failure first.
-func (r *PostgresRepository) ListFailedOnChainLeases(ctx context.Context, limit int) ([]FailedLease, error) {
+// freeLeaseID draws an id that no workload of this database holds. The UNIQUE
+// constraint on lease_id still refuses a double drawn at the same moment.
+func freeLeaseID(ctx context.Context, tx pgx.Tx) (int64, error) {
+	for range leaseIDDraws {
+		number, err := randomLeaseID()
+		if err != nil {
+			return 0, err
+		}
+		var used bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM workloads WHERE lease_id=$1)`, number).Scan(&used); err != nil {
+			return 0, err
+		}
+		if !used {
+			return number, nil
+		}
+	}
+	return 0, errors.New("no free lease id was drawn")
+}
+
+// ReplaceLeaseNumber gives a workload in LEASE_PENDING another lease id, for
+// one the chain holds for another account. The new id is stored before anything
+// is sent under it.
+func (r *PostgresRepository) ReplaceLeaseNumber(ctx context.Context, item Workload) error {
+	held, err := strconv.ParseInt(item.LeaseID, 10, 64)
+	if err != nil {
+		return fmt.Errorf("parse the lease id: %w", err)
+	}
+	for range leaseIDDraws {
+		number, err := randomLeaseID()
+		if err != nil {
+			return err
+		}
+		if number == held {
+			continue
+		}
+		command, err := r.pool.Exec(ctx, `
+			UPDATE workloads SET lease_id=$5, updated_at=now()
+			WHERE workload_id=$1 AND state='LEASE_PENDING' AND lease_id=$2 AND version=$3 AND worker_id=$4 AND worker_lease_until>now()`,
+			item.WorkloadID, held, item.Version, item.WorkerID, number)
+		var postgresError *pgconn.PgError
+		if errors.As(err, &postgresError) && postgresError.Code == "23505" {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("replace the lease id: %w", err)
+		}
+		if command.RowsAffected() != 1 {
+			return ErrConflict
+		}
+		return nil
+	}
+	return errors.New("no free lease id was drawn")
+}
+
+// OpenLease is the lease of a workload that no longer runs, not known to have
+// ended on chain.
+type OpenLease struct {
+	WorkloadID string
+	LeaseID    uint64
+	// ResourceHash is what the workload's lease was created with: a lease under
+	// LeaseID with another hash is not this workload's.
+	ResourceHash [32]byte
+	// KeepToTerm: the workload failed and its tenant did not ask for its stop.
+	KeepToTerm bool
+}
+
+// ListOpenLeases returns up to limit STOPPED or FAILED workloads holding a lease
+// the janitor has not finished with (lease_released_at IS NULL), oldest first.
+func (r *PostgresRepository) ListOpenLeases(ctx context.Context, limit int) ([]OpenLease, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
 	rows, err := r.pool.Query(ctx, `
-		SELECT workload_id, lease_id
+		SELECT workload_id, lease_id, state = 'FAILED' AND stop_request_id IS NULL, COALESCE(resource_hash,'\x'::bytea)
 		FROM workloads
-		WHERE state = 'FAILED' AND lease_id >= $1 AND lease_released_at IS NULL
-		ORDER BY updated_at
-		LIMIT $2`, int64(OnChainLeaseFirstID), limit)
+		WHERE state IN ('STOPPED', 'FAILED') AND lease_id IS NOT NULL AND lease_released_at IS NULL
+		ORDER BY lease_checked_at ASC NULLS FIRST, updated_at
+		LIMIT $1`, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var leases []FailedLease
+	var leases []OpenLease
 	for rows.Next() {
-		var lease FailedLease
+		var lease OpenLease
 		var leaseID int64
-		if err := rows.Scan(&lease.WorkloadID, &leaseID); err != nil {
+		var resourceHash []byte
+		if err := rows.Scan(&lease.WorkloadID, &leaseID, &lease.KeepToTerm, &resourceHash); err != nil {
 			return nil, err
 		}
 		lease.LeaseID = uint64(leaseID)
+		copy(lease.ResourceHash[:], resourceHash)
 		leases = append(leases, lease)
 	}
 	return leases, rows.Err()
 }
 
 // MarkLeaseReleased records that the janitor is finished with the workload's
-// on-chain lease. Idempotent; only a FAILED workload is ever marked.
+// on-chain lease. Idempotent; only a STOPPED or FAILED workload is ever marked.
 func (r *PostgresRepository) MarkLeaseReleased(ctx context.Context, workloadID string) error {
 	_, err := r.pool.Exec(ctx, `
 		UPDATE workloads SET lease_released_at = now()
-		WHERE workload_id = $1 AND state = 'FAILED' AND lease_released_at IS NULL`, workloadID)
+		WHERE workload_id = $1 AND state IN ('STOPPED', 'FAILED') AND lease_released_at IS NULL`, workloadID)
+	return err
+}
+
+// MarkLeaseChecked records that a sweep looked at an ended workload's lease without finishing with
+// it. The sweep reads the least recently checked first.
+func (r *PostgresRepository) MarkLeaseChecked(ctx context.Context, workloadID string) error {
+	_, err := r.pool.Exec(ctx, `
+		UPDATE workloads SET lease_checked_at = now()
+		WHERE workload_id = $1 AND state IN ('STOPPED', 'FAILED') AND lease_released_at IS NULL`, workloadID)
+	return err
+}
+
+// KeepDataStop is a workload given up on whose Agent has not confirmed yet that
+// its container is stopped.
+type KeepDataStop struct {
+	WorkloadID string
+	ProviderID string
+	// TenantAsked: the tenant asked for the stop, before or after the failure,
+	// so its data goes with it.
+	TenantAsked bool
+	// LeaseID is the lease the Agent is told to stop under, "" without one.
+	LeaseID string
+}
+
+// ListKeepDataStops returns those providers' stops, at most perProvider of each,
+// the least recently tried first.
+func (r *PostgresRepository) ListKeepDataStops(ctx context.Context, providerIDs []string, perProvider int) ([]KeepDataStop, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT workload_id::text, provider_id, tenant_asked, COALESCE(lease_id::text, '') FROM (
+			SELECT workload_id, provider_id, lease_id, keep_data_stop_due_at, stop_request_id IS NOT NULL AS tenant_asked,
+			       row_number() OVER (PARTITION BY provider_id ORDER BY keep_data_stop_due_at) AS place
+			FROM workloads
+			WHERE keep_data_stop_due_at IS NOT NULL AND provider_id = ANY($1)
+		) due
+		WHERE place <= $2
+		ORDER BY keep_data_stop_due_at`, providerIDs, perProvider)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var stops []KeepDataStop
+	for rows.Next() {
+		var stop KeepDataStop
+		if err := rows.Scan(&stop.WorkloadID, &stop.ProviderID, &stop.TenantAsked, &stop.LeaseID); err != nil {
+			return nil, err
+		}
+		stops = append(stops, stop)
+	}
+	return stops, rows.Err()
+}
+
+// MarkKeepDataStop records a try: finished, or to be made again after the others.
+// A tenant's stop that arrived during a try that kept the data is still to be
+// sent, so that try does not finish it.
+func (r *PostgresRepository) MarkKeepDataStop(ctx context.Context, stop KeepDataStop, finished bool) error {
+	_, err := r.pool.Exec(ctx, `
+		UPDATE workloads SET keep_data_stop_due_at = CASE WHEN $2 THEN NULL ELSE now() END
+		WHERE workload_id = $1 AND keep_data_stop_due_at IS NOT NULL AND (stop_request_id IS NOT NULL) = $3`,
+		stop.WorkloadID, finished, stop.TenantAsked)
 	return err
 }
 
 // isSerializationFailure reports whether err is Postgres SQLSTATE 40001, the
 // error a Serializable transaction can surface on *any* statement -- not
 // only at COMMIT -- once it detects a read/write conflict with a concurrent
-// transaction. AssignLease checks this at every statement so a losing racer
-// always surfaces as ErrConflict (retryable) rather than an opaque internal
+// transaction. AssignLease runs its transaction again on it, and returns
+// ErrConflict (retryable) when it keeps losing, rather than an opaque internal
 // error the caller doesn't know how to handle.
 func isSerializationFailure(err error) bool {
 	var postgresError *pgconn.PgError
@@ -966,12 +1143,27 @@ func (r *PostgresRepository) MarkLeased(ctx context.Context, item Workload, leas
 	return tx.Commit(ctx)
 }
 
-const retryLaterSQL = `UPDATE workloads SET attempt_count=attempt_count+1, next_attempt_at=now()+$2::interval, error_code=$3, last_error=$4, updated_at=now(),version=version+1,worker_id=NULL,worker_lease_until=NULL WHERE workload_id=$1 AND state IN ('REQUESTED','SCHEDULING','LEASE_PENDING','LEASED','DEPLOYING','STOPPING') AND version=$5 AND worker_id=$6 AND worker_lease_until>now()`
+// pull_given_up is set when the Agent gave up an image pull of this deployment: its text says "given up"
+// (CP6). Any other retry clears it.
+const retryLaterSQL = `UPDATE workloads SET attempt_count=attempt_count+1, next_attempt_at=now()+$2::interval, error_code=$3, last_error=$4, pull_given_up=($3='AGENT_DEPLOY_FAILED' AND strpos($4, 'given up') > 0), updated_at=now(),version=version+1,worker_id=NULL,worker_lease_until=NULL,busy_since=NULL WHERE workload_id=$1 AND state IN ('REQUESTED','SCHEDULING','LEASE_PENDING','LEASED','DEPLOYING','STOPPING') AND version=$5 AND worker_id=$6 AND worker_lease_until>now()`
+
+// storedTextLimit is the most characters of an error text a row keeps.
+const storedTextLimit = 512
+
+// storedText makes an error text PostgreSQL accepts: no NUL byte, valid UTF-8,
+// and at most storedTextLimit characters. An Agent chooses its error text, so
+// it is not trusted to be clean. Cutting bytes could split a character, and
+// PostgreSQL refuses that, so the cut is by characters.
+func storedText(message string) string {
+	message = strings.ToValidUTF8(strings.ReplaceAll(message, "\x00", ""), "\uFFFD")
+	if runes := []rune(message); len(runes) > storedTextLimit {
+		message = string(runes[:storedTextLimit])
+	}
+	return message
+}
 
 func (r *PostgresRepository) RetryLater(ctx context.Context, item Workload, code, message string, delay time.Duration) error {
-	if len(message) > 512 {
-		message = message[:512]
-	}
+	message = storedText(message)
 	if r.eventLog == nil {
 		command, err := r.pool.Exec(ctx, retryLaterSQL, item.WorkloadID, delay.String(), code, message, item.Version, item.WorkerID)
 		if err != nil {
@@ -1000,6 +1192,85 @@ func (r *PostgresRepository) RetryLater(ctx context.Context, item Workload, code
 	return tx.Commit(ctx)
 }
 
+// busyWaitSQL reschedules a workload whose provider account's submission line was full
+// (ErrRegistrarBusy). Nothing was sent, so attempt_count does not move (NL7 follow-up).
+// CP18: a download (AGENT_PULLING) keeps no wait clock: the limit counts the waiting only, and the Agent bounds the
+// download. A pull sent back starts its wait at that answer.
+// busy_since is set on the first refusal of a wait and kept while the wait lasts. A wait
+// counts only while error_code is REGISTRAR_BUSY: every success clears that code, so a stale
+// busy_since from an earlier wait is replaced, never resumed (NL8).
+const busyWaitSQL = `UPDATE workloads SET next_attempt_at=now()+$2::interval, error_code=$6, last_error=$3, busy_since=CASE WHEN $6='AGENT_PULLING' THEN NULL WHEN error_code IN ('REGISTRAR_BUSY','AGENT_BUSY') THEN COALESCE(busy_since, now()) ELSE now() END, first_refusal_at=COALESCE(first_refusal_at, now()), updated_at=now(), version=version+1, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND state IN ('REQUESTED','SCHEDULING','LEASE_PENDING','LEASED','DEPLOYING','STOPPING') AND version=$4 AND worker_id=$5 AND worker_lease_until>now()`
+
+// busyCodes are the refusals that make a busy wait: the registrar's submission line, and the
+// Agent's pull limits. A wait keeps its start while the code stays one of these.
+var busyCodes = map[string]bool{"REGISTRAR_BUSY": true, "AGENT_BUSY": true, "AGENT_PULLING": true}
+
+// RetryBusy reschedules item after a busy refusal, recorded under code (REGISTRAR_BUSY,
+// AGENT_BUSY or AGENT_PULLING). Only the first refusal of a wait (the workload's error_code was not a busy code)
+// appends an event, so a long wait leaves one entry rather than one per retry. The message is
+// stored as every other retry's is (storedText).
+func (r *PostgresRepository) RetryBusy(ctx context.Context, item Workload, code, message string, delay time.Duration) error {
+	if !busyCodes[code] {
+		return fmt.Errorf("RetryBusy: %q is not a busy code", code)
+	}
+	message = storedText(message)
+	starting := !busyCodes[item.ErrorCode]
+	if r.eventLog == nil {
+		command, err := r.pool.Exec(ctx, busyWaitSQL, item.WorkloadID, delay.String(), message, item.Version, item.WorkerID, code)
+		if err != nil {
+			return err
+		}
+		if command.RowsAffected() != 1 {
+			return ErrConflict
+		}
+		return nil
+	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	command, err := tx.Exec(ctx, busyWaitSQL, item.WorkloadID, delay.String(), message, item.Version, item.WorkerID, code)
+	if err != nil {
+		return err
+	}
+	if command.RowsAffected() != 1 {
+		return ErrConflict
+	}
+	if starting {
+		if err := r.appendEvent(ctx, tx, item, "BUSY_WAIT:"+strings.TrimSuffix(code, "_BUSY"), []byte(message)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+// FirstRefusalSince returns when the workload was first refused in its waits, and whether it was. A later
+// download or refusal does not restart it (CP22).
+func (r *PostgresRepository) FirstRefusalSince(ctx context.Context, workloadID string) (time.Time, bool, error) {
+	var since *time.Time
+	if err := r.pool.QueryRow(ctx, `SELECT first_refusal_at FROM workloads WHERE workload_id = $1`, workloadID).Scan(&since); err != nil {
+		return time.Time{}, false, err
+	}
+	if since == nil {
+		return time.Time{}, false, nil
+	}
+	return *since, true, nil
+}
+
+// BusyWaitSince returns when the workload's current busy wait began (registrar or Agent), and whether
+// it has one.
+func (r *PostgresRepository) BusyWaitSince(ctx context.Context, workloadID string) (time.Time, bool, error) {
+	var since *time.Time
+	if err := r.pool.QueryRow(ctx, `SELECT CASE WHEN error_code IN ('REGISTRAR_BUSY','AGENT_BUSY') THEN busy_since END FROM workloads WHERE workload_id = $1`, workloadID).Scan(&since); err != nil {
+		return time.Time{}, false, err
+	}
+	if since == nil {
+		return time.Time{}, false, nil
+	}
+	return *since, true, nil
+}
+
 // MarkFailed is RetryLater's terminal counterpart: it moves a workload out
 // of every non-terminal state into FAILED, for orchestrator.Worker.retry
 // once its retry cap is reached (issue #138) instead of re-queuing it
@@ -1011,12 +1282,14 @@ func (r *PostgresRepository) RetryLater(ctx context.Context, item Workload, code
 // same optimistic-concurrency WHERE clause (version/worker_id/lease) as
 // every other Mark* method so a worker that lost its claim never
 // terminates a workload another worker has since picked back up.
-const markFailedSQL = `UPDATE workloads SET state='FAILED', attempt_count=attempt_count+1, next_attempt_at=NULL, error_code=$2, last_error=$3, updated_at=now(), version=version+1, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND state IN ('REQUESTED','SCHEDULING','LEASE_PENDING','LEASED','DEPLOYING','STOPPING') AND version=$4 AND worker_id=$5 AND worker_lease_until>now()`
+//
+// Once a deployment was sent, its container may run whatever the error says: the
+// answer can be lost, the overlay can fail. The same write records that the Agent
+// has to stop it (ListKeepDataStops).
+const markFailedSQL = `UPDATE workloads SET state='FAILED', keep_data_stop_due_at=CASE WHEN state IN ('DEPLOYING','STOPPING') THEN now() END, attempt_count=attempt_count+1, next_attempt_at=NULL, error_code=$2, last_error=$3, updated_at=now(), version=version+1, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$1 AND state IN ('REQUESTED','SCHEDULING','LEASE_PENDING','LEASED','DEPLOYING','STOPPING') AND version=$4 AND worker_id=$5 AND worker_lease_until>now()`
 
 func (r *PostgresRepository) MarkFailed(ctx context.Context, item Workload, code, message string) error {
-	if len(message) > 512 {
-		message = message[:512]
-	}
+	message = storedText(message)
 	if r.eventLog == nil {
 		command, err := r.pool.Exec(ctx, markFailedSQL, item.WorkloadID, code, message, item.Version, item.WorkerID)
 		if err != nil {
@@ -1087,4 +1360,25 @@ func scanWorkload(row scanner) (Workload, error) {
 		w.WorkerLeaseUntil = *workerLeaseUntil
 	}
 	return w, nil
+}
+
+// MarkStoppedLeaseDeferred ends a stop whose lease the chain still reads as
+// Created. It records the same events as MarkStopped and sets
+// lease_close_deferred, which lets the janitor find the lease later.
+func (r *PostgresRepository) MarkStoppedLeaseDeferred(ctx context.Context, item Workload, leaseID uint64) error {
+	return r.markStopped(ctx, item, &leaseID, markStoppedDeferredSQL)
+}
+
+// DeployingLease returns the lease of a workload the provider owns that a RUNNING
+// report may move: DEPLOYING, or FAILED as runsAgainSQL says.
+func (r *PostgresRepository) DeployingLease(ctx context.Context, workloadID, providerID string) (uint64, bool, error) {
+	var leaseID int64
+	err := r.pool.QueryRow(ctx, `SELECT lease_id FROM workloads WHERE workload_id=$1 AND provider_id=$2 AND lease_id IS NOT NULL AND (state='DEPLOYING' OR `+runsAgainSQL+`)`, workloadID, providerID).Scan(&leaseID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return uint64(leaseID), true, nil
 }

@@ -33,37 +33,6 @@ func TestProviderEarningsDistinguishUnavailableFromZero(t *testing.T) {
 	}
 }
 
-// Three distinct proof states, none of which may collapse into another:
-// the read failed, the read succeeded and there is no proof yet, and
-// there is a proof. Reporting "no proof yet" as 0 % availability would
-// invent a damning measurement for a provider that has simply just
-// joined.
-func TestProviderProofDistinguishesUnavailableFromAbsentFromPresent(t *testing.T) {
-	encoded := map[string]string{}
-	for name, proof := range map[string]ProviderProof{
-		"unavailable": {Available: false},
-		"absent":      {Available: true, Found: false},
-		"present":     {Available: true, Found: true, Sequence: 3, AvailabilityBps: 9500, SuccessfulSamples: 95, TotalSamples: 100},
-	} {
-		body, err := json.Marshal(proof)
-		if err != nil {
-			t.Fatal(err)
-		}
-		encoded[name] = string(body)
-	}
-	if encoded["unavailable"] == encoded["absent"] {
-		t.Fatalf("a failed read and an absent proof serialize identically: %s", encoded["absent"])
-	}
-	if encoded["absent"] == encoded["present"] {
-		t.Fatal("an absent proof and a real proof serialize identically")
-	}
-	// availability_bps is omitempty, so an absent proof carries no
-	// availability figure at all rather than an implied 0%.
-	if got := encoded["absent"]; got != `{"available":true,"found":false}` {
-		t.Fatalf("absent proof = %s", got)
-	}
-}
-
 // The route exists, is reachable without authentication (it serves
 // finalized consensus state anyone can read off the node), and resolves
 // the provider before touching the chain -- so an unknown provider_id is

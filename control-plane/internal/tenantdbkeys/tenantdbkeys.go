@@ -1,5 +1,5 @@
 // Package tenantdbkeys makes the tenant's material for one managed database (ADR-075 Amendment 1,
-// DP16 revision 4, sections 2, 3 and 7): a fresh Ed25519 root and server certificate, a random password,
+// DP16 revision 4, sections 2, 3 and 7): a fresh Ed25519 self-signed server certificate, a random password,
 // its SCRAM-SHA-256 verifier, the server key pin, and the connection string the tenant uses.
 //
 // Nothing here prints or logs a secret. Files are created 0600 and are never overwritten.
@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -35,9 +36,8 @@ const NameSuffix = "pgdb.openinfra.internal"
 // ScramIterations is the SCRAM iteration count the verifier uses (PostgreSQL's default).
 const ScramIterations = 4096
 
-// CertLifetime is the lifetime of the database's root and server certificates. It is long on purpose: each
-// database has its own root, whose private key is discarded after the server certificate is signed, and
-// nothing renews these certificates. A shorter lifetime would end a database whose lease is longer than the
+// CertLifetime is the lifetime of the database's server certificate. It is long on purpose: nothing renews
+// this certificate in this stage. A shorter lifetime would end a database whose lease is longer than the
 // certificate, so expiry protects nothing here. Trust rests on the pinned server key, not on the date.
 const CertLifetime = 10 * 365 * 24 * time.Hour
 
@@ -54,7 +54,8 @@ func ValidWorkloadID(id string) bool {
 type Material struct {
 	// Name is the database's DNS name, covered by the server certificate.
 	Name string
-	// RootCertPEM is the database's own root certificate, the tenant's sslrootcert.
+	// RootCertPEM is the database's own trust anchor, the tenant's sslrootcert: the same self-signed
+	// certificate as ServerCertPEM.
 	RootCertPEM []byte
 	// ServerCertPEM and ServerKeyPEM are the server's certificate chain and key (secret).
 	ServerCertPEM []byte
@@ -75,32 +76,6 @@ func Generate(workloadID string, now time.Time) (Material, error) {
 	}
 	name := workloadID + "." + NameSuffix
 
-	rootPub, rootPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return Material{}, fmt.Errorf("tenantdbkeys: root key: %w", err)
-	}
-	rootSerial, err := randomSerial()
-	if err != nil {
-		return Material{}, err
-	}
-	rootTemplate := &x509.Certificate{
-		SerialNumber:          rootSerial,
-		Subject:               pkix.Name{CommonName: "openinfra managed database root " + workloadID},
-		NotBefore:             now.Add(-time.Minute),
-		NotAfter:              now.Add(CertLifetime),
-		IsCA:                  true,
-		BasicConstraintsValid: true,
-		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
-	}
-	rootDER, err := x509.CreateCertificate(rand.Reader, rootTemplate, rootTemplate, rootPub, rootPriv)
-	if err != nil {
-		return Material{}, fmt.Errorf("tenantdbkeys: root certificate: %w", err)
-	}
-	rootCert, err := x509.ParseCertificate(rootDER)
-	if err != nil {
-		return Material{}, fmt.Errorf("tenantdbkeys: root certificate: %w", err)
-	}
-
 	serverPub, serverPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return Material{}, fmt.Errorf("tenantdbkeys: server key: %w", err)
@@ -109,16 +84,21 @@ func Generate(workloadID string, now time.Time) (Material, error) {
 	if err != nil {
 		return Material{}, err
 	}
+	// Self-signed: the certificate is its own trust anchor, so the tenant's sslrootcert and the job's
+	// sslrootcert are the same certificate. It is not a CA (IsCA false), and it is only for server
+	// authentication.
 	serverTemplate := &x509.Certificate{
-		SerialNumber: serverSerial,
-		Subject:      pkix.Name{CommonName: name},
-		DNSNames:     []string{name},
-		NotBefore:    now.Add(-time.Minute),
-		NotAfter:     now.Add(CertLifetime),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		SerialNumber:          serverSerial,
+		Subject:               pkix.Name{CommonName: name},
+		DNSNames:              []string{name},
+		NotBefore:             now.Add(-time.Minute),
+		NotAfter:              now.Add(CertLifetime),
+		BasicConstraintsValid: true,
+		IsCA:                  false,
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
-	serverDER, err := x509.CreateCertificate(rand.Reader, serverTemplate, rootCert, serverPub, rootPriv)
+	serverDER, err := x509.CreateCertificate(rand.Reader, serverTemplate, serverTemplate, serverPub, serverPriv)
 	if err != nil {
 		return Material{}, fmt.Errorf("tenantdbkeys: server certificate: %w", err)
 	}
@@ -144,7 +124,7 @@ func Generate(workloadID string, now time.Time) (Material, error) {
 
 	return Material{
 		Name:          name,
-		RootCertPEM:   pemBlock("CERTIFICATE", rootDER),
+		RootCertPEM:   pemBlock("CERTIFICATE", serverDER),
 		ServerCertPEM: pemBlock("CERTIFICATE", serverDER),
 		ServerKeyPEM:  pemBlock("PRIVATE KEY", keyDER),
 		ServerKeyPin:  spki[:],
@@ -178,12 +158,18 @@ func ScramVerifier(password string) (string, error) {
 
 // ConnectionString is the string the tenant uses (section 7): verify-full with the database's own root
 // certificate, and channel_binding=disable, which an Ed25519 certificate needs. It never skips verification.
-// rootCertPath is where the tenant stores the root certificate.
-func ConnectionString(role, name, database, rootCertPath string) string {
+// The name is the one the server certificate carries, and the check is made against it. On the tenant's network
+// it is an alias of the database's container, so it still leads there when a restart changes the address. An
+// address is optional and goes separately, as hostaddr: it never replaces the name, so the check cannot be
+// weakened to pass one. rootCertPath is where the tenant stores the root certificate.
+func ConnectionString(role, name, address, database, rootCertPath string) string {
 	q := url.Values{}
 	q.Set("sslmode", "verify-full")
 	q.Set("sslrootcert", rootCertPath)
 	q.Set("channel_binding", "disable")
+	if address != "" {
+		q.Set("hostaddr", address)
+	}
 	u := url.URL{
 		Scheme:   "postgresql",
 		User:     url.User(role),
@@ -192,6 +178,62 @@ func ConnectionString(role, name, database, rootCertPath string) string {
 		RawQuery: q.Encode(),
 	}
 	return u.String()
+}
+
+// CheckConnectionString reads the settings out of the string that leaves for the customer and checks them with
+// CheckClientSettings. It refuses a root of "system": the database's own root is the only one trusted.
+func CheckConnectionString(connString string) error {
+	u, err := url.Parse(connString)
+	if err != nil {
+		return fmt.Errorf("tenantdbkeys: connection string: %w", err)
+	}
+	q := u.Query()
+	root := q.Get("sslrootcert")
+	if root == "system" {
+		return errors.New("tenantdbkeys: sslrootcert=system is refused: the database's own root is the only one trusted")
+	}
+	return CheckClientSettings(q.Get("sslmode"), q.Get("channel_binding"), root)
+}
+
+// CheckClientSettings refuses the channel-binding setting unless the client verifies the server against the
+// database's own root with the full check. Channel binding is turned off only because the server certificate is
+// Ed25519, which libpq cannot bind to; with it off, nothing but that check and the password protects the connection.
+func CheckClientSettings(sslMode, channelBinding, rootCertPath string) error {
+	if channelBinding != "disable" {
+		return nil
+	}
+	if sslMode != "verify-full" {
+		return errors.New("tenantdbkeys: channel_binding=disable needs sslmode=verify-full")
+	}
+	if rootCertPath == "" {
+		return errors.New("tenantdbkeys: channel_binding=disable needs the database's own root certificate")
+	}
+	return nil
+}
+
+// CertificateName returns the first DNS name of a PEM server certificate: the name a client checks.
+func CertificateName(certPEM []byte) (string, error) {
+	block, _ := pem.Decode(certPEM)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return "", errors.New("tenantdbkeys: the server certificate is not PEM")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return "", fmt.Errorf("tenantdbkeys: server certificate: %w", err)
+	}
+	if len(cert.DNSNames) == 0 {
+		return "", errors.New("tenantdbkeys: the server certificate names no host")
+	}
+	return cert.DNSNames[0], nil
+}
+
+// ReadPassword reads the tenant's password from dir. It is never printed by default.
+func ReadPassword(dir string) (string, error) {
+	data, err := os.ReadFile(filepath.Join(dir, PasswordFile))
+	if err != nil {
+		return "", fmt.Errorf("tenantdbkeys: %s: %w", PasswordFile, err)
+	}
+	return strings.TrimSpace(string(data)), nil
 }
 
 // WriteFiles writes the tenant's files into dir: the root certificate (0644, the tenant needs it) and the
@@ -229,7 +271,26 @@ func writeNew(path string, data []byte, mode fs.FileMode) error {
 		_ = file.Close()
 		return fmt.Errorf("tenantdbkeys: %s: %w", filepath.Base(path), err)
 	}
+	// DK2: the bytes are on disk before the file is reported written, so a power cut cannot leave an
+	// empty password or key behind a submit that went out.
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		return fmt.Errorf("tenantdbkeys: %s: %w", filepath.Base(path), err)
+	}
 	return file.Close()
+}
+
+// syncDir makes the directory entries of dir durable (DK2): the names of the files written into it.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("tenantdbkeys: directory: %w", err)
+	}
+	if err := d.Sync(); err != nil {
+		_ = d.Close()
+		return fmt.Errorf("tenantdbkeys: directory: %w", err)
+	}
+	return d.Close()
 }
 
 // VerifyPin checks that the server certificate's SPKI hashes to pin (the signed block's server_key).

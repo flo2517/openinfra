@@ -260,6 +260,27 @@ func Verify(pub []byte, ctx string, msg, sig []byte) error {
 	return nil
 }
 
+// VerifyEd25519Half checks only the Ed25519 half of a composite signature under the
+// Ed25519 public key: the first ed25519.SignatureSize bytes, over the same framed message M' as
+// the whole signature. A verifier that holds only the Ed25519 account key uses it as an entry
+// filter. It is not a substitute for Verify, which checks both halves.
+func VerifyEd25519Half(edPub []byte, ps ParamSet, ctx string, msg, sig []byte) error {
+	if len(edPub) != ed25519.PublicKeySize {
+		return ErrInvalidPublicKey
+	}
+	if ps.SignatureSize() == 0 || len(sig) != ps.SignatureSize() {
+		return ErrInvalidSignature
+	}
+	m, err := framed(ps, ctx, msg)
+	if err != nil {
+		return err
+	}
+	if !ed25519.Verify(ed25519.PublicKey(edPub), m, sig[:ed25519.SignatureSize]) {
+		return ErrInvalidSignature
+	}
+	return nil
+}
+
 // framed builds M' (see the package comment).
 func framed(ps ParamSet, ctx string, msg []byte) ([]byte, error) {
 	if len(ctx) == 0 || len(ctx) > MaxContextLen {

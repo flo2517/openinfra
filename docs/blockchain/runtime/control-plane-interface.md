@@ -14,7 +14,5 @@ Définition du client API utilisé par le Control Plane pour interagir avec Subs
 ## 2. Méthodes d'Écriture (Submit)
 - `create_lease(provider_id, workload_hash, duration)` :
     - Appelle l'extrinsic `create_lease`.
-- `submit_proof(provider_id, proof_data)` :
-    - Le Control Plane peut agir comme validateur et soumettre des preuves de performance.
 - `report_failure(lease_id)` :
     - Initie une procédure de slashing si le workload a échoué.

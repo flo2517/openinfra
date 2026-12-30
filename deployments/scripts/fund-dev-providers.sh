@@ -71,6 +71,9 @@ set -euo pipefail
 #                      every extrinsic, so this float is what the bond's fee
 #                      -- and the dev tenant's schedule_workload fee +
 #                      SchedulingDeposit (10, --tenant mode) -- is paid from.
+#                      A tenant bonds nothing, so its whole amount is free: an
+#                      order needs 225 units free at signing (ADR-046
+#                      Amendment 3), and costs about 10 on a small network.
 #
 # Idempotent in the bootstrap script's sense: re-running costs the funder
 # account one more transfer per provider (negligible against its 1,000,000
@@ -85,7 +88,7 @@ set -euo pipefail
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 
 GO=${GO:-go}
-SUBSTRATE_RPC_URL=${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}
+SUBSTRATE_RPC_URL=${SUBSTRATE_RPC_URL:-http://127.0.0.1:${BLOCKCHAIN_RPC_PORT:-9944}}
 # Mirrors the runtime's MinProviderStake (blockchain/runtime/src/lib.rs) --
 # the same mirror discipline control-plane's registrar.go applies to its own
 # copy: the runtime's gate remains authoritative, a stale mirror here can
@@ -98,7 +101,7 @@ FEE_FLOAT=${FEE_FLOAT:-100}
 # not cover the bond ... missing N". The headroom covers the registration and
 # a few retried submissions; it is spendable float, not part of the bond.
 REGISTRATION_HEADROOM=${REGISTRATION_HEADROOM:-20}
-FUND_AMOUNT=$((PROVIDER_STAKE + FEE_FLOAT + REGISTRATION_HEADROOM))
+FUND_AMOUNT=${FUND_AMOUNT:-$((PROVIDER_STAKE + FEE_FLOAT + REGISTRATION_HEADROOM))}
 
 # The dev FUNDER key (issue #312): this script's own signing identity for
 # the funding transfers -- never the bridge key (the Control Plane's;

@@ -25,20 +25,41 @@ type fakeChain struct {
 	provider [32]byte
 	pub      ed25519.PublicKey
 	consumer [32]byte
+	// tenantPub is the consumer's Ed25519 present key; ended makes lease 7 over at the head.
+	tenantPub ed25519.PublicKey
+	ended     bool
+	// noGroup makes the served group empty: its only lease is an own-domain one.
+	noGroup bool
 }
 
-func (f *fakeChain) ReadHead(context.Context) (string, error) { return f.head, nil }
+func (f *fakeChain) ReadHead(context.Context) (string, error)                      { return f.head, nil }
+func (f *fakeChain) RotationsAt(context.Context, string, [32]byte) (uint64, error) { return 0, nil }
 func (f *fakeChain) HeaderNumberAt(context.Context, string) (uint64, error) {
 	return f.number, nil
 }
+
+// ChainTimeAt is the chain's clock for these tests: a fixed instant, so a view is not stale by the clock.
+func (f *fakeChain) ChainTimeAt(context.Context, string) (time.Time, error) {
+	return time.Now(), nil
+}
 func (f *fakeChain) ReplicaLeasesAt(context.Context, string, [32]byte, [32]byte) ([]uint64, bool, error) {
+	if f.noGroup {
+		return nil, false, nil
+	}
 	return []uint64{7}, true, nil
 }
 func (f *fakeChain) FinalizedLeaseFactsAt(context.Context, string, uint64) (blockchainbridge.LeaseFacts, bool, error) {
-	return blockchainbridge.LeaseFacts{Provider: f.provider, Consumer: f.consumer, Active: true, End: 2000}, true, nil
+	return blockchainbridge.LeaseFacts{Provider: f.provider, Consumer: f.consumer, Active: !f.ended, End: 2000, Over: f.ended}, true, nil
 }
-func (f *fakeChain) PresentKeyAt(context.Context, string, [32]byte) ([32]byte, error) {
+func (f *fakeChain) PresentKeyAt(_ context.Context, _ string, account [32]byte) ([32]byte, error) {
 	var k [32]byte
+	if account == f.consumer && f.tenantPub != nil {
+		copy(k[:], f.tenantPub)
+		return k, nil
+	}
+	if account == f.consumer {
+		return account, nil // the consumer never changed its key
+	}
 	copy(k[:], f.pub)
 	return k, nil
 }
@@ -69,7 +90,7 @@ func newFixture(t *testing.T) *fixture {
 	provider[0], genesis[0], gwAccount[0] = 0x40, 0x6e, 0x0a
 	now := time.Now()
 	signed, err := gateway.SignLeaseRecord(priv, gateway.LeaseRecord{
-		Genesis: genesis, LeaseID: 7, Provider: provider, Port: 443,
+		Genesis: genesis, LeaseID: 7, Provider: provider, Port: 443, ContainerPort: 443,
 		KeyFingerprint: [32]byte{0x0f}, SignedAt: uint64(now.Unix()) - 10, Lifetime: 3600,
 		HostPort: "127.0.0.1:443",
 	})
@@ -163,5 +184,25 @@ func TestWithEverySettingADeclarationOpensTheRoute(t *testing.T) {
 	}
 	if routed := f.app.builder.Routed(); len(routed) != 1 || routed[0] != 7 {
 		t.Fatalf("routed %v, want [7]", routed)
+	}
+}
+
+// TestADeclarationFollowsTheKeyInForce: with the command's own readers, the consumer's new key opens the
+// route after a key change and the replaced key is refused.
+func TestADeclarationFollowsTheKeyInForce(t *testing.T) {
+	f := newFixture(t)
+	next, err := compositesig.GenerateKey(compositesig.Composite65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.chain.tenantPub = next.PublicKey()[:32]
+	d := gateway.IngressDeclaration{Label: "shop", Lease: 7, Port: 443, Genesis: f.genesis,
+		Gateway: f.gwAcct, Revision: 1, Expiry: 1500}
+	if code := f.post(t, d); code == http.StatusNoContent {
+		t.Fatal("a declaration of the replaced key was accepted")
+	}
+	f.tenant = next
+	if code := f.post(t, d); code != http.StatusNoContent {
+		t.Fatalf("a declaration of the key in force answered %d, want 204", code)
 	}
 }

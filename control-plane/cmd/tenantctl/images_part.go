@@ -109,7 +109,8 @@ func runPublishPart(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("read --list: %w", err)
 	}
 	var pushed struct {
-		Layers []imagelayers.LayerEntry `json:"layers"`
+		Layers            []imagelayers.LayerEntry `json:"layers"`
+		CanonicalManifest *imagelayers.LayerEntry  `json:"canonical_manifest"`
 	}
 	if err := json.Unmarshal(raw, &pushed); err != nil {
 		return fmt.Errorf("--list is not a push-layers list: %w", err)
@@ -130,6 +131,15 @@ func runPublishPart(args []string, stdout, stderr io.Writer) error {
 		}
 		names = append(names, layer.Objects[0])
 		digestOf[layer.Objects[0]] = layer.Digest
+	}
+	// The canonical manifest is one more object in the grant: the Agent reads it by its digest,
+	// from the same part as the layers (ADR-077, section 1).
+	if pushed.CanonicalManifest != nil {
+		if err := checkOneObject(pushed.CanonicalManifest.Digest, len(pushed.CanonicalManifest.Objects)); err != nil {
+			return err
+		}
+		names = append(names, pushed.CanonicalManifest.Objects[0])
+		digestOf[pushed.CanonicalManifest.Objects[0]] = pushed.CanonicalManifest.Digest
 	}
 	if len(names) > tenantobjects.MaxGrantBlobs {
 		return fmt.Errorf("a part names %d layers; the most one grant holds is %d", len(names), tenantobjects.MaxGrantBlobs)
@@ -177,15 +187,22 @@ func runPublishPart(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-
-	// The lease must be this tenant's, and the part goes to its provider.
-	leaseView, err := tenantobjects.Registry{RPC: rpc}.Lease(ctx, leaseID)
+	// The lease must be this tenant's, and the part goes to its provider. After a key change the wallet acts for the
+	// lease's account, read at the same finalized head as the lease (ADR-045 Amendment 12); the part is signed by the
+	// key in force.
+	head, err := client.FinalizedHead(ctx)
 	if err != nil {
 		return err
 	}
-	var consumer [32]byte
-	copy(consumer[:], consumerKey.Public().(ed25519.PublicKey))
-	if leaseView.Consumer != consumer {
+	account, err := client.AccountAt(ctx, head)
+	if err != nil {
+		return err
+	}
+	leaseView, err := tenantobjects.Registry{RPC: rpc}.LeaseAt(ctx, leaseID, head)
+	if err != nil {
+		return err
+	}
+	if leaseView.Consumer != account {
 		return fmt.Errorf("lease %d belongs to account %x, not to --wallet: no part made", leaseID, leaseView.Consumer)
 	}
 	if ttl <= 0 || ttl > tenantobjects.MaxGrantLifetime {
@@ -231,7 +248,7 @@ func runPublishPart(args []string, stdout, stderr io.Writer) error {
 	}
 	defer func() {
 		for i := range objects {
-			objects[i].Key.Zero()
+			objects[i].Zero()
 		}
 	}()
 	if len(objects) != len(names) {
@@ -271,11 +288,16 @@ func runPublishPart(args []string, stdout, stderr io.Writer) error {
 		if !ok {
 			return fmt.Errorf("the grant names object %q, which is not in --list", object.Name)
 		}
+		// The part has one blob and one key a layer, for every node it names.
+		blob, dataKey, ok := object.Shared()
+		if !ok {
+			return fmt.Errorf("object %q has a different ciphertext on each holder, which a layer part cannot carry", object.Name)
+		}
 		part.Layers = append(part.Layers, wireLayer{
 			Digest:   digest,
-			Blob:     hex.EncodeToString(object.BlobID[:]),
+			Blob:     hex.EncodeToString(blob[:]),
 			ObjectID: hex.EncodeToString(object.ObjectID[:]),
-			Key:      hex.EncodeToString(object.Key[:]),
+			Key:      hex.EncodeToString(dataKey[:]),
 			Size:     object.Size,
 		})
 	}

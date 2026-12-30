@@ -36,11 +36,11 @@ func (s *Store) GetRange(ctx context.Context, object Object, offset, length uint
 	if s.root == nil || s.dialer == nil {
 		return nil, errors.New("tenantobjects: get needs the secrets root and the storage key")
 	}
-	e, id, err := s.entry(object.Name)
+	e, err := s.entry(object.Name)
 	if err != nil {
 		return nil, err
 	}
-	if !bytes.Equal(object.BlobID, id[:]) {
+	if !bytes.Equal(object.Version, e.version()) {
 		return nil, ErrObjectChanged
 	}
 	if length == 0 || offset >= e.Size || length > e.Size-offset {
@@ -54,8 +54,13 @@ func (s *Store) GetRange(ctx context.Context, object Object, offset, length uint
 
 	var failed []NodeFailure
 	at, end := offset, offset+length
-	for _, holder := range e.Holders {
-		at, err = s.downloadRange(ctx, holder, e, id, key, at, end, sink)
+	for i, holder := range e.Holders {
+		copyKey, keyErr := e.copyKey(key, i)
+		if keyErr != nil {
+			return failed, keyErr
+		}
+		at, err = s.downloadRange(ctx, holder, e, e.blobID(i), copyKey, at, end, sink)
+		copyKey.Zero()
 		if err == nil {
 			return failed, nil
 		}

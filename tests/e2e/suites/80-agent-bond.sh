@@ -59,7 +59,7 @@ export E2E_REPO_ROOT="$repo_root"
 ensure_shared_binaries
 require_stack_up postgres redis blockchain-node control-plane provider-agent
 
-substrate_rpc_url="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
+substrate_rpc_url="${SUBSTRATE_RPC_URL:-http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)}"
 
 # --- row 1: the funding script refuses a foreign chain spec (test 7) -------
 # A fake JSON-RPC chain that answers system_health (so the script's health
@@ -142,13 +142,7 @@ account="$(cd "$work_dir" && "$E2E_BIN_DIR/agent-cli" account)"
 # point), and an off-mode Agent bonding through join is exactly the
 # promise this row carries. Every sed is grep-verified (the
 # start_chain_mode_agent discipline): a config drift fails loudly here.
-(
-  cd "$work_dir"
-  sed -i "s/^  source: light_client$/  source: operator_node/" config.yaml
-  sed -i "s|^  operator_node_endpoint: ''$|  operator_node_endpoint: '$substrate_rpc_url'|" config.yaml
-  grep -q "^  source: operator_node$" config.yaml || { echo "config.yaml: chain source was not flipped" >&2; exit 1; }
-  grep -q "^  operator_node_endpoint: '$substrate_rpc_url'$" config.yaml || { echo "config.yaml: operator endpoint was not set" >&2; exit 1; }
-)
+set_agent_chain_source "$work_dir" operator_node || fail "could not point the suite agent at the dev node"
 
 # Fund through the REAL script against the LIVE dev chain: the chain-spec
 # guard's positive control (the script must accept openinfra-dev) and
@@ -158,6 +152,7 @@ fund_output="$("$repo_root/deployments/scripts/fund-dev-providers.sh" "$account:
 grep -q "chain spec guard passed" <<<"$fund_output" || fail "the funding script did not pass its own chain-spec guard: $fund_output"
 grep -q "funded" <<<"$fund_output" || fail "the funding script did not report funding: $fund_output"
 log "Row 2a passed: the funding script funded $account against the live dev chain"
+register_cleanup "withdraw_agent_offer \"$work_dir\""
 
 # ADR-049 Amendment 3: the Control Plane verifies nothing. The Agent registers
 # with its OWN key, then the validators verify the provider through a governance

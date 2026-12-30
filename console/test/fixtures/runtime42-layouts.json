@@ -1,0 +1,164 @@
+{
+  "specVersion": 42,
+  "source": "sdk/metadata/runtime-metadata.hex",
+  "items": {
+    "Reputation.ReputationVectors": {
+      "hashers": [
+        "Blake2_128Concat"
+      ],
+      "value": {
+        "composite": [
+          {
+            "name": "compute",
+            "type": "U32"
+          },
+          {
+            "name": "storage",
+            "type": "U32"
+          },
+          {
+            "name": "network",
+            "type": "U32"
+          },
+          {
+            "name": "availability",
+            "type": "U32"
+          },
+          {
+            "name": "reliability",
+            "type": "U32"
+          },
+          {
+            "name": "global",
+            "type": "U32"
+          }
+        ]
+      }
+    },
+    "ProviderRegistry.ProviderBonds": {
+      "hashers": [
+        "Blake2_128Concat"
+      ],
+      "value": {
+        "composite": [
+          {
+            "name": "stake",
+            "type": "U64"
+          },
+          {
+            "name": "status",
+            "type": {
+              "variant": [
+                {
+                  "name": "Active",
+                  "index": 0,
+                  "fields": []
+                },
+                {
+                  "name": "Exiting",
+                  "index": 1,
+                  "fields": [
+                    {
+                      "name": "available_at",
+                      "type": "U32"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "Rewards.RewardBalances": {
+      "hashers": [
+        "Blake2_128Concat"
+      ],
+      "value": "U64"
+    },
+    "Lease.Leases": {
+      "hashers": [
+        "Blake2_128Concat"
+      ],
+      "value": {
+        "composite": [
+          {
+            "name": "provider",
+            "type": {
+              "composite": [
+                {
+                  "name": null,
+                  "type": {
+                    "array": 32,
+                    "of": "2"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "consumer",
+            "type": {
+              "composite": [
+                {
+                  "name": null,
+                  "type": {
+                    "array": 32,
+                    "of": "2"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "resource_hash",
+            "type": {
+              "array": 32,
+              "of": "2"
+            }
+          },
+          {
+            "name": "start",
+            "type": "U32"
+          },
+          {
+            "name": "end",
+            "type": "U32"
+          },
+          {
+            "name": "state",
+            "type": {
+              "variant": [
+                {
+                  "name": "Created",
+                  "index": 0,
+                  "fields": []
+                },
+                {
+                  "name": "Active",
+                  "index": 1,
+                  "fields": []
+                },
+                {
+                  "name": "Completed",
+                  "index": 2,
+                  "fields": []
+                },
+                {
+                  "name": "Expired",
+                  "index": 3,
+                  "fields": []
+                },
+                {
+                  "name": "Disputed",
+                  "index": 4,
+                  "fields": []
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  }
+}

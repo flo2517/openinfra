@@ -62,6 +62,19 @@ func SignIngressFrame(key ed25519.PrivateKey, genesis [32]byte, leaseID uint64, 
 	return append(frame, sealed...)
 }
 
+// ingressSealDomain separates the sealed declaration from every other seal (section 3a).
+const ingressSealDomain = "openinfra/ingress-declaration-seal/v1\x00"
+
+// IngressSealInfo is the info a declaration is sealed with: the domain, the genesis, the lease
+// and the slot. The Agent opens it with the same bytes (agent-chain ingress_slots::seal_info).
+func IngressSealInfo(genesis [32]byte, leaseID uint64, slot uint8) []byte {
+	info := make([]byte, 0, len(ingressSealDomain)+32+8+1)
+	info = append(info, ingressSealDomain...)
+	info = append(info, genesis[:]...)
+	info = binary.LittleEndian.AppendUint64(info, leaseID)
+	return append(info, slot)
+}
+
 // ParseIngressFrame reads the header of an ingress frame without checking its signature.
 func ParseIngressFrame(frame []byte) (scheme walletlogin.Scheme, signature []byte, parsed IngressFrame, ok bool) {
 	if len(frame) <= IngressFrameHeaderLen {

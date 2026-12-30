@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Suite 82: the ADR-069 gateway, first request. Scope of this file as written:
-#   check 1 (off by default) runs here: the gateway binary without --enable listens on
-#   nothing and exits 0, and --enable without its required flags is refused before any
-#   listener starts.
-# NOT written yet, so this suite does not cover them: checks 2 to 9 of
-# /mnt/project-files/gateway-g1/G1-STATUS.md (publish, signed read, budgets, address,
-# challenge, end of lease, mailbox outage, chain-read 503). They need the gateway pallet
-# on the chain and the full stack, which is not on main.
+#   check 1 (off by default): the gateway binary without --enable listens on nothing, exits 0 and
+#   says it is off; --enable without its required flags is refused before any listener starts.
+#   checks 2 to 6, 8 and 9 run on the full stack: the Agent signs the record of a lease and the
+#   mailbox stores it (2); a registered gateway reads it with a signed GET (3); unregistered and
+#   wrong-key gateways get 404 after a good read (4, 5); a block outside the window is refused (6);
+#   a stopped workload's record stops being served (8); the refusals look the same (9).
+#   Check 7 of this file (a lease whose consumer is the wallet, with a running gateway intake) is
+#   not written here. Suite 102 covers it: its steps 2, 4 and 6 to 8 use a wallet-consumer lease
+#   and the gateway intake, and its requests go through the gateway.
 set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 export E2E_REPO_ROOT="$repo_root"
@@ -95,15 +97,31 @@ submit_output="$(OPENINFRA_API_KEY="$api_key" "$E2E_BIN_DIR/workloadctl" submit 
 workload_id="$(sed -n 's/^workload_id: //p' <<<"$submit_output")"
 [[ "$workload_id" =~ ^[0-9a-f-]{36}$ ]] || fail "submit did not return a workload_id"
 
-# The lease the workload was given, and its RUNNING state.
+# The lease the workload was given, and its RUNNING state: the API's own state name, exactly. The
+# loop stops early when the Agent rejects the deploy (AGENT_DEPLOY_FAILED), and says why.
 lease_id=""
+state=""
+error_code=""
 for _ in $(seq 60); do
   out="$(OPENINFRA_API_KEY="$api_key" "$E2E_BIN_DIR/workloadctl" get "$workload_id" 2>/dev/null || true)"
   lease_id="$(sed -n 's/^lease_id: //p' <<<"$out")"
-  if [[ "$(sed -n 's/^state: //p' <<<"$out")" == *RUNNING* && "$lease_id" =~ ^[0-9]+$ ]]; then break; fi
+  state="$(sed -n 's/^state: //p' <<<"$out")"
+  error_code="$(sed -n 's/^error_code: //p' <<<"$out")"
+  if [[ "$state" == "WORKLOAD_STATE_RUNNING" && "$lease_id" =~ ^[0-9]+$ ]]; then break; fi
+  if [[ "$error_code" == "AGENT_DEPLOY_FAILED" ]]; then
+    # The Control Plane's own log has the Agent's error text; the workload API does not.
+    refusal="$(registry_refusal "$workload_id")"
+    if [[ -n "$refusal" ]]; then
+      fail "the registry refused the Agent's image pull (an anonymous pull rate limit, not a product fault): the workload $workload_id stays $state with AGENT_DEPLOY_FAILED on lease $lease_id; last Control Plane line: $refusal"
+    fi
+    fail "the Agent rejected the deployment of workload $workload_id (state $state, error_code AGENT_DEPLOY_FAILED, lease ${lease_id:-none}); the Control Plane log has the Agent's error"
+  fi
   sleep 5
 done
-[[ "$lease_id" =~ ^[0-9]+$ ]] || { tail -n 60 "$agent_log" >&2; fail "the workload never reached RUNNING with a lease"; }
+if [[ "$state" != "WORKLOAD_STATE_RUNNING" || ! "$lease_id" =~ ^[0-9]+$ ]]; then
+  tail -n 60 "$agent_log" >&2
+  fail "the workload did not reach RUNNING with a lease within 300 s (last state: ${state:-none}, lease: ${lease_id:-none}, error_code: ${error_code:-none})"
+fi
 log "workload $workload_id is RUNNING on lease $lease_id"
 
 # Check 2: the Agent signs the lease's record and the mailbox stores it.

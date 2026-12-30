@@ -63,7 +63,9 @@
 //! next to that package's other runtime-generated fixtures (the
 //! metadata blobs, spec-hash-v2.json). Same mechanism, same env var,
 //! same both-sides pinning -- the Go half is blockchainbridge's
-//! resourcemarket golden test.
+//! resourcemarket golden test. `governance-history.json` (ADR-049 Amendment
+//! 7) and `runtime-names.json`, which that package also embeds, work the
+//! same way.
 
 use super::*;
 use codec::Encode;
@@ -642,6 +644,209 @@ fn map_prefix_names_match_the_runtime_declarations() {
              same change as any rename, and update this check's pattern"
         );
     }
+}
+
+/// Compares `generated` with a committed text file, or rewrites the file
+/// when the regeneration variable is set.
+fn check_text_fixture(path: &Path, generated: &str) {
+    if std::env::var("OPENINFRA_REGENERATE_RUNTIME_FIXTURES").is_ok() {
+        std::fs::write(path, generated).expect("write the fixture");
+        return;
+    }
+    let committed = std::fs::read_to_string(path).unwrap_or_default();
+    assert!(
+        committed == generated,
+        "{} is not what the runtime gives: if the change is intentional, regenerate it \
+         (OPENINFRA_REGENERATE_RUNTIME_FIXTURES=1 cargo test -p openinfra-runtime \
+         golden_fixtures) and update the Go reader in the same change",
+        path.display()
+    );
+}
+
+/// `runtime-names.json`: the name of every pallet, call and pallet error by its
+/// index, for readers that show a proposal or an error to people.
+#[test]
+fn runtime_names_match_the_committed_file() {
+    use scale_info::{form::MetaForm, TypeDef, TypeInfo, Variant};
+
+    // Each variant of the outer enum is a pallet; its one field is that
+    // pallet's own enum.
+    fn variants<T: TypeInfo>() -> Vec<Variant<MetaForm>> {
+        match T::type_info().type_def {
+            TypeDef::Variant(outer) => outer.variants,
+            _ => panic!("the runtime's outer type is an enum"),
+        }
+    }
+    fn names(pallet: &Variant<MetaForm>) -> String {
+        let inner = match pallet.fields[0].ty.type_info().type_def {
+            TypeDef::Variant(inner) => inner.variants,
+            _ => panic!("{}'s type is an enum", pallet.name),
+        };
+        inner
+            .iter()
+            .map(|v| format!("\"{}\": \"{}\"", v.index, v.name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    let mut pallets = std::collections::BTreeMap::<u8, (&str, String, String)>::new();
+    for pallet in variants::<RuntimeCall>() {
+        pallets.entry(pallet.index).or_default().0 = pallet.name;
+        pallets.entry(pallet.index).or_default().1 = names(&pallet);
+    }
+    for pallet in variants::<RuntimeError>() {
+        pallets.entry(pallet.index).or_default().0 = pallet.name;
+        pallets.entry(pallet.index).or_default().2 = names(&pallet);
+    }
+    let lines: Vec<_> = pallets
+        .iter()
+        .map(|(index, (name, calls, errors))| {
+            format!(
+                "  \"{index}\": {{\"name\": \"{name}\",\n    \"calls\": {{{calls}}},\n    \
+                 \"errors\": {{{errors}}}}}"
+            )
+        })
+        .collect();
+    check_text_fixture(
+        &control_plane_fixture_dir().join("../runtime-names.json"),
+        &format!("{{\n{}\n}}\n", lines.join(",\n")),
+    );
+}
+
+/// `governance-history.json`: the storage of `pallet-governance` with live
+/// proposals and one ended proposal of each kind, keys and values as a node
+/// returns them. The Go reader is run against it.
+#[test]
+fn governance_history_fixture_matches_the_committed_file() {
+    use frame_support::BoundedVec;
+    use pallet_governance::{EndedProposal, Proposal, ProposalOutcome, ProposalStatus};
+    use polkadot_sdk::{sp_io, sp_runtime::traits::Hash};
+
+    let account = |seed: u8| interface::AccountId::from([seed; 32]);
+    let mut ext = sp_io::TestExternalities::default();
+    ext.execute_with(|| {
+        let verify = RuntimeCall::ProviderRegistry(pallet_provider_registry::Call::set_status {
+            provider: account(9),
+            status: pallet_provider_registry::ProviderStatus::Verified,
+        })
+        .encode();
+        let hash = |call: &[u8]| <Runtime as frame_system::Config>::Hashing::hash(call);
+        let live = |created_at, status, votes: Vec<(interface::AccountId, bool)>| Proposal {
+            proposer: account(1),
+            call: BoundedVec::try_from(verify.clone()).unwrap(),
+            call_hash: hash(&verify),
+            created_at,
+            status,
+            votes: BoundedVec::try_from(votes).unwrap(),
+        };
+        // Made before the last upgrade, open, and approved.
+        pallet_governance::RuntimeSince::<Runtime>::put(5_000);
+        pallet_governance::NextProposalId::<Runtime>::put(12);
+        for (id, proposal) in [
+            (8, live(4_900, ProposalStatus::Voting, vec![])),
+            (
+                10,
+                live(
+                    9_000,
+                    ProposalStatus::Voting,
+                    vec![(account(1), true), (account(2), false)],
+                ),
+            ),
+            (
+                11,
+                live(
+                    9_100,
+                    ProposalStatus::Approved {
+                        executable_at: 38_000,
+                        expires_at: 66_800,
+                    },
+                    vec![(account(1), true), (account(2), true), (account(3), true)],
+                ),
+            ),
+        ] {
+            pallet_governance::Proposals::<Runtime>::insert(id, proposal);
+        }
+
+        let upgrade = RuntimeCall::System(frame_system::Call::authorize_upgrade {
+            code_hash: [7; 32].into(),
+        })
+        .encode();
+        let admit = RuntimeCall::Governance(pallet_governance::Call::admit_validator {
+            validator: account(4),
+        })
+        .encode();
+        let ended = |slot: (bool, u32), id: u32, call: &[u8], outcome, votes: (u32, u32)| {
+            pallet_governance::EndedProposals::<Runtime>::insert(
+                slot,
+                EndedProposal {
+                    proposal_id: id,
+                    call_index: [call[0], call[1]],
+                    call_hash: hash(call),
+                    outcome,
+                    approvals: votes.0,
+                    rejections: votes.1,
+                    created_at: 100 + id,
+                    ended_at: 1_000 + id,
+                },
+            );
+        };
+        let failed = |error| ProposalOutcome::Failed {
+            as_root: false,
+            error,
+        };
+        let refused = pallet_governance::Error::<Runtime>::AlreadyAdmitted.into();
+        ended(
+            (true, 0),
+            0,
+            &verify,
+            ProposalOutcome::Executed { as_root: false },
+            (3, 1),
+        );
+        ended(
+            (true, 1),
+            1,
+            &upgrade,
+            ProposalOutcome::Executed { as_root: true },
+            (4, 0),
+        );
+        ended((true, 2), 2, &admit, failed(refused), (3, 0));
+        ended(
+            (true, 3),
+            3,
+            &admit,
+            failed(sp_runtime::DispatchError::BadOrigin),
+            (3, 0),
+        );
+        ended(
+            (true, 4),
+            4,
+            &verify,
+            failed(sp_runtime::DispatchError::Token(
+                sp_runtime::TokenError::Frozen,
+            )),
+            (3, 0),
+        );
+        ended((true, 5), 5, &verify, ProposalOutcome::Expired, (3, 0));
+        ended((false, 0), 6, &verify, ProposalOutcome::Expired, (1, 2));
+        ended((false, 1), 7, &admit, ProposalOutcome::Outdated, (0, 0));
+        // 300 approved ones ended in all: older results were overwritten.
+        pallet_governance::EndedProposalCount::<Runtime>::insert(true, 300);
+        pallet_governance::EndedProposalCount::<Runtime>::insert(false, 2);
+    });
+
+    let prefix = map_prefix(b"Governance", b"");
+    ext.commit_all().expect("no open transaction");
+    let backend = ext.as_backend();
+    let pairs = polkadot_sdk::sp_state_machine::Backend::pairs(&backend, Default::default())
+        .expect("in memory")
+        .map(|pair| pair.expect("in memory"))
+        .filter(|(key, _)| key.starts_with(&prefix[..16]))
+        .map(|(key, value)| format!("  \"0x{}\": \"0x{}\"", hex(&key), hex(&value)))
+        .collect::<Vec<_>>();
+    check_text_fixture(
+        &control_plane_fixture_dir().join("governance-history.json"),
+        &format!("{{\n{}\n}}\n", pairs.join(",\n")),
+    );
 }
 
 fn hex(bytes: &[u8]) -> String {

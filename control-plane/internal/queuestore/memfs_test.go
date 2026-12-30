@@ -302,3 +302,17 @@ func (e memEntry) Type() fs.FileMode { return memInfo{dir: e.dir}.Mode().Type() 
 func (e memEntry) Info() (fs.FileInfo, error) {
 	return memInfo{name: e.name, size: e.size, dir: e.dir}, nil
 }
+
+// Rename moves a file within the in-memory file system. The move is one step, so a
+// crash either keeps the old name or shows the new one, as a rename does.
+func (m *memFS) Rename(oldpath, newpath string) error {
+	oldpath, newpath = filepath.Clean(oldpath), filepath.Clean(newpath)
+	f, ok := m.files[oldpath]
+	if !ok {
+		return pathErr("rename", oldpath, os.ErrNotExist)
+	}
+	m.tick()
+	delete(m.files, oldpath)
+	m.files[newpath] = f
+	return nil
+}

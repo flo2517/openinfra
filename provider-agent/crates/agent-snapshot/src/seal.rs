@@ -13,7 +13,7 @@ use std::io::{self, Write};
 pub const BLOCK_SIZE: usize = 4096;
 pub const BLOCKS_PER_CHUNK: usize = 256;
 const TAG_LEN: usize = 16;
-const SEALED_BLOCK: usize = BLOCK_SIZE + TAG_LEN;
+pub const SEALED_BLOCK: usize = BLOCK_SIZE + TAG_LEN;
 const DOMAIN_LEAF: &[u8] = b"openinfra-snapshot-leaf-v1\0";
 const DOMAIN_NODE: &[u8] = b"openinfra-snapshot-node-v1\0";
 const DOMAIN_ROOT: &[u8] = b"openinfra-snapshot-root-v1\0";

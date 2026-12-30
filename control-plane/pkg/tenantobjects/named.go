@@ -221,10 +221,36 @@ func (s *Store) DeleteNamed(ctx context.Context, address NodeAddress, names []st
 	return deleted, report(nil)
 }
 
+// listingsPerMinute is the node's budget of listings per storage key. A listing page counts, so the
+// check paces its pages in windows of this size (SG28b).
+const listingsPerMinute = 10
+
 // CheckNamedIDs checks, before anything is deleted, that the node holds the bytes the tenant has for
 // each name: want maps an object name to the blob id of its local bytes. A name the node lists with
 // another id is an error; a name the node does not list is left for the deletion to report (SG28).
+// It waits between windows of listings with time.Sleep.
 func (s *Store) CheckNamedIDs(ctx context.Context, address NodeAddress, want map[string]Hash) error {
+	return s.CheckNamedIDsPaced(ctx, address, want, func(d time.Duration) error {
+		time.Sleep(d)
+		return nil
+	})
+}
+
+// CheckNamedIDsPaced is CheckNamedIDs with the wait between windows given: after listingsPerMinute
+// listings it calls wait with a minute and starts a new window (SG28b). A check that cannot finish
+// returns an error, and the caller deletes nothing.
+func (s *Store) CheckNamedIDsPaced(ctx context.Context, address NodeAddress, want map[string]Hash, wait func(time.Duration) error) error {
+	used := 0
+	list := func(prefix, startAfter string) (NamedPage, error) {
+		if used == listingsPerMinute {
+			if err := wait(time.Minute); err != nil {
+				return NamedPage{}, err
+			}
+			used = 0
+		}
+		used++
+		return s.ListNamed(ctx, address, prefix, startAfter)
+	}
 	prefixes := map[string]bool{}
 	for name := range want {
 		prefixes[name[:strings.LastIndex(name, "/")+1]] = true
@@ -232,7 +258,7 @@ func (s *Store) CheckNamedIDs(ctx context.Context, address NodeAddress, want map
 	for _, prefix := range slices.Sorted(maps.Keys(prefixes)) {
 		startAfter := ""
 		for {
-			page, err := s.ListNamed(ctx, address, prefix, startAfter)
+			page, err := list(prefix, startAfter)
 			if err != nil {
 				return fmt.Errorf("check the names of %s on %s: %w", prefix, address, err)
 			}

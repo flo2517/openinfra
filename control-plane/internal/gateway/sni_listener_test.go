@@ -559,3 +559,41 @@ func TestAConcurrentSecondServeIsRefused(t *testing.T) {
 		t.Fatalf("second Serve err = %v; want ErrAlreadyServing", err)
 	}
 }
+
+// A lease dropped while an SNI connection is open closes it at once, like a plain connection:
+// the SNI path tracks its connections on the gateway, so a drop reaches them.
+func TestSNILeaseDropClosesTheConnection(t *testing.T) {
+	clk := &clock{now: time.Unix(1_700_000_000, 0)}
+	a := startSNIReplica(t, "a")
+	l := startSNI(t, SNIConfig{})
+	gw := sniGateway(t, a, clk)
+	if err := l.SetRoute("a.example.test", gw); err != nil {
+		t.Fatal(err)
+	}
+	c, err := net.DialTimeout("tcp", l.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+	raw := clientHelloFor("a.example.test")
+	if _, err := c.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 64)
+	if n, err := io.ReadAtLeast(c, buf, 1); err != nil || string(buf[:n]) != "a:"+string(raw[:5]) {
+		t.Fatalf("live connection: got %q, %v", buf[:n], err)
+	}
+
+	start := time.Now()
+	if closed := gw.Forget(1); closed != 1 {
+		t.Fatalf("Forget closed %d connections; want 1", closed)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := c.Read(buf); err == nil || isTimeout(err) {
+		t.Fatalf("the dropped lease's SNI connection is still open (err %v)", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("the lease drop took %v to cut the connection", time.Since(start))
+	}
+}

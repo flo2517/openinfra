@@ -1,0 +1,6 @@
+{
+  "note": "Shared vector for the version 2 declaration (ADR-069 section 8). signed_sha256 is the hash of fields 1 to 10 for the sample declaration; sealed_len is fields 1 to 11. h_hex is the record hash (ADR-082 Amendment 1) for the same name, key and salt, with genesis bytes 00..1f.",
+  "signed_sha256": "5b6e90152bf8aff88c332f90d921a38dda06a1931d5a35425ee22eaa34e82a5f",
+  "sealed_len": 5521,
+  "h_hex": "1e0fe745510abe0e61604ad452ee5bf4e497e8824b55c5b9f97684644c0bce37"
+}

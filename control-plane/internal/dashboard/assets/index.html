@@ -87,11 +87,14 @@
       <div class="table-wrap" role="region" tabindex="0" aria-label="Mes workloads (zone défilable)"><table><caption class="sr-only">Mes workloads, les plus récents en premier</caption><thead><tr><th scope="col">Workload</th><th scope="col">État</th><th scope="col">Image</th><th scope="col">CPU</th><th scope="col">RAM</th><th scope="col">Stockage</th><th scope="col">Erreur</th><th scope="col">Action</th></tr></thead><tbody id="tenant-workloads"></tbody></table></div>
     </section>
     <section class="panel" id="governance-panel">
-      <div class="panel-head"><div><span class="eyebrow">GOVERNANCE</span><h2>Propositions vivantes et votes</h2></div><button id="governance-refresh" type="button">Actualiser</button></div>
-      <p class="muted">Lu sur l'état finalisé de la chaîne. <span id="governance-closed-note">—</span></p>
+      <div class="panel-head"><div><span class="eyebrow">GOVERNANCE</span><h2>Propositions de gouvernance</h2></div><button id="governance-refresh" type="button">Actualiser</button></div>
+      <p class="muted">Lu sur l'état finalisé de la chaîne. <span id="governance-note">—</span></p>
       <div id="governance-warning" class="warning" role="alert" hidden></div>
       <p id="governance-scan" class="muted" role="status" aria-live="polite"></p>
-      <div class="table-wrap" role="region" tabindex="0" aria-label="Propositions de gouvernance vivantes et leurs votes (zone défilable)"><table><caption class="sr-only">Propositions de gouvernance encore vivantes, les plus récentes en premier, avec leur statut, leur appel, leurs votes et leur fenêtre d'exécution</caption><thead><tr><th scope="col">Proposition</th><th scope="col">Statut</th><th scope="col">Appel</th><th scope="col">Votes</th><th scope="col">Fenêtre d'exécution</th></tr></thead><tbody id="governance-rows"></tbody></table></div>
+      <h3>Propositions vivantes</h3>
+      <div class="table-wrap" role="region" tabindex="0" aria-label="Propositions de gouvernance vivantes et leurs votes (zone défilable)"><table><caption class="sr-only">Propositions de gouvernance encore vivantes, les plus récentes en premier, avec leur étape, leur appel, leurs votes et leurs blocs</caption><thead><tr><th scope="col">Proposition</th><th scope="col">Étape</th><th scope="col">Appel</th><th scope="col">Votes</th><th scope="col">Blocs</th></tr></thead><tbody id="governance-rows"></tbody></table></div>
+      <h3>Propositions terminées</h3>
+      <div class="table-wrap" role="region" tabindex="0" aria-label="Propositions de gouvernance terminées et leur résultat (zone défilable)"><table><caption class="sr-only">Propositions terminées, les plus récentes en premier, avec leur résultat</caption><thead><tr><th scope="col">Proposition</th><th scope="col">Résultat</th><th scope="col">Appel</th><th scope="col">Votes</th><th scope="col">Blocs</th></tr></thead><tbody id="governance-ended-rows"></tbody></table></div>
     </section>
     <section class="panel"><div class="panel-head"><div><span class="eyebrow">WORKLOADS</span><h2>Orchestration durable</h2></div></div>
       <div class="table-wrap" role="region" tabindex="0" aria-label="Nombre de workloads par état (zone défilable)"><table><caption class="sr-only">Nombre de workloads par état</caption><thead><tr><th scope="col">État</th><th scope="col">Nombre</th></tr></thead><tbody id="workloads"></tbody></table></div>
@@ -118,16 +121,12 @@
       <div class="table-wrap" role="region" tabindex="0" aria-label="Rounds ouverts et file de challenges (zone défilable)"><table><caption class="sr-only">Rounds de challenge encore ouverts pour le provider recherché, par dimension</caption><thead><tr><th scope="col">Dimension</th><th scope="col">Round</th><th scope="col">Soumissions</th><th scope="col">Quorum</th><th scope="col">En attente</th><th scope="col">Comité</th><th scope="col">Détail des soumissions</th></tr></thead><tbody id="rounds-rows"></tbody></table></div>
     </section>
     <section class="panel" id="provider-onchain-panel">
-      <div class="panel-head"><div><span class="eyebrow">PROVIDER · ON-CHAIN</span><h2>Gains et preuves de disponibilité</h2></div></div>
-      <p class="muted">Chargé avec le même identifiant de provider que les tableaux ci-dessus. Points de récompense (pallet-rewards) et dernière preuve de disponibilité soumise (pallet-availability), lus au même bloc finalisé. « Lecture indisponible » n'est pas « zéro » : une source illisible le dit.</p>
+      <div class="panel-head"><div><span class="eyebrow">PROVIDER · ON-CHAIN</span><h2>Gains</h2></div></div>
+      <p class="muted">Chargé avec le même identifiant de provider que les tableaux ci-dessus. Points de récompense (pallet-rewards), lus au dernier bloc finalisé. « Lecture indisponible » n'est pas « zéro » : une source illisible le dit.</p>
       <div id="onchain-warning" class="warning" role="alert" hidden></div>
       <dl class="cards">
         <div><dt>Points de récompense</dt><dd><strong id="onchain-points">—</strong><small>pallet-rewards</small></dd></div>
-        <div><dt>Disponibilité prouvée</dt><dd><strong id="onchain-availability">—</strong><small>dernière preuve</small></dd></div>
-        <div><dt>Échantillons</dt><dd><strong id="onchain-samples">—</strong><small>réussis / total</small></dd></div>
-        <div><dt>Séquence</dt><dd><strong id="onchain-sequence">—</strong><small id="onchain-observed">—</small></dd></div>
       </dl>
-      <p class="muted">Empreinte de la charge attestée : <code id="onchain-hash">—</code></p>
     </section>
     <section class="panel"><div class="panel-head"><div><span class="eyebrow">PROVIDERS</span><h2>État du réseau</h2></div><button id="refresh" type="button">Actualiser</button></div>
       <div id="warning" class="warning" role="alert" hidden></div>

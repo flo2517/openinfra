@@ -106,6 +106,9 @@ func (f *roundSeedFakeChain) handler(t *testing.T) http.Handler {
 			return
 		}
 		switch request.Method {
+		case "system_accountNextIndex":
+			writeRPC(t, w, request.ID, uint64(0), nil)
+			return
 		case "state_getStorage":
 			var key, blockHash string
 			if len(request.Params) >= 2 {

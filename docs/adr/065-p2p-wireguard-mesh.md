@@ -105,6 +105,7 @@ There is no relay and no NAT traversal beyond WireGuard's own endpoint roaming a
 ### 8. Changes to the Agent's chain scope (extends ADR-044 §2)
 
 - Reads, finalized only: `pallet-mesh` membership and keys, `pallet-provider-registry::EncryptionKeys` of peer providers, `pallet-scheduling::DeliveryLocators`.
+  Also `Keys.CurrentKey` (ADR-049 Amendment 6), which Amendment 2 adds to this list: the present signing key of this provider and of each peer's provider.
 - Writes, signed by the provider key: `publish_mesh_key`, only for leases naming this provider. Fees follow ADR-046.
 
 ### 9. Rollout and rollback (ADR-012 §7)

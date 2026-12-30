@@ -280,7 +280,8 @@ pub fn binding_from_record(
     record_key: Option<&[u8]>,
     volume_uuid: Option<&str>,
 ) -> Option<TenantBinding> {
-    let lease_id: u64 = lease_id.parse().ok()?;
+    // Only the canonical spelling: no sign, no space, no leading zero.
+    let lease_id = crate::discovery::parse_lease_id(lease_id)?;
     let consumer = tenant?;
     let tenant_key = binding_key(record_key)?;
     let uuid = volume_uuid.filter(|u| is_canonical_uuid(u))?;

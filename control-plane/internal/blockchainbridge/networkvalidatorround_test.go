@@ -532,7 +532,7 @@ func TestRoundLengthFromMetadataParsesRealRuntimeMetadata(t *testing.T) {
 func TestMinQuorumFromMetadataMatchesTheRuntime(t *testing.T) {
 	for _, version := range []uint32{14, 15, 16} {
 		blob := readTestdataFixture(t, fmt.Sprintf("metadata-v%d.bin", version))
-		got, err := constantFromMetadata(blob[5:], version, minQuorumConstantName)
+		got, err := constantFromMetadata(blob[5:], version, networkValidatorPalletName, minQuorumConstantName)
 		if err != nil {
 			t.Fatalf("v%d: constantFromMetadata: %v", version, err)
 		}

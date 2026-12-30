@@ -11,6 +11,7 @@ docker compose --env-file "$env_file" -f "$compose_file" config --quiet
 rendered=$(docker compose --env-file "$env_file" -f "$compose_file" config)
 grep -q 'target: /var/lib/openinfra-agent' <<<"$rendered"
 grep -q 'DOCKER_HOST: tcp://docker-socket-proxy:2375' <<<"$rendered"
+grep -q 'VOLUMES: "1"' <<<"$rendered"
 grep -q 'name: openinfra_docker-executor' <<<"$rendered"
 grep -q 'internal: true' <<<"$rendered"
 if sed -n '/provider-agent:/,/^[^ ]/p' "$compose_file" | grep -q '/var/run/docker.sock'; then

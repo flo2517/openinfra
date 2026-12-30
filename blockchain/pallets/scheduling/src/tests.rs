@@ -107,7 +107,7 @@ struct FakeState {
     /// states along pallet-lease's transition table to exercise the
     /// gate.
     lease_states: std::collections::HashMap<u64, pallet_openinfra_lease::LeaseState>,
-    closed_leases: Vec<u64>,
+    closed_leases: Vec<(u64, pallet_openinfra_lease::EndReason)>,
     cancelled_leases: Vec<u64>,
     /// ADR-054: offered GPUs and the reserved ones.
     gpus: std::collections::HashMap<u64, u8>,
@@ -281,12 +281,19 @@ impl LeaseCreator<u64, u64> for FakeLease {
     fn lease_state(lease_id: u64) -> Option<pallet_openinfra_lease::LeaseState> {
         STATE.with(|s| s.borrow().lease_states.get(&lease_id).copied())
     }
-    fn close_unstarted_lease(lease_id: u64) {
-        STATE.with(|s| s.borrow_mut().closed_leases.push(lease_id));
+    fn close_unstarted_lease(lease_id: u64, reason: pallet_openinfra_lease::EndReason) {
+        STATE.with(|s| s.borrow_mut().closed_leases.push((lease_id, reason)));
     }
     fn lease_cancelled(lease_id: u64) {
         STATE.with(|s| s.borrow_mut().cancelled_leases.push(lease_id));
     }
+}
+
+/// How a placement ended, without the weight it used.
+fn outcome(
+    result: frame_support::dispatch::DispatchResultWithPostInfo,
+) -> frame_support::dispatch::DispatchResult {
+    result.map(|_| ()).map_err(|refused| refused.error)
 }
 
 fn zone(name: &[u8]) -> BoundedVec<u8, <Test as pallet_scheduling::Config>::MaxZoneLen> {
@@ -587,7 +594,7 @@ fn a_different_consumer_cannot_replay_another_callers_workload_id() {
         let (lease_id, provider, _) = last_scheduled(&hash);
         // B resubmits A's hash: refused -- and nothing changes for A.
         assert_noop!(
-            Scheduling::schedule_workload(
+            outcome(Scheduling::schedule_workload(
                 RuntimeOrigin::signed(99),
                 hash,
                 PROFILE_COMPUTE_INTENSIVE,
@@ -596,7 +603,7 @@ fn a_different_consumer_cannot_replay_another_callers_workload_id() {
                 10,
                 SPEC_VERSION_V1,
                 BoundedDelivery::default(),
-            ),
+            )),
             pallet_scheduling::Error::<Test>::WorkloadIdTaken
         );
         assert_eq!(
@@ -643,7 +650,7 @@ fn capacity_exhaustion_fails_loudly_and_commits_nothing() {
         seed_provider(1, (500, 512, 64), (500, 512, 64), b"", false, None);
         let hash = [10u8; 32];
         assert_noop!(
-            Scheduling::schedule_workload(
+            outcome(Scheduling::schedule_workload(
                 RuntimeOrigin::signed(42),
                 hash,
                 PROFILE_COMPUTE_INTENSIVE,
@@ -652,7 +659,7 @@ fn capacity_exhaustion_fails_loudly_and_commits_nothing() {
                 10,
                 SPEC_VERSION_V1,
                 BoundedDelivery::default(),
-            ),
+            )),
             pallet_scheduling::Error::<Test>::NoEligibleProvider
         );
         assert_eq!(committed(1), (0, 0, 0));
@@ -742,7 +749,7 @@ fn required_zone_excludes_undeclared_and_mismatched_providers() {
         let mut constraints = no_constraints();
         constraints.required_zone = zone(b"eu-west-1");
         assert_noop!(
-            Scheduling::schedule_workload(
+            outcome(Scheduling::schedule_workload(
                 RuntimeOrigin::signed(42),
                 [24u8; 32],
                 PROFILE_COMPUTE_INTENSIVE,
@@ -751,7 +758,7 @@ fn required_zone_excludes_undeclared_and_mismatched_providers() {
                 10,
                 SPEC_VERSION_V1,
                 BoundedDelivery::default(),
-            ),
+            )),
             pallet_scheduling::Error::<Test>::NoEligibleProvider
         );
     });
@@ -777,7 +784,7 @@ fn requires_vm_excludes_every_incapable_candidate() {
         let mut vm_constraints = no_constraints();
         vm_constraints.requires_vm = true;
         assert_noop!(
-            Scheduling::schedule_workload(
+            outcome(Scheduling::schedule_workload(
                 RuntimeOrigin::signed(42),
                 [21u8; 32],
                 PROFILE_COMPUTE_INTENSIVE,
@@ -786,7 +793,7 @@ fn requires_vm_excludes_every_incapable_candidate() {
                 10,
                 SPEC_VERSION_V1,
                 BoundedDelivery::default(),
-            ),
+            )),
             pallet_scheduling::Error::<Test>::NoEligibleProvider
         );
     });
@@ -831,7 +838,7 @@ fn min_reputation_floor_excludes_below_and_passes_above() {
         seed_provider(2, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
         let floor = no_constraints_with_floor(6000);
         assert_noop!(
-            Scheduling::schedule_workload(
+            outcome(Scheduling::schedule_workload(
                 RuntimeOrigin::signed(42),
                 [23u8; 32],
                 PROFILE_COMPUTE_INTENSIVE,
@@ -840,7 +847,7 @@ fn min_reputation_floor_excludes_below_and_passes_above() {
                 10,
                 SPEC_VERSION_V1,
                 BoundedDelivery::default(),
-            ),
+            )),
             pallet_scheduling::Error::<Test>::NoEligibleProvider
         );
     });
@@ -855,7 +862,7 @@ fn min_reputation_above_the_bps_ceiling_is_caller_error() {
         let mut bad = no_constraints();
         bad.min_reputation_bps = 10_001;
         assert_noop!(
-            Scheduling::schedule_workload(
+            outcome(Scheduling::schedule_workload(
                 RuntimeOrigin::signed(42),
                 [30u8; 32],
                 PROFILE_COMPUTE_INTENSIVE,
@@ -864,7 +871,7 @@ fn min_reputation_above_the_bps_ceiling_is_caller_error() {
                 10,
                 SPEC_VERSION_V1,
                 BoundedDelivery::default(),
-            ),
+            )),
             pallet_scheduling::Error::<Test>::InvalidMinReputationBps
         );
     });
@@ -878,7 +885,7 @@ fn the_rollback_flag_gates_scheduling_and_root_controls_it() {
         seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
         // Default OFF (ADR-038 §8: the off-chain scheduler stays operable).
         assert_noop!(
-            Scheduling::schedule_workload(
+            outcome(Scheduling::schedule_workload(
                 RuntimeOrigin::signed(42),
                 [40u8; 32],
                 PROFILE_COMPUTE_INTENSIVE,
@@ -887,7 +894,7 @@ fn the_rollback_flag_gates_scheduling_and_root_controls_it() {
                 10,
                 SPEC_VERSION_V1,
                 BoundedDelivery::default(),
-            ),
+            )),
             pallet_scheduling::Error::<Test>::OnChainSchedulingDisabled
         );
         // A non-root account cannot flip the flag.
@@ -913,7 +920,7 @@ fn the_rollback_flag_gates_scheduling_and_root_controls_it() {
             false
         ));
         assert_noop!(
-            Scheduling::schedule_workload(
+            outcome(Scheduling::schedule_workload(
                 RuntimeOrigin::signed(42),
                 [41u8; 32],
                 PROFILE_COMPUTE_INTENSIVE,
@@ -922,7 +929,7 @@ fn the_rollback_flag_gates_scheduling_and_root_controls_it() {
                 10,
                 SPEC_VERSION_V1,
                 BoundedDelivery::default(),
-            ),
+            )),
             pallet_scheduling::Error::<Test>::OnChainSchedulingDisabled
         );
     });
@@ -1265,7 +1272,7 @@ fn a_standing_offer_alone_never_makes_a_provider_schedulable() {
         });
         assert!(Scheduling::schedulable_providers().contains(&1));
         assert_noop!(
-            Scheduling::schedule_workload(
+            outcome(Scheduling::schedule_workload(
                 RuntimeOrigin::signed(42),
                 [81u8; 32],
                 PROFILE_COMPUTE_INTENSIVE,
@@ -1274,7 +1281,7 @@ fn a_standing_offer_alone_never_makes_a_provider_schedulable() {
                 10,
                 SPEC_VERSION_V1,
                 BoundedDelivery::default(),
-            ),
+            )),
             pallet_scheduling::Error::<Test>::NoEligibleProvider
         );
         // The status change's notification removes the slot.
@@ -1396,7 +1403,7 @@ fn zero_duration_is_rejected_by_the_lease_seam_and_the_pallet_commits_nothing() 
         seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
         let hash = [92u8; 32];
         assert_noop!(
-            Scheduling::schedule_workload(
+            outcome(Scheduling::schedule_workload(
                 RuntimeOrigin::signed(42),
                 hash,
                 PROFILE_COMPUTE_INTENSIVE,
@@ -1405,7 +1412,7 @@ fn zero_duration_is_rejected_by_the_lease_seam_and_the_pallet_commits_nothing() 
                 0, // duration -> the lease seam rejects ZeroDuration
                 SPEC_VERSION_V1,
                 BoundedDelivery::default(),
-            ),
+            )),
             DispatchError::Other("zero duration")
         );
         assert!(Scheduling::scheduled_workload(hash).is_none());
@@ -1449,7 +1456,7 @@ fn a_release_is_verified_by_a_workload_that_only_fits_because_of_it() {
         // no eligible provider.
         let blocked = [91u8; 32];
         assert_noop!(
-            Scheduling::schedule_workload(
+            outcome(Scheduling::schedule_workload(
                 RuntimeOrigin::signed(42),
                 blocked,
                 PROFILE_COMPUTE_INTENSIVE,
@@ -1458,7 +1465,7 @@ fn a_release_is_verified_by_a_workload_that_only_fits_because_of_it() {
                 100,
                 SPEC_VERSION_V1,
                 BoundedDelivery::default(),
-            ),
+            )),
             pallet_scheduling::Error::<Test>::NoEligibleProvider
         );
         // The DEPLOYING dispatch fails every attempt; MarkFailed calls
@@ -1714,7 +1721,10 @@ fn a_lease_that_never_started_is_refused_by_both_writers_and_stays_abandonable()
         assert_eq!(committed(1), (0, 0, 0));
         assert_eq!(
             STATE.with(|s| s.borrow().closed_leases.clone()),
-            vec![lease_id]
+            vec![(
+                lease_id,
+                pallet_openinfra_lease::EndReason::AbandonedBeforeStart
+            )]
         );
     });
 }
@@ -1906,7 +1916,7 @@ fn a_v2_workload_is_refused_when_no_candidate_has_an_encryption_key() {
         // No seed_encryption_key(1): the provider is v1-only.
 
         assert_noop!(
-            Scheduling::schedule_workload(
+            outcome(Scheduling::schedule_workload(
                 RuntimeOrigin::signed(42),
                 [110u8; 32],
                 PROFILE_COMPUTE_INTENSIVE,
@@ -1915,7 +1925,7 @@ fn a_v2_workload_is_refused_when_no_candidate_has_an_encryption_key() {
                 100,
                 SPEC_VERSION_V2,
                 BoundedDelivery::default(),
-            ),
+            )),
             pallet_scheduling::Error::<Test>::NoEligibleProvider
         );
         // The refusal committed nothing (the scan found no candidate --
@@ -2026,7 +2036,7 @@ fn an_unknown_spec_version_is_refused_fail_closed() {
             let mut hash = [0u8; 32];
             hash[0] = bad;
             assert_noop!(
-                Scheduling::schedule_workload(
+                outcome(Scheduling::schedule_workload(
                     RuntimeOrigin::signed(42),
                     hash,
                     PROFILE_COMPUTE_INTENSIVE,
@@ -2035,7 +2045,7 @@ fn an_unknown_spec_version_is_refused_fail_closed() {
                     100,
                     bad,
                     BoundedDelivery::default(),
-                ),
+                )),
                 pallet_scheduling::Error::<Test>::InvalidSpecVersion
             );
         }
@@ -2748,7 +2758,7 @@ fn scoring_parity_cross_language_vectors() {
             for round in 0..candidates.len() {
                 let mut hash = [0u8; 32];
                 hash[0] = round as u8 + 1;
-                let result = Scheduling::schedule_workload(
+                let result = outcome(Scheduling::schedule_workload(
                     RuntimeOrigin::signed(42),
                     hash,
                     profile,
@@ -2757,7 +2767,7 @@ fn scoring_parity_cross_language_vectors() {
                     100,
                     SPEC_VERSION_V1,
                     BoundedDelivery::default(),
-                );
+                ));
                 match result {
                     Ok(_) => {
                         let (_, winner, total_bps) = last_scheduled(&hash);
@@ -2949,7 +2959,7 @@ fn an_unresponsive_provider_releases_its_capacity_for_the_next_workload() {
         // The capacity is full, so a second workload of the same size is refused.
         let second = [123u8; 32];
         assert_noop!(
-            Scheduling::schedule_workload(
+            outcome(Scheduling::schedule_workload(
                 RuntimeOrigin::signed(43),
                 second,
                 PROFILE_COMPUTE_INTENSIVE,
@@ -2958,7 +2968,7 @@ fn an_unresponsive_provider_releases_its_capacity_for_the_next_workload() {
                 100,
                 SPEC_VERSION_V1,
                 BoundedDelivery::default(),
-            ),
+            )),
             pallet_scheduling::Error::<Test>::NoEligibleProvider
         );
         // After the deployment timeout, the unconfirmed lease is abandoned...
@@ -3002,7 +3012,7 @@ fn a_provider_removed_from_the_schedulable_set_still_honours_its_scheduled_lease
         // A new decision no longer picks it.
         System::set_block_number(6);
         assert_noop!(
-            Scheduling::schedule_workload(
+            outcome(Scheduling::schedule_workload(
                 RuntimeOrigin::signed(43),
                 [125u8; 32],
                 PROFILE_COMPUTE_INTENSIVE,
@@ -3011,7 +3021,7 @@ fn a_provider_removed_from_the_schedulable_set_still_honours_its_scheduled_lease
                 10,
                 SPEC_VERSION_V1,
                 BoundedDelivery::default(),
-            ),
+            )),
             pallet_scheduling::Error::<Test>::NoEligibleProvider
         );
         // The scheduled lease is honoured: its provider can confirm and it stays committed.
@@ -3120,7 +3130,7 @@ fn the_pending_bound_refuses_one_account_past_the_cap_and_leaves_others_unaffect
             ));
         }
         assert_noop!(
-            Scheduling::schedule_workload(
+            outcome(Scheduling::schedule_workload(
                 RuntimeOrigin::signed(42),
                 [200u8; 32],
                 PROFILE_COMPUTE_INTENSIVE,
@@ -3129,7 +3139,7 @@ fn the_pending_bound_refuses_one_account_past_the_cap_and_leaves_others_unaffect
                 100,
                 SPEC_VERSION_V1,
                 BoundedDelivery::default(),
-            ),
+            )),
             pallet_scheduling::Error::<Test>::TooManyPendingLeases
         );
         assert_ok!(Scheduling::schedule_workload(
@@ -3207,7 +3217,7 @@ fn a_tenant_still_schedules_while_many_funded_accounts_fill_their_own_bounds() {
         }
         // Each spammer is refused past its own bound...
         assert_noop!(
-            Scheduling::schedule_workload(
+            outcome(Scheduling::schedule_workload(
                 RuntimeOrigin::signed(2),
                 [0xEE; 32],
                 PROFILE_COMPUTE_INTENSIVE,
@@ -3216,7 +3226,7 @@ fn a_tenant_still_schedules_while_many_funded_accounts_fill_their_own_bounds() {
                 100,
                 SPEC_VERSION_V1,
                 BoundedDelivery::default(),
-            ),
+            )),
             pallet_scheduling::Error::<Test>::TooManyPendingLeases
         );
         // ...and the tenant's own request is still accepted and placed.
@@ -3279,7 +3289,10 @@ fn cancel_burns_the_base_deposit_only_inside_the_window() {
             assert!(pallet_scheduling::PendingLeases::<Test>::get(42).is_empty());
             assert_eq!(
                 STATE.with(|s| s.borrow().closed_leases.clone()),
-                vec![lease_id]
+                vec![(
+                    lease_id,
+                    pallet_openinfra_lease::EndReason::CancelledBeforeStart
+                )]
             );
             assert_eq!(
                 STATE.with(|s| s.borrow().cancelled_leases.clone()),
@@ -3376,7 +3389,7 @@ fn schedule_group(
     hashes: &[[u8; 32]],
     spec_version: u8,
 ) -> frame_support::dispatch::DispatchResult {
-    Scheduling::schedule_replica_group(
+    outcome(Scheduling::schedule_replica_group(
         RuntimeOrigin::signed(caller),
         commitment,
         group_hashes(hashes),
@@ -3386,7 +3399,7 @@ fn schedule_group(
         no_constraints(),
         100,
         spec_version,
-    )
+    ))
 }
 
 fn seed_three_providers() {
@@ -3510,7 +3523,7 @@ fn a_commitment_reused_by_its_consumer_with_any_other_argument_is_refused() {
                     constraints: BoundedConstraints<Test>,
                     duration: u64,
                     spec_version: u8| {
-            Scheduling::schedule_replica_group(
+            outcome(Scheduling::schedule_replica_group(
                 RuntimeOrigin::signed(42),
                 commitment,
                 group_hashes(hashes),
@@ -3520,7 +3533,7 @@ fn a_commitment_reused_by_its_consumer_with_any_other_argument_is_refused() {
                 constraints,
                 duration,
                 spec_version,
-            )
+            ))
         };
         let same = || {
             call(
@@ -3712,7 +3725,7 @@ fn schedule_group_with_deliveries(
     deliveries: Vec<BoundedDelivery>,
     spec_version: u8,
 ) -> frame_support::dispatch::DispatchResult {
-    Scheduling::schedule_replica_group(
+    outcome(Scheduling::schedule_replica_group(
         RuntimeOrigin::signed(caller),
         commitment,
         group_hashes(hashes),
@@ -3722,7 +3735,7 @@ fn schedule_group_with_deliveries(
         no_constraints(),
         100,
         spec_version,
-    )
+    ))
 }
 
 #[test]
@@ -3861,7 +3874,7 @@ fn gpu_requests_are_placed_reserved_and_released() {
         let mut request = req(1_000, 1_024, 10);
         request.gpu_count = 1;
         let schedule = |hash: u8, request: BoundedRequirements| {
-            Scheduling::schedule_workload(
+            outcome(Scheduling::schedule_workload(
                 RuntimeOrigin::signed(42),
                 [hash; 32],
                 1,
@@ -3874,7 +3887,7 @@ fn gpu_requests_are_placed_reserved_and_released() {
                 100,
                 SPEC_VERSION_V1,
                 BoundedDelivery::default(),
-            )
+            ))
         };
 
         let mut too_many = request;
@@ -3921,7 +3934,7 @@ fn a_gpu_replica_group_reserves_one_gpu_on_each_provider() {
         let mut request = req(1000, 100, 10);
         request.gpu_count = 1;
         let schedule = |commitment: u8, hashes: &[[u8; 32]]| {
-            Scheduling::schedule_replica_group(
+            outcome(Scheduling::schedule_replica_group(
                 RuntimeOrigin::signed(42),
                 [commitment; 32],
                 group_hashes(hashes),
@@ -3931,7 +3944,7 @@ fn a_gpu_replica_group_reserves_one_gpu_on_each_provider() {
                 no_constraints(),
                 100,
                 SPEC_VERSION_V1,
-            )
+            ))
         };
 
         assert_noop!(

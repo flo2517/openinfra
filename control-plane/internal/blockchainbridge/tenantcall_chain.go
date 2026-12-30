@@ -16,6 +16,12 @@ func TerminalLeaseBlocksStorageKey(leaseID uint64) string {
 	return MapStorageKey("Scheduling", "TerminalLeaseBlocks", u64KeyBytes(leaseID))
 }
 
+// LeaseEndsStorageKey is `pallet_lease::LeaseEnds[lease_id]` (ADR-045
+// Amendment 10): which call ended the lease, and its block.
+func LeaseEndsStorageKey(leaseID uint64) string {
+	return MapStorageKey("Lease", "LeaseEnds", u64KeyBytes(leaseID))
+}
+
 // scheduledAtOffset is the offset of scheduled_at in pallet-scheduling's
 // SchedulingRecord (see scheduledLeaseRecordLen in onchainrelease.go).
 const scheduledAtOffset = 32 + 32 + 4 + 8 + 8
@@ -39,7 +45,8 @@ type TenantRequestedReading struct {
 
 // ReadTenantRequested reads one lease at one finalized anchor, from a real
 // chain. The lease is read at the anchor; the schedule block is found from
-// ScheduledLeases[lease].scheduled_at; its runtime row is the version at the
+// ScheduledLeases[lease].scheduled_at, or from the lease's own start once a
+// cancel or an abandonment has removed that record; its runtime row is the version at the
 // block's parent; the terminal block is TerminalLeaseBlocks[lease]. An error
 // means the chain could not be read, so the caller reports not verified.
 //
@@ -91,7 +98,9 @@ func (c *RPCClient) ReadTenantRequested(ctx context.Context, leaseID uint64, anc
 	}
 	out.Lease = lease
 
-	// Schedule: found by ScheduledLeases[lease].scheduled_at.
+	// Schedule: found by ScheduledLeases[lease].scheduled_at. A lease's start is
+	// the block that created it, so it names the same block when the record is
+	// gone. An id below scheduledLeaseFirstID was never scheduled.
 	schedValue, found, err := c.Storage(ctx, ScheduledLeasesStorageKey(leaseID), anchorHash)
 	if err != nil {
 		return out, err
@@ -102,6 +111,8 @@ func (c *RPCClient) ReadTenantRequested(ctx context.Context, leaseID uint64, anc
 			return out, fmt.Errorf("ScheduledLeases[%d] is %d bytes", leaseID, len(schedValue))
 		}
 		scheduledAt = binary.LittleEndian.Uint32(schedValue[scheduledAtOffset:])
+	} else if leaseID >= scheduledLeaseFirstID {
+		scheduledAt = lease.Start
 	}
 	out.ScheduledAt = scheduledAt
 
@@ -110,7 +121,7 @@ func (c *RPCClient) ReadTenantRequested(ctx context.Context, leaseID uint64, anc
 		return out, err
 	}
 	var schedules []tenantcall.ScheduleCall
-	if ok && found {
+	if ok && scheduledAt != 0 {
 		block, err := c.Block(ctx, scheduleHash)
 		if err != nil {
 			return out, err
@@ -121,6 +132,11 @@ func (c *RPCClient) ReadTenantRequested(ctx context.Context, leaseID uint64, anc
 		}
 		// The runtime row is the version at the parent: the block's own state.
 		parentVersion, err := c.RuntimeVersionAt(ctx, header.ParentHash)
+		if err != nil && !found {
+			// An abandoned lease ends long after its scheduling block, whose state
+			// a pruning node no longer has. The rest of the reading still counts.
+			return out, nil
+		}
 		if err != nil {
 			return out, err
 		}

@@ -1,0 +1,11 @@
+[Unit]
+Description=OpenInfra proof HTTP server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/bin/sh -c 'mkdir -p /srv/proof && echo OPENINFRA-GUEST-OK > /srv/proof/index.html && exec python3 -m http.server 8080 --bind 0.0.0.0 --directory /srv/proof'
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

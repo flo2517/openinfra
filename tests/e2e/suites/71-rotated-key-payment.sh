@@ -11,7 +11,8 @@
 # The provider's published encryption key changes with it (checked on chain).
 # ADR-045 test 9: a lease whose spec was sealed to the old key before the
 # rotation still deploys after it, and a new lease deploys from a spec sealed to
-# the new key. That a deleted old key opens nothing is a library test.
+# the new key. Once the replaced seed is erased, a spec sealed to it is refused
+# (rows E3 and E4 of suite 70; the erasure logic itself is also a library test).
 # Suite 88 covers the rotation commands and a rotated validator's score.
 #
 # Precondition: the full Compose stack is up (`make dev-up`).

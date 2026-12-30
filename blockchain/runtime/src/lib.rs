@@ -490,7 +490,23 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // call, storage or transaction version changes, and no migration.
     // 40 -> 41: governance keeps the results of ended proposals (ADR-049
     // Amendment 7), in new storage. No call changes and no migration.
-    spec_version: 41,
+    // 41 -> 42: submit_proof and its storage are removed, with a migration that
+    // clears it (ADR-047 Amendment 6).
+    // 42 -> 43: a validator's suspension follows its account (ADR-018
+    // Amendment 1), in new storage. No call changes and no migration.
+    // 43 -> 44: commitments of the storage nodes, their challenge windows and the
+    // validators' service addresses (ADR-080), in new storage. No migration.
+    // 44 -> 45: a dispute ruling names the score (ADR-018 Amendment 2), a silent
+    // seat counts for the score held (ADR-011 Amendment 3), and an ended lease
+    // says why (ADR-045 Amendment 10), in new storage. A lease of create_lease
+    // that never started can be closed (ADR-045 Amendment 11). No migration.
+    // 45 -> 46, transaction_version stays 29: a ruling that upholds a dispute
+    // sets the provider's score and judges a storage challenge round again
+    // (ADR-018 Amendment 3). No call, event or storage changes.
+    // 46 -> 47, transaction_version stays 29: the weight part of a fee is
+    // charged as computed, and an order pays for the candidates it scanned
+    // (ADR-046 Amendment 3). No call, event or storage changes.
+    spec_version: 47,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -658,7 +674,12 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // (24), pallet-epoch (25) and pallet-gateway (26), declare_offer_gpu, and
     // gpu_count in both schedule calls.
     // 25 -> 26: network-validator's clear_round and the gateway's update.
-    transaction_version: 26,
+    // 26 -> 27: submit_proof leaves the call space. No other call is re-encoded.
+    // 27 -> 28: bucket storage's calls 2 to 10 and network-validator's
+    // set_service_address.
+    // 28 -> 29: network-validator's resolve_dispute takes the corrected score,
+    // and pallet-lease's close_unstarted_lease (call 7).
+    transaction_version: 29,
     system_version: 1,
 };
 
@@ -805,8 +826,9 @@ parameter_types! {
     /// ADR-049 Amendment 6: burned at each rotation. Provisional until the
     /// owner confirms the amount.
     pub const RotationFee: u64 = 10;
-    /// Moved to a new key for the fees of the calls it will sign.
-    pub const RotationFloat: u64 = 100;
+    /// Moved to a new key for the fees of the calls it will sign: an order
+    /// withdraws up to 211 units at signing (ADR-046 Amendment 3).
+    pub const RotationFloat: u64 = 250;
     /// How far ahead a signed rotation's deadline may be: one hour.
     pub const MaxRotationDeadline: u32 = 60 * MINUTES;
 }
@@ -883,15 +905,15 @@ impl frame_support::traits::Contains<RuntimeCall> for PresentKeyCalls {
 pub struct KeysWeightInfo;
 impl pallet_keys::WeightInfo for KeysWeightInfo {
     fn act_as() -> Weight {
-        measured(26_220_000, 3_722, 5, 2)
+        measured(33_500_000, 3_722, 5, 2)
     }
 
     fn rotate() -> Weight {
-        measured(348_700_000, 9_586, 23, 15)
+        measured(379_000_000, 9_586, 23, 15)
     }
 
     fn rotate_by_signature() -> Weight {
-        measured(372_200_000, 9_586, 23, 15)
+        measured(425_000_000, 9_586, 23, 15)
     }
 }
 
@@ -1055,14 +1077,13 @@ parameter_types! {
     pub const MaxLeaseDuration: u32 = 1_000_000;
     pub const DefaultReputation: u32 = 500;
     pub const MaxReputation: u32 = 1_000;
-    pub const MaxProofAge: u32 = 1_000;
     pub const MaxRewardResourceUnits: u64 = 1_000_000_000;
     pub const MaxRewardDuration: u64 = 10_000_000;
     pub const MinValidatorStake: u64 = 1_000;
     pub const ValidatorUnbondingPeriod: u32 = DAYS; // ~1 day
     pub const MaxValidatorSubmissionsPerRound: u32 = 32;
-    // Three submissions is the smallest number whose median no single one
-    // decides (ADR-011 Amendment 2).
+    // Two seats of five may be silent. Each then counts for the score the
+    // provider has (ADR-011 Amendment 3), so three that agree still set it.
     pub const ValidatorMinQuorum: u32 = 3;
     pub const ValidatorTargetCommitteeSize: u32 = 5;
     pub const MaxNetworkValidators: u32 = 256;
@@ -1073,7 +1094,11 @@ parameter_types! {
     // own copy, so `round = block_number / RoundLength` means the same
     // thing on both sides at every block boundary. At this runtime's
     // ~3s block time that is a ~5-minute round.
-    pub const ValidatorRoundLength: u64 = 100;
+    pub const ValidatorRoundLength: u64 = if cfg!(feature = "fast-challenges") {
+        20
+    } else {
+        100
+    };
     // ~30 minutes to contest a closed round.
     pub const ValidatorDisputeWindow: u32 = 30 * MINUTES;
     // ADR-047 Amendment 3: the bond a dispute reserves, the same order as
@@ -1106,7 +1131,7 @@ parameter_types! {
     pub const EscrowDisputeLapse: u32 = 7 * DAYS;
     pub const EscrowDisputeDeposit: u64 = 10;
     // ADR-029 §1/§6: safety cap on a single evidence record's claimed
-    // period_end - period_start, mirroring MaxProofAge's shape. Not the
+    // period_end - period_start. Not the
     // expected reporting cadence (that is #20's own, much shorter,
     // metering-interval concern) -- this only bounds how large one
     // complete_and_payout call's claimed period may be.
@@ -1213,6 +1238,24 @@ parameter_types! {
     /// per-state floor as the other ADR-046 §3 deposits. The record's size
     /// is bounded by type.
     pub const BucketDeposit: u64 = 10;
+    /// ADR-080 §2: held from the tenant per node it commits data with, and
+    /// returned with the record. Set by the owner (2026-12-24).
+    pub const CommitmentDeposit: u64 = 10;
+    /// ADR-080 §2: held from the tenant per entry of a commitment's history,
+    /// until the entry is pruned. Set by the owner (2026-12-24).
+    pub const CommitmentSpanDeposit: u64 = 3;
+    /// ADR-080 §2: a node has a day to accept a proposal.
+    pub const CommitmentProposalLifetime: u32 = 28_800;
+    /// ADR-080 §2: how long the chain can still tell what a day of storage came
+    /// to, and so how long a day can be claimed. Set by the owner (2026-12-24).
+    pub const StorageRetentionDays: u64 = if cfg!(feature = "fast-challenges") {
+        1
+    } else {
+        90
+    };
+    /// ADR-080 §4: a challenge asks at least 13 leaves of 4 KiB per commitment,
+    /// so this bounds what one validator asks of a node at 13 MiB.
+    pub const MaxCommitmentsPerNode: u32 = 256;
     /// ADR-076 Amendment 1: held from the tenant per epoch record, the same
     /// floor as the other ADR-046 §3 deposits.
     pub const EpochDeposit: u64 = 10;
@@ -1287,6 +1330,8 @@ impl frame_system::Config for Runtime {
         migrations::MigrateResourceOfferGpu,
         migrations::MigrateEscrowStorageVersion,
         migrations::MigrateValidatorChallenges,
+        // After MigrateValidatorChallenges (needs version 1).
+        migrations::MigrateAvailabilityProofs,
         migrations::MigrateEscrowPeriodBlock,
         migrations::MigrateValidatorRoundSets,
         migrations::MigrateGovernanceMembers,
@@ -1424,8 +1469,7 @@ impl pallet_balances::Config for Runtime {
 //
 // Fee = base fee + length fee + weight fee (the pallet's formula), all
 // integer-only (AGENTS.md), with a CONSTANT fee multiplier to start
-// (FeeMultiplierUpdate = (): NextFeeMultiplier never moves off its
-// genesis value; ADR-046 §1 names the dynamic, congestion-driven
+// (`ConstFeeMultiplier` of 1: the end of every block writes it; ADR-046 §1 names the dynamic, congestion-driven
 // multiplier as a later change, made only once real load data exists).
 //
 // The unit is too coarse to price a single extrinsic finely (ADR-046
@@ -1490,6 +1534,12 @@ impl frame_support::weights::WeightToFeePolynomial for FeeLengthToFee {
     }
 }
 
+parameter_types! {
+    /// ADR-046 §1: the weight part of a fee is charged as computed.
+    pub const ConstantFeeMultiplier: pallet_transaction_payment::Multiplier =
+        pallet_transaction_payment::Multiplier::from_u32(1);
+}
+
 impl pallet_transaction_payment::Config for Runtime {
     type RuntimeEvent = RuntimeEvent;
     // ADR-046 §1: "Fees and tips are burned. They go to no account."
@@ -1503,10 +1553,10 @@ impl pallet_transaction_payment::Config for Runtime {
     type OnChargeTransaction = pallet_transaction_payment::FungibleAdapter<Balances, ()>;
     type WeightToFee = FeeWeightToFee;
     type LengthToFee = FeeLengthToFee;
-    // ADR-046 §1: a constant fee multiplier to start -- the SDK's `()`
-    // MultiplierUpdate is the identity, so NextFeeMultiplier stays at
-    // its genesis value (1.0) forever.
-    type FeeMultiplierUpdate = ();
+    // ADR-046 §1: a constant fee multiplier of one. The end of every block
+    // writes it, so it needs no migration.
+    type FeeMultiplierUpdate =
+        pallet_transaction_payment::ConstFeeMultiplier<ConstantFeeMultiplier>;
     // No extrinsic in this runtime is DispatchClass::Operational (every
     // call is Normal; the Aura/GRANDPA inheritables are bare, unsigned,
     // and never reach this extension), so the multiplier is inert. 1 =
@@ -1575,31 +1625,31 @@ pub struct ProviderRegistryWeightInfo;
 
 impl pallet_provider_registry::WeightInfo for ProviderRegistryWeightInfo {
     fn register_provider() -> Weight {
-        measured(27_230_000, 3_576, 7, 4)
+        measured(33_700_000, 3_576, 7, 4)
     }
 
     fn set_status() -> Weight {
-        measured(80_970_000, 36_789, 9, 4)
+        measured(119_000_000, 36_789, 9, 4)
     }
 
     fn bond_stake() -> Weight {
-        measured(52_660_000, 3_796, 9, 4)
+        measured(64_400_000, 3_796, 9, 4)
     }
 
     fn request_unbond() -> Weight {
-        measured(90_630_000, 46_496, 12, 5)
+        measured(129_000_000, 46_496, 12, 5)
     }
 
     fn withdraw_unbonded() -> Weight {
-        measured(65_820_000, 13_668, 11, 4)
+        measured(76_800_000, 13_668, 11, 4)
     }
 
     fn set_encryption_key() -> Weight {
-        measured(80_480_000, 3_751, 7, 5)
+        measured(95_300_000, 3_751, 7, 5)
     }
 
     fn activate() -> Weight {
-        measured(81_100_000, 36_789, 9, 4)
+        measured(120_000_000, 36_789, 9, 4)
     }
 }
 
@@ -1637,19 +1687,19 @@ impl pallet_provider_registry::Config for Runtime {
 pub struct ResourceMarketWeightInfo;
 impl pallet_resource_market::WeightInfo for ResourceMarketWeightInfo {
     fn announce_offer() -> Weight {
-        measured(77_820_000, 37_103, 8, 4)
+        measured(116_000_000, 37_103, 8, 4)
     }
 
     fn remove_offer() -> Weight {
-        measured(73_850_000, 33_299, 7, 4)
+        measured(97_400_000, 33_299, 7, 4)
     }
 
     fn declare_offer_attributes() -> Weight {
-        measured(22_210_000, 4_093, 5, 3)
+        measured(30_900_000, 4_093, 5, 3)
     }
 
     fn declare_offer_gpu() -> Weight {
-        measured(22_210_000, 4_093, 5, 3)
+        measured(29_200_000, 4_093, 5, 3)
     }
 }
 
@@ -1819,8 +1869,8 @@ impl pallet_scheduling::LeaseCreator<interface::AccountId, BlockNumberFor<Runtim
         // directly, this bridge is the one read.
         pallet_openinfra_lease::Leases::<Runtime>::get(lease_id).map(|lease| lease.state)
     }
-    fn close_unstarted_lease(lease_id: u64) {
-        pallet_openinfra_lease::Pallet::<Runtime>::close_unstarted(lease_id);
+    fn close_unstarted_lease(lease_id: u64, reason: pallet_openinfra_lease::EndReason) {
+        pallet_openinfra_lease::Pallet::<Runtime>::close_unstarted(lease_id, reason);
         // ADR-065 §1: the terminal hook never fires for a lease that did not
         // start, so it leaves its mesh network here.
         pallet_mesh::Pallet::<Runtime>::remove_lease(lease_id);
@@ -1875,7 +1925,7 @@ impl pallet_mesh::WeightInfo for MeshWeightInfo {
     }
 
     fn leave_network() -> Weight {
-        measured(91_339_000, 4_535, 8, 6)
+        measured(102_000_000, 4_535, 8, 6)
     }
 }
 
@@ -1933,6 +1983,12 @@ impl pallet_openinfra_lease::OnLeaseTerminal<interface::AccountId, BlockNumberFo
         // itself (an abandoned lease never reaches a terminal arm).
         pallet_scheduling::Pallet::<Runtime>::release_scheduling(lease_id);
     }
+    fn closed_unstarted(lease_id: u64) {
+        <SchedulingLeaseBridge as pallet_scheduling::LeaseCreator<
+            interface::AccountId,
+            BlockNumberFor<Runtime>,
+        >>::lease_cancelled(lease_id);
+    }
 }
 
 /// ADR-038 §3's O(N) weight for pallet-scheduling, MEASURED (issue #253):
@@ -1983,19 +2039,24 @@ impl pallet_openinfra_lease::OnLeaseTerminal<interface::AccountId, BlockNumberFo
 pub struct SchedulingWeightInfo;
 
 impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
-    fn schedule_replica_group(n: u32, _delivery_locators: u32) -> Weight {
-        // Measured over the full candidate mirror with two locators per
-        // replica and a GPU in each request. A candidate is read from the
-        // database once however many replicas scan it. The reads assume the
-        // candidate bound the suite runs at.
+    fn schedule_replica_group(n: u32, _delivery_locators: u32, candidates: u32) -> Weight {
+        // Measured with two locators per replica and a GPU in each request,
+        // over 1 to 8 replicas and 8 to 1024 candidates. Every replica scans
+        // every candidate, and a candidate is read from the database once
+        // however many replicas scan it. At 1024 candidates the time per
+        // replica is 10% above the slowest Benchmarks job seen, at eight
+        // replicas (364 ms).
         let n = u64::from(n);
-        measured(45_389_477_000, 3_439_529, 6_154 + 2 * n, 6 + 8 * n)
-            .saturating_add(Weight::from_parts(38_056_294_016, 2_475).saturating_mul(n))
+        let c = u64::from(candidates);
+        measured(500_000_000, 3_951, 10 + 2 * n + 6 * c, 6 + 8 * n)
+            .saturating_add(Weight::from_parts(43_837_380, 3_358).saturating_mul(c))
+            .saturating_add(Weight::from_parts(140_000_000, 2_476).saturating_mul(n))
+            .saturating_add(Weight::from_parts(43_320_313, 0).saturating_mul(n * c))
     }
-    fn schedule_workload() -> Weight {
+    fn schedule_workload(candidates: u32) -> Weight {
         // Measured on the heaviest path (a version 2 spec, two locators, a
-        // GPU), fitted over 1 to 1024 candidates and charged at the bound.
-        let n = u64::from(MaxSchedulableProviders::get());
+        // GPU), fitted over 1 to 1024 candidates.
+        let n = u64::from(candidates);
         measured(138_637_000, 4_015, 11 + 6 * n, 13)
             .saturating_add(Weight::from_parts(46_684_921, 3_358).saturating_mul(n))
     }
@@ -2003,13 +2064,13 @@ impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
     fn abandon_unstarted_lease() -> Weight {
         // Measured: a lease with max-shape delivery locators that is also a
         // member of a full mesh network, so every removal has a key to remove.
-        measured(204_376_000, 5_490, 16, 13)
+        measured(240_000_000, 5_490, 17, 14)
     }
 
     /// Measured (`SchedulingBench`): a funded escrow, cancelled inside the
     /// fee window.
     fn cancel_unstarted_lease() -> Weight {
-        measured(354_958_000, 5_838, 21, 16)
+        measured(366_958_000, 5_838, 22, 17)
     }
 
     fn confirm_deployed() -> Weight {
@@ -2024,7 +2085,7 @@ impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
         // its cost. RE-FIT from the first Benchmarks CI run including
         // this change (named in the PR).
         let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(48_670_000, 750)
+        Weight::from_parts(55_600_000, 750)
             .saturating_add(db.reads(9))
             .saturating_add(db.writes(4))
     }
@@ -2043,7 +2104,7 @@ impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
         // the first Benchmarks CI run including this change (named in
         // the PR).
         let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(48_890_000, 750)
+        Weight::from_parts(56_200_000, 750)
             .saturating_add(db.reads(9))
             .saturating_add(db.writes(4))
     }
@@ -2052,7 +2113,7 @@ impl pallet_scheduling::WeightInfo for SchedulingWeightInfo {
         // Measured (same run; median): ref_time 8_369_000 ps, reads 4,
         // writes 3, proof_size 25.
         let db = <Runtime as frame_system::Config>::DbWeight::get();
-        Weight::from_parts(10_950_000, 25)
+        Weight::from_parts(15_500_000, 25)
             .saturating_add(db.reads(4))
             .saturating_add(db.writes(3))
     }
@@ -2075,12 +2136,12 @@ impl pallet_openinfra_lease::WeightInfo for LeaseWeightInfo {
     }
 
     fn activate_lease() -> Weight {
-        measured(23_090_000, 3_689, 5, 3)
+        measured(26_800_000, 3_689, 5, 3)
     }
 
     fn expire_lease() -> Weight {
         // Measured with the terminal hook, on a member of a full mesh network.
-        measured(199_300_000, 5_490, 16, 13)
+        measured(242_000_000, 5_490, 17, 14)
     }
 
     fn dispute_lease() -> Weight {
@@ -2091,13 +2152,20 @@ impl pallet_openinfra_lease::WeightInfo for LeaseWeightInfo {
     fn resolve_lease_dispute() -> Weight {
         // Measured: Disputed -> Completed runs the terminal hook. Governance
         // adds its own weight on top.
-        measured(209_300_000, 5_567, 17, 14)
+        measured(290_000_000, 5_567, 18, 15)
     }
 
     fn request_completion() -> Weight {
         // Measured with the terminal hook, on a member of a full mesh network.
         // A Disputed lease takes the same arm.
-        measured(266_700_000, 5_490, 16, 13)
+        measured(278_700_000, 5_490, 17, 14)
+    }
+
+    fn close_unstarted_lease() -> Weight {
+        // Measured with a funded escrow, closed by another account than the
+        // consumer. The time is 1.5 times a local run's: the Benchmarks job
+        // has read up to 40% above it.
+        measured(140_000_000, 4_214, 12, 7)
     }
 }
 
@@ -2166,16 +2234,8 @@ impl pallet_reputation::ProviderInspector<interface::AccountId> for RegisteredPr
 }
 
 /// Bridges `pallet-network-validator`'s registry into the narrow
-/// `NetworkValidatorInspector` traits `availability`/`reputation` each
-/// declare, mirroring `RegisteredProviderInspector` above (ADR-011).
+/// `NetworkValidatorInspector` trait `reputation` declares, mirroring `RegisteredProviderInspector` above (ADR-011).
 pub struct ActiveValidatorLookup;
-impl pallet_availability::NetworkValidatorInspector<interface::AccountId>
-    for ActiveValidatorLookup
-{
-    fn is_active(validator: &interface::AccountId) -> bool {
-        NetworkValidator::is_active(validator)
-    }
-}
 impl pallet_reputation::NetworkValidatorInspector<interface::AccountId> for ActiveValidatorLookup {
     fn is_active(validator: &interface::AccountId) -> bool {
         NetworkValidator::is_active(validator)
@@ -2202,6 +2262,7 @@ impl pallet_openinfra_lease::Config for Runtime {
     // terminal transition, through the bridge above.
     type OnLeaseTerminal = LeaseTerminalBridge;
     type MaxDuration = MaxLeaseDuration;
+    type UnstartedTimeout = DeploymentTimeout;
     // Issue #253 item 2 (PR #272 review O-2): update_lease_state carries
     // the MEASURED terminal-path weight (LeaseWeightInfo above -- the
     // Active -> Completed transition through the REAL OnLeaseTerminal
@@ -2349,11 +2410,11 @@ impl pallet_openinfra_rewards::ReputationInspector<interface::AccountId>
 pub struct RewardsWeightInfo;
 impl pallet_openinfra_rewards::WeightInfo for RewardsWeightInfo {
     fn claim_reward() -> Weight {
-        measured(20_780_000, 3_681, 5, 3)
+        measured(25_800_000, 3_681, 5, 3)
     }
 
     fn settle_provider_reward() -> Weight {
-        measured(74_800_000, 4_783, 13, 4)
+        measured(87_700_000, 4_783, 13, 4)
     }
 }
 
@@ -2373,16 +2434,11 @@ impl pallet_openinfra_rewards::Config for Runtime {
     type WeightInfo = RewardsWeightInfo;
 }
 
-/// Measured (`AvailabilityBench`): a refunded heartbeat, and a proof with the
-/// longest signature.
+/// Measured (`AvailabilityBench`): a refunded heartbeat.
 pub struct AvailabilityWeightInfo;
 impl pallet_availability::WeightInfo for AvailabilityWeightInfo {
     fn submit_heartbeat() -> Weight {
-        measured(31_000_000, 3_788, 6, 4)
-    }
-
-    fn submit_proof() -> Weight {
-        measured(44_000_000, 3_899, 8, 5)
+        measured(36_900_000, 3_788, 6, 4)
     }
 }
 
@@ -2390,7 +2446,7 @@ impl pallet_availability::WeightInfo for AvailabilityWeightInfo {
 pub struct GatewayWeightInfo;
 impl pallet_gateway::WeightInfo for GatewayWeightInfo {
     fn register() -> Weight {
-        measured(72_000_000, 173, 7, 4)
+        measured(89_500_000, 173, 7, 4)
     }
 
     fn deregister() -> Weight {
@@ -2398,7 +2454,7 @@ impl pallet_gateway::WeightInfo for GatewayWeightInfo {
     }
 
     fn set_bond_amount() -> Weight {
-        measured(11_183_000, 25, 4, 3)
+        measured(15_400_000, 25, 4, 3)
     }
 
     fn update() -> Weight {
@@ -2419,15 +2475,15 @@ impl pallet_gateway::Config for Runtime {
 pub struct EpochWeightInfo;
 impl pallet_epoch::WeightInfo for EpochWeightInfo {
     fn create() -> Weight {
-        measured(70_000_000, 103, 6, 4)
+        measured(86_600_000, 103, 6, 4)
     }
 
     fn advance() -> Weight {
-        measured(18_500_000, 230, 5, 3)
+        measured(25_600_000, 230, 5, 3)
     }
 
     fn remove() -> Weight {
-        measured(62_000_000, 385, 6, 4)
+        measured(78_000_000, 385, 6, 4)
     }
 }
 
@@ -2439,19 +2495,9 @@ impl pallet_epoch::Config for Runtime {
 }
 
 impl pallet_availability::Config for Runtime {
-    // ADR-047 §3 (issue #231 slice 2/6): ChallengeOrigin is GONE with
-    // issue_challenge -- root no longer issues on-chain challenges;
-    // validator rounds (ADR-011) are the challenge mechanism. (Was
-    // EnsureRoot: the Control Plane bridge acting alone.)
-    // Was EnsureRoot; ADR-011 moves proof submission to signed,
-    // registry-checked Network Validator accounts.
-    type ProofOrigin = pallet_availability::EnsureActiveValidator<Runtime>;
     type ProviderInspector = RegisteredProviderInspector;
-    type ValidatorInspector = ActiveValidatorLookup;
-    type MaxProofAge = MaxProofAge;
     // ADR-046 §2 (issue #230): the heartbeat duty-refund window.
     type HeartbeatRefundInterval = HeartbeatRefundInterval;
-    type MaxProofSamples = frame::traits::ConstU32<10_000>;
     type WeightInfo = AvailabilityWeightInfo;
 }
 
@@ -2533,12 +2579,13 @@ impl pallet_network_validator::EscrowPayerInspector<interface::AccountId>
 pub struct NetworkValidatorWeightInfo;
 impl pallet_network_validator::WeightInfo for NetworkValidatorWeightInfo {
     fn register_validator() -> Weight {
-        measured(91_820_000, 9_408, 9, 5)
+        measured(126_000_000, 9_408, 10, 5)
     }
 
-    // Walks the governance electorate (`may_leave`, ADR-049 Amendment 4).
+    // Walks the governance electorate (`may_leave`, ADR-049 Amendment 4). One
+    // write above the measured six: the suspension a leaving validator keeps.
     fn request_exit() -> Weight {
-        measured(1_407_000_000, 24_237, 264, 6)
+        measured(1_833_000_000, 24_237, 264, 8)
     }
 
     fn withdraw_unbonded() -> Weight {
@@ -2546,35 +2593,42 @@ impl pallet_network_validator::WeightInfo for NetworkValidatorWeightInfo {
     }
 
     fn suspend() -> Weight {
-        measured(80_440_000, 9_319, 6, 4)
+        measured(90_000_000, 9_319, 6, 4)
     }
 
     fn reinstate() -> Weight {
-        measured(62_830_000, 9_287, 6, 4)
+        measured(101_000_000, 9_287, 7, 4)
     }
 
     fn submit_evidence() -> Weight {
-        measured(115_000_000, 11_860, 11, 3)
+        measured(115_000_000, 11_864, 11, 3)
     }
 
     fn close_round() -> Weight {
-        measured(620_000_000, 14_978, 75, 70)
+        measured(820_000_000, 14_978, 80, 75)
     }
 
+    // One read above the measured 47, for a caller that is exiting.
     fn dispute_round() -> Weight {
-        measured(363_800_000, 19_013, 47, 39)
+        measured(525_200_000, 19_062, 49, 40)
     }
 
+    // One write per counted validator (30) above the measured 106: each may be
+    // exiting and lose the last of its bond.
     fn resolve_dispute() -> Weight {
-        measured(1_529_000_000, 27_631, 109, 104)
+        measured(2_300_000_000, 29_277, 112, 136)
     }
 
     fn expire_dispute() -> Weight {
-        measured(331_200_000, 9_819, 44, 39)
+        measured(459_800_000, 10_070, 45, 40)
     }
 
     fn clear_round() -> Weight {
-        measured(90_000_000, 5_932, 6, 4)
+        measured(100_000_000, 5_932, 6, 5)
+    }
+
+    fn set_service_address() -> Weight {
+        measured(60_000_000, 1_074, 5, 3)
     }
 }
 
@@ -2597,6 +2651,7 @@ impl pallet_network_validator::Config for Runtime {
     // separate bridge type is needed here.
     type ProviderBondInspector = ProviderRegistry;
     type ProviderInspector = RegisteredProviderInspector;
+    type StorageRounds = StorageRoundsBridge;
     type MinStake = MinValidatorStake;
     type UnbondingPeriod = ValidatorUnbondingPeriod;
     type MaxSubmissionsPerRound = MaxValidatorSubmissionsPerRound;
@@ -2726,7 +2781,7 @@ impl GovernanceWeightInfo {
 impl pallet_governance::WeightInfo for GovernanceWeightInfo {
     fn propose() -> Weight {
         measured(
-            1_290_000_000,
+            1_510_000_000,
             24_063 + Self::SUSPENDED_PROOF,
             264 + Self::SUSPENDED_READS,
             5,
@@ -2735,7 +2790,7 @@ impl pallet_governance::WeightInfo for GovernanceWeightInfo {
 
     fn vote() -> Weight {
         measured(
-            1_813_000_000,
+            2_130_000_000,
             36_852 + Self::SUSPENDED_PROOF,
             264 + Self::SUSPENDED_READS,
             3,
@@ -2744,7 +2799,7 @@ impl pallet_governance::WeightInfo for GovernanceWeightInfo {
 
     fn execute() -> Weight {
         measured(
-            1_870_000_000,
+            2_120_000_000,
             33_281 + Self::SUSPENDED_PROOF,
             265 + Self::SUSPENDED_READS,
             6,
@@ -2760,7 +2815,7 @@ impl pallet_governance::WeightInfo for GovernanceWeightInfo {
     }
 
     fn remove_member() -> Weight {
-        measured(1_268_000_000, 24_033, 264, 4)
+        measured(1_480_000_000, 24_033, 264, 4)
     }
 }
 
@@ -2798,16 +2853,78 @@ impl pallet_storage::HolderSource<interface::AccountId> for StorageHolderBridge 
     }
 }
 
-/// Measured (`StorageBench`), on a first publication naming three holders and
-/// on the removal of its record.
+/// Measured (`StorageBench`), each call on the path that stores or releases
+/// the most.
 pub struct StorageWeightInfo;
 impl pallet_storage::WeightInfo for StorageWeightInfo {
     fn set_manifest() -> Weight {
-        measured(97_302_000, 568, 9, 4)
+        measured(109_000_000, 568, 9, 4)
     }
 
     fn remove_bucket() -> Weight {
-        measured(72_196_000, 546, 6, 4)
+        measured(80_100_000, 546, 6, 4)
+    }
+
+    fn propose_commitment() -> Weight {
+        measured(145_000_000, 1_187, 9, 5)
+    }
+
+    fn withdraw_proposal() -> Weight {
+        measured(84_000_000, 526, 7, 5)
+    }
+
+    fn accept_commitment() -> Weight {
+        measured(160_000_000, 1_804, 12, 9)
+    }
+
+    fn end_commitment() -> Weight {
+        measured(165_000_000, 1_275, 10, 7)
+    }
+
+    fn clear_commitment() -> Weight {
+        measured(135_000_000, 1_162, 8, 6)
+    }
+
+    fn prune_spans(n: u32) -> Weight {
+        measured(160_000_000, 919, 9, 5)
+            .saturating_add(measured(32_000_000, 292, 1, 1).saturating_mul(n.into()))
+    }
+
+    fn remove_day() -> Weight {
+        measured(28_000_000, 314, 5, 3)
+    }
+}
+
+/// The validators' rounds, as `pallet-storage` reads them.
+pub struct StorageRoundSource;
+impl pallet_storage::RoundSource for StorageRoundSource {
+    fn current_round() -> u64 {
+        // Fails only if a round had no length.
+        pallet_network_validator::Pallet::<Runtime>::current_round().unwrap_or_default()
+    }
+
+    fn seed(round: u64) -> Option<[u8; 32]> {
+        pallet_network_validator::RoundSeed::<Runtime>::get(round).map(Into::into)
+    }
+}
+
+pub struct StorageRoundsBridge;
+impl pallet_network_validator::StorageRounds<interface::AccountId> for StorageRoundsBridge {
+    fn closed(provider: &interface::AccountId, round: u64, score_bps: u16, submissions: u32) {
+        BucketStorage::round_closed(provider, round, score_bps, submissions);
+    }
+
+    fn disputed(provider: &interface::AccountId, round: u64) {
+        BucketStorage::round_disputed(provider, round);
+    }
+
+    fn settled(
+        provider: &interface::AccountId,
+        round: u64,
+        overturned: bool,
+        corrected_score_bps: Option<u16>,
+    ) {
+        BucketStorage::round_settled(provider, round, overturned, corrected_score_bps);
     }
 }
 
@@ -2816,6 +2933,12 @@ impl pallet_storage::Config for Runtime {
     type RuntimeHoldReason = RuntimeHoldReason;
     type BucketDeposit = BucketDeposit;
     type Holders = StorageHolderBridge;
+    type CommitmentDeposit = CommitmentDeposit;
+    type SpanDeposit = CommitmentSpanDeposit;
+    type ProposalLifetime = CommitmentProposalLifetime;
+    type RetentionDays = StorageRetentionDays;
+    type MaxCommitmentsPerNode = MaxCommitmentsPerNode;
+    type Rounds = StorageRoundSource;
     type WeightInfo = StorageWeightInfo;
 }
 
@@ -2829,15 +2952,15 @@ parameter_types! {
 pub struct QueueRegistryWeightInfo;
 impl pallet_queue_registry::WeightInfo for QueueRegistryWeightInfo {
     fn register() -> Weight {
-        measured(28_446_000, 183, 6, 4)
+        measured(35_000_000, 183, 6, 4)
     }
 
     fn update_commitment() -> Weight {
-        measured(24_700_000, 300, 5, 3)
+        measured(27_700_000, 300, 5, 3)
     }
 
     fn retire() -> Weight {
-        measured(24_786_000, 300, 5, 3)
+        measured(27_600_000, 300, 5, 3)
     }
 }
 
@@ -2962,48 +3085,48 @@ fn measured(ref_time: u64, proof_size: u64, reads: u64, writes: u64) -> Weight {
 pub struct EscrowWeightInfo;
 impl pallet_escrow::WeightInfo for EscrowWeightInfo {
     fn fund_escrow() -> Weight {
-        measured(99_950_000, 4_378, 13, 6)
+        measured(119_000_000, 4_378, 13, 6)
     }
 
     fn stream_settle() -> Weight {
-        measured(325_700_000, 10_508, 25, 11)
+        measured(363_000_000, 10_508, 25, 11)
     }
 
     fn complete_and_payout() -> Weight {
         // Also completes the lease, which leaves a full mesh network.
-        measured(605_293_000, 14_365, 36, 23)
+        measured(770_000_000, 14_365, 37, 24)
     }
 
     fn refund_escrow() -> Weight {
-        measured(154_090_000, 4_707, 16, 8)
+        measured(177_000_000, 4_707, 16, 8)
     }
 
     fn dispute_escrow() -> Weight {
-        measured(239_519_000, 9_424, 17, 11)
+        measured(274_000_000, 9_424, 17, 11)
     }
 
     fn resolve_dispute() -> Weight {
-        measured(173_797_000, 9_424, 17, 11)
+        measured(198_000_000, 9_424, 17, 11)
     }
 
     fn release_payout() -> Weight {
-        measured(192_332_000, 9_358, 17, 11)
+        measured(209_000_000, 9_358, 17, 11)
     }
 
     fn release_quarantined_escrow() -> Weight {
-        measured(58_159_000, 4_354, 8, 5)
+        measured(64_900_000, 4_354, 8, 5)
     }
 
     fn set_paused() -> Weight {
-        measured(21_047_000, 3_555, 5, 4)
+        measured(23_200_000, 3_555, 5, 4)
     }
 
     fn set_fee_basis_points() -> Weight {
-        measured(14_240_000, 3_533, 5, 3)
+        measured(18_600_000, 3_533, 5, 3)
     }
 
     fn set_treasury_account() -> Weight {
-        measured(17_014_000, 3_551, 5, 3)
+        measured(20_500_000, 3_551, 5, 3)
     }
 }
 
@@ -3104,6 +3227,8 @@ impl
             submissions: result.submissions,
             committee_target: result.committee_target,
             closed_at: result.closed_at,
+            counts_toward_breach: dimension != pallet_provider_slashing::ScoreDimension::Storage
+                || BucketStorage::is_ordinary_round(provider, round),
         })
     }
 
@@ -3133,19 +3258,19 @@ impl pallet_provider_slashing::ProviderStakeSlasher<interface::AccountId, u64>
 pub struct ProviderSlashingWeightInfo;
 impl pallet_provider_slashing::WeightInfo for ProviderSlashingWeightInfo {
     fn record_breach() -> Weight {
-        measured(57_280_000, 8_828, 9, 3)
+        measured(86_820_000, 9_078, 10, 3)
     }
 
     fn appeal_slash() -> Weight {
-        measured(22_590_000, 3_662, 5, 3)
+        measured(28_200_000, 3_662, 5, 3)
     }
 
     fn resolve_slash_appeal() -> Weight {
-        measured(116_600_000, 36_892, 11, 9)
+        measured(158_000_000, 36_892, 11, 9)
     }
 
     fn execute_slash() -> Weight {
-        measured(114_600_000, 36_892, 11, 9)
+        measured(154_000_000, 36_892, 11, 9)
     }
 }
 
@@ -3483,6 +3608,13 @@ pub mod interface {
     pub type Nonce = <Runtime as frame_system::Config>::Nonce;
 }
 
+/// Whether this build carries a test stack's shortened clocks (`fast-governance`,
+/// `fast-challenges`). The node makes no public chain spec from such a build.
+pub const TEST_CLOCKS: bool = cfg!(any(
+    feature = "fast-governance",
+    feature = "fast-challenges"
+));
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3528,6 +3660,23 @@ mod tests {
     fn the_default_build_pins_the_adr_049_governance_periods() {
         assert_eq!(GovernanceVotingPeriod::get(), 3_600);
         assert_eq!(GovernanceExecutionDelay::get(), 28_800);
+    }
+
+    /// The storage challenge clock of a release (ADR-080). Only the
+    /// `fast-challenges` feature, for test stacks, may shorten it.
+    #[cfg(not(feature = "fast-challenges"))]
+    #[test]
+    fn the_default_build_pins_the_storage_challenge_clock() {
+        use pallet_storage::commitments::{CHALLENGE_ONE_IN, DAY_ROUNDS, FAST_CHALLENGES_KEY};
+        assert_eq!(ValidatorRoundLength::get(), 100);
+        assert_eq!(StorageRetentionDays::get(), 90);
+        assert_eq!((CHALLENGE_ONE_IN, DAY_ROUNDS), (12, 288));
+        sp_io::TestExternalities::default().execute_with(|| {
+            <BucketStorage as frame_support::traits::OnInitialize<u32>>::on_initialize(1);
+            assert!(!frame_support::storage::unhashed::exists(
+                FAST_CHALLENGES_KEY
+            ));
+        });
     }
 
     /// Every block-counted window lasts, at this runtime's real slot time, the
@@ -3817,7 +3966,7 @@ mod tests {
             // Committed ledger keeps nothing (the atomicity ADR-038 §2
             // demands, exercised against the real pallets).
             assert_noop!(
-                pallet_scheduling::Pallet::<Runtime>::schedule_workload(
+                outcome(pallet_scheduling::Pallet::<Runtime>::schedule_workload(
                     RuntimeOrigin::signed(caller.clone()),
                     [43_u8; 32],
                     pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
@@ -3835,7 +3984,7 @@ mod tests {
                     0, // duration -> pallet-lease's ZeroDuration
                     pallet_scheduling::SPEC_VERSION_V1,
                     pallet_scheduling::BoundedDelivery::default(),
-                ),
+                )),
                 pallet_openinfra_lease::Error::<Runtime>::ZeroDuration
             );
             assert!(pallet_scheduling::ScheduledWorkloads::<Runtime>::get([43_u8; 32]).is_none());
@@ -3935,7 +4084,7 @@ mod tests {
             // idempotency key names one workload commitment exactly once,
             // and only its consumer may replay it.
             assert_noop!(
-                pallet_scheduling::Pallet::<Runtime>::schedule_workload(
+                outcome(pallet_scheduling::Pallet::<Runtime>::schedule_workload(
                     RuntimeOrigin::signed(interface::AccountId::from([9_u8; 32])),
                     hash,
                     pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
@@ -3953,7 +4102,7 @@ mod tests {
                     100,
                     pallet_scheduling::SPEC_VERSION_V1,
                     pallet_scheduling::BoundedDelivery::default(),
-                ),
+                )),
                 pallet_scheduling::Error::<Runtime>::WorkloadIdTaken
             );
             assert_eq!(
@@ -4377,7 +4526,7 @@ mod tests {
                 )
             );
             let schedule = |seed: u8| {
-                Scheduling::<Runtime>::schedule_workload(
+                outcome(Scheduling::<Runtime>::schedule_workload(
                     RuntimeOrigin::signed(tenant.clone()),
                     [seed; 32],
                     pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
@@ -4395,7 +4544,7 @@ mod tests {
                     100,
                     pallet_scheduling::SPEC_VERSION_V1,
                     pallet_scheduling::BoundedDelivery::default(),
-                )
+                ))
             };
             let leases: Vec<u64> = (0x60..0x66)
                 .map(|seed| {
@@ -4452,6 +4601,26 @@ mod tests {
                 let _ = abandon(lease);
             }
             assert_eq!(held(), 1, "the last running lease keeps its GPU");
+
+            // ADR-045 Amendment 10: abandoning an ended lease does not change why it ended.
+            use pallet_openinfra_lease::EndReason;
+            let ends: Vec<_> = leases
+                .iter()
+                .map(|lease| {
+                    pallet_openinfra_lease::LeaseEnds::<Runtime>::get(lease).map(|end| end.reason)
+                })
+                .collect();
+            assert_eq!(
+                ends,
+                [
+                    Some(EndReason::CancelledBeforeStart),
+                    Some(EndReason::TenantStopped),
+                    Some(EndReason::GovernanceRuling),
+                    Some(EndReason::TermOver),
+                    None,
+                    Some(EndReason::AbandonedBeforeStart),
+                ]
+            );
         });
     }
 
@@ -4494,7 +4663,7 @@ mod tests {
                 )
             };
             let schedule = |seed: u8, cpu_millicores, ram_mb, storage_gb, gpu_count| {
-                Scheduling::<Runtime>::schedule_workload(
+                outcome(Scheduling::<Runtime>::schedule_workload(
                     RuntimeOrigin::signed(tenant.clone()),
                     [seed; 32],
                     pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
@@ -4512,7 +4681,7 @@ mod tests {
                     100,
                     pallet_scheduling::SPEC_VERSION_V1,
                     pallet_scheduling::BoundedDelivery::default(),
-                )
+                ))
             };
             assert_ok!(declare_gpus());
             // Of 4 000 millicores, 4 096 MB, 512 GB and 2 GPUs.
@@ -5264,6 +5433,7 @@ mod tests {
                 <SchedulingWeightInfo as pallet_scheduling::WeightInfo>::schedule_replica_group(
                     replicas,
                     replicas * 2,
+                    MaxSchedulableProviders::get(),
                 );
             assert!(weight.all_lte(max), "{replicas} replicas: {weight:?}");
         }
@@ -5367,6 +5537,7 @@ mod tests {
             pallet_scheduling::Call::abandon_unstarted_lease { lease_id: 1 }.into(),
             pallet_scheduling::Call::cancel_unstarted_lease { lease_id: 1 }.into(),
             pallet_openinfra_lease::Call::expire_lease { lease_id: 1 }.into(),
+            pallet_openinfra_lease::Call::close_unstarted_lease { lease_id: 1 }.into(),
             pallet_openinfra_lease::Call::request_completion { lease_id: 1 }.into(),
             pallet_mesh::Call::join_network {
                 lease_id: 1,
@@ -5406,6 +5577,50 @@ mod tests {
             }
             .into(),
             pallet_storage::Call::remove_bucket { bucket_id: hash }.into(),
+            pallet_storage::Call::propose_commitment {
+                node: who.clone(),
+                sequence: 1,
+                root_hash: hash,
+                leaf_count: 1,
+            }
+            .into(),
+            pallet_storage::Call::withdraw_proposal { node: who.clone() }.into(),
+            pallet_storage::Call::reject_proposal {
+                tenant: who.clone(),
+            }
+            .into(),
+            pallet_storage::Call::remove_expired_proposal {
+                node: who.clone(),
+                tenant: who.clone(),
+            }
+            .into(),
+            pallet_storage::Call::accept_commitment {
+                tenant: who.clone(),
+                sequence: 1,
+                root_hash: hash,
+                leaf_count: 1,
+            }
+            .into(),
+            pallet_storage::Call::end_commitment {
+                node: who.clone(),
+                tenant: who.clone(),
+            }
+            .into(),
+            pallet_storage::Call::clear_commitment {
+                node: who.clone(),
+                tenant: who.clone(),
+            }
+            .into(),
+            pallet_storage::Call::prune_spans {
+                node: who.clone(),
+                tenant: who.clone(),
+            }
+            .into(),
+            pallet_storage::Call::remove_day {
+                node: who.clone(),
+                day: u64::MAX,
+            }
+            .into(),
             pallet_epoch::Call::create {
                 resource: hash,
                 writer: who.clone(),
@@ -5533,6 +5748,7 @@ mod tests {
                 round: 1,
                 dimension,
                 uphold: true,
+                corrected_score_bps: Some(0),
             }
             .into(),
         ];
@@ -6177,7 +6393,7 @@ mod tests {
                 )
             );
             assert_noop!(
-                pallet_scheduling::Pallet::<Runtime>::schedule_workload(
+                outcome(pallet_scheduling::Pallet::<Runtime>::schedule_workload(
                     RuntimeOrigin::signed(caller.clone()),
                     [0xE1; 32],
                     pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
@@ -6195,7 +6411,7 @@ mod tests {
                     100,
                     pallet_scheduling::SPEC_VERSION_V1,
                     delivery_two_locators(),
-                ),
+                )),
                 pallet_scheduling::Error::<Runtime>::NoEligibleProvider
             );
             assert!(
@@ -6357,6 +6573,13 @@ mod tests {
         let mut extrinsic = codec::Compact(body.len() as u32).encode();
         extrinsic.extend_from_slice(&body);
         extrinsic
+    }
+
+    /// How a placement ended, without the weight it used.
+    fn outcome(
+        result: frame_support::dispatch::DispatchResultWithPostInfo,
+    ) -> frame_support::dispatch::DispatchResult {
+        result.map(|_| ()).map_err(|refused| refused.error)
     }
 
     /// Build a tenant's `schedule_workload` call -- the shape a tenant
@@ -6613,7 +6836,7 @@ mod tests {
 
             // The v2 refusal: NoEligibleProvider, nothing committed.
             assert_noop!(
-                pallet_scheduling::Pallet::<Runtime>::schedule_workload(
+                outcome(pallet_scheduling::Pallet::<Runtime>::schedule_workload(
                     RuntimeOrigin::signed(tenant.clone()),
                     [0xD1_u8; 32],
                     pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
@@ -6631,7 +6854,7 @@ mod tests {
                     100,
                     pallet_scheduling::SPEC_VERSION_V2,
                     pallet_scheduling::BoundedDelivery::default(),
-                ),
+                )),
                 pallet_scheduling::Error::<Runtime>::NoEligibleProvider
             );
             assert!(pallet_scheduling::ScheduledWorkloads::<Runtime>::get([0xD1_u8; 32]).is_none());
@@ -6863,11 +7086,11 @@ mod tests {
             .saturating_add(db.reads(BASE_READS + PER_CAND_READS * n))
             .saturating_add(db.writes(BASE_WRITES));
         assert_eq!(
-            SchedulingWeightInfo::schedule_workload(),
+            SchedulingWeightInfo::schedule_workload(MaxSchedulableProviders::get()),
             expected,
             "the measured formula, evaluated at MaxSchedulableProviders"
         );
-        let sched = SchedulingWeightInfo::schedule_workload();
+        let sched = SchedulingWeightInfo::schedule_workload(MaxSchedulableProviders::get());
         // The O(N) scan term is present and dominates: not the flat ()
         // stub's 10_000 ref_time, and the scan outweighs the O(1)
         // extrinsics at the bound.
@@ -7031,11 +7254,16 @@ mod tests {
                 Some(ph(0xAA))
             );
 
-            // Rounds 3, 4, 5's first blocks. At round 5 the seed of
-            // round 1 has had its closing window pass (5 - 1 = 4 >
-            // ROUND_CLOSE_WINDOW_ROUNDS = 3): pruned. Rounds 2..=5
-            // survive -- exactly ROUND_CLOSE_WINDOW_ROUNDS + 1 entries.
-            for (block, byte) in [(300_u32, 0xDD_u8), (400, 0xEE), (500, 0xFF)] {
+            // The first blocks of rounds 3 to 7. At round 7 round 1's seed
+            // is past its lifetime (7 - 1 = 6 > ROUND_CLOSE_WINDOW_ROUNDS +
+            // SEED_EXTRA_ROUNDS = 5): pruned. Rounds 2..=7 survive.
+            for (block, byte) in [
+                (300_u32, 0xDD_u8),
+                (400, 0xEE),
+                (500, 0xFF),
+                (600, 0x11),
+                (700, 0x22),
+            ] {
                 System::set_block_number(block);
                 frame_system::Pallet::<Runtime>::set_parent_hash(ph(byte));
                 NetworkValidator::on_initialize(block);
@@ -7651,6 +7879,62 @@ mod tests {
     /// every extrinsic's fee is at least 1, so `can_withdraw_fee` fails
     /// for a zero-balance signer -- no extrinsic is free, and the
     /// anti-spam gate (fees price block space) holds from unit one.
+    /// ADR-046 §1 (issue #230): the signer side of the Control Plane's bridge
+    /// flow. The dev genesis endows the bridge account (chain_spec.rs), and a
+    /// funded signer goes through the same extension every signed call uses. It
+    /// validates and pays exactly the computed fee, so the fee does not stop the
+    /// bridge's calls. A funded account stands in for the bridge, as in the other
+    /// fee tests.
+    #[test]
+    fn a_funded_bridge_signer_validates_and_pays_its_fee() {
+        use polkadot_sdk::sp_runtime::BuildStorage;
+
+        let bridge = interface::AccountId::from([4_u8; 32]);
+        let mut storage = frame_system::GenesisConfig::<Runtime>::default()
+            .build_storage()
+            .unwrap();
+        pallet_balances::GenesisConfig::<Runtime> {
+            balances: vec![(bridge.clone(), 1_000_000)],
+            ..Default::default()
+        }
+        .assimilate_storage(&mut storage)
+        .unwrap();
+        let mut ext: sp_io::TestExternalities = storage.into();
+        ext.execute_with(|| {
+            System::set_block_number(1);
+            let call =
+                RuntimeCall::ProviderRegistry(pallet_provider_registry::Call::register_provider {
+                    public_key: [4_u8; 32],
+                });
+            let info = frame_support::dispatch::DispatchInfo::default();
+            let fee_ext = pallet_transaction_payment::ChargeTransactionPayment::<Runtime>::from(0);
+            let (_validity, val, origin) = fee_ext
+                .validate(
+                    RuntimeOrigin::signed(bridge.clone()),
+                    &call,
+                    &info,
+                    0,
+                    (),
+                    &TxBaseImplication(&call),
+                    TransactionSource::External,
+                )
+                .expect("a funded bridge signer validates");
+
+            let expected = pallet_transaction_payment::Pallet::<Runtime>::compute_fee(0, &info, 0);
+            assert!(expected > 0, "no signed call is free");
+
+            let before = Balances::free_balance(&bridge);
+            let _pre = fee_ext
+                .prepare(val, &origin, &call, &info, 0)
+                .expect("prepare withdraws for a funded bridge signer");
+            assert_eq!(
+                before.saturating_sub(Balances::free_balance(&bridge)),
+                expected,
+                "the bridge signer pays exactly the computed fee"
+            );
+        });
+    }
+
     #[test]
     fn unfunded_account_is_rejected_at_validation() {
         use polkadot_sdk::sp_runtime::BuildStorage;
@@ -7951,7 +8235,7 @@ mod tests {
             ));
 
             let schedule = |who: interface::AccountId, seed: u8| {
-                pallet_scheduling::Pallet::<Runtime>::schedule_workload(
+                outcome(pallet_scheduling::Pallet::<Runtime>::schedule_workload(
                     RuntimeOrigin::signed(who),
                     [seed; 32],
                     pallet_scheduling::PROFILE_COMPUTE_INTENSIVE,
@@ -7969,7 +8253,7 @@ mod tests {
                     100,
                     pallet_scheduling::SPEC_VERSION_V1,
                     pallet_scheduling::BoundedDelivery::default(),
-                )
+                ))
             };
 
             // --- the deposit: held at schedule, under its reason -------
@@ -8439,7 +8723,6 @@ mod tests {
         }
         const GOVERNANCE: [bool; 3] = [true, false, false];
         const EMERGENCY: [bool; 3] = [false, true, false];
-        const NONE_OF_THEM: [bool; 3] = [false, false, false];
 
         macro_rules! matrix {
             ($($pallet:ident :: $origin:ident => $expected:expr,)*) => {{
@@ -8469,8 +8752,6 @@ mod tests {
                 pallet_provider_slashing::SlashAppealOrigin => GOVERNANCE,
                 pallet_gateway::UpdateOrigin => GOVERNANCE,
                 pallet_escrow::PauseOrigin => EMERGENCY,
-                // An active validator's own signature.
-                pallet_availability::ProofOrigin => NONE_OF_THEM,
             }
         });
 
@@ -9576,5 +9857,10 @@ mod tests {
         }
     }
 
+    mod duties;
+    mod fees;
+    #[cfg(not(feature = "fast-challenges"))]
+    mod storage_challenges;
     mod threats;
+    mod unstarted_leases;
 }

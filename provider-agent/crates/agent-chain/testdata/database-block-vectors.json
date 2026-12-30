@@ -1,0 +1,31 @@
+{
+  "outer_field": 19,
+  "note": "Shared by Rust (agent-chain codec.rs) and Go (control-plane specdomain). Each payload is a DeployRequest payload with no salt. nested lists the sub-field numbers inside every occurrence of field 19, in order; null means the scan must fail. A new field number on one side only makes that side's test fail.",
+  "cases": [
+    {
+      "name": "defined_sub_fields_in_one_block",
+      "payload_hex": "9a010508016a0100",
+      "nested": [1, 13]
+    },
+    {
+      "name": "repeated_block_concatenates_sub_fields",
+      "payload_hex": "9a010208019a01021002",
+      "nested": [1, 2]
+    },
+    {
+      "name": "undefined_new_field_number_is_listed",
+      "payload_hex": "9a01027001",
+      "nested": [14]
+    },
+    {
+      "name": "message_without_a_block_has_no_sub_fields",
+      "payload_hex": "0801",
+      "nested": []
+    },
+    {
+      "name": "truncated_block_is_an_error",
+      "payload_hex": "9a01050801",
+      "nested": null
+    }
+  ]
+}

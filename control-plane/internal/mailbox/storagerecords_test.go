@@ -35,12 +35,12 @@ func storageStore(t *testing.T) (*StorageRecordStore, map[[32]byte]StorageProvid
 	s.clock = func() time.Time { return at }
 	s.now = func() uint64 { return uint64(at.Unix()) }
 	listed := map[[32]byte]StorageProvider{}
-	source := func() (map[[32]byte]StorageProvider, error) {
+	source := func() (StorageProviderList, error) {
 		out := map[[32]byte]StorageProvider{}
 		for account, provider := range listed {
 			out[account] = provider
 		}
-		return out, nil
+		return StorageProviderList{Providers: out}, nil
 	}
 	return s, listed, func(by time.Duration) {
 		t.Helper()
@@ -195,8 +195,8 @@ func TestStorageRecordRoutes(t *testing.T) {
 		}
 	}
 	store := server.EnableStorageRecords(epGenesis)
-	if err := store.RefreshProviders(func() (map[[32]byte]StorageProvider, error) {
-		return map[[32]byte]StorageProvider{account: {Status: ProviderStatusActive, Key: key}}, nil
+	if err := store.RefreshProviders(func() (StorageProviderList, error) {
+		return StorageProviderList{Providers: map[[32]byte]StorageProvider{account: {Status: ProviderStatusActive, Key: key}}}, nil
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -241,5 +241,31 @@ func TestStorageRecordRoutes(t *testing.T) {
 	}
 	if last != http.StatusTooManyRequests {
 		t.Fatalf("past the budget: %d", last)
+	}
+}
+
+// the storage records' list never goes back to an older head, the same rule as the endpoint records' list.
+func TestAStorageListFromAnOlderHeadIsRefused(t *testing.T) {
+	s := NewStorageRecordStore(epGenesis)
+	at := time.Unix(int64(epNow), 0)
+	s.clock = func() time.Time { return at }
+	var account, key [32]byte
+	account[0], key[0] = 1, 2
+	list := func(head uint64) StorageProviderSource {
+		return func() (StorageProviderList, error) {
+			return StorageProviderList{Head: head, Providers: map[[32]byte]StorageProvider{account: {Status: ProviderStatusActive, Key: key}}}, nil
+		}
+	}
+	if err := s.RefreshProviders(list(5)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RefreshProviders(list(4)); !errors.Is(err, ErrListBehind) {
+		t.Fatalf("a list at an older head must be refused, got %v", err)
+	}
+	if s.head != 5 {
+		t.Fatalf("the list at head 5 must be kept, got head %d", s.head)
+	}
+	if err := s.RefreshProviders(list(5)); err != nil {
+		t.Fatalf("a list at the same head is taken, got %v", err)
 	}
 }

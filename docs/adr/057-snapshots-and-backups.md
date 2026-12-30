@@ -221,8 +221,8 @@ Steps 1–6 run before the restored volume is marked ready.
 4. The Agent uploads chunks to storage nodes under ADR-055 §5.2 (`w = 2` acknowledgements). It then returns
    the **unsigned** manifest and chunk list to the tenant's client, through the mailbox return path and not
    through the Control Plane. The Agent never holds a TSI signing key. The tenant's client checks the chunk
-   digests against storage, re-verifies §3.3 steps 1–2 and a sample of chunks, then signs the manifest with
-   its TSI (§3.3). Only the tenant's signature makes a snapshot valid, so the Agent cannot publish a manifest
+   digests against storage, decrypts every chunk and recomputes the root under §3.3 steps 5–6 (a sample would not
+   prove the root, Amendment 8), then signs the manifest with its TSI (§3.3). Only the tenant's signature makes a snapshot valid, so the Agent cannot publish a manifest
    on the tenant's behalf.
 5. The tenant's client commits the signed manifest (§4.3). It then reports the snapshot as `PENDING_FINALITY`
    until the commitment is finalized.
@@ -589,7 +589,7 @@ sealed_i := AEAD_Seal(block_key, nonce_i, block_i, aad_i)      (4096 + 16 bytes)
 - Chunks: every chunk holds exactly 256 consecutive sealed blocks, except the last, which holds the rest. Its `ciphertext_len` is `blocks × 4112`. Its `ciphertext_digest` is SHA-256 of the chunk ciphertext. A reader checks the length of every chunk against this cut before it decrypts anything, and refuses a manifest that cuts differently.
 - Bounds: `1 ≤ stream_len ≤ 2^40`. A reader refuses other values before any count is computed.
 
-**D. Manifest signature (§3.3, changed).** The manifest bytes are the encoded manifest as stored. Its encoding stays open until the protobuf surface is accepted (ADR-055 G8).
+**D. Manifest signature (§3.3, changed).** The manifest bytes are the encoded manifest as stored. Its encoding is fixed by Amendment 2 (closes ADR-055 G8 for snapshots).
 
 ```
 manifest_hash  := SHA-256(manifest_bytes)
@@ -615,7 +615,7 @@ signature      := compositesig.Sign(ctx = "openinfra-snapshot-manifest-v1", msg 
 
 **F. Open points, not decided here.** Extraction rules on restore (ADR-057 §5) are a separate slice, with their own conditions: the stream is hostile input; links are never resolved while writing; the volume is mounted only after the content root is verified. The Agent-side archiver must open the volume by handle, not by path. Restore output is staging until `Open` returns nil.
 
-## Amendment 2 (Proposed): fixed manifest encoding (closes ADR-055 G8 for snapshots)
+## Amendment 2 (Accepted): fixed manifest encoding (closes ADR-055 G8 for snapshots)
 
 Status: Accepted by the repository owner on 2026-12-21 (decision card answer). Written for the security review's condition M1: the verifier must decode the summary from the very bytes that were signed, and must not take it from the caller. A protobuf message would need a consumer analysis and a canonical-encoding rule; a fixed byte layout needs neither, so this amendment uses one. Implementation: `control-plane/pkg/tenantsnapshot/manifest_v1.go` (`ManifestV1.Encode`, `DecodeManifestV1`, `OpenSnapshot`).
 
@@ -660,7 +660,7 @@ Status: Accepted, decided by the coordinator under the owner's delegation of 202
 
 - Restoring a snapshot, on the same or on another provider, requires the tenant's client to be online. The client reads the storage index, the secrets root and the objects, then gives the provider the sealed bytes or the plaintext to verify.
 - Moving a volume to another provider is therefore a tenant action that the tenant's client carries out. The provider cannot do it alone.
-- Snapshot creation is unchanged. It needs the tenant's client too, because the tenant signs the manifest.
+- Snapshot creation: see the correction below. The tenant's client signs the manifest in every case.
 
 **What is not solved.**
 
@@ -673,6 +673,13 @@ Status: Accepted, decided by the coordinator under the owner's delegation of 202
 - (b) Packed objects through the ordinary `Put`, as above. Chosen.
 
 **Next ADR (not written here).** Provider-to-provider restore: a tenant-signed read authorization for storage nodes, and the restore order that carries it.
+
+**Correction on who uploads (Accepted 2026-12-24, decided by the coordinator under the repository owner's delegation for technical ADR texts).** The uploader depends on where the volume is.
+
+- **A volume on a provider:** the Agent uploads the packed objects of this amendment to storage nodes, with `w = 2` acknowledgements, as §4.1 step 4 already says. Only the Agent has the volume's data, so the Agent does the upload. Its write goes under the write grant of ADR-068 Amendment 4 once that is decided. Until then the Agent does not upload, and the snapshot is not started.
+- **A volume the tenant holds itself:** the tenant's client writes the packed objects with the ordinary `Put`, as this amendment describes. No provider is involved.
+
+In both cases the layout, the object names, the 63-chunk objects and the order of writes (objects, then manifest, then signature) are unchanged, and the tenant's client signs the manifest. Creation for a provider's volume therefore needs the tenant's client only for the signature, not for the upload.
 
 ## Amendment 4 (Proposed): the snapshot order, its replay rule and its ledger
 
@@ -811,3 +818,161 @@ Checks 3 to 7 of Amendment 4, the ledger, the DEK unwrap and the replay rule are
 
 **Implementation status (checked against main, 2026-12-23).** Built: (c), the per-volume lock in the caller (`caller.rs`, `VolumeBusy`); the CRASH-only rule (`run.rs` refuses any other mode before the ledger write); the `tenant_public_key` field 20 on `DeployRequest` (`agent.proto`). Not built: (a), the transport: no `snapshot_order_v1` kind exists and no Agent loop is started; the order route on the mailbox (`/snapshot-orders/`) is a separate, switched-off route; (b) step 5, the Agent's storage of the tenant key in the workload record, is not implemented. Until those land, no Agent accepts an order, so rules 4 to 7 hold on paper only.
 
+
+## Amendment 8 (Accepted): the manifest return record
+
+Status: **Accepted** (coordinator, under the project owner's delegation for purely technical ADR texts). An addition to Amendment 7. It fills the mailbox return path that §4.1 step 4 names and that no code has yet. It changes no signed bytes of the manifest, the order or the commitment.
+
+## Why
+
+After the Agent uploads a snapshot's chunks (§4.1 step 4), the tenant needs the **unsigned** manifest and chunk list to sign and commit it. The return path must not be the Control Plane (§4.1), and it must not let a mailbox operator substitute an old or foreign manifest, or learn the volume's sizes.
+
+## What the manifest reveals
+
+`stream_len`, `ciphertext_len` per chunk, and the chunk count are the sizes of the volume. A mailbox operator must not learn them, so the manifest is **sealed to the tenant** before it is returned. `content_root`, the digests and the tenant's public key are not secret, but they travel inside the sealed bytes, so nothing in the record is readable to the mailbox except the lease, the snapshot identity and the hash of the sealed bytes.
+
+## The rule
+
+1. **Who signs.** The Agent signs the return record with its provider composite key (ADR-050 stage 1). The mailbox checks only the Ed25519 half of that signature, the first 64 bytes, under the lease's provider key as it is present on the finalized chain. This check is an entry filter, not evidence: a mailbox that accepts a record has not verified the snapshot. The tenant never gives the Agent a signing key (§4.1 step 4), and the record is not the tenant's evidence: only the tenant's TSI signature on the manifest makes a snapshot valid (§3.3).
+2. **What the record names.** `format_version` `1`; `chain_genesis`; `lease_id`; `snapshot_id`; `order_sequence`, the sequence of the order that produced it; `sealed_manifest_hash`, the SHA-256 of the sealed manifest bytes; and either the sealed manifest itself, or, when it does not fit a mailbox entry, the storage blob id and size of the sealed manifest, stored with the chunks at `w = 2`. The record also names the provider's composite key id.
+3. **Sealed under the snapshot's own key.** The sealed manifest is encrypted with ChaCha20-Poly1305 under a key derived from the snapshot's DEK: `manifest_key = HKDF-SHA256(ikm = DEK, salt = empty, info = "openinfra-snapshot-manifest-seal-v1" ‖ chain_genesis ‖ snapshot_id)`, with a random 12-byte nonce, and the associated data `lease_id ‖ snapshot_id ‖ order_sequence`. The order carries no tenant encryption key, so the DEK is the only key the tenant and the Agent share: the tenant holds the DEK it generated for the order (§4.1 step 1), and the Agent holds it during the pass. A mailbox sees only ciphertext.
+4. **Three records per lease.** The mailbox keeps the last three records of each lease, by `order_sequence`. A record whose sequence is not above the newest one held is refused.
+5. **Accepted for seven days after the lease's end.** The mailbox accepts the lease's records up to 201,600 finalized blocks after the lease's end, which is seven days at the 3-second block time (`BLOCK_TIME_SECS`). A record is accepted when its composite signature verifies under the lease's provider key and the lease's end block is known; the lease does not need to be Active, so a lease that has ended still takes its records for those seven days. Once that count is reached it drops the lease's records and refuses any later one.
+6. **What the tenant checks.** The tenant opens the record only if both halves of the composite signature verify under the provider's composite public key. That key's blake2b-256 is `provider_key_id`, and its Ed25519 half is the lease's provider key on the finalized chain. The tenant accepts nothing if either half fails or the composite key is missing. The genesis and lease id match the tenant's own order, the `snapshot_id` is one it ordered, and `order_sequence` is the sequence it signed. A record for another lease, another snapshot or an older sequence is refused.
+7. **Size.** The sealed manifest is bounded by the mailbox entry limit. Above it, the blob path of rule 2 is used. A manifest above the archive's total limit (`MAX_TOTAL`) is never produced (Amendment 6 and the size rule of §4.1).
+8. **A failed return keeps the snapshot pending.** The Agent does not resume or pause anything for it: the workload has already resumed (the pass and its pause end before the upload). A return that fails leaves the snapshot without a manifest, and the tenant reports it `PENDING_FINALITY` or fails it, never complete (§4.1).
+
+## Not decided here
+
+- The mailbox route and its HTTP shape. The record's byte layout is given under Changes, so no proto message is needed for it.
+- Whether a blob-path manifest is read through the storage client's ordinary `Put` and `Get`, which the storage slice decides.
+- The retention of a sealed manifest after the tenant has committed the signed one. Until decided, the record stays for the seven days of rule 5.
+
+## Consequences
+
+- The tenant receives a manifest it can open only with its own key, from a record it can tie to its order and to the lease's provider.
+- The mailbox operator learns the lease, the snapshot identity, the order sequence and the size bucket of the record. The exact size stays sealed.
+- The Agent gains one signed write per snapshot, to the lease's mailboxes. It is a separate write path, with its own route and its own checks, and it is not part of the restore.
+
+### The volume id (Amendment 8, rules 9 and 10)
+
+9. **One volume id, the one already in use.** The order's `volume_id` is the one ADR-057 Amendment 4 defines: `SHA-256("openinfra-volume-id-v1\0" ‖ volume UUID text)`. The Rust function is `volume_id_of` in `agent-snapshot/src/caller.rs`, the Go function is `VolumeID` in `control-plane/pkg/tenantsnapshot/volume_id.go`, and the shared vectors are in `sdk/vectors/snapshot-volume-id.json`. This amendment adds no second formula.
+
+   The tenant can compute it before its first order. The Control Plane generates the Cinder UUID when the tenant creates the volume, and the tenant reads it back in its own project. The lease id is not part of this id: the order signs it on its own.
+
+10. **The lease id is one canonical spelling.** The Agent accepts a lease id only as an unsigned 64-bit decimal with no sign, no space and no leading zero. Any other spelling is skipped, with a log line that says so.
+
+### Changes to the return record
+
+These extend rules 1 to 10. Where they differ from the text above, these govern.
+
+**Fixed layout.** The return record is a fixed byte layout, little-endian, with no optional fields: `format_version` u16 = 1 ‖ `chain_genesis`[32] ‖ `lease_id` u64 ‖ `snapshot_id`[32] ‖ `order_sequence` u64 ‖ `sealed_manifest_hash`[32] ‖ `bucket` u32 (bytes) ‖ `storage` u8 (0 inline, 1 blob) ‖ `blob_id`[32] ‖ `blob_size` u64 ‖ `provider_key_id`[32] (blake2b-256 of the composite public key, ADR-050 §1) ‖ composite signature. When `storage` is 0, `blob_id` and `blob_size` are zero-filled. A decoder refuses any `format_version` other than 1, any `storage` value other than 0 or 1, and trailing bytes.
+
+**Signature checked before storing.** The return record is signed with the provider's composite key, over `SHA-256("openinfra-snapshot-manifest-return-v1\0" ‖ every field above, in order, except the signature)`. The signature therefore covers the format version, the storage tag, and the blob id and size, which are zero-filled when the sealed manifest is inline. The mailbox verifies it under the lease's provider key, read from the finalized chain, before it touches the held records. A record that fails the check is refused, and the held records are left unchanged.
+
+**Padding.** The sealed plaintext is padded to the smallest bucket of `{4 KiB, 16 KiB, 64 KiB, 256 KiB, 1 MiB, 4 MiB, 16 MiB, 64 MiB}` that holds it. A bucket above the mailbox's entry limit is stored as a blob, padded to its bucket too. **What stays visible to a mailbox:** the lease id, the snapshot id, the order sequence, the provider key id, the hashes, the blob id, and the bucket, which is a volume-size class of four-fold steps. **What stays hidden:** the stream length, the chunk count, and every chunk length, which all sit inside the sealed manifest.
+
+**Where the sealed bytes go (inline).** When `storage` is 0, the mailbox entry is the record's fixed fields, then its composite signature (the Composite65 length), then the sealed manifest: the 12-byte nonce, the ciphertext of `bucket` bytes, and the 16-byte tag. The sealed bytes are not in the signed digest; their SHA-256 is `sealed_manifest_hash`, so the signature covers them through it. When `storage` is 1 (blob), the entry is the record alone, and the sealed bytes are the blob. A reader refuses an inline entry whose sealed tail is not exactly the bucket's size.
+
+**The nonce and the key.** The nonce is 12 random bytes, drawn for each seal, and it is the first 12 bytes of the sealed bytes. The key is `HKDF-SHA256` with an empty salt, over the DEK. Every integer in the associated data and the HKDF info is written as u64 little-endian, as the fixed layout does.
+
+**Padding and its removal.** The sealed plaintext is the manifest's true length as u64 little-endian, then the manifest, then zero bytes up to the bucket. A reader takes the length from the first eight bytes, refuses a length that does not fit the bucket, refuses any non-zero byte after the manifest, and refuses a bucket that is not the smallest one that holds the manifest.
+
+**Retention in the mailbox.** The mailbox keeps the last three records per lease, by order sequence (rule 4), and drops them 201,600 finalized blocks after the lease's end (rule 5). The record names no volume, so the count is per lease, not per volume. Within these bounds, the mailbox's own byte limit per lease still applies: a record that would exceed it is refused, and the snapshot has no manifest (rule 8).
+
+**What the tenant checks before it signs (replaced by Amendment 9, except the first check, the signature, which stays).** After it opens the record and the manifest:
+- the record's composite signature verifies under the lease's provider key read from the finalized chain;
+- the record's `chain_genesis`, `lease_id`, `snapshot_id`, `order_sequence` and provider key id match the tenant's own order;
+- `format_version` is `1`; `chain_genesis` and `snapshot_id` match the order; `tenant_key_id` and `tenant_tsi_public_key` are the tenant's own TSI key; `serialization` is `ARCHIVE_V1`; `block_size` is 4096; `consistency` is the order's; `parent_snapshot_id` is empty;
+- `chunks[]` are indexes `0` to `n − 1`, each in order, and each `ciphertext_len` is the length its position implies; their sum is consistent with `stream_len`;
+- `commit_salt` and `created_at_block` are set by the tenant itself: it re-encodes the manifest with its own values when it signs, and the values the Agent returned for them are not used. `created_at_block` is no higher than the finalized head the tenant reads;
+- every chunk is fetched and its `ciphertext_digest` checked, and every block is decrypted with its AEAD tag verified, so the plaintext tree recomputes to `content_root` (§3.3 steps 5 and 6). `content_root` is over the plaintext blocks and the digests are over the ciphertext, so no sample of digests proves the root. The tenant's client therefore reads and decrypts every chunk before it signs, because its signature is what makes the snapshot valid. **Cost for 1 GiB (estimate, not measured):** about 1 GiB of ciphertext downloaded from storage, read from one replica, plus about 1 GiB of ChaCha20-Poly1305 decryption and SHA-256 hashing on one core, which is a few seconds of CPU at typical speeds. The download bounds the time, not the hashing.
+
+Only then does the tenant sign the manifest (§4.1 step 4).
+
+**A record made before a key rotation.** A record is signed under the provider's composite key as it is when the pass returns it. If the provider rotates its key (ADR-049 Amendment 6) after the mailbox holds the record, the mailbox checks the Ed25519 half of any new record under the key present on the finalized chain (rule 1). A record that the Agent signs again under the present key replaces the held record at the same sequence when every signed field except `provider_key_id` is equal and the sealed tail is the same. The replacement keeps the place, the lease's highest sequence does not change, and the bytes are counted once. Any other record at a held sequence is refused. The tenant accepts a record only under the composite key whose blake2b-256 is `provider_key_id` (rule 6), so a record under a key that was rotated away never opens. If no record under the present key is held, the snapshot has no manifest, and the tenant reports it `PENDING_FINALITY` or fails it, as rule 8 says. The tenant does not sign a manifest from a record it cannot verify. A record is kept for the seven days of rule 5 only while the mailbox takes it.
+
+**The lease taken directly on chain.** A tenant that takes its lease directly on chain, without the Control Plane, has no Cinder record, so it cannot read the volume UUID the volume id needs (rule 9). In v1, snapshots are refused for such leases: the Agent refuses an order whose volume id it cannot match to a volume, and the tenant is told so before it orders. Offering snapshots for them needs the volume UUID on the on-chain lease, which is a separate decision.
+
+## Amendment 9 (Accepted 2026-12-24, decided by the coordinator under the repository owner's delegation): the pass summary
+
+Status: **Accepted**, decided by the coordinator under the repository owner's delegation for purely technical ADR texts. It changes the plaintext of the sealed return record of Amendment 8 and the checks the tenant's client makes before it signs. It changes no signed bytes of the manifest, the order or the commitment.
+
+## Why
+
+Amendment 8 has the Agent return the unsigned manifest, sealed to the tenant. The Agent cannot fill every manifest field: `commit_salt` is drawn by the tenant (§4.3), and `created_at_block` is the finalized height the tenant observes. So the Agent returns the facts of the pass, a **pass summary**, and the tenant's client builds and signs the manifest from them. The container of Amendment 8 is kept as it is: its fields, signature, nonce, key, padding and retention are unchanged.
+
+## The rule
+
+1. **The summary has its own format.** The sealed plaintext is the pass summary, which starts with its own magic `OISNAPSM`. It is never read as a manifest, and a manifest (magic `OISNAPMF`) is never read as a summary.
+
+2. **Only the facts of the pass.** The summary holds the snapshot id, the chain genesis, the lease id, the order sequence, the volume id, the stream length, the content root, the pass salt the Agent drew for the pass, the consistency, and the chunk list. It holds nothing the tenant can compute itself: not `commit_salt`, not `created_at_block`, and not the tenant key id or the tenant public key, which come from the order.
+
+3. **The consistency really achieved.** The summary states the consistency the pass achieved. The tenant refuses a summary whose consistency differs from the one in its order.
+
+4. **Read back and decrypt before signing.** The tenant's client reads back and decrypts every chunk, and recomputes the content root, before it signs. This replaces the looser "verifies stored chunks" wording above. The rule that the signature is made only after the checks is unchanged.
+
+5. **Shared vectors.** The Rust encoder (`provider-agent/crates/agent-snapshot/src/pass_summary.rs`) and the Go encoder (`control-plane/pkg/tenantsnapshot/summary_v1.go`) pin the same bytes for two vectors, one chunk and two chunks, in their tests. A change to either encoder must change both and the vectors.
+
+## The layout
+
+Little-endian throughout:
+
+`magic[8] "OISNAPSM" | u16 format=1 | snapshot_id[32] | chain_genesis[32] | u64 lease_id | u64 order_sequence | volume_id[32] | u8 serialization=1 | u32 block_size=4096 | u64 stream_len | content_root[32] | pass_salt[32] | u8 consistency | u8 reserved=0 | u32 chunk_count | chunk_count × (u32 index | ciphertext_digest[32] | u64 ciphertext_len)`
+
+A decoder refuses a wrong magic or format, a serialization, block size, consistency or reserved byte it does not know, a stream length out of range, a chunk count that is not the canonical cut of the stream, a chunk whose index is not its position, a chunk whose length is not its cut, and trailing bytes. An encoder refuses exactly what the decoder refuses.
+
+The length of each chunk is the sealed size of the blocks its place in the cut holds: 4112 bytes per block (4096 bytes of plaintext and a 16-byte tag), 256 blocks in every chunk but the last, which holds the rest. Both readers check this.
+
+## What the tenant's client checks before it signs
+
+This list replaces the list under Amendment 8's "What the tenant checks before it signs", except that Amendment 8's first check, the signature of the return record, stays.
+
+
+1. It opens the return record and decodes the summary (rule 1).
+2. The chain genesis, lease id, snapshot id, order sequence and volume id match its own order.
+3. The consistency is the order's (rule 3).
+4. The chunks are the canonical cut of `stream_len`: their count, their indexes in order, and their ciphertext lengths.
+5. It reads back and decrypts every chunk, and recomputes the content root (rule 4), and each ciphertext digest matches the summary.
+6. Only then does it fill `commit_salt` and `created_at_block` (no higher than the finalized head it reads), encode the manifest with its own key id and public key, and sign it under its TSI key (§3.3, §4.1 step 4).
+
+## Not decided here
+
+- The mailbox route. The return record's container and the blob path of Amendment 8 rule 2 apply unchanged to a summary too large for an entry.
+- The retention of the summary after the tenant has committed the signed manifest. Amendment 8's seven days apply until it is decided.
+## Amendment 7 (Proposed): the order sequence floor, the tenant's read of it, and the restart limit
+
+Status: **Proposed**, for the security read before any code. An addition to Amendment 4 (which stays Accepted). It changes no signed bytes: the order and the PUT digest are the same. It fixes how a sequence is chosen and what a tenant does when it has lost its state.
+
+## Why
+
+Amendment 4 says a sequence is used once and only goes up. It does not say how a tenant learns the number to go above. A tenant that numbers its orders as "highest written + 1" can be refused for good when its own state is lost, and nothing tells it why. The same is true when an order was refused and the tenant does not know the highest sequence the mailbox has accepted.
+
+## The rule
+
+1. **Only the consumer writes.** An order is written by the lease's consumer, with its own key, under the existing PUT digest. No other key may write or replace an entry.
+2. **The floor.** The mailbox accepts a sequence only above the highest sequence it has ever accepted for the lease, and no more than the gap above it (Amendment 4 and the mailbox limits). A sequence is never reused, even after its entry has been dropped.
+3. **A refusal names the number, signed by the tenant.** A PUT refused for its sequence is answered with the tenant's own signed PUT of the highest sequence the mailbox has accepted for the lease. The mailbox keeps that signed PUT in the lease's record and sends it only after it has verified the signature of the refused PUT: an unsigned or forged PUT gets no number. The tenant rebuilds the PUT digest with its own chain genesis and this lease's id, then verifies the signature on the answer before it uses the number, and takes the sequence only from a signature that verifies under its own key. Because the digest carries the lease id, a mailbox cannot show a PUT of another lease with a higher number. The mailbox keeps the signed PUT in its durable record (the file of #1099), so a restart does not lose it; that file's format grows to hold the signed PUT in the code PR of this amendment. A mailbox cannot name a higher number on its own, because it has no signature that would verify for one. The tenant then signs its next order above the verified number.
+4. **The floor read.** The consumer reads the floor of its own lease with a signed request, under its own key and a context of its own, over the chain genesis and the lease id. The answer carries two numbers: the highest sequence the mailbox has accepted for the lease, given as the tenant's own signed PUT as in rule 3, and the highest sequence the Agent has reported as done for it. The tenant verifies the signature on the first number before it uses it. The read needs no ledger and no order.
+5. **Choosing a sequence.** A tenant that has lost its state reads the floor, then signs at the larger of the two verified numbers plus one. A tenant that keeps its state uses its own last sequence plus one, and checks it against the floor when a PUT is refused. A number the tenant has not verified is never used.
+6. **A replayed answer is harmless only when it is too low.** A replayed answer is an older signed PUT, so it names a lower number; the next refusal names the right one, and the tenant spends one more refusal. A replay cannot name a higher number, because the tenant verifies every answer under its own key.
+
+## The Agent's hint
+
+8. **Reaching a sequence far above the ledger.** The Agent keeps the sequences it has run for each lease. An order whose sequence is far above the ledger is reached through the lowest sequence the mailbox holds for the lease, which the Agent uses as a starting hint for its scan. The hint is the mailbox's lowest held sequence, not the Agent's ledger. The scan moves onto a sequence only after the order at that sequence verifies (the consumer's signature and the lease facts). The hint alone is never taken as a sequence. The gap limits of Amendment 4 still apply, so the scan does not jump more than the mailbox allows.
+9. **If the mailbox lost its file.** Its floor is gone and the Agent cannot rebuild it. Until a decision is made, only the tenant's own state helps: its signed PUTs and its own last sequence, as in rule 5. The floor is not restored from the Agent's ledger, because the ledger holds what the Agent ran, not what the mailbox accepted.
+
+## The restart limit
+
+7. After an Agent restart, the interval between passes and the volume locks are not kept, so one extra pass may run right after the restart. The ledger and its marker are kept. The extra pass takes its order under the ledger's replay rule (check 7 of Amendment 4), so it cannot replay a used sequence; the cost is one extra read of the volume. This is accepted and documented; no state file is added for it.
+
+## Not decided here
+
+- The Agent's report of the highest sequence done. The floor's second number needs a provider-signed write from the Agent to the mailbox: its route, its bytes and its checks. Until that is decided and built, the second number reads as 0, and the tenant uses the first alone.
+- A floor read that carries a freshness bound. Not needed while a replayed answer is harmless (rule 6).
+
+## Consequences
+
+- A tenant that loses its state does not stay stuck: one read and one refusal at most.
+- The mailbox gains one signed read and a richer refusal. Neither changes the stored bytes or the replay rule.
+- The Agent's report of the highest sequence done, when it is decided, is the only part that adds a write path. It is a separate amendment.

@@ -3,6 +3,11 @@ name = "agent-chain"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+# Test stacks only (tests/e2e suite 105): every storage node is drawn in every
+# window, on a chain whose runtime has the same feature.
+fast-challenges = []
+
 [dependencies]
 fs2 = "0.4"
 prost = "0.13"

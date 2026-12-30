@@ -6,21 +6,107 @@
 //! connection the heartbeat path uses, and calls `SubmitProviderEvent`.
 
 use crate::{
-    connect_control_plane_with_failover, connect_control_plane_with_identity,
-    control_plane_client_identity,
+    connect_control_plane_of, connect_control_plane_with_identity, control_plane_client_identity,
 };
 use agent_api::openinfra::{controlplane::v1 as controlplanev1, shared::v1 as sharedv1};
-use agent_api::providerevents::{EventSubmitter, ProviderHeadSource};
-use agent_core::{local_state::LocalState, AgentConfig};
+use agent_api::providerevents::{
+    EventSubmitter, HealableRefusal, PermanentRefusal, ProviderHeadSource,
+};
+use agent_core::{local_state::LocalState, AgentConfig, EndpointScope};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// How long one call waits for the Control Plane's answer. Without it, a
 /// Control Plane that keeps the connection open and never answers would hold
 /// the single event worker, and with it every workload's entries.
 const EVENT_CALL_DEADLINE: Duration = Duration::from_secs(15);
+
+/// ADR-064 Amendment 2: with several Portals, a workload's entries go to its
+/// own Portal's addresses only. `None`: one Portal, any address. A workload of
+/// no Portal's account is parked and sent nowhere.
+fn entry_account(
+    config: &AgentConfig,
+    state: &LocalState,
+    subject_id: &[u8],
+) -> Result<Option<[u8; 32]>> {
+    if config.control_plane.portals.is_empty() {
+        return Ok(None);
+    }
+    let workload_id = config.agent.id.as_deref().and_then(|provider_id| {
+        std::str::from_utf8(subject_id)
+            .ok()?
+            .strip_prefix(provider_id)?
+            .strip_prefix(':')
+    });
+    let account = match workload_id {
+        Some(workload_id) => state.workload_account(workload_id)?,
+        None => None,
+    };
+    let tied =
+        account.filter(|account| {
+            config.control_plane.endpoint_list().iter().any(|url| {
+                config.control_plane.endpoint_scope(url) == EndpointScope::Account(*account)
+            })
+        });
+    match tied {
+        Some(account) => Ok(Some(account)),
+        None => Err(anyhow::Error::new(HealableRefusal(
+            "no Control Plane endpoint belongs to this workload's account".to_string(),
+        ))),
+    }
+}
+
+/// How long a Portal that did not answer is left alone.
+const SILENT_PORTAL_PAUSE: Duration = Duration::from_secs(60);
+
+/// With several Portals: those that did not answer. Their entries are parked at
+/// once meanwhile, so that each does not cost that Portal's worker a time-out.
+/// The other Portals' entries have workers of their own.
+#[derive(Clone, Default)]
+pub struct SilentPortals(Arc<Mutex<HashMap<[u8; 32], Instant>>>);
+
+impl SilentPortals {
+    fn accounts(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; 32], Instant>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn check(&self, account: Option<[u8; 32]>, now: Instant) -> Result<()> {
+        let silent = account.is_some_and(|account| {
+            self.accounts()
+                .get(&account)
+                .is_some_and(|since| now.saturating_duration_since(*since) < SILENT_PORTAL_PAUSE)
+        });
+        if silent {
+            return Err(anyhow::Error::new(HealableRefusal(
+                "this workload's Portal did not answer a moment ago".to_string(),
+            )));
+        }
+        Ok(())
+    }
+
+    /// With several Portals, one that cannot be reached parks its own entries,
+    /// so that the others' are not held behind them.
+    fn settle<T>(&self, account: Option<[u8; 32]>, result: Result<T>, now: Instant) -> Result<T> {
+        let Some(account) = account else {
+            return result;
+        };
+        let unanswered = result.as_ref().err().is_some_and(|error| {
+            error.downcast_ref::<HealableRefusal>().is_none()
+                && error.downcast_ref::<PermanentRefusal>().is_none()
+        });
+        if !unanswered {
+            self.accounts().remove(&account);
+            return result;
+        }
+        self.accounts().insert(account, now);
+        result.map_err(|error| anyhow::Error::new(HealableRefusal(format!("{error:#}"))))
+    }
+}
 
 fn with_deadline<T>(message: T, deadline: Duration) -> tonic::Request<T> {
     let mut request = tonic::Request::new(message);
@@ -36,6 +122,7 @@ pub struct ControlPlaneSubmitter {
     /// The issued leaf certificate lives here, the same source the heartbeat
     /// path uses for its mTLS identity.
     pub state: Arc<LocalState>,
+    pub silent: SilentPortals,
 }
 
 #[async_trait]
@@ -48,18 +135,37 @@ impl EventSubmitter for ControlPlaneSubmitter {
             .clone()
             .context("provider is not joined; no provider id to submit under")?;
         let dev = self.dev;
-        let identity_override = control_plane_client_identity(&self.state)?;
-        let (channel, _index) = connect_control_plane_with_failover(&self.config, |url| {
-            let identity_override = identity_override.clone();
-            async move { connect_control_plane_with_identity(&url, dev, identity_override).await }
-        })
-        .await?;
-        let mut client =
-            controlplanev1::control_plane_service_client::ControlPlaneServiceClient::new(channel);
-        let event_id =
-            submit_envelope(&mut client, &provider_id, envelope, EVENT_CALL_DEADLINE).await?;
+        let account = entry_account(&self.config, &self.state, &envelope.subject_id)?;
+        self.silent.check(account, Instant::now())?;
+        let identity_override = control_plane_client_identity(&self.state, account)?;
+        let sent = async {
+            let (channel, _index) = connect_control_plane_of(&self.config, account, |url| {
+                let identity_override = identity_override.clone();
+                let settings = &self.config.control_plane;
+                async move {
+                    connect_control_plane_with_identity(settings, &url, dev, identity_override)
+                        .await
+                }
+            })
+            .await?;
+            let mut client =
+                controlplanev1::control_plane_service_client::ControlPlaneServiceClient::new(
+                    channel,
+                );
+            submit_envelope(&mut client, &provider_id, envelope, EVENT_CALL_DEADLINE).await
+        }
+        .await;
+        let event_id = self.silent.settle(account, sent, Instant::now())?;
         tracing::debug!(event_id = %event_id, "provider event accepted");
         Ok(())
+    }
+
+    fn lane(&self, subject_id: &[u8]) -> Option<[u8; 32]> {
+        // A workload of no Portal's account is sent nowhere, and waits in the
+        // lane of no Portal.
+        entry_account(&self.config, &self.state, subject_id)
+            .ok()
+            .flatten()
     }
 }
 
@@ -69,11 +175,25 @@ pub struct ControlPlaneHeadSource {
     pub config: AgentConfig,
     pub dev: bool,
     pub state: Arc<LocalState>,
+    pub silent: SilentPortals,
 }
 
 #[async_trait]
 impl ProviderHeadSource for ControlPlaneHeadSource {
     async fn stored_head(&self, subject_id: &[u8]) -> Result<Option<sharedv1::EventEnvelope>> {
+        let account = entry_account(&self.config, &self.state, subject_id)?;
+        self.silent.check(account, Instant::now())?;
+        let head = self.read_head(account, subject_id).await;
+        self.silent.settle(account, head, Instant::now())
+    }
+}
+
+impl ControlPlaneHeadSource {
+    async fn read_head(
+        &self,
+        account: Option<[u8; 32]>,
+        subject_id: &[u8],
+    ) -> Result<Option<sharedv1::EventEnvelope>> {
         let provider_id = self
             .config
             .agent
@@ -81,10 +201,13 @@ impl ProviderHeadSource for ControlPlaneHeadSource {
             .clone()
             .context("provider is not joined; no provider id to read under")?;
         let dev = self.dev;
-        let identity_override = control_plane_client_identity(&self.state)?;
-        let (channel, _index) = connect_control_plane_with_failover(&self.config, |url| {
+        let identity_override = control_plane_client_identity(&self.state, account)?;
+        let (channel, _index) = connect_control_plane_of(&self.config, account, |url| {
             let identity_override = identity_override.clone();
-            async move { connect_control_plane_with_identity(&url, dev, identity_override).await }
+            let settings = &self.config.control_plane;
+            async move {
+                connect_control_plane_with_identity(settings, &url, dev, identity_override).await
+            }
         })
         .await?;
         let mut client =
@@ -248,5 +371,127 @@ mod refusal_tests {
         ] {
             assert_eq!(kind(code), "healable", "{code:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod portal_tests {
+    use super::*;
+    use agent_core::local_state::{WorkloadPhase, WorkloadRecord, WorkloadRuntime};
+
+    fn record(workload_id: &str, lease_id: &str, tenant: Option<[u8; 32]>) -> WorkloadRecord {
+        WorkloadRecord {
+            tenant,
+            tenant_network: false,
+            volume_uuid: None,
+            tenant_key: None,
+            gpu_devices: Vec::new(),
+            workload_id: workload_id.to_string(),
+            lease_id: lease_id.to_string(),
+            image: String::new(),
+            spec_hash: [0; 32],
+            container_id: None,
+            vm_handle: None,
+            runtime: WorkloadRuntime::Container,
+            phase: WorkloadPhase::Running,
+            egress_mbps: 0,
+            rate_limited: false,
+            lease_end: None,
+            first_lease_end: None,
+            volume_mounts: Vec::new(),
+            security_group_rules: None,
+            security_groups_applied: false,
+            verified_deploy: None,
+            chain: None,
+        }
+    }
+
+    #[test]
+    fn an_address_is_told_only_about_its_own_accounts_workloads() {
+        let (a, b) = ("https://cp-a:50051", "https://cp-b:50051");
+        let mut config: AgentConfig = serde_yaml::from_str(
+            "agent: {id: provider, protocol_version: '1', agent_version: '0.1.0'}\n\
+             security: {key_path: identity.key}\n\
+             control_plane: {endpoints: ['https://cp-a:50051', 'https://cp-b:50051']}\n",
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = LocalState::open(dir.path()).unwrap();
+        for record in [
+            record("by-record", "1", Some([1; 32])),
+            record("by-lease", "2", None),
+            record("theirs", "3", Some([2; 32])),
+            record("nobodys", "4", None),
+        ] {
+            state.reserve_workload(&record, 8).unwrap();
+        }
+        state.note_lease_consumer("2", [1; 32]).unwrap();
+
+        assert_eq!(crate::workloads_shown_to(&config, a, &state), None);
+        assert_eq!(
+            entry_account(&config, &state, b"provider:nobodys").unwrap(),
+            None
+        );
+
+        let group = |account: u8, url: &str| agent_core::PortalGroup {
+            account: hex::encode([account; 32]),
+            keys: vec![hex::encode([account + 10; 32])],
+            endpoints: vec![url.to_string()],
+            server_name: Some(format!("cp-{account}")),
+            ca_file: None,
+        };
+        config.control_plane.portals = vec![group(1, a), group(2, b)];
+        let shown = |url| {
+            let mut ids: Vec<String> = crate::workloads_shown_to(&config, url, &state)
+                .unwrap()
+                .into_iter()
+                .collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(shown(a), ["by-lease", "by-record"]);
+        assert_eq!(shown(b), ["theirs"]);
+        assert!(shown("https://elsewhere:1").is_empty());
+
+        assert_eq!(
+            entry_account(&config, &state, b"provider:by-lease").unwrap(),
+            Some([1; 32])
+        );
+        assert_eq!(
+            entry_account(&config, &state, b"provider:theirs").unwrap(),
+            Some([2; 32])
+        );
+        for subject in ["provider:nobodys", "provider:absent", "other:theirs"] {
+            let error = entry_account(&config, &state, subject.as_bytes()).unwrap_err();
+            assert!(
+                error.downcast_ref::<HealableRefusal>().is_some(),
+                "{subject}"
+            );
+        }
+    }
+
+    #[test]
+    fn with_several_portals_a_silent_one_parks_its_own_entries_only() {
+        let silent = SilentPortals::default();
+        let now = Instant::now();
+        let failed = || Err::<(), _>(anyhow::anyhow!("unreachable"));
+        let parked = |error: anyhow::Error| error.downcast_ref::<HealableRefusal>().is_some();
+        let (a, b) = (Some([1; 32]), Some([2; 32]));
+
+        // One Portal: a transport failure is retried in place, as before.
+        assert!(!parked(silent.settle(None, failed(), now).unwrap_err()));
+        assert!(silent.check(None, now).is_ok());
+
+        // Several: it parks, and that Portal alone is left alone for a while.
+        assert!(parked(silent.settle(a, failed(), now).unwrap_err()));
+        assert!(parked(silent.check(a, now).unwrap_err()));
+        assert!(silent.check(b, now).is_ok());
+        assert!(silent.check(a, now + SILENT_PORTAL_PAUSE).is_ok());
+
+        // A refusal is an answer: it is kept as it is, and ends the pause.
+        let refused = Err::<(), _>(anyhow::Error::new(PermanentRefusal("taken".to_string())));
+        let kept = silent.settle(a, refused, now).unwrap_err();
+        assert!(kept.downcast_ref::<PermanentRefusal>().is_some());
+        assert!(silent.check(a, now).is_ok());
     }
 }

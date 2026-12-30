@@ -146,7 +146,9 @@ grep -q "does not match" "$work/repair.log" || fail "repair did not notice the d
 log "a lost copy and a damaged one were detected and restored"
 
 # A read grant: the reader is no tenant of the nodes. It is node 3's Agent, on
-# whose identity key a lease of one hour is made.
+# whose identity key a lease of one hour is made. The tenant holds the lease: a
+# node takes a write grant only from the key in force of the account that does
+# (ADR-068 Amendment 5).
 e2e_client() {
   # e2e_client <test> <what it is for> -- with its E2E_* variables already set.
   E2E_CHAIN="$chain" go test -C "$repo_root/control-plane" -tags e2e -count=1 -run "^$1\$" \
@@ -155,9 +157,19 @@ e2e_client() {
 # Below the lease pallet's RESERVED_ID_BASE (2^32): `create_lease` refuses the
 # ids above it, which belong to on-chain scheduling.
 lease=$((4000000000 + RANDOM))
-E2E_BRIDGE_KEY="$repo_root/deployments/local/certs/bridge-key.pem" E2E_PROVIDER="${accounts[2]}" \
+SUBSTRATE_RPC_URL="$chain" "$repo_root/deployments/scripts/fund-dev-providers.sh" \
+  "$tenant_key:storage-lease" >"$work/fund.log" 2>&1 || fail "funding the tenant's key: $(cat "$work/fund.log")"
+# The storage key as the PEM the lease tests sign with: PKCS#8 of an Ed25519 key
+# is a fixed header and the seed.
+(umask 077 && {
+  echo '-----BEGIN PRIVATE KEY-----'
+  { printf '\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20' && cat "$work/storage.key"; } | base64
+  echo '-----END PRIVATE KEY-----'
+} >"$work/storage.pem")
+E2E_BRIDGE_KEY="$work/storage.pem" E2E_PROVIDER="${accounts[2]}" \
   E2E_LEASE="$lease" E2E_CONSUMER_OUT="$work/consumer" e2e_client TestE2ECreateLease "no lease for node 3"
 consumer="$(cat "$work/consumer")"
+[[ "$consumer" == "$tenant_key" ]] || fail "the lease is held by $consumer, not by the tenant"
 (umask 077 && cp "$work/node-3/identity.key" "$work/reader.key")
 
 grant() {
@@ -211,7 +223,7 @@ output="$(named names --prefix "observation/$lease/")" || fail "names after rm-n
 log "a granted write is on three nodes, refused outside its grant, and removed by name"
 
 # The lease ends before its term: the node refuses the grant it served.
-E2E_CHAIN="$chain" E2E_BRIDGE_KEY="$repo_root/deployments/local/certs/bridge-key.pem" \
+E2E_CHAIN="$chain" E2E_BRIDGE_KEY="$work/storage.pem" \
   E2E_PROVIDER_SEED="$work/reader.key" E2E_LEASE="$lease" \
   go test -C "$repo_root/control-plane" -tags e2e -count=1 -run '^TestE2EEndLease$' \
   ./internal/blockchainbridge/ >"$work/grant.log" 2>&1 || fail "ending the lease: $(cat "$work/grant.log")"

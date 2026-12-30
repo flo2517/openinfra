@@ -45,6 +45,7 @@ type Result struct {
 	Total    int      // replicas asked
 	Disagree []string // replicas that answered a different (sequence, hash), sorted
 	Missing  []string // replicas that did not answer, sorted
+	Refused  []string // each replica that returned an error, with the error it returned, sorted by replica
 	Detail   string
 }
 
@@ -78,12 +79,14 @@ func Decide(expected uint64, quorum, total int, replies []Reply) Result {
 		seen[rep.Replica] = true
 		if rep.Err != nil {
 			r.Missing = append(r.Missing, rep.Replica)
+			r.Refused = append(r.Refused, rep.Replica+": "+rep.Err.Error())
 			continue
 		}
 		k := key{rep.Sequence, rep.EntryHash}
 		groups[k] = append(groups[k], i)
 	}
 	sort.Strings(r.Missing)
+	sort.Strings(r.Refused)
 
 	// A quorum on another sequence is a replay or a skip: refuse, whatever else agrees.
 	for k, idx := range groups {
@@ -137,7 +140,8 @@ func Decide(expected uint64, quorum, total int, replies []Reply) Result {
 	r.Detail = fmt.Sprintf("held by %d of %d at sequence %d; a quorum of %d is needed; not delivered, not acknowledged, the entry stays on the replicas",
 		r.Agree, total, expected, quorum)
 	if len(r.Missing) > 0 {
-		r.Detail += "; no answer from " + strings.Join(r.Missing, ", ")
+		// Each replica's own reason is printed: a refusal is not a silent node.
+		r.Detail += "; no answer from " + strings.Join(r.Missing, ", ") + "; replicas said: " + strings.Join(r.Refused, "; ")
 	}
 	return r
 }

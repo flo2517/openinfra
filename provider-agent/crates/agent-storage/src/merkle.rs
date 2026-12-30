@@ -33,7 +33,7 @@ pub fn leaf_count(size: u64) -> u64 {
 
 /// The largest power of two smaller than `n` (RFC 6962's split point). `n` is
 /// at least 2.
-fn split(n: usize) -> usize {
+pub(crate) fn split(n: usize) -> usize {
     1 << (usize::BITS - 1 - (n - 1).leading_zeros())
 }
 
@@ -70,18 +70,84 @@ pub fn path(leaves: &[Hash], index: usize) -> Option<Vec<Hash>> {
     Some(below)
 }
 
-/// Checks that `leaf` is leaf `index` of the `count`-leaf tree named `id`
-/// (RFC 9162 §2.1.3.2). The client supplies `count` from its own index, never
-/// from the node.
+/// The number of nodes on each level of an `n`-leaf tree, leaves first and
+/// root last. Empty for an empty tree.
+pub fn level_sizes(n: usize) -> impl Iterator<Item = usize> {
+    std::iter::successors((n > 0).then_some(n), |len| {
+        (*len > 1).then(|| len.div_ceil(2))
+    })
+}
+
+/// A whole tree held in memory, for many paths over the same leaves: each then
+/// costs no hashing, where [`path`] hashes the rest of the tree again.
+pub struct Tree {
+    /// The leaf hashes first, the root last. A node with no sibling is carried
+    /// up as it is, which gives RFC 6962's tree.
+    levels: Vec<Vec<Hash>>,
+}
+
+impl Tree {
+    /// `None` for an empty list, as [`root`].
+    pub fn new(leaves: Vec<Hash>) -> Option<Self> {
+        if leaves.is_empty() {
+            return None;
+        }
+        let mut levels = vec![leaves];
+        while let Some(below) = levels.last().filter(|level| level.len() > 1) {
+            let above = below
+                .chunks(2)
+                .map(|pair| match pair {
+                    [left, right] => node_hash(left, right),
+                    _ => pair[0],
+                })
+                .collect();
+            levels.push(above);
+        }
+        Some(Self { levels })
+    }
+
+    /// Every level, leaves first, as one string of hashes: the form
+    /// [`level_sizes`] reads back.
+    pub fn concat(&self) -> Vec<u8> {
+        self.levels.iter().flatten().flatten().copied().collect()
+    }
+
+    /// What [`path`] gives for the same leaves.
+    pub fn path(&self, index: usize) -> Option<Vec<Hash>> {
+        if index >= self.levels[0].len() {
+            return None;
+        }
+        let mut at = index;
+        let mut path = Vec::with_capacity(self.levels.len());
+        for level in &self.levels {
+            if let Some(sibling) = level.get(at ^ 1) {
+                path.push(*sibling);
+            }
+            at >>= 1;
+        }
+        Some(path)
+    }
+}
+
+/// Checks that `leaf` is leaf `index` of the `count`-leaf tree named `id`. The
+/// client supplies `count` from its own index, never from the node.
 pub fn verify(id: &Hash, leaf: &[u8], index: u64, count: u64, path: &[Hash]) -> bool {
+    root_from_path(leaf, index, count, path).as_ref() == Some(id)
+}
+
+/// The root of the `count`-leaf tree in which `leaf` is leaf `index` and `path`
+/// its inclusion path (RFC 9162 §2.1.3.2). `None` for a path that is not the
+/// shape of that place in such a tree. `count` comes from whoever checks, or
+/// from something the root commits to.
+pub fn root_from_path(leaf: &[u8], index: u64, count: u64, path: &[Hash]) -> Option<Hash> {
     if index >= count {
-        return false;
+        return None;
     }
     let (mut position, mut last) = (index, count - 1);
     let mut hash = leaf_hash(leaf);
     for sibling in path {
         if last == 0 {
-            return false;
+            return None;
         }
         if position & 1 == 1 || position == last {
             hash = node_hash(sibling, &hash);
@@ -95,7 +161,7 @@ pub fn verify(id: &Hash, leaf: &[u8], index: u64, count: u64, path: &[Hash]) -> 
         position >>= 1;
         last >>= 1;
     }
-    last == 0 && &hash == id
+    (last == 0).then_some(hash)
 }
 
 #[cfg(test)]
@@ -128,6 +194,22 @@ mod tests {
                 assert!(!verify(&id, leaf, at, count, &longer));
             }
             assert!(path(&hashes, n).is_none());
+        }
+    }
+
+    #[test]
+    fn a_held_tree_gives_the_same_root_and_paths() {
+        assert!(Tree::new(Vec::new()).is_none());
+        for n in 1..=70usize {
+            let (_, hashes) = leaves(n);
+            let tree = Tree::new(hashes.clone()).unwrap();
+            assert_eq!(tree.levels.last().unwrap()[..], [root(&hashes).unwrap()]);
+            let sizes: Vec<usize> = tree.levels.iter().map(Vec::len).collect();
+            assert_eq!(level_sizes(n).collect::<Vec<_>>(), sizes);
+            assert_eq!(tree.concat().len(), 32 * sizes.iter().sum::<usize>());
+            for i in 0..=n {
+                assert_eq!(tree.path(i), path(&hashes, i), "{i}/{n}");
+            }
         }
     }
 

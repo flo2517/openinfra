@@ -131,6 +131,28 @@ resolution itself.
 - `#52` (provider slashing) remains blocked on provider bonding, tracked separately, not by this
   ADR's acceptance.
 
+## Amendment 1: a suspension follows the account (Accepted 2026-12-24, decided by the coordinator under Florian's delegation for technical ADRs)
+
+- **Leaving stays free.** A suspended validator may ask to exit, waits the same `UnbondingPeriod` and
+  takes back what is left of its bond. Nothing new is locked or burned.
+- **The suspension stays.** The account is recorded in `CarriedSuspensions`. If it registers again, with
+  a full bond, it is registered as `Suspended`: it holds no seat, rates no provider and cannot be admitted
+  to governance until governance reinstates it.
+- **Asking to leave first changes nothing.** `suspend` accepts a validator that is already exiting: the exit
+  goes on, and the account is recorded. So is one whose bond a slash empties while it exits, as §3
+  suspends one that stays.
+- **Ending it.** `reinstate` also ends the suspension of an account that is exiting or gone.
+- A validator that exits after its suspension cannot dispute a round, as while suspended (ADR-047
+  Amendment 3 §2).
+
+**What this does not stop.** The rule follows the account, not the person. A suspended operator can open a new
+account with a new full bond, and rates providers like any newcomer. To take part in governance, that
+account needs a new admission by the sitting members (ADR-049 Amendment 4).
+
+One entry is kept for each account that left while suspended, until it returns or is reinstated. An entry
+takes a vote of governance or a bond lost whole, so nobody can add them at will. No migration: an
+account that left while suspended before this version is not recorded.
+
 ## Verification
 
 Citations checked against source before writing: `blockchain/pallets/network-validator/src/lib.rs`
@@ -143,3 +165,41 @@ Citations checked against source before writing: `blockchain/pallets/network-val
 `Currency`, stake, bond, or collateral of any kind.
 
 Refs #29. Related: #52 (out of scope here, see §5), ADR-011, ADR-012 §6.
+
+## Amendment 2: a ruling names the score (Accepted 2026-12-24 by the repository owner)
+
+- `resolve_dispute` takes `corrected_score_bps`, the score the round should
+  have had. It is required to uphold and ignored to reject.
+- An upheld dispute slashes every submitter of the round whose submission is
+  more than 500 basis points from it. No one within that distance pays.
+- The stake of every submitter, not only of those counted in rewards, is held
+  while the round can be disputed.
+- Rounds closed before their scores were kept are slashed under §2.
+- Reputation and the dispute bond behave as before.
+- The call has a new argument, so a proposal opened before the upgrade no
+  longer decodes: upgrade with no ruling pending (`blockchain/MIGRATION.md`).
+
+## Amendment 3: a ruling sets the provider's score
+
+Status: Accepted 2026-12-25 by the repository owner, for a ruling that raises the
+provider's score and for one that lowers it. In force from runtime version 46.
+
+- Upholding a dispute records `corrected_score_bps` as the provider's score in
+  that dimension, if no newer round has closed for it. It may be higher or lower
+  than the score the provider had before the round.
+- If a newer round has closed, its score stays. On a real network that is the
+  usual case: a ruling waits one day after its vote, and a provider can be
+  rated in a new round every five minutes. The ruled score then takes effect
+  only for a provider that nobody has rated in that dimension since. What
+  corrects a wrong score is the next honest round, and what answers for it is
+  the slash.
+- What the provider has lost in the meantime outside the rounds, by losing an
+  escrow dispute, is taken off the score that a dispute restores and the one a
+  ruling sets.
+- A `Storage` challenge round is judged again on `corrected_score_bps`, however
+  many validators had submitted: above 5000 it is passed, below 5000 it is
+  failed, and at 5000 it does not count (ADR-080 §4).
+- Governance reaches a score only through a dispute that someone opened, and
+  only for the round in dispute. `Rounds` keeps the committee's score, and
+  `DisputeResolved` says the score in force afterwards.
+- Rejecting a dispute, and one that nobody ruled on, behave as before.

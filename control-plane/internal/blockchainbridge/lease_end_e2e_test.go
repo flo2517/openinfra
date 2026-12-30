@@ -3,7 +3,7 @@
 package blockchainbridge
 
 // Ends a lease early for tests/e2e/suites/95-object-storage.sh: the provider
-// activates it and its custodial consumer completes it. It is a test because no
+// activates it and its consumer completes it. It is a test because no
 // command signs for a chosen provider.
 
 import (
@@ -24,7 +24,8 @@ import (
 const activateLeaseCall = 3
 
 // TestE2EEndLease ends lease E2E_LEASE: the provider of the 32-byte seed file
-// E2E_PROVIDER_SEED activates it, then the bridge of E2E_BRIDGE_KEY completes it.
+// E2E_PROVIDER_SEED activates it, then its consumer, whose PKCS#8 key is
+// E2E_BRIDGE_KEY, completes it.
 func TestE2EEndLease(t *testing.T) {
 	need := func(name string) string {
 		value := os.Getenv(name)
@@ -78,12 +79,14 @@ func TestE2EEndLease(t *testing.T) {
 	}
 	// The provider's Agent signs on the same account: a submission that lost
 	// the race for a nonce is made again.
+	var resourceHash [32]byte
 	for attempt := 0; ; attempt++ {
 		found, ok, err := provider.finalizedLease(ctx, lease)
 		if err != nil || !ok {
 			t.Fatalf("lease %d: %v", lease, err)
 		}
 		if found.State == leaseStateActive {
+			resourceHash = found.ResourceHash
 			break
 		}
 		if attempt%20 == 0 {
@@ -102,7 +105,7 @@ func TestE2EEndLease(t *testing.T) {
 		case <-time.After(time.Second):
 		}
 	}
-	if _, err := bridge.EnsureLeaseCompleted(ctx, lease); err != nil {
+	if _, err := bridge.EnsureLeaseCompleted(ctx, lease, resourceHash); err != nil {
 		t.Fatal(err)
 	}
 }

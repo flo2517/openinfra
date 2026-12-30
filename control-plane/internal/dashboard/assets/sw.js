@@ -1,11 +1,7 @@
 // ADR-037 §10: offline/cache behavior for the dashboard's static shell.
 //
-// This release's bundle (a fixed content-addressed CID) never mutates in
-// place -- a new release is always a new CID, served at a new URL/DNSLink
-// target, never an in-place edit of this one. That makes a cache-first
-// strategy for the static shell correct rather than merely convenient:
-// once fetched, this exact release's assets can never change under this
-// worker, so there is nothing to revalidate against.
+// The static shell is fetched network-first and cached as a fallback for
+// when the network is unreachable (see the fetch handler).
 //
 // /api/* calls are explicitly excluded (network-only, no caching at all)
 // -- matching dashboard.go's own `Cache-Control: no-store` on every /api/*
@@ -23,7 +19,7 @@
 // own Service Worker update cycle (or a manual refresh) picks up the new
 // one. Not solved here, by design -- flagged rather than silently
 // glossed over.
-const CACHE_NAME = 'openinfra-dashboard-shell-v1';
+const CACHE_NAME = 'openinfra-dashboard-shell-v2';
 const SHELL_PATHS = ['./', 'index.html', 'style.css', 'config.js', 'app.js', 'auth.js', 'tenant.js', 'operator.js'];
 
 self.addEventListener('install', (event) => {
@@ -63,18 +59,16 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // Network-first: a returning browser takes the current shell whenever it can reach the
+  // server, so a security fix in the shell reaches it on the next load. The cache answers only
+  // when the network does not.
   event.respondWith(
-    caches.match(event.request).then((cached) => {
-      if (cached) {
-        return cached;
+    fetch(event.request).then((response) => {
+      if (response.ok) {
+        const copy = response.clone();
+        caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
       }
-      return fetch(event.request).then((response) => {
-        if (response.ok) {
-          const copy = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
-        }
-        return response;
-      });
-    })
+      return response;
+    }).catch(() => caches.match(event.request))
   );
 });

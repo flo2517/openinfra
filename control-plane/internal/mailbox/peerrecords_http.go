@@ -115,7 +115,7 @@ func (s *Server) liveLease(ctx context.Context, w http.ResponseWriter, head Mesh
 		s.peerChainError(w, leaseID, err)
 	case !exists:
 		writeError(w, http.StatusNotFound, ErrUnknownLease.Error())
-	case facts.State == LeaseStateCompleted || facts.State == LeaseStateExpired:
+	case endedAt(facts, head.FinalizedBlock()):
 		s.peers.forget(leaseID)
 		writeError(w, http.StatusGone, ErrLeaseTerminal.Error())
 	default:
@@ -319,7 +319,12 @@ func (s *Server) sweepPeerRecords(ctx context.Context, chain ChainValidator) int
 			s.log.Warn("sweep: deletion check failed; retrying on the next sweep", "lease_id", leaseID, "err", err)
 			continue
 		}
-		if !exists || facts.State == LeaseStateCompleted || facts.State == LeaseStateExpired {
+		// Without a finalized head only the state counts (an end block of 0 never ends a lease).
+		var head uint64
+		if finalizedErr == nil {
+			head = finalized
+		}
+		if !exists || endedAt(facts, head) {
 			s.peers.forget(leaseID)
 			deleted++
 			continue

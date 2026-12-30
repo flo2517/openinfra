@@ -221,16 +221,37 @@ func TestAssignLeaseIgnoresCompletedAndFailedReservationsWhenSummingCapacity(t *
 	ctx, pool := newCapacityTestPool(t)
 	repository := workloadapi.NewPostgresRepository(pool)
 
-	// A COMPLETED and a FAILED workload both claimed most of provider-a's
-	// capacity in the past, but neither is "open" any more -- they must
-	// not count against a new reservation.
+	// A COMPLETED workload and a FAILED workload whose lease is released both
+	// claimed most of provider-a's capacity in the past, but neither holds it
+	// any more -- they must not count against a new reservation. (A FAILED
+	// workload whose lease is still open does count: see
+	// TestAssignLeaseCountsAFailedWorkloadWithAnOpenLease.)
 	insertOpenWorkload(t, ctx, pool, "provider-a", "COMPLETED", 3500, 4096, 10)
 	insertOpenWorkload(t, ctx, pool, "provider-a", "FAILED", 3500, 4096, 10)
+	if _, err := pool.Exec(ctx, `UPDATE workloads SET lease_released_at=now() WHERE provider_id='provider-a' AND state='FAILED'`); err != nil {
+		t.Fatal(err)
+	}
 	item := insertSchedulingWorkload(t, ctx, pool, 1000, 512, 5)
 	capacity := workloadapi.ProviderCapacity{TotalCPUMillicores: 4000, TotalRAMMB: 8192, TotalStorageGB: 100}
 
 	if _, err := repository.AssignLease(ctx, item, "provider-a", [32]byte{1}, capacity); err != nil {
 		t.Fatalf("AssignLease must ignore COMPLETED/FAILED reservations: %v", err)
+	}
+}
+
+// LJ6: a FAILED workload whose lease is still open keeps its reservation (the
+// Agent's slot and volumes stay until the lease ends), so a new reservation
+// must not be placed over it.
+func TestAssignLeaseCountsAFailedWorkloadWithAnOpenLease(t *testing.T) {
+	ctx, pool := newCapacityTestPool(t)
+	repository := workloadapi.NewPostgresRepository(pool)
+
+	insertOpenWorkload(t, ctx, pool, "provider-a", "FAILED", 3500, 4096, 10)
+	item := insertSchedulingWorkload(t, ctx, pool, 1000, 512, 5)
+	capacity := workloadapi.ProviderCapacity{TotalCPUMillicores: 4000, TotalRAMMB: 8192, TotalStorageGB: 100}
+
+	if _, err := repository.AssignLease(ctx, item, "provider-a", [32]byte{1}, capacity); err == nil {
+		t.Fatal("AssignLease placed a reservation over a failed workload whose lease is still open")
 	}
 }
 

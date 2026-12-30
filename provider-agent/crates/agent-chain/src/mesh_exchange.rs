@@ -9,6 +9,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use agent_core::identity::IdentityManager;
 use agent_mesh::controller::{AccountId, Arrived, Head, NetworkTag, PeerRecords, Turn};
@@ -19,11 +20,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use crate::delivery::non_public_address_reason;
 use crate::hybridkem::{PrivateKey, PublicKey};
 use crate::peer_record::{self, Direction, LIFETIME_BLOCKS};
+use crate::previous_keys::PreviousKeys;
 use agent_mesh::controller::BlockHash;
 use agent_mesh::helper::usable_address;
 
@@ -99,8 +102,14 @@ struct SentState {
     leases: BTreeMap<u64, BTreeMap<u64, Sent>>,
 }
 
+/// Passes follow every finalized head; the mailboxes are asked no more often
+/// than this while a lease's view stays the same.
+const EXCHANGE_EVERY: Duration = Duration::from_secs(9);
+
 /// What an exchange has for one lease, and the one in flight.
 struct Slot {
+    /// When the last one was started, and for what view.
+    asked: Option<(Instant, u8, Key, Vec<Member>)>,
     /// An exchange writes only while its lease still has the slot it was
     /// started for.
     id: u64,
@@ -127,6 +136,8 @@ struct OwnedTurn {
 struct Inner<I, D, M> {
     identity: I,
     decryption_key: PrivateKey,
+    /// The keys this Agent replaced: a record sealed to one of them is still read (#793).
+    previous: PreviousKeys,
     directory: D,
     mailbox: M,
     /// The address advertised, from the Agent's configuration.
@@ -164,6 +175,15 @@ where
     D: PeerDirectory + 'static,
     M: PeerMailbox + 'static,
 {
+    /// The keys this exchange replaced. A peer record sealed to one of them is still read, so a rotation
+    /// does not stop the mesh for the leases that were sealed before it (#793).
+    pub fn with_previous_keys(mut self, previous: PreviousKeys) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("the exchange is not shared before it starts")
+            .previous = previous;
+        self
+    }
+
     /// `refuse_address` is the Agent's rule for addresses that are not public
     /// (ADR-065 §3); an advertised address it refuses is an error.
     pub fn open(
@@ -199,6 +219,7 @@ where
             inner: Arc::new(Inner {
                 identity,
                 decryption_key,
+                previous: PreviousKeys::default(),
                 directory,
                 mailbox,
                 address,
@@ -217,6 +238,26 @@ where
     D: PeerDirectory,
     M: PeerMailbox,
 {
+    /// Opens a peer record with the current key, then with each key this exchange replaced. Only a record
+    /// that does not open under a key moves on to the next one. Returns the key that opened it (#793).
+    fn open_under_any_key(
+        &self,
+        bytes: &[u8],
+        direction: &peer_record::Direction,
+        sender_provider: &[u8; 32],
+        finalized_block: u64,
+    ) -> Result<(peer_record::Opened, PrivateKey), peer_record::Refusal> {
+        let previous = self.previous.current();
+        for key in std::iter::once(&self.decryption_key).chain(previous.iter()) {
+            match peer_record::open(bytes, direction, sender_provider, finalized_block, key) {
+                Ok(opened) => return Ok((opened, key.clone())),
+                Err(peer_record::Refusal::Sealed) => continue,
+                Err(refusal) => return Err(refusal),
+            }
+        }
+        Err(peer_record::Refusal::Sealed)
+    }
+
     fn slots(&self) -> MutexGuard<'_, BTreeMap<u64, Slot>> {
         self.slots.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -465,14 +506,12 @@ where
             Some((bytes, peer))
         });
         for (bytes, peer) in from_members.take(MAX_FETCHED) {
-            let opened = peer_record::open(
+            let (opened, key) = match self.open_under_any_key(
                 bytes,
                 &peer.inward,
                 &peer.provider.signer,
                 turn.head.number,
-                &self.decryption_key,
-            );
-            let opened = match opened {
+            ) {
                 Ok(opened) => opened,
                 Err(refusal) => {
                     debug!(lease_id = turn.lease_id, %refusal, "peer record refused");
@@ -483,9 +522,7 @@ where
             // one's never does.
             let preshared_key = if peer.member.slot < turn.slot {
                 opened.encapsulation.and_then(|encapsulation| {
-                    peer.inward
-                        .decapsulate_psk(&self.decryption_key, &encapsulation)
-                        .ok()
+                    peer.inward.decapsulate_psk(&key, &encapsulation).ok()
                 })
             } else if opened.encapsulation.is_none() {
                 state
@@ -573,6 +610,7 @@ where
         let slot = slots.entry(lease_id).or_insert_with(|| Slot {
             id: self.inner.next_slot.fetch_add(1, Ordering::Relaxed),
             genesis,
+            asked: None,
             task: None,
             records: Vec::new(),
             preshared: BTreeMap::new(),
@@ -591,7 +629,20 @@ where
                 .collect(),
         };
         // At most one in flight for a lease.
-        if slot.task.as_ref().is_none_or(JoinHandle::is_finished) {
+        let due = slot.asked.as_ref().is_none_or(|(at, own, key, members)| {
+            at.elapsed() >= EXCHANGE_EVERY
+                || *own != turn.slot
+                || key != turn.public_key
+                || members != turn.members
+        });
+        if due && slot.task.as_ref().is_none_or(JoinHandle::is_finished) {
+            let members = turn.members.to_vec();
+            slot.asked = Some((
+                Instant::now(),
+                turn.slot,
+                turn.public_key.clone(),
+                members.clone(),
+            ));
             let owned = OwnedTurn {
                 head: turn.head,
                 lease_id,
@@ -600,7 +651,7 @@ where
                 slot: turn.slot,
                 public_key: turn.public_key.clone(),
                 listen_port: turn.listen_port,
-                members: turn.members.to_vec(),
+                members,
             };
             let inner = self.inner.clone();
             let id = slot.id;
@@ -669,6 +720,63 @@ mod tests {
                 .map(|(_, record)| record.clone())
                 .collect())
         }
+    }
+
+    /// (#793): a peer record sealed to the encryption key this Agent replaced is still read, and a record
+    /// sealed to a key it never held is refused.
+    #[tokio::test]
+    async fn a_record_sealed_before_a_key_rotation_is_read_with_the_replaced_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = Ed25519IdentityManager::generate(dir.path().join("identity.key")).unwrap();
+        let sender: [u8; 32] = hex::decode(identity.get_public_key().await.unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let direction = || Direction {
+            genesis: [1; 32],
+            consumer: [2; 32],
+            network_tag: [3; 32],
+            sender_lease_id: 1,
+            recipient_lease_id: 2,
+            sender_key: sender,
+            recipient_key: [4; 32],
+        };
+        let (old_public, old_private) = hybridkem::generate_keypair().unwrap();
+        let (_, new_private) = hybridkem::generate_keypair().unwrap();
+        let (never_public, _) = hybridkem::generate_keypair().unwrap();
+        let sealed_to_old =
+            peer_record::seal(&identity, &direction(), 1, 500, &old_public, None, None)
+                .await
+                .unwrap();
+        let sealed_to_never =
+            peer_record::seal(&identity, &direction(), 1, 500, &never_public, None, None)
+                .await
+                .unwrap();
+        let world = World::default();
+        let exchange = MeshExchange::open(
+            identity,
+            new_private,
+            world.clone(),
+            world.clone(),
+            None,
+            address_rule(false),
+            dir.path().join("exchange.json"),
+        )
+        .unwrap()
+        .with_previous_keys(PreviousKeys::new(vec![old_private]));
+
+        let (opened, _) = exchange
+            .inner
+            .open_under_any_key(&sealed_to_old, &direction(), &sender, 100)
+            .expect("the replaced key opens the record");
+        assert_eq!(opened.sequence, 1);
+        assert!(
+            exchange
+                .inner
+                .open_under_any_key(&sealed_to_never, &direction(), &sender, 100)
+                .is_err(),
+            "a key the Agent never held does not open it"
+        );
     }
 
     type Tested = MeshExchange<Ed25519IdentityManager, World, World>;
@@ -747,16 +855,50 @@ mod tests {
     }
 
     /// Waits for the exchange in flight.
+    /// Waits for the exchange in flight, and lets the next pass start one as
+    /// if `EXCHANGE_EVERY` had gone by.
     async fn settle(end: &End) {
         let task = end
             .exchange
             .inner
             .slots()
             .get_mut(&end.lease_id)
-            .and_then(|slot| slot.task.take());
+            .and_then(|slot| {
+                slot.asked = None;
+                slot.task.take()
+            });
         if let Some(task) = task {
             task.await.unwrap();
         }
+    }
+
+    /// A pass follows every finalized head: the mailboxes are not asked at
+    /// each one, only when the view changes or the period is over.
+    #[tokio::test(start_paused = true)]
+    async fn an_unchanged_view_is_exchanged_once_a_period() {
+        let world = World::default();
+        let low = end(&world, 1, "93.184.216.34").await;
+        let high = end(&world, 2, "93.184.216.35").await;
+        let mut members = members(&[&low, &high]);
+        let started = |end: &End| {
+            let mut slots = end.exchange.inner.slots();
+            let task = slots.get_mut(&end.lease_id).and_then(|s| s.task.take());
+            task
+        };
+        pass(&low, &members, 1).await;
+        started(&low).expect("the first pass").await.unwrap();
+        tokio::time::advance(Duration::from_secs(3)).await;
+        pass(&low, &members, 1).await;
+        assert!(
+            started(&low).is_none(),
+            "the same view, three seconds later"
+        );
+        tokio::time::advance(EXCHANGE_EVERY).await;
+        pass(&low, &members, 1).await;
+        started(&low).expect("a period later").await.unwrap();
+        members[1].end_block += 1;
+        pass(&low, &members, 1).await;
+        started(&low).expect("a changed view").await.unwrap();
     }
 
     #[tokio::test]

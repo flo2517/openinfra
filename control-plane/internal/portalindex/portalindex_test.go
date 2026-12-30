@@ -108,6 +108,23 @@ func TestProjectFailedRecordsOnlyTheCode(t *testing.T) {
 	}
 }
 
+// A workload reported failed that runs again has no error left.
+func TestProjectClearsTheErrorOnceItRunsAgain(t *testing.T) {
+	signer := newTestSigner(t)
+	for _, again := range []string{"RUNNING", "DEPLOYING"} {
+		view, err := Project(chain(signer,
+			step{eventType: "FAILED", payload: []byte("AGENT_REPORTED_LOST")},
+			step{eventType: again},
+		), trusted(signer))
+		if err != nil {
+			t.Fatalf("Project: %v", err)
+		}
+		if view.State != again || view.ErrorCode != "" {
+			t.Fatalf("unexpected view: %+v", view)
+		}
+	}
+}
+
 func TestRetryDoesNotChangeState(t *testing.T) {
 	signer := newTestSigner(t)
 	entries := chain(signer,
@@ -244,5 +261,56 @@ func TestBrokenHashChainIsRejected(t *testing.T) {
 
 	if _, err := Project(gapped, trusted(signer)); err == nil {
 		t.Fatal("gapped log was accepted")
+	}
+}
+
+// NL9: a busy wait is written to the log by the Control Plane (BUSY_WAIT:REGISTRAR).
+// The Portal reads its log through DecodeLog and Project, so this test writes a log
+// with the wait in it, reads it back through that reader, and checks the view.
+// A type the Portal does not know must still be refused with a clear error.
+func TestBusyWaitIsReadThroughTheLogReader(t *testing.T) {
+	signer := newTestSigner(t)
+	entries := chain(signer,
+		append(lifecycle(),
+			step{eventType: "BUSY_WAIT:REGISTRAR", payload: []byte("the provider account already has submissions waiting; retry later")},
+			step{eventType: "BUSY_WAIT:REGISTRAR", payload: []byte("again")},
+		)...,
+	)
+	data, err := EncodeLog(entries)
+	if err != nil {
+		t.Fatalf("EncodeLog: %v", err)
+	}
+	read, err := DecodeLog(data)
+	if err != nil {
+		t.Fatalf("DecodeLog: %v", err)
+	}
+	view, err := Project(read, trusted(signer))
+	if err != nil {
+		t.Fatalf("Project over a log with busy waits: %v", err)
+	}
+	if view.State != "RUNNING" || view.ContainerID != "container-abc" || view.LeaseID != 7 {
+		t.Fatalf("a busy wait changed the view: %+v", view)
+	}
+	if view.LastSequence != uint64(len(entries)) {
+		t.Fatalf("the view stops at sequence %d, want %d", view.LastSequence, len(entries))
+	}
+}
+
+func TestAnUnknownEventTypeStillFailsClearlyThroughTheLogReader(t *testing.T) {
+	signer := newTestSigner(t)
+	entries := chain(signer,
+		append(lifecycle(), step{eventType: "BUSY_WAITX:REGISTRAR"})...,
+	)
+	data, err := EncodeLog(entries)
+	if err != nil {
+		t.Fatalf("EncodeLog: %v", err)
+	}
+	read, err := DecodeLog(data)
+	if err != nil {
+		t.Fatalf("DecodeLog: %v", err)
+	}
+	_, err = Project(read, trusted(signer))
+	if !errors.Is(err, ErrUnknownEventType) {
+		t.Fatalf("Project = %v, want ErrUnknownEventType: an unknown type must fail, not be skipped", err)
 	}
 }

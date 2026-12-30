@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/openinfra/network/pkg/tenantclient"
 )
@@ -45,9 +46,9 @@ type Admitted struct {
 	// AdmittedAt is the finalized height of the last successful check, the
 	// admission's own check or its last renewal.
 	AdmittedAt uint64
-	// lapsed is set for good when the admission is refused for a reason that
-	// cannot recover on its own.
-	lapsed error
+	// lapse holds the lapse, and its lock guards AdmittedAt too: requests and the sweep renew the admission at the
+	// same time. A pointer, so the admission can be copied (its lapse state is shared by every copy).
+	lapse *lapseState
 }
 
 // RenewEvery is how old, in finalized blocks, an admission gets before the
@@ -100,7 +101,7 @@ func Admit(chain Chain, queueID []byte, policy tenantclient.QueuePolicy, replica
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrChainUnreadable, err)
 	}
-	return &Admitted{QueueID: append([]byte(nil), queueID...), Policy: policy, Commitment: commitment,
+	return &Admitted{lapse: &lapseState{}, QueueID: append([]byte(nil), queueID...), Policy: policy, Commitment: commitment,
 		Version: rec.Version, ReplicaSet: replicaSet, AdmittedAt: height}, nil
 }
 
@@ -115,26 +116,25 @@ func Admit(chain Chain, queueID []byte, policy tenantclient.QueuePolicy, replica
 //     lapses for good;
 //   - an unreadable head refuses this call, since the age cannot be checked.
 func (a *Admitted) Current(chain Chain) error {
-	if a.lapsed != nil {
-		return a.lapsed
+	if err := a.lapsedErr(); err != nil {
+		return err
 	}
 	height, err := chain.FinalizedHeight()
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrChainUnreadable, err)
 	}
-	if height < a.AdmittedAt+RenewEvery {
+	last := a.checkedAt()
+	if height < last+RenewEvery {
 		return nil
 	}
 	if err := a.renew(chain, height); err != nil {
 		if errors.Is(err, ErrChainUnreadable) {
-			if height >= a.AdmittedAt+LapseAfter {
-				a.lapsed = fmt.Errorf("%w: no successful check since block %d", ErrLapsed, a.AdmittedAt)
-				return a.lapsed
+			if height >= last+LapseAfter {
+				return a.setLapsed(fmt.Errorf("%w: no successful check since block %d", ErrLapsed, last))
 			}
 			return nil
 		}
-		a.lapsed = err
-		return err
+		return a.setLapsed(err)
 	}
 	return nil
 }
@@ -162,6 +162,10 @@ func (a *Admitted) renew(chain Chain, height uint64) error {
 	if rec.Version != a.Version {
 		return ErrPolicyVersion
 	}
+	if a.lapse != nil {
+		a.lapse.mu.Lock()
+		defer a.lapse.mu.Unlock()
+	}
 	a.AdmittedAt = height
 	return nil
 }
@@ -184,4 +188,44 @@ func (a *Admitted) AllowsConsumer(account [32]byte) bool {
 		}
 	}
 	return false
+}
+
+// Lapsed reports whether the admission has lapsed for good: a refused renewal, or a long stretch without a
+// successful check. A lapsed admission serves nothing, and its reader list must not be used for anything else.
+func (a *Admitted) Lapsed() bool { return a.lapsedErr() != nil }
+
+// lapseState is the lapse of one admission, under its own lock. err is set for good when the admission is refused
+// for a reason that cannot recover on its own.
+type lapseState struct {
+	mu  sync.Mutex
+	err error
+}
+
+func (a *Admitted) checkedAt() uint64 {
+	if a.lapse != nil {
+		a.lapse.mu.Lock()
+		defer a.lapse.mu.Unlock()
+	}
+	return a.AdmittedAt
+}
+
+// An admission built as a literal (tests and harnesses only, not Admit) has no lapse state: it never lapses
+// and cannot remember one.
+func (a *Admitted) lapsedErr() error {
+	if a.lapse == nil {
+		return nil
+	}
+	a.lapse.mu.Lock()
+	defer a.lapse.mu.Unlock()
+	return a.lapse.err
+}
+
+func (a *Admitted) setLapsed(err error) error {
+	if a.lapse == nil {
+		return err
+	}
+	a.lapse.mu.Lock()
+	defer a.lapse.mu.Unlock()
+	a.lapse.err = err
+	return err
 }

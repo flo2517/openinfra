@@ -130,13 +130,17 @@ func apply(view *View, entry eventlog.Entry) error {
 	case "NOTICE":
 		// A planned stop the Agent signed (ADR-039 Amendment 5): not a lifecycle
 		// state, so the view does not change.
-	case "SCHEDULING", "LEASED", "DEPLOYING", "STOPPED":
+	case "SCHEDULING", "LEASED", "STOPPED":
 		view.State = entry.EventType
+	case "DEPLOYING":
+		view.State = entry.EventType
+		view.ErrorCode = "" // A failed workload that runs again (ADR-028 §4).
 	case "LEASE_PENDING":
 		view.State = entry.EventType
 		view.ProviderID = string(entry.Payload)
 	case "RUNNING":
 		view.State = entry.EventType
+		view.ErrorCode = ""
 		view.ContainerID = string(entry.Payload)
 	case "FAILED":
 		// Reconcile writes the bare code; MarkFailed writes "code: message".
@@ -173,6 +177,11 @@ func apply(view *View, entry eventlog.Entry) error {
 	default:
 		if code, ok := strings.CutPrefix(entry.EventType, "RETRY:"); ok {
 			view.RetryCode = code
+			return nil
+		}
+		// A busy wait is written by workloadapi each time the registrar refuses
+		// a submission (NL9): not a lifecycle state, so the view does not change.
+		if _, ok := strings.CutPrefix(entry.EventType, "BUSY_WAIT:"); ok {
 			return nil
 		}
 		return fmt.Errorf("%w: %q at sequence %d", ErrUnknownEventType, entry.EventType, entry.Sequence)

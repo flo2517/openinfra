@@ -159,3 +159,38 @@ func TestLeaseReadFailureIsRefused(t *testing.T) {
 		t.Fatal("a lease record of the wrong length must be refused")
 	}
 }
+
+// The node signs only with both the key and the certificate: one without the other refuses.
+func TestNodeKeyAndCertificateGoTogether(t *testing.T) {
+	args := []string{"--enable", "--chain-rpc", "http://127.0.0.1:1", "--store-dir", t.TempDir(), "--replay-dir", t.TempDir(),
+		"--genesis-hex", strings.Repeat("00", 32), "--provider-hex", strings.Repeat("00", 32), "--node-key-file", "/nonexistent"}
+	err := run(args, &bytes.Buffer{}, make(chan struct{}))
+	if err == nil || !strings.Contains(err.Error(), "go together") {
+		t.Fatalf("want the both-or-neither refusal, got %v", err)
+	}
+}
+
+// QG102, QG121: with both folders given, the node takes each lock once. A second lock on a folder the
+// same process holds is refused, so a start that took one twice would fail here with "in use", not with
+// the chain error it is meant to reach.
+func TestStateAndStoreLocksAreTakenOnce(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "down", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	args := []string{
+		"--enable", "--chain-rpc", srv.URL,
+		"--store-dir", filepath.Join(dir, "store"), "--state-dir", filepath.Join(dir, "state"),
+		"--replay-dir", filepath.Join(dir, "replay"),
+		"--genesis-hex", strings.Repeat("00", 32), "--provider-hex", strings.Repeat("11", 32),
+		"--bundle", filepath.Join(dir, "missing.json"),
+	}
+	err := run(args, &bytes.Buffer{}, make(chan struct{}))
+	if err == nil {
+		t.Fatal("the start reached no refusal")
+	}
+	if strings.Contains(err.Error(), "in use") {
+		t.Fatalf("a folder lock was refused by this same process: %v", err)
+	}
+}

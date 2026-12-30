@@ -509,8 +509,14 @@ type BeginJoinRequest struct {
 	// Empty means a legacy Ed25519-only Agent, which stays accepted until
 	// ADR-050 stage 4.
 	CompositePublicKey []byte `protobuf:"bytes,6,opt,name=composite_public_key,json=compositePublicKey,proto3" json:"composite_public_key,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// A3 (ADR-045 Amendment 9): the chain account the Agent joins as (32 bytes). The provider id is sha256(account).
+	Account []byte `protobuf:"bytes,7,opt,name=account,proto3" json:"account,omitempty"`
+	// A3: the rotation counter the Agent holds for its key (the chain sets it; the Agent reads it at the finalized head).
+	Rotations uint64 `protobuf:"varint,8,opt,name=rotations,proto3" json:"rotations,omitempty"`
+	// A3: the join message version. Version 2 is the only one accepted.
+	JoinVersion   uint32 `protobuf:"varint,9,opt,name=join_version,json=joinVersion,proto3" json:"join_version,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *BeginJoinRequest) Reset() {
@@ -585,6 +591,27 @@ func (x *BeginJoinRequest) GetCompositePublicKey() []byte {
 	return nil
 }
 
+func (x *BeginJoinRequest) GetAccount() []byte {
+	if x != nil {
+		return x.Account
+	}
+	return nil
+}
+
+func (x *BeginJoinRequest) GetRotations() uint64 {
+	if x != nil {
+		return x.Rotations
+	}
+	return 0
+}
+
+func (x *BeginJoinRequest) GetJoinVersion() uint32 {
+	if x != nil {
+		return x.JoinVersion
+	}
+	return 0
+}
+
 type BeginJoinResponse struct {
 	state       protoimpl.MessageState `protogen:"open.v1"`
 	ChallengeId string                 `protobuf:"bytes,1,opt,name=challenge_id,json=challengeId,proto3" json:"challenge_id,omitempty"`
@@ -597,8 +624,11 @@ type BeginJoinResponse struct {
 	// when this is true; a Control Plane that predates the field leaves it false,
 	// so a newer Agent keeps sending the unbound form it understands.
 	TlsChannelBindingSupported bool `protobuf:"varint,4,opt,name=tls_channel_binding_supported,json=tlsChannelBindingSupported,proto3" json:"tls_channel_binding_supported,omitempty"`
-	unknownFields              protoimpl.UnknownFields
-	sizeCache                  protoimpl.SizeCache
+	// The chain genesis hash (32 bytes) this Control Plane serves. An Agent that reads no chain (chain mode off) signs its
+	// join for this genesis; an Agent with a chain connection uses the genesis of its own chain.
+	ChainGenesis  []byte `protobuf:"bytes,5,opt,name=chain_genesis,json=chainGenesis,proto3" json:"chain_genesis,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *BeginJoinResponse) Reset() {
@@ -657,6 +687,13 @@ func (x *BeginJoinResponse) GetTlsChannelBindingSupported() bool {
 		return x.TlsChannelBindingSupported
 	}
 	return false
+}
+
+func (x *BeginJoinResponse) GetChainGenesis() []byte {
+	if x != nil {
+		return x.ChainGenesis
+	}
+	return nil
 }
 
 type CompleteJoinRequest struct {
@@ -1868,7 +1905,7 @@ const file_openinfra_controlplane_v1_control_plane_proto_rawDesc = "" +
 	"subject_id\x18\x02 \x01(\fR\tsubjectId\x12%\n" +
 	"\x0esince_sequence\x18\x03 \x01(\x04R\rsinceSequence\"S\n" +
 	"\x17SubscribeEventsResponse\x128\n" +
-	"\x05event\x18\x01 \x01(\v2\".openinfra.shared.v1.EventEnvelopeR\x05event\"\xf9\x01\n" +
+	"\x05event\x18\x01 \x01(\v2\".openinfra.shared.v1.EventEnvelopeR\x05event\"\xd4\x02\n" +
 	"\x10BeginJoinRequest\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12\x1d\n" +
@@ -1877,13 +1914,17 @@ const file_openinfra_controlplane_v1_control_plane_proto_rawDesc = "" +
 	"\x10protocol_version\x18\x03 \x01(\tR\x0fprotocolVersion\x12#\n" +
 	"\ragent_version\x18\x04 \x01(\tR\fagentVersion\x12%\n" +
 	"\x0eagent_endpoint\x18\x05 \x01(\tR\ragentEndpoint\x120\n" +
-	"\x14composite_public_key\x18\x06 \x01(\fR\x12compositePublicKey\"\xdd\x01\n" +
+	"\x14composite_public_key\x18\x06 \x01(\fR\x12compositePublicKey\x12\x18\n" +
+	"\aaccount\x18\a \x01(\fR\aaccount\x12\x1c\n" +
+	"\trotations\x18\b \x01(\x04R\trotations\x12!\n" +
+	"\fjoin_version\x18\t \x01(\rR\vjoinVersion\"\x82\x02\n" +
 	"\x11BeginJoinResponse\x12!\n" +
 	"\fchallenge_id\x18\x01 \x01(\tR\vchallengeId\x12'\n" +
 	"\x0fchallenge_nonce\x18\x02 \x01(\fR\x0echallengeNonce\x129\n" +
 	"\n" +
 	"expires_at\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\x12A\n" +
-	"\x1dtls_channel_binding_supported\x18\x04 \x01(\bR\x1atlsChannelBindingSupported\"\xdc\x02\n" +
+	"\x1dtls_channel_binding_supported\x18\x04 \x01(\bR\x1atlsChannelBindingSupported\x12#\n" +
+	"\rchain_genesis\x18\x05 \x01(\fR\fchainGenesis\"\xdc\x02\n" +
 	"\x13CompleteJoinRequest\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12!\n" +

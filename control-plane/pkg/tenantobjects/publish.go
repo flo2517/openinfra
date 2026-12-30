@@ -28,6 +28,8 @@ import (
 
 const (
 	manifestVersion = 1
+	// A manifest with an entry that lists copies carries the next one.
+	copiesManifestVersion = 2
 	// manifestLengthSize prefixes a manifest with its length, since its blob is
 	// padded like any other.
 	manifestLengthSize = 8
@@ -323,10 +325,15 @@ func (s *Store) publish(ctx context.Context, chain Chain, name string, nodes []N
 		if err := checkEntry(s.root, objectName, e); err != nil {
 			return result, err
 		}
-		manifest.Entries = append(manifest.Entries, &storagev1.BucketManifestEntry{
+		listed := &storagev1.BucketManifestEntry{
 			Name: objectName, ObjectId: e.ObjectID, BlobId: e.BlobID, WrappedKey: e.WrappedKey,
 			SizeBytes: e.Size, ModifiedUnix: e.Modified, Holders: e.Holders,
-		})
+		}
+		for _, c := range e.Copies {
+			listed.Copies = append(listed.Copies, &storagev1.ObjectCopy{CopyId: c.ID, BlobId: c.BlobID})
+			manifest.Version = copiesManifestVersion
+		}
+		manifest.Entries = append(manifest.Entries, listed)
 	}
 	slices.SortFunc(manifest.Entries, func(a, b *storagev1.BucketManifestEntry) int {
 		return bytes.Compare([]byte(a.Name), []byte(b.Name))
@@ -472,8 +479,9 @@ func decodeManifest(payload []byte, bucketID [32]byte, sequence uint64) (*storag
 	if err := proto.Unmarshal(payload[manifestLengthSize:manifestLengthSize+int(length)], manifest); err != nil {
 		return nil, ErrCorrupt
 	}
-	if manifest.Version != manifestVersion {
-		return nil, fmt.Errorf("tenantobjects: the manifest has version %d, this client reads %d", manifest.Version, manifestVersion)
+	if manifest.Version != manifestVersion && manifest.Version != copiesManifestVersion {
+		return nil, fmt.Errorf("tenantobjects: the manifest has version %d, this client reads %d",
+			manifest.Version, copiesManifestVersion)
 	}
 	// The pointer must mean this very publication: an older manifest of this
 	// bucket, or one of another bucket, opens under its own key but not as
@@ -483,13 +491,25 @@ func decodeManifest(payload []byte, bucketID [32]byte, sequence uint64) (*storag
 	}
 	seen := map[string]bool{}
 	for _, e := range manifest.Entries {
-		if e.Name == "" || len(e.Name) > maxNameBytes || seen[e.Name] ||
-			len(e.ObjectId) != tenantsecrets.ObjectIDSize || len(e.BlobId) != len(Hash{}) || e.SizeBytes > MaxObjectSize {
+		if e.Name == "" || len(e.Name) > maxNameBytes || seen[e.Name] || !listedEntry(e).wellFormed() ||
+			(len(e.Copies) > 0 && manifest.Version != copiesManifestVersion) {
 			return nil, ErrCorrupt
 		}
 		seen[e.Name] = true
 	}
 	return manifest, nil
+}
+
+// listedEntry is the index entry a manifest's entry stands for, without a tag.
+func listedEntry(m *storagev1.BucketManifestEntry) entry {
+	e := entry{
+		ObjectID: m.ObjectId, BlobID: m.BlobId, WrappedKey: m.WrappedKey,
+		Size: m.SizeBytes, Holders: m.Holders, Modified: m.ModifiedUnix,
+	}
+	for _, c := range m.Copies {
+		e.Copies = append(e.Copies, copyRef{ID: c.CopyId, BlobID: c.BlobId})
+	}
+	return e
 }
 
 // PullResult reports what a pull brought.
@@ -550,21 +570,22 @@ func (s *Store) Pull(ctx context.Context, chain ChainReader, account [32]byte, n
 	objects := make(map[string]entry, len(manifest.Entries))
 	named := map[string]bool{}
 	for _, m := range manifest.Entries {
-		e := entry{
-			ObjectID: m.ObjectId, BlobID: m.BlobId, WrappedKey: m.WrappedKey,
-			Size: m.SizeBytes, Holders: m.Holders, Modified: m.ModifiedUnix,
-		}
+		e := listedEntry(m)
 		if err := tagEntry(s.root, m.Name, &e); err != nil {
 			return result, err
 		}
 		objects[m.Name] = e
-		named[string(m.BlobId)] = true
+		for _, h := range e.blobs() {
+			named[string(h.blob)] = true
+		}
 	}
 	// What is being discarded stays nameable, so that `prune` can delete it.
 	if discard {
 		for _, e := range loaded.Objects {
-			if !named[string(e.BlobID)] {
-				loaded.setLeftover(e.BlobID, e.Holders)
+			for _, h := range e.blobs() {
+				if !named[string(h.blob)] {
+					loaded.setLeftover(h.blob, h.nodes)
+				}
 			}
 		}
 	}

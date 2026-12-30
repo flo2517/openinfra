@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 
 	"github.com/openinfra/network/internal/queueentry"
 	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
@@ -20,11 +21,17 @@ import (
 // reorders, skips or forks the chain is refused by the record, though not
 // prevented: nothing here can be proven against a lying node.
 type consumerRecord struct {
-	QueueID        string         `json:"queue_id"`
-	ProducerKey    string         `json:"producer_key"`
-	AckedSequence  uint64         `json:"acked_sequence"`
-	AckedEntryHash string         `json:"acked_entry_hash"`
-	Delivered      *consumerEntry `json:"delivered,omitempty"`
+	QueueID        string `json:"queue_id"`
+	ProducerKey    string `json:"producer_key"`
+	AckedSequence  uint64 `json:"acked_sequence"`
+	AckedEntryHash string `json:"acked_entry_hash"`
+	// StartedAt is the first sequence this reader took when it had no record and
+	// the replicas no longer offered the entries before it: they were freed
+	// (ADR-084 Amendment 5), or this account settled them before its record was
+	// lost. Zero for a reader that
+	// started at the queue's first entry.
+	StartedAt uint64         `json:"started_at,omitempty"`
+	Delivered *consumerEntry `json:"delivered,omitempty"`
 	// Owed lists replicas that have not yet accepted an ack this consumer
 	// reached a quorum on. The next run retries them before it reads (Amendment 5).
 	Owed []owedAck `json:"owed,omitempty"`
@@ -56,6 +63,49 @@ type owedAck struct {
 type consumerEntry struct {
 	Sequence  uint64 `json:"sequence"`
 	EntryHash string `json:"entry_hash"`
+	// Unopened marks an entry that does not open with this consumer's key and that the consumer asked to skip. It was
+	// never handed over, so it can only be settled as a dead letter, never acknowledged as processed.
+	Unopened bool `json:"unopened,omitempty"`
+}
+
+// holdsNothing reports a record that names only its queue and producer: nothing acknowledged, nothing delivered, nothing
+// owed, no quorum flag (QG243).
+func (r consumerRecord) holdsNothing() bool {
+	c := r
+	c.QueueID, c.ProducerKey, c.Owed = "", "", nil
+	return reflect.DeepEqual(c, consumerRecord{})
+}
+
+// requireRecordAfterRotation refuses a read or an ack with a keystore that a rotation made when that keystore has no
+// read record: a new record would forget what was acknowledged and the quorum. The refusal names the missing file.
+// The rotation marker beside the keystore is the first answer; when it is missing (a keystore copied without it), the
+// chain's answer is asked, before any node is (QG245). --first-read says this queue has never been read by this
+// account, with any earlier key (QG243, QG246).
+func requireRecordAfterRotation(walletPath, recPath string, firstRead bool, rotatedOnChain func() (bool, error)) error {
+	if firstRead {
+		return nil
+	}
+	_, err := os.Stat(recPath)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	marker, err := readRotationMarker(walletPath)
+	if err != nil {
+		return err
+	}
+	rotated := marker != nil
+	if !rotated && rotatedOnChain != nil {
+		if rotated, err = rotatedOnChain(); err != nil {
+			return fmt.Errorf("refused: cannot tell whether this keystore came from a rotation, so the read record cannot be checked: %w", err)
+		}
+	}
+	if !rotated {
+		return nil
+	}
+	return fmt.Errorf("refused: there is no read record for this queue at %s, and this keystore came from a rotation. Move the record from the old keystore (keys rotate names it), or pass --first-read if this queue has never been read by this account, with any earlier key", recPath)
 }
 
 // consumerRecordPath names the record beside the wallet, per queue, as the
@@ -128,7 +178,8 @@ func (r *consumerRecord) acceptDelivery(seq uint64, entryHash, prev [32]byte) er
 	if err != nil {
 		return err
 	}
-	if !bytes.Equal(prev[:], last[:]) {
+	// A reader that started here has no acknowledged entry before it to check against.
+	if !(r.StartedAt != 0 && r.AckedSequence+1 == r.StartedAt) && !bytes.Equal(prev[:], last[:]) {
 		return fmt.Errorf("sequence %d does not continue the acknowledged chain: refused", seq)
 	}
 	r.Delivered = &consumerEntry{Sequence: seq, EntryHash: hex.EncodeToString(entryHash[:])}
@@ -177,4 +228,16 @@ func receivedEntryHash(resp *queuev1.ReceiveResponse, queueID []byte, producer [
 		Deadline: resp.Deadline,
 	}
 	return queueentry.EntryHash(e)
+}
+
+// startAt makes a reader with no record begin at sequence start: the first
+// sequence a quorum of replicas offers it. No ack of an entry before it is
+// recorded here, so none can be checked, and the record names the start.
+func (r *consumerRecord) startAt(start uint64) error {
+	if start < 2 || r.AckedSequence != 0 || r.Delivered != nil || r.StartedAt != 0 || r.Quorum || len(r.Owed) != 0 {
+		return errors.New("a reader that already has a record cannot start at a later sequence: refused")
+	}
+	r.AckedSequence = start - 1
+	r.StartedAt = start
+	return nil
 }

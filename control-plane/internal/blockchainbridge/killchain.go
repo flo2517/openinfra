@@ -76,7 +76,7 @@ func (r *Registrar) SubmitCall(ctx context.Context, call []byte) ([32]byte, erro
 	if err != nil {
 		return [32]byte{}, err
 	}
-	nonce, err := r.finalizedAccountNonce(ctx)
+	nonce, err := r.pendingAccountNonce(ctx)
 	if err != nil {
 		return [32]byte{}, err
 	}

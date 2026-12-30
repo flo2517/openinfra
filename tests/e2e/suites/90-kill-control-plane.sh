@@ -62,7 +62,7 @@ export E2E_REPO_ROOT="$repo_root"
 
 require_stack_up postgres redis blockchain-node control-plane docker-socket-proxy provider-agent
 
-report_dir="${E2E_REPORT_DIR:-$repo_root/tests/e2e/reports}"
+report_dir="${E2E_REPORT_DIR:-$repo_root/tests/e2e/reports${OPENINFRA_PORT_OFFSET:+-$OPENINFRA_PORT_OFFSET}}"
 mkdir -p "$report_dir"
 report_file="$report_dir/kill-control-plane-$E2E_RUN_ID.md"
 # Logs live in E2E_LOG_DIR and are never deleted: they are the only record of
@@ -198,7 +198,7 @@ k9_observe_without_cp() {
       local chosen
       chosen="$("${compose[@]}" logs --no-color control-plane 2>/dev/null \
         | grep "on-chain scheduling decision workload_id=$workload_id " | grep -oE 'provider_id=[0-9a-f]{64}' | tail -1 | cut -d= -f2)" || chosen=""
-      k9_note+="; provider chosen by the chain: ${chosen:-none}. If it is not the Compose Agent, a provider stopped by an earlier suite still has its offer on chain: start from a fresh stack (make dev-clean)"
+      k9_note+="; provider chosen by the chain: ${chosen:-none}. If it is not the Compose Agent, a stopped provider still has its offer on chain (an earlier suite's cleanup did not run or said WARNING): start from a fresh stack (make dev-clean)"
     fi
     return 1
   fi
@@ -366,7 +366,7 @@ fi
 row_status[K9]="$row_k9"
 row_note[K9]="$k9_note"
 
-# Last: its two Agents leave offers on chain that no later suite should meet.
+# Last: if its two Agents' offers are not withdrawn at its end, no later row meets them.
 sub99_log="$sub_log_dir/suite-99.log"
 if [[ "$onchain_scheduling" != "true" ]]; then
   sub99_status="SKIPPED"

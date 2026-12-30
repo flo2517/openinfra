@@ -42,6 +42,11 @@ export E2E_RUN_ID="$run_id"
 
 suite_name="$(basename "${BASH_SOURCE[1]:-suite}" .sh)"
 
+# e2e_port <ENV_NAME> <base_port> -- a host port: the explicit environment value
+# when set, else base + OPENINFRA_PORT_OFFSET (default 0, the stack's own
+# defaults). One offset moves every host port the suites and dev stack use.
+e2e_port() { local value="${!1:-}"; echo "${value:-$(( $2 + ${OPENINFRA_PORT_OFFSET:-0} ))}"; }
+
 log() {
   # stderr, not stdout: the start_* helpers are called as $(...) and return
   # their provider id on stdout, so a progress line on stdout would be
@@ -316,6 +321,16 @@ workload_state_is() {
   [[ "$(workload_state "$1")" == "$2" ]]
 }
 
+# agent_active_workloads <provider_id> -- the ids of the workloads that hold a
+# place on this provider's Agent, by the Agent's own record: what it counts
+# against its maximum. Read from its last heartbeat, so up to 15 s old. Fails
+# when there is no heartbeat. Needs ensure_chainverify_tool.
+agent_active_workloads() {
+  # redis-cli ends the value with a newline that is not part of it.
+  redis_exec --raw HGET "openinfra:heartbeat:$1" payload | head -c -1 \
+    | "$E2E_BIN_DIR/chainverify" agent-active --provider "$1"
+}
+
 # release_workload <api_key> <wid> -- the cleanup for a workload a suite
 # submitted. It asks the Control Plane to stop the workload, the same path a
 # tenant takes (`workloadctl stop`), so the Provider Agent sees the stop and
@@ -350,6 +365,15 @@ workload_state_is_not() {
 }
 
 # --- shared binaries -------------------------------------------------------
+
+# agent_disk_settings -- an Agent started here keeps a small disk floor and a small largest pull, so a CI runner
+# or a small disk does not refuse every pull. The values are the defaults of this suite matrix; a caller can set
+# them first. Prints one df line, so the log shows the disk just before the Agent starts.
+agent_disk_settings() {
+  export OPENINFRA_AGENT_DISK_FLOOR="${OPENINFRA_AGENT_DISK_FLOOR:-4294967296}"
+  export OPENINFRA_AGENT_MAX_IMAGE_PULL_BYTES="${OPENINFRA_AGENT_MAX_IMAGE_PULL_BYTES:-5368709120}"
+  log "disk before the Agent starts (floor ${OPENINFRA_AGENT_DISK_FLOOR} B, largest pull ${OPENINFRA_AGENT_MAX_IMAGE_PULL_BYTES} B): $(df -h / | tail -n 1)"
+}
 
 build_shared_binaries() {
   local bin_dir="$1"
@@ -464,13 +488,25 @@ eval "$(agent_client_tls_env)"
 # against an already-finalized registration is the same idempotent-replay
 # path ReportHeartbeat already relies on.
 agent_join_with_retry() {
-  local work_dir="$1" join_output attempt
+  local work_dir="$1" join_output attempt previous_error="" error_text
   for attempt in 1 2 3 4 5; do
-    if join_output="$(cd "$work_dir" && timeout "${E2E_JOIN_TIMEOUT:-150}s" "$E2E_BIN_DIR/agent-cli" join)"; then
+    # stderr is captured too: a failed join names its cause there.
+    if join_output="$(cd "$work_dir" && timeout "${E2E_JOIN_TIMEOUT:-150}s" "$E2E_BIN_DIR/agent-cli" join 2>&1)"; then
       echo "$join_output"
       return 0
     fi
     log "agent join attempt $attempt/5 in $work_dir failed or timed out: ${join_output:-<none>}"
+    # Two identical failures in a row mean the same error will repeat: stop
+    # early, unless the error is one that clears with time (the provider
+    # registration is not finalized yet, or a reconciler is still running).
+    # Such errors keep all five attempts, so a passing run is not weakened.
+    error_text="$(grep -E 'Error|error|failed|refus|precondition' <<<"$join_output" | tail -1)"
+    if [[ -n "$error_text" && "$error_text" == "$previous_error" ]] \
+       && ! grep -qiE 'not (yet )?finalized|finaliz|pending|in progress|reconcil' <<<"$error_text"; then
+      log "agent join: the same error twice in a row; stopping early (not a time-clearing error)"
+      return 1
+    fi
+    previous_error="$error_text"
     # 20s, not a token pause: a client-side timeout here does not mean
     # nothing was submitted -- providerjoin.Service's own EnsureActive
     # can still be finalizing server-side after agent-cli's client gives
@@ -542,6 +578,46 @@ register_and_verify_agent_provider() {
   verify_provider_by_governance "$agent_account"
 }
 
+# withdraw_agent_offer <work_dir> -- a cleanup step: `agent-cli pause` takes a
+# suite Agent's offer off the chain. The pallet has no offer expiry, so an offer
+# left behind would keep drawing the next suites' leases to a dead Agent.
+# Registered before the Agent is launched, so it runs once the Agent is stopped.
+# A failure is said, and never fails the suite.
+withdraw_agent_offer() {
+  local work_dir="$1" output
+  [[ -f "$work_dir/config.yaml" ]] || return 0
+  # The state folder of a wrapped (root) Agent is root-only, so the pause goes through the same wrapper.
+  if output="$(cd "$work_dir" && timeout 180 ${E2E_AGENT_WRAPPER:-} "$E2E_BIN_DIR/agent-cli" pause 2>&1)"; then
+    log "the offer of the agent in $work_dir is off the chain"
+  else
+    log "WARNING: the agent in $work_dir may still have an offer on chain; a later suite's lease can go to it: $(tail -n 3 <<<"$output")"
+  fi
+}
+
+# set_agent_chain_source <work_dir> <source> -- sets the chain source of an `agent-cli init`'d config.yaml. A join reads
+# its own chain in every chain mode, so each Agent a suite joins needs one. Only operator_node is wired here: the dev node
+# on loopback, the source every bonded-join suite uses. Fails at once, with the reason, when no source is given or when the
+# source is not one this helper knows, and leaves config.yaml unchanged in both cases. chain_mode is not touched.
+set_agent_chain_source() {
+  local work_dir="$1" source="${2:-}"
+  if [[ -z "$source" ]]; then
+    log "set_agent_chain_source: no chain source given for $work_dir: a join reads the Agent's own chain in every chain mode, so pass operator_node"
+    return 1
+  fi
+  if [[ "$source" != "operator_node" ]]; then
+    log "set_agent_chain_source: unknown chain source '$source' for $work_dir (only operator_node is wired here)"
+    return 1
+  fi
+  local substrate_rpc_url="${SUBSTRATE_RPC_URL:-http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)}"
+  (
+    cd "$work_dir" || exit 1
+    sed -i "s/^  source: light_client$/  source: operator_node/" config.yaml
+    sed -i "s|^  operator_node_endpoint: ''$|  operator_node_endpoint: '$substrate_rpc_url'|" config.yaml
+    grep -q "^  source: operator_node$" config.yaml || { echo "config.yaml: chain source was not flipped" >&2; exit 1; }
+    grep -q "^  operator_node_endpoint: '$substrate_rpc_url'$" config.yaml || { echo "config.yaml: operator endpoint was not set" >&2; exit 1; }
+  ) || { log "could not point the agent in $work_dir at the dev node"; return 1; }
+}
+
 # prepare_agent_for_bonded_join <work_dir> <label> -- points an `agent-cli
 # init`'d work dir's chain source at the dev node (operator_node, loopback) and
 # funds the Agent's account via the explicit dev script, so the join flow can
@@ -552,14 +628,8 @@ register_and_verify_agent_provider() {
 # grep: a config format drift fails loudly here.
 prepare_agent_for_bonded_join() {
   local work_dir="$1" label="$2"
-  local substrate_rpc_url="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
-  (
-    cd "$work_dir" || exit 1
-    sed -i "s/^  source: light_client$/  source: operator_node/" config.yaml
-    sed -i "s|^  operator_node_endpoint: ''$|  operator_node_endpoint: '$substrate_rpc_url'|" config.yaml
-    grep -q "^  source: operator_node$" config.yaml || { echo "config.yaml: chain source was not flipped" >&2; exit 1; }
-    grep -q "^  operator_node_endpoint: '$substrate_rpc_url'$" config.yaml || { echo "config.yaml: operator endpoint was not set" >&2; exit 1; }
-  ) || { log "could not point the agent in $work_dir at the dev node"; return 1; }
+  local substrate_rpc_url="${SUBSTRATE_RPC_URL:-http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)}"
+  set_agent_chain_source "$work_dir" operator_node || return 1
   local agent_account fund_output
   agent_account="$(cd "$work_dir" && "$E2E_BIN_DIR/agent-cli" account)" || {
     log "agent-cli account failed for $work_dir"
@@ -579,6 +649,7 @@ prepare_agent_for_bonded_join() {
     return 1
   }
   log "$label agent funded ($agent_account) for a bonded join"
+  register_cleanup "withdraw_agent_offer \"$work_dir\""
   # ADR-049 Amendment 3: the Control Plane no longer verifies (or activates) a
   # provider -- register with the Agent's own key, then have the validators
   # verify it through a governance proposal, before the join.
@@ -598,6 +669,8 @@ functions:
   reserved: []
   max_delivered: 4
   max_delivered_memory_mb: 512
+tenant_callers:
+  enabled: true
 tenant_listener:
   enabled: true
   address: 127.0.0.1:${port}
@@ -617,9 +690,14 @@ append_section() {
 }
 
 start_provider_agent() {
+  agent_disk_settings
   local work_dir="$1" listen_port="$2" storage_section="${3:-}" extra_section="${4:-}"
   mkdir -p "$work_dir"
-  register_cleanup "rm -rf \"$work_dir\""
+  if [[ -n "${E2E_AGENT_WRAPPER:-}" ]]; then
+    register_cleanup "sudo rm -rf \"$work_dir\""  # root-owned state inside
+  else
+    register_cleanup "rm -rf \"$work_dir\""
+  fi
   (
     cd "$work_dir"
     "$E2E_BIN_DIR/agent-cli" init --chain-mode off >/dev/null
@@ -646,12 +724,18 @@ start_provider_agent() {
   # it (ADR-044 Amendment 1 rule 5: the Control Plane never funds a provider).
   # Same recipe as suite 80: the operator-node source on loopback (no
   # light-client sync for a one-shot bond) plus the explicit dev funding script.
-  # chain_mode stays `off`: the daemon this suite starts builds no chain
-  # connection, so the suite's behaviour is otherwise unchanged. Without this the
+  # chain_mode stays `off` unless the suite sets E2E_AGENT_CHAIN_MODE (below): the
+  # daemon then builds no chain connection. Without this the
   # join ends on the bond precondition forever (bonded stake 0) -- the break
   # these suites have had since the bond gate (#303) made unbonded joins
   # impossible.
   prepare_agent_for_bonded_join "$work_dir" "e2e-agent" || return 1
+  # A root Agent (E2E_AGENT_WRAPPER runs it through sudo) refuses a config.yaml that belongs to the
+  # runner's uid (trusted_file: it must belong to the Agent's user or to root). Hand it to root
+  # after the last edit, before the join.
+  if [[ -n "${E2E_AGENT_WRAPPER:-}" ]]; then
+    sudo chown root:root "$work_dir/config.yaml" || return 1
+  fi
 
   local join_output provider_id
   eval "$(agent_client_tls_env)"
@@ -667,15 +751,55 @@ start_provider_agent() {
   register_cleanup "redis_exec DEL \"openinfra:heartbeat:$provider_id\" >/dev/null 2>&1 || true"
   register_cleanup "psql_exec \"DELETE FROM provider_chain_registrations WHERE provider_id='$provider_id'; DELETE FROM provider_join_completions WHERE provider_id='$provider_id'; DELETE FROM provider_join_challenges WHERE provider_id='$provider_id'; DELETE FROM providers WHERE provider_id='$provider_id';\" >/dev/null 2>&1 || true"
 
-  # A suite whose daemon must read the chain (95: the storage node checks a read
-  # grant's lease there) sets E2E_AGENT_CHAIN_MODE for that agent.
+  # A suite whose daemon must use the chain sets E2E_AGENT_CHAIN_MODE for that agent:
+  # 95 (the storage node checks a read grant's lease there), and every suite whose
+  # workloads may run on it (10, 20, 50), since only the provider's own Agent can
+  # activate a lease and an Agent in off never does (LEASE_NOT_ACTIVE).
   if [[ -n "${E2E_AGENT_CHAIN_MODE:-}" ]]; then
     sed -i "s/^  chain_mode: off$/  chain_mode: ${E2E_AGENT_CHAIN_MODE}/" "$work_dir/config.yaml"
     grep -q "^  chain_mode: ${E2E_AGENT_CHAIN_MODE}$" "$work_dir/config.yaml" \
       || { log "config.yaml: chain_mode was not set to ${E2E_AGENT_CHAIN_MODE}"; return 1; }
   fi
 
+  # The payment and statement settings, as start_chain_mode_agent applies them (ADR-029 Amendment 2):
+  # a suite that starts its Agent here gets the same terms. Only set when E2E_AGENT_PAYMENT is set,
+  # so every other suite starts exactly as before. Statements run every 20 s, with a minimum of 1.
+  if [[ -n "${E2E_AGENT_PAYMENT:-}" ]]; then
+    local funded_secs="${E2E_AGENT_MIN_FUNDED_SECS:-60}"
+    # The serde defaults are not written by `agent-cli init`, so the keys may be absent: remove any
+    # copy, then add the settings under the chain section, after chain_mode.
+    sed -i -e '/^  partial_statement_secs:/d' -e '/^  partial_statement_min_charge:/d' -e '/^  close_escrow_wait_secs:/d' "$work_dir/config.yaml"
+    sed -i "s/^  chain_mode: ${E2E_AGENT_CHAIN_MODE:-off}\$/&\n  partial_statement_secs: 20\n  partial_statement_min_charge: 1\n  close_escrow_wait_secs: 30\n  payment:\n    min_price_cpu_core_second: 1\n    min_funded_secs: ${funded_secs}/" "$work_dir/config.yaml"
+    grep -q "^  partial_statement_secs: 20\$" "$work_dir/config.yaml" \
+      && grep -q "^    min_funded_secs: ${funded_secs}\$" "$work_dir/config.yaml" \
+      || { log "config.yaml: the payment settings were not added"; return 1; }
+  fi
+
+  # A suite whose daemon has to know the chain is a test network (suite 105: it
+  # then dials validators on private addresses) gives its chain spec here.
+  if [[ -n "${E2E_AGENT_CHAIN_SPEC:-}" ]]; then
+    sed -i "s|^  chain_spec_path: .*|  chain_spec_path: ${E2E_AGENT_CHAIN_SPEC}|" "$work_dir/config.yaml"
+    grep -q "^  chain_spec_path: ${E2E_AGENT_CHAIN_SPEC}$" "$work_dir/config.yaml" \
+      || { log "config.yaml: chain_spec_path was not set"; return 1; }
+  fi
+
+  # A suite whose Agent pulls its work from a mailbox names it here (ADR-045 section 4), as
+  # start_chain_mode_agent takes it.
+  if [[ -n "${E2E_AGENT_MAILBOXES:-}" ]]; then
+    sed -i "s|^  mailboxes: \[\]$|  mailboxes: [${E2E_AGENT_MAILBOXES}]|" "$work_dir/config.yaml"
+    grep -q "^  mailboxes: \[${E2E_AGENT_MAILBOXES}\]$" "$work_dir/config.yaml" \
+      || { log "config.yaml: mailboxes was not set to ${E2E_AGENT_MAILBOXES}"; return 1; }
+  fi
+
   eval "$(agent_server_tls_env)"
+  # The sed edits above replace config.yaml as the runner, so it belongs to the runner again: hand it
+  # to root once more, before the wrapped start.
+  if [[ -n "${E2E_AGENT_WRAPPER:-}" ]]; then
+    sudo chown root:root "$work_dir/config.yaml" || return 1
+    # The Portal keys file is read by the root Agent through a trusted-file check too; it is the
+    # checkout's copy, which the runner owns.
+    [[ -z "${OPENINFRA_AGENT_PORTAL_KEYS_FILE:-}" ]] || sudo chown root:root "$OPENINFRA_AGENT_PORTAL_KEYS_FILE" || return 1
+  fi
   # `exec` here, not `cd ... && agent-cli start`: without it, bash forks a
   # subshell process to run this pipeline and $! below would be *that*
   # subshell's pid, not agent-cli's -- kill $! would then have nothing to
@@ -683,7 +807,8 @@ start_provider_agent() {
   # `exec` replaces the subshell's own process image with agent-cli, so
   # $! is agent-cli's real pid and `kill $!` reaches it directly.
   ( cd "$work_dir" || exit 1
-    exec "$E2E_BIN_DIR/agent-cli" start >"$work_dir/start.log" 2>&1
+    # Suite 108: a host Agent that runs VMs must be root; its wrapper (sudo -E) is given here.
+    exec ${E2E_AGENT_WRAPPER:-} "$E2E_BIN_DIR/agent-cli" start >"$work_dir/start.log" 2>&1
   ) &
   local agent_pid=$!
   echo "$agent_pid" >"$work_dir/agent.pid"
@@ -698,8 +823,7 @@ start_provider_agent() {
   echo "$provider_id"
 }
 
-# start_extra_controlplane_worker <work_dir> <grpc_port> <http_port>
-#   [database_url_override] --
+# start_extra_controlplane_worker <work_dir> <grpc_port> <http_port> --
 # runs a second (third, ...) `controlplane` process against the same
 # Postgres/Redis/Substrate the Compose control-plane service already uses,
 # the same way a horizontally-scaled deployment would: each instance gets
@@ -710,15 +834,10 @@ start_provider_agent() {
 # suite -- it exists purely to prove concurrent claiming is safe, so its
 # own gRPC/HTTP ports are never dialed.
 #
-# database_url_override (optional, 4th arg): when set, used as this one
-# instance's DATABASE_URL instead of the normal compose-network
-# connection string -- 20-chaos-injection.sh's torn-connection scenario
-# passes a connection string through the "chaos"-profile toxiproxy proxy
-# (deployments/docker-compose.yml) so this specific worker's Postgres
-# traffic, and only this worker's, can have a real TCP RST injected into
-# it mid-flight without touching the default stack's own control-plane.
+# It runs on the host, so it cannot reach an Agent by its advertised name: a
+# suite whose extra worker must deploy uses start_compose_controlplane_worker.
 start_extra_controlplane_worker() {
-  local work_dir="$1" grpc_port="$2" http_port="$3" database_url_override="${4:-}"
+  local work_dir="$1" grpc_port="$2" http_port="$3"
   mkdir -p "$work_dir"
   register_cleanup "rm -rf \"$work_dir\""
   # See start_provider_agent's comment on why this is `exec`'d: without
@@ -726,9 +845,6 @@ start_extra_controlplane_worker() {
   # controlplane itself, and `kill $!` would leak it as an orphan.
   (
     export DATABASE_URL REDIS_URL SUBSTRATE_RPC_URL
-    if [[ -n "$database_url_override" ]]; then
-      export DATABASE_URL="$database_url_override"
-    fi
     export SUBSTRATE_SIGNER_KEY_FILE="$repo_root/deployments/local/certs/bridge-key.pem"
     export CONTROL_PLANE_GRPC_ADDR="127.0.0.1:${grpc_port}"
     export CONTROL_PLANE_HTTP_ADDR="127.0.0.1:${http_port}"
@@ -742,6 +858,9 @@ start_extra_controlplane_worker() {
     export AGENT_CLIENT_TLS_CERT_FILE="$repo_root/deployments/local/certs/client.crt"
     export AGENT_CLIENT_TLS_KEY_FILE="$repo_root/deployments/local/certs/client.key"
     export AGENT_CLIENT_TLS_CA_FILE="$repo_root/deployments/local/certs/ca.crt"
+    # Same dev setting as the Compose control-plane service (deployments/docker-compose.yml): the
+    # dev Agents may announce a private Docker address, so an extra worker must accept it too.
+    export OPENINFRA_DEV_ALLOW_INTERNAL_AGENT_ENDPOINTS=true
     exec "$E2E_BIN_DIR/controlplane" >"$work_dir/controlplane.log" 2>&1
   ) &
   local worker_pid=$!
@@ -753,6 +872,40 @@ start_extra_controlplane_worker() {
     || { log "extra control-plane worker in $work_dir never became ready:"; cat "$work_dir/controlplane.log" >&2 || true; return 1; }
 
   echo "$worker_pid"
+}
+
+# start_compose_controlplane_worker <work_dir> [database_url_override] --
+# start_extra_controlplane_worker's counterpart for a worker that must reach
+# the Agents: a one-off container of the Compose control-plane service, on the
+# stack's own network and without its published ports. A worker started on the
+# host resolves neither host.docker.internal (a CI runner has no such name) nor
+# the Compose Agent's provider-agent name, so every deployment it claimed failed
+# (run 51587570086). Echoes the container id.
+start_compose_controlplane_worker() {
+  local work_dir="$1" database_url_override="${2:-}" container_id
+  local -a env_args=()
+  [[ -z "$database_url_override" ]] || env_args=(-e "DATABASE_URL=$database_url_override")
+  mkdir -p "$work_dir"
+  register_cleanup "rm -rf \"$work_dir\""
+  container_id="$("${compose[@]}" run -d --no-deps "${env_args[@]}" control-plane 2>"$work_dir/run.err" | tail -1)"
+  if [[ ! "$container_id" =~ ^[0-9a-f]{12,64}$ ]]; then
+    log "extra control-plane worker did not start: $container_id $(cat "$work_dir/run.err")"
+    return 1
+  fi
+  register_cleanup "docker rm -f $container_id >/dev/null 2>&1 || true"
+  # Its logs are read by save_failure_diagnostics, as every control-plane container's.
+  wait_until 30 1 "extra control-plane worker $container_id ready" \
+    controlplane_worker_listens "$container_id" \
+    || { log "extra control-plane worker $container_id never became ready:"; docker logs "$container_id" >&2 || true; return 1; }
+  echo "$container_id"
+}
+
+controlplane_worker_listens() {
+  docker logs "$1" 2>&1 | grep "Control Plane gRPC listening" >/dev/null
+}
+
+container_running() {
+  [[ "$(docker inspect --format '{{.State.Running}}' "$1" 2>/dev/null)" == "true" ]]
 }
 
 # --- issue #228 Phase A chain-verification helpers (suite 60) ---------------
@@ -824,7 +977,7 @@ blockchain_node_peer_id() {
 node_genesis_hash() {
   curl -sf -H 'content-type: application/json' \
     --data '{"jsonrpc":"2.0","id":1,"method":"chain_getBlockHash","params":[0]}' \
-    http://127.0.0.1:9944/ 2>/dev/null | sed -n 's/.*"result":"\(0x[0-9a-f]\{64\}\)".*/\1/p'
+    http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)/ 2>/dev/null | sed -n 's/.*"result":"\(0x[0-9a-f]\{64\}\)".*/\1/p'
 }
 
 # genesis_matches_agent <start_log> -- after an Agent has started, compares the
@@ -914,6 +1067,40 @@ export_dev_chain_spec() {
     --node-image "$node_image" \
     --boot-node "$boot_node" \
     --out "$out"
+}
+
+# probe_from_public_registry <config.yaml> -- points the Agent's isolation probe (ADR-079) at the
+# busybox 1.37.0 digest, from a registry that serves it now. The probe runs before every start and
+# asks the registry only when the image is not on the host yet. Every anonymous registry has a pull
+# limit that a shared runner reaches: Docker Hub in run 51621686390, public.ecr.aws in run 51644727038
+# (suite 60: six refused pulls, so no container and no confirmation). So the image is brought to the
+# host here, from the first of three registries that gives it. The digest is the same in all three.
+# Docker finds an image by its name too, so the name must be one that the Agent's own engine holds:
+# suite 99's Agents have an engine each, with no way to a registry once they run.
+probe_from_public_registry() {
+  local config="$1" digest="sha256:5cec3fc171c87218698e85a52af7087de727372aae264a787b8112901a5b0092"
+  local repository image="" output
+  local engine=(docker)
+  [[ -z "${E2E_AGENT_DOCKER_HOST:-}" ]] || engine=(docker -H "$E2E_AGENT_DOCKER_HOST")
+  for repository in public.ecr.aws/docker/library/busybox mirror.gcr.io/library/busybox docker.io/library/busybox; do
+    if "${engine[@]}" image inspect "$repository@$digest" >/dev/null 2>&1; then image="$repository@$digest"; break; fi
+  done
+  if [[ -z "$image" ]]; then
+    for repository in public.ecr.aws/docker/library/busybox mirror.gcr.io/library/busybox docker.io/library/busybox; do
+      if output="$("${engine[@]}" pull -q "$repository@$digest" 2>&1)"; then image="$repository@$digest"; break; fi
+      echo "isolation probe image: $repository refused the pull: $(tail -n 1 <<<"$output")" >&2
+    done
+  fi
+  [[ -n "$image" ]] || { echo "isolation probe image: no registry gave it (not a product fault)" >&2; return 1; }
+  sed -i "s#^  isolation_probe_image: .*#  isolation_probe_image: ${image}#" "$config"
+  grep -q "^  isolation_probe_image: ${image}\$" "$config" || { echo "config.yaml: isolation_probe_image was not set" >&2; return 1; }
+}
+
+# registry_refusal <workload_id> -- the Control Plane's last line that says a registry's pull limit
+# refused this workload's deployment. Empty when there is none.
+registry_refusal() {
+  "${compose[@]}" logs --no-color --tail 2000 control-plane 2>/dev/null \
+    | grep -F "toomanyrequests" | grep -F "$1" | tail -n 1 || true
 }
 
 # start_chain_verify_agent <work_dir> <listen_port> <chain_spec_path> <pid_file>
@@ -1014,7 +1201,15 @@ start_chain_mode_agent() {
     # never starts an agent on the wrong mode.
     sed -i "s/^  chain_mode: off$/  chain_mode: ${mode}/" config.yaml
     sed -i "s|^  chain_spec_path: ''$|  chain_spec_path: '${chain_spec_path}'|" config.yaml
+    # The dev opt-in for loopback mailbox locators (chain.allow_non_public_locators_dev, default
+    # false, never for production), set only by a suite that names it (suite 101, as suite 76 does).
+    if [[ "${E2E_AGENT_ALLOW_NON_PUBLIC_LOCATORS:-}" == "1" ]]; then
+      sed -i '/^  allow_non_public_locators_dev:/d' config.yaml
+      sed -i '/^chain:/a\  allow_non_public_locators_dev: true' config.yaml
+      grep -q "^  allow_non_public_locators_dev: true$" config.yaml || { echo "config.yaml: the dev locator opt-in was not written" >&2; exit 1; }
+    fi
     grep -q "^  chain_mode: ${mode}$" config.yaml || { echo "config.yaml: chain_mode was not flipped to ${mode}" >&2; exit 1; }
+    probe_from_public_registry config.yaml || exit 1
     if [[ -n "${E2E_AGENT_PAYMENT:-}" ]]; then
       # [chain.payment] (ADR-029 Amendment 2): the Agent starts a lease only
       # once its escrow is funded on these terms. Opt-in: a suite that sets it
@@ -1036,6 +1231,12 @@ start_chain_mode_agent() {
         '  close_escrow_wait_secs: 30' '    min_funded_secs: 1'; do
         grep -qx "$setting" config.yaml || { echo "config.yaml: '$setting' was not set" >&2; exit 1; }
       done
+    fi
+    if [[ -n "${E2E_AGENT_EXHAUSTED_STOP_SECS:-}" ]]; then
+      # The wait between the notice and the stop of a workload whose escrow can
+      # pay nothing more (one hour by default).
+      sed -i "s/^  exhausted_stop_secs: .*/  exhausted_stop_secs: ${E2E_AGENT_EXHAUSTED_STOP_SECS}/" config.yaml
+      grep -qx "  exhausted_stop_secs: ${E2E_AGENT_EXHAUSTED_STOP_SECS}" config.yaml || { echo "config.yaml: exhausted_stop_secs was not set" >&2; exit 1; }
     fi
     if [[ -n "${E2E_AGENT_ZONE:-}" ]]; then
       # Optional placement zone (ADR-026): the Agent declares it in its join
@@ -1060,6 +1261,21 @@ start_chain_mode_agent() {
   if [[ -n "$extra_section" ]]; then
     append_section "$work_dir/config.yaml" "$extra_section"
   fi
+  # A suite that has to change the config before the join (suite 113: two Portals) names a function here; it is
+  # given the config file, in the shell that runs the join.
+  if [[ -n "${E2E_AGENT_PREPARE_CONFIG:-}" ]]; then
+    "$E2E_AGENT_PREPARE_CONFIG" "$work_dir/config.yaml" || return 1
+  fi
+  # Dev opt-in for suites whose mailbox is loopback (suite 98): on-chain locators on loopback are
+  # refused by the address policy (#300) unless chain.allow_non_public_locators_dev is set. Set
+  # before the join, so the pull watcher reads it at start. Off unless the suite asks for it.
+  if [[ "${E2E_AGENT_ALLOW_LOOPBACK_LOCATORS:-}" == "1" ]]; then
+    sed -i '/^  allow_non_public_locators_dev:/d' "$work_dir/config.yaml"
+    sed -i '/^chain:/a\  allow_non_public_locators_dev: true' "$work_dir/config.yaml"
+    grep -q "^  allow_non_public_locators_dev: true$" "$work_dir/config.yaml" \
+      || { log "config.yaml: the loopback locator opt-in was not written"; return 1; }
+  fi
+
 
   # ADR-046 §2 operational float, BEFORE the join (owner decision
   # 2026-12-09, B2 option 1 -- ADR-044 Amendment 1 rule 5: "No Control
@@ -1081,7 +1297,7 @@ start_chain_mode_agent() {
     log "agent-cli account did not print a 64-hex account: '$agent_account'"
     return 1
   fi
-  if ! fund_output="$(SUBSTRATE_RPC_URL="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}" \
+  if ! fund_output="$(SUBSTRATE_RPC_URL="${SUBSTRATE_RPC_URL:-http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)}" \
       "$repo_root/deployments/scripts/fund-dev-providers.sh" "$agent_account:${mode}-agent" 2>&1)"; then
     log "fund-dev-providers.sh failed for the ${mode} agent in $work_dir: $fund_output"
     return 1
@@ -1095,6 +1311,7 @@ start_chain_mode_agent() {
     return 1
   }
   log "${mode} agent funded ($agent_account) via fund-dev-providers.sh"
+  register_cleanup "withdraw_agent_offer \"$work_dir\""
   # ADR-049 Amendment 3: own registration, then the validators' governance
   # verification, before the join (the Control Plane verifies nothing).
   register_and_verify_agent_provider "$work_dir" "$agent_account" || return 1
@@ -1121,7 +1338,8 @@ start_chain_mode_agent() {
     log "${mode} agent join in $work_dir did not succeed after 5 attempts"
     return 1
   fi
-  provider_id="$(sed -n 's/^Provider ACTIVE: //p' <<<"$join_output")"
+  # An Agent of several Portals names itself once for each: the same id each time.
+  provider_id="$(sed -n 's/^Provider ACTIVE: //p' <<<"$join_output" | sort -u)"
   if [[ ! "$provider_id" =~ ^[0-9a-f]{64}$ ]]; then
     log "${mode} agent in $work_dir did not report a valid provider_id"
     return 1
@@ -1175,7 +1393,7 @@ forge_deploy_push() {
 deploy_confirmation_block() {
   local lease_id="$1" output
   output="$("$E2E_BIN_DIR/chainverify" confirmation --lease-id "$lease_id" \
-    --rpc "${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}")" || return 1
+    --rpc "${SUBSTRATE_RPC_URL:-http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)}")" || return 1
   case "$output" in
     CONFIRMATION_BLOCK\ *) echo "${output#CONFIRMATION_BLOCK }" ;;
     CONFIRMATION_UNCONFIRMED) echo 0 ;;

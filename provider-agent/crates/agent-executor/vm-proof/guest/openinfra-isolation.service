@@ -1,0 +1,11 @@
+[Unit]
+Description=OpenInfra isolation probe
+After=network-online.target openinfra-serve.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/bin/openinfra-isolation.py
+
+[Install]
+WantedBy=multi-user.target

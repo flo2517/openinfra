@@ -18,6 +18,7 @@ type fsFile interface {
 
 // fileSystem is every file-system operation the store performs.
 type fileSystem interface {
+	Rename(oldpath, newpath string) error
 	OpenFile(name string, flag int, perm fs.FileMode) (fsFile, error)
 	Remove(name string) error
 	MkdirAll(path string, perm fs.FileMode) error
@@ -51,6 +52,7 @@ func (osFS) OpenFile(name string, flag int, perm fs.FileMode) (fsFile, error) {
 }
 
 func (osFS) Remove(name string) error                     { return os.Remove(name) }
+func (osFS) Rename(oldpath, newpath string) error         { return os.Rename(oldpath, newpath) }
 func (osFS) MkdirAll(path string, perm fs.FileMode) error { return os.MkdirAll(path, perm) }
 func (osFS) ReadDir(name string) ([]fs.DirEntry, error)   { return os.ReadDir(name) }
 func (osFS) ReadFile(name string) ([]byte, error)         { return os.ReadFile(name) }

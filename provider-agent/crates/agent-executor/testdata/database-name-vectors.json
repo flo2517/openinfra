@@ -1,0 +1,32 @@
+{
+  "note": "Shared by Rust (agent-executor create check, agent-pgdb container spec) and Go (control-plane tenantdbkeys). A valid workload id gives the database's DNS name, which is the certificate's name and the Docker alias on the tenant network. An invalid id has no name on either side.",
+  "suffix": "pgdb.openinfra.internal",
+  "cases": [
+    {
+      "name": "lower-case uuid",
+      "workload_id": "0a1b2c3d-0000-4000-8000-000000000001",
+      "valid": true,
+      "dns_name": "0a1b2c3d-0000-4000-8000-000000000001.pgdb.openinfra.internal"
+    },
+    {
+      "name": "upper-case uuid",
+      "workload_id": "0A1B2C3D-0000-4000-8000-000000000001",
+      "valid": false
+    },
+    {
+      "name": "id with the database label prefix",
+      "workload_id": "pgdb-0a1b2c3d-0000-4000-8000-000000000001",
+      "valid": false
+    },
+    {
+      "name": "wildcard",
+      "workload_id": "*",
+      "valid": false
+    },
+    {
+      "name": "uuid without hyphens",
+      "workload_id": "0a1b2c3d0000400080000000000000001",
+      "valid": false
+    }
+  ]
+}

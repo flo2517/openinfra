@@ -12,12 +12,20 @@
 
 pub mod archive;
 pub mod caller;
+pub mod discovery;
+pub mod dispatch;
 pub mod docker;
+pub mod driver;
 pub mod envelope;
 pub mod hash;
 pub mod ledger;
 pub mod order;
+pub mod order_loop;
 pub mod order_mailbox;
+pub mod pass_summary;
 pub mod pause;
+pub mod return_record;
 pub mod run;
 pub mod seal;
+pub mod spool;
+pub mod wiring;

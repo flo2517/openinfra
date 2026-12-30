@@ -35,10 +35,12 @@ import (
 var ErrStaleRecord = errors.New("record is older than the kept one")
 
 type keptRecord struct {
-	SignedAt  uint64 `json:"signed_at"`
-	KeyHex    string `json:"key_hex"`
-	KeyBlock  uint64 `json:"key_block"`
-	DigestHex string `json:"digest_hex"`
+	// Generation is the rotation counter of the key that signed the record. A file written before it has 0.
+	Generation uint64 `json:"generation"`
+	SignedAt   uint64 `json:"signed_at"`
+	KeyHex     string `json:"key_hex"`
+	KeyBlock   uint64 `json:"key_block"`
+	DigestHex  string `json:"digest_hex"`
 }
 
 // RecordStore is the per-lease highest signed_at, on disk.
@@ -86,13 +88,21 @@ func OpenRecordStore(path string) (*RecordStore, error) {
 // Accept applies the rules above to a record for lease: its signed_at, the key that
 // signed it, the finalized block at which that key was read, and the SHA-256 of the
 // signed bytes. It persists before it returns when the kept value changes.
-func (s *RecordStore) Accept(lease, signedAt uint64, key []byte, keyBlock uint64, digest [32]byte) error {
+func (s *RecordStore) Accept(lease, generation, signedAt uint64, key []byte, keyBlock uint64, digest [32]byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cur, had := s.kept[lease]
-	next := keptRecord{SignedAt: signedAt, KeyHex: hex.EncodeToString(key), KeyBlock: keyBlock, DigestHex: hex.EncodeToString(digest[:])}
+	next := keptRecord{Generation: generation, SignedAt: signedAt, KeyHex: hex.EncodeToString(key), KeyBlock: keyBlock, DigestHex: hex.EncodeToString(digest[:])}
 	switch {
 	case !had:
+	case generation < cur.Generation:
+		// The newest is the greatest by (counter, signed_at). A record from an older counter loses whatever
+		// its signed_at says.
+		return ErrStaleRecord
+	case generation > cur.Generation:
+		if keyBlock <= cur.KeyBlock {
+			return ErrStaleRecord // a key read at an older or equal block cannot reset the value
+		}
 	case cur.KeyHex == next.KeyHex:
 		switch {
 		case signedAt < cur.SignedAt:
@@ -104,9 +114,7 @@ func (s *RecordStore) Accept(lease, signedAt uint64, key []byte, keyBlock uint64
 			return ErrStaleRecord
 		}
 	default:
-		if keyBlock <= cur.KeyBlock {
-			return ErrStaleRecord // a key read at an older or equal block cannot reset the value
-		}
+		return ErrStaleRecord // one counter is one key in force
 	}
 	if had && cur.KeyHex == next.KeyHex && next.KeyBlock < cur.KeyBlock {
 		// RS5: the same key never gives back the block it was read at.

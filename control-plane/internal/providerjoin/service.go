@@ -6,37 +6,48 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/openinfra/network/internal/dialtarget"
 	"log/slog"
 	"math"
+	"net"
 	"net/url"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/internal/clientaddr"
 	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/eventlog"
+	"github.com/openinfra/network/internal/keyinforce"
 	"github.com/openinfra/network/internal/pki"
 	controlplanev1 "github.com/openinfra/network/protocol/generated/go/controlplane/v1"
 	sharedv1 "github.com/openinfra/network/protocol/generated/go/shared/v1"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const (
-	joinDomain = "openinfra-join-v1\x00"
+	joinDomain = "openinfra-join-v2\x00"
+	// joinVersion is the only join message version accepted (ADR-045 Amendment 9 §3).
+	joinVersion uint32 = 2
 	// JoinCompositeContext is the ADR-050 composite signature context of the
 	// CompleteJoin challenge; the Agent uses the same literal.
-	JoinCompositeContext = "openinfra/join/v1"
+	JoinCompositeContext = "openinfra/join/v2"
 	// JoinBoundCompositeContext is the context of a composite join signature
 	// bound to the TLS session (RFC 9266): it signs the challenge bytes followed
 	// by the connection's 32-byte exporter value.
-	JoinBoundCompositeContext = "openinfra/join-tls/v1"
+	JoinBoundCompositeContext = "openinfra/join-tls/v2"
 	heartbeatDomain           = "openinfra-heartbeat-v1\x00"
 	completeTLSKeyDomain      = "openinfra-join-tls-key-v1\x00"
 	defaultChallengeTTL       = 2 * time.Minute
@@ -59,6 +70,14 @@ var (
 	// ErrProviderRevoked: REVOKED is final. No join or chain reconciliation
 	// moves a provider out of it (ADR-027 §4).
 	ErrProviderRevoked = errors.New("provider is revoked")
+	// ErrKeyHeldElsewhere: the key is already the key in force of another provider.
+	ErrKeyHeldElsewhere = errors.New("public_key is already the key in force of another provider")
+	// ErrKeyChangedAtCounter: the stored key in force differs from the chain's at the same counter.
+	ErrKeyChangedAtCounter = errors.New("the stored key in force differs from the chain's at this counter")
+	// ErrChainReadStale: the finalized read is older than the stored state.
+	ErrChainReadStale = errors.New("the finalized chain read is older than the stored key state: retry the join")
+	// ErrPendingNeedsComposite: a pending account completes only with its composite key.
+	ErrPendingNeedsComposite = errors.New("a pending account must join with its composite_public_key")
 )
 
 type Challenge struct {
@@ -74,6 +93,13 @@ type Challenge struct {
 	// CompositePublicKey is the optional ADR-050 composite Ed25519 +
 	// ML-DSA-65 key announced at BeginJoin (nil for a legacy Agent).
 	CompositePublicKey []byte
+	// Account is the chain account the join is for (ADR-045 Amendment 9 §3). It is nil for a challenge begun before
+	// join version 2 existed; CompleteJoin refuses such a challenge.
+	Account []byte
+	// Rotations is the counter the Agent held for its key at BeginJoin (only the chain sets it; the Agent reads it).
+	Rotations uint64
+	// JoinVersion is the join message version the challenge was begun with. Only version 2 is accepted.
+	JoinVersion uint32
 }
 
 type Completion struct {
@@ -84,6 +110,9 @@ type Completion struct {
 	Capabilities []byte
 	RegisteredAt time.Time
 	Status       sharedv1.NodeStatus
+	// ChainBlock and ChainRotations are the finalized head CompleteJoin read, stored with the key in force.
+	ChainBlock     uint64
+	ChainRotations uint64
 }
 
 type ChainFinalization struct {
@@ -93,6 +122,10 @@ type ChainFinalization struct {
 }
 
 type ProviderIdentity struct {
+	// Account is the provider's account: its id is derived from it, and it never changes.
+	Account []byte
+	// PublicKey is the key in force (ADR-045 Amendment 9 §1): the only key a signature of this provider is
+	// checked against.
 	PublicKey []byte
 	// CompositePublicKey is the registered ADR-050 composite key, nil for a
 	// provider that has not upgraded yet.
@@ -100,14 +133,67 @@ type ProviderIdentity struct {
 	Status             sharedv1.NodeStatus
 }
 
+// ErrKeyNotInForce and ErrKeyReadStale are the shared refusals of keyinforce.CheckInForce.
+var (
+	ErrKeyNotInForce = keyinforce.ErrNotInForce
+	ErrKeyReadStale  = keyinforce.ErrReadStale
+)
+
+// KeyRefresher makes one read of the chain for an account, at most once per limit. A signature by a key the
+// Control Plane does not hold causes that read before the refusal (ADR-045 Amendment 9 §1). It reports whether a
+// read was made.
+type KeyRefresher interface {
+	Refresh(ctx context.Context, account [32]byte) (bool, error)
+}
+
 type Repository interface {
 	CreateOrGetChallenge(context.Context, Challenge) (Challenge, error)
+	// PruneExpiredChallenges deletes the unconsumed challenges that expired before now.
+	PruneExpiredChallenges(ctx context.Context, now time.Time) error
+	// EvictOldestChallenges deletes the n oldest unconsumed, unexpired challenges. It is the
+	// fallback when this process does not know which caller holds the open challenges.
+	EvictOldestChallenges(ctx context.Context, now time.Time, n int) error
+	// DeleteChallenge removes one challenge.
+	DeleteChallenge(ctx context.Context, challengeID string) (bool, error)
+	// CountPendingChallenges counts the unconsumed, unexpired challenges: all of them,
+	// and those for publicKey.
+	CountPendingChallenges(ctx context.Context, publicKey []byte, now time.Time) (total, forKey int, err error)
+	// ChallengeByBeginRequest returns the challenge an earlier BeginJoin with this request id
+	// stored, if there is one, whatever its state.
+	ChallengeByBeginRequest(ctx context.Context, requestID string) (Challenge, bool, error)
 	GetChallenge(context.Context, string) (Challenge, error)
+	// ChargeChainRead counts one chain read against a challenge. It reports false, and counts nothing, once max
+	// reads are used.
+	ChargeChainRead(ctx context.Context, challengeID string, max int) (bool, error)
+	// RecordCertificate stores a serial the Control Plane issued to providerID with the counter the issuing join proved.
+	RecordCertificate(ctx context.Context, serial, providerID string, rotations uint64, expiresAt time.Time) error
+	// CertificateRecord returns the provider and counter a serial was issued with, and whether it is on record.
+	CertificateRecord(ctx context.Context, serial string) (providerID string, rotations uint64, found bool, err error)
+	// ProviderRotations returns the provider's stored counter, failing when its stored key state is not in force.
+	ProviderRotations(ctx context.Context, providerID string) (uint64, error)
+	// RenewCertificateRecord stores newSerial with the counter of currentSerial, in one transaction that locks the provider's
+	// row and refuses unless that counter equals the provider's present counter.
+	RenewCertificateRecord(ctx context.Context, providerID, currentSerial, newSerial string, expiresAt time.Time) error
+	// HighestKeyBlock returns the highest block at which a stored provider's key was read, or 0 when none is stored.
+	HighestKeyBlock(context.Context) (uint64, error)
 	// CompleteJoin and ActivateProvider return ErrProviderRevoked, and change
 	// nothing, for a revoked provider.
 	CompleteJoin(context.Context, Completion) (Completion, error)
 	ActivateProvider(context.Context, string, ChainFinalization) (Completion, error)
 	ProviderIdentity(context.Context, string) (ProviderIdentity, error)
+	// JoinRecord reads the stored provider row, with no chain read: the cheap early check of BeginJoin.
+	JoinRecord(context.Context, string) (JoinRecord, error)
+}
+
+// JoinRecord is what the stored provider row says before any chain read. Found is false for an account that never joined.
+// Rotations is the counter the Control Plane stored from a finalized read, so a request below it is from an old state.
+type JoinRecord struct {
+	Found              bool
+	PublicKey          []byte
+	Rotations          uint64
+	Pending            bool
+	CompositePublicKey []byte
+	Status             sharedv1.NodeStatus
 }
 
 type ProviderRegistrar interface {
@@ -161,6 +247,16 @@ type EventExporter interface {
 
 type Service struct {
 	controlplanev1.UnimplementedControlPlaneServiceServer
+	// trustedProxies decides which caller address a per-source limit counts (see clientaddr).
+	trustedProxies clientaddr.Trusted
+	// allowInternalEndpoints lets an agent_endpoint name a private or loopback address. Off in
+	// production; only the dev stack turns it on.
+	allowInternalEndpoints bool
+	// sourceMu guards openBySource: expiry times of the open challenges each source started.
+	// It is per process, so each Control Plane counts its own callers.
+	sourceMu           sync.Mutex
+	openBySource       map[string][]openEntry
+	lastSourceSweep    time.Time
 	repository         Repository
 	heartbeats         HeartbeatStore
 	registrar          ProviderRegistrar
@@ -172,6 +268,8 @@ type Service struct {
 	bandwidthUsage     BandwidthUsageStore
 	workloadReconciler WorkloadReconciler
 	ca                 *pki.CA
+	// leafTTL is the lifetime of the certificates ca issues; zero is pki.DefaultLeafTTL.
+	leafTTL time.Duration
 	// channelBinding returns the RFC 9266 exporter value of the connection a
 	// request arrived on. pki.ChannelBinding in production; tests inject one.
 	channelBinding func(context.Context) ([]byte, error)
@@ -179,6 +277,44 @@ type Service struct {
 	eventExporter  EventExporter
 	providerEvents ProviderEventSink
 	providerHeads  ProviderHeadSource
+	keyRefresher   KeyRefresher
+	chainGenesis   [32]byte
+	joinChain      JoinChain
+	joinReadsOnce  sync.Once
+	joinReads      *keyinforce.Limiter
+}
+
+// SetKeyRefresher lets a signature by a key the Control Plane does not hold cause one chain read before it is
+// refused. Nil leaves the refusal immediate.
+func (s *Service) SetKeyRefresher(refresher KeyRefresher) { s.keyRefresher = refresher }
+
+// identityWithRefresh returns the provider's identity and whether verify accepts it under the key in force. When
+// verify refuses the key in force, the Control Plane reads the chain once more for this provider (rate-limited by
+// the refresher), then checks again. A signature by a key it does not hold is refused after that read.
+func (s *Service) identityWithRefresh(ctx context.Context, providerID string, verify func(publicKey []byte) bool) (ProviderIdentity, bool, error) {
+	identity, err := s.repository.ProviderIdentity(ctx, providerID)
+	if err != nil {
+		return ProviderIdentity{}, false, err
+	}
+	if verify(identity.PublicKey) {
+		return identity, true, nil
+	}
+	// Only an ACTIVE provider causes a chain read: a provider that is not active is refused without one.
+	if s.keyRefresher == nil || len(identity.Account) != 32 || identity.Status != sharedv1.NodeStatus_NODE_STATUS_ACTIVE {
+		return identity, false, nil
+	}
+	var account [32]byte
+	copy(account[:], identity.Account)
+	// The stored identity is read again whenever the refresher gave no error, even when it stored no new read (a waiter
+	// that shared one, or a read too soon): the stored state is the answer.
+	if _, err := s.keyRefresher.Refresh(ctx, account); err != nil {
+		return identity, false, nil
+	}
+	identity, err = s.repository.ProviderIdentity(ctx, providerID)
+	if err != nil {
+		return ProviderIdentity{}, false, err
+	}
+	return identity, verify(identity.PublicKey), nil
 }
 
 func (s *Service) SetWorkloadService(workloads WorkloadService) { s.workloads = workloads }
@@ -204,6 +340,16 @@ func (s *Service) SetWorkloadReconciler(reconciler WorkloadReconciler) {
 // loudly with Unavailable rather than silently omitting a certificate the
 // caller explicitly asked for.
 func (s *Service) SetCertificateAuthority(ca *pki.CA) { s.ca = ca }
+
+// SetCertificateLifetime changes how long an issued certificate is valid. Zero keeps pki.DefaultLeafTTL.
+func (s *Service) SetCertificateLifetime(ttl time.Duration) { s.leafTTL = ttl }
+
+func (s *Service) certificateLifetime() time.Duration {
+	if s.leafTTL == 0 {
+		return pki.DefaultLeafTTL
+	}
+	return s.leafTTL
+}
 
 // SetRenewalNonceStore enables RenewCertificate's replay protection (the
 // nonce half of ADR-027 §3's timestamp+nonce shape, mirroring
@@ -249,17 +395,90 @@ func NewService(repository Repository, heartbeats HeartbeatStore, registrar Prov
 	}
 }
 
+// maxPendingChallengesPerSource caps the open challenges one caller address may hold. An IPv6
+// caller is counted by its /64, so one host cannot multiply it.
+const maxPendingChallengesPerSource = 16
+
+// openEntry is one open challenge a caller address started: its id and when it expires.
+type openEntry struct {
+	challengeID string
+	expiry      time.Time
+	// stored is set once the challenge is in the table. A reservation that is not stored yet is
+	// never a victim: its delete would find nothing, and the begin would then be stored untracked (JN6).
+	stored bool
+}
+
+// SetTrustedProxies sets the proxies whose X-Forwarded-For lines name the caller (see clientaddr).
+func (s *Service) SetTrustedProxies(trusted clientaddr.Trusted) { s.trustedProxies = trusted }
+
+// SetAllowInternalAgentEndpoints lets agent endpoints name private or loopback addresses.
+// Leave it off outside the dev stack.
+func (s *Service) SetAllowInternalAgentEndpoints(allowed bool) { s.allowInternalEndpoints = allowed }
+
+// Caps on the join challenges that are still open. A legitimate join needs one
+// challenge at a time, so these are far above normal use.
+const maxPendingChallenges = 1024
+
+// maxChainReadsPerChallenge caps the chain reads one challenge may cause.
+const maxChainReadsPerChallenge = 3
+
 func (s *Service) BeginJoin(ctx context.Context, request *controlplanev1.BeginJoinRequest) (*controlplanev1.BeginJoinResponse, error) {
-	if err := validateBeginJoin(request); err != nil {
+	if request != nil && request.JoinVersion != joinVersion {
+		// An old Agent is told to update before any other field is checked, as a refusal of its version.
+		return nil, status.Error(codes.FailedPrecondition, fmt.Sprintf("update the Agent to join version %d", joinVersion))
+	}
+	if err := validateBeginJoin(request, s.allowInternalEndpoints); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	// BeginJoin is not signed, so it makes no chain read (ADR-045 Amendment 9 §3): it refuses only what the stored state shows.
+	if err := s.checkStoredJoin(ctx, request); err != nil {
+		return nil, err
 	}
 
 	nonce := make([]byte, 32)
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, status.Error(codes.Internal, "challenge generation failed")
 	}
+	// Challenges that expired unused are removed first, so the caps below count only live ones.
+	// Each challenge a caller starts is stored until it expires: without these caps, one caller
+	// (or a few keys) could fill the table with challenges nobody completes.
+	now := s.now().UTC()
+	// A repeat of a request that already has a challenge gets that challenge back, even when the
+	// caps are full: it adds nothing to the open set.
+	_, replay, err := s.repository.ChallengeByBeginRequest(ctx, request.RequestId)
+	if err != nil {
+		return nil, repositoryError(err)
+	}
+	source := s.sourceKey(ctx)
+	// The id is chosen before anything else, so the caller's slot can name it while it is reserved.
+	challengeID := uuid.NewString()
+	if !replay {
+		if err := s.repository.PruneExpiredChallenges(ctx, now); err != nil {
+			return nil, repositoryError(err)
+		}
+		// The caller's slot is taken under the same lock that checks the room, before anything
+		// is stored, so parallel begins from one address cannot all pass the check.
+		if !s.reserveSource(source, challengeID, now.Add(s.challengeTTL), now) {
+			return nil, status.Error(codes.ResourceExhausted, "too many pending join challenges from this address, retry after they expire")
+		}
+		// A full table makes room by evicting the open challenges of the caller that holds the
+		// most, the oldest of those first, so a flood cannot push out a provider that has one open
+		// challenge. A real provider's begin therefore always succeeds. The newcomer's own
+		// reservation is never the victim.
+		total, _, err := s.repository.CountPendingChallenges(ctx, request.PublicKey, now)
+		if err != nil {
+			s.releaseSource(source, challengeID, now)
+			return nil, repositoryError(err)
+		}
+		if excess := total - maxPendingChallenges + 1; excess > 0 {
+			if err := s.evictForNewcomer(ctx, now, excess, challengeID); err != nil {
+				s.releaseSource(source, challengeID, now)
+				return nil, repositoryError(err)
+			}
+		}
+	}
 	challenge := Challenge{
-		ChallengeID:     uuid.NewString(),
+		ChallengeID:     challengeID,
 		BeginRequestID:  request.RequestId,
 		RequestHash:     beginRequestHash(request),
 		PublicKey:       bytes.Clone(request.PublicKey),
@@ -267,13 +486,27 @@ func (s *Service) BeginJoin(ctx context.Context, request *controlplanev1.BeginJo
 		AgentVersion:    request.AgentVersion,
 		AgentEndpoint:   request.AgentEndpoint,
 		Nonce:           nonce,
-		ExpiresAt:       s.now().UTC().Add(s.challengeTTL),
+		ExpiresAt:       now.Add(s.challengeTTL),
 
 		CompositePublicKey: bytes.Clone(request.CompositePublicKey),
+		Account:            bytes.Clone(request.Account),
+		Rotations:          request.Rotations,
+		JoinVersion:        request.JoinVersion,
 	}
 	stored, err := s.repository.CreateOrGetChallenge(ctx, challenge)
 	if err != nil {
+		if !replay {
+			s.releaseSource(source, challengeID, now)
+		}
 		return nil, repositoryError(err)
+	}
+	if !replay {
+		if stored.ChallengeID != challengeID {
+			// The stored challenge is not new: give back the slot reserved for it.
+			s.releaseSource(source, challengeID, now)
+		} else {
+			s.markStored(source, challengeID)
+		}
 	}
 	return &controlplanev1.BeginJoinResponse{
 		ChallengeId:    stored.ChallengeID,
@@ -282,7 +515,203 @@ func (s *Service) BeginJoin(ctx context.Context, request *controlplanev1.BeginJo
 		// Advertised only when this very connection has a TLS 1.3 exporter,
 		// i.e. when CompleteJoin could verify a bound signature on it.
 		TlsChannelBindingSupported: s.hasChannelBinding(ctx),
+		// An Agent that reads no chain signs its join for this genesis (formats §3).
+		ChainGenesis: bytes.Clone(s.chainGenesis[:]),
 	}, nil
+}
+
+// checkStoredJoin refuses a BeginJoin that the stored provider row already shows to be wrong. It reads no chain: whatever
+// the chain would add can only decide at CompleteJoin, where the signature and the finalized read are checked.
+func (s *Service) checkStoredJoin(ctx context.Context, request *controlplanev1.BeginJoinRequest) error {
+	providerDigest := sha256.Sum256(request.Account)
+	record, err := s.repository.JoinRecord(ctx, hex.EncodeToString(providerDigest[:]))
+	if err != nil {
+		return repositoryError(err)
+	}
+	if !record.Found {
+		return nil
+	}
+	switch {
+	case record.Status == sharedv1.NodeStatus_NODE_STATUS_REVOKED:
+		return repositoryError(ErrProviderRevoked)
+	case record.Pending && len(request.CompositePublicKey) == 0:
+		return status.Error(codes.FailedPrecondition, "a pending account must join with its composite_public_key: a join without one is refused")
+	// At the counter already stored, a registered composite key is final. A higher counter is a rotation that the chain
+	// has not been stored for yet: the transaction decides it, with the pending rules.
+	case !record.Pending && request.Rotations == record.Rotations && len(record.CompositePublicKey) > 0 &&
+		len(request.CompositePublicKey) > 0 && !bytes.Equal(record.CompositePublicKey, request.CompositePublicKey):
+		return status.Error(codes.FailedPrecondition, "the composite key is already registered: a join does not replace it")
+	case request.Rotations < record.Rotations:
+		return status.Error(codes.FailedPrecondition, "the Agent's key counter is older than the one the Control Plane stored: the Agent must read its counter from the chain again")
+	}
+	return nil
+}
+
+// sourceKey is the caller address a per-source limit counts, read through the trusted-proxy
+// rule. Empty when the call has no peer (in-process calls), which the per-source limit skips.
+func (s *Service) sourceKey(ctx context.Context) string {
+	p, ok := peer.FromContext(ctx)
+	if !ok || p.Addr == nil {
+		return ""
+	}
+	var forwarded []string
+	if md, ok := metadata.FromIncomingContext(ctx); ok {
+		forwarded = md.Get("x-forwarded-for")
+	}
+	ip := s.trustedProxies.IPFor(p.Addr.String(), forwarded)
+	return s.trustedProxies.KeyFor(ip)
+}
+
+// reserveSource takes one open-challenge slot for source at now, if it has room, and records
+// challengeID in it until expiry, in the same step under sourceMu. An empty source is not limited.
+// Expired entries are dropped first, and every source is swept at most once a minute, so a source
+// that never comes back does not stay in memory. A slot that is not used is given back with
+// releaseSource.
+func (s *Service) reserveSource(source, challengeID string, expiry, now time.Time) bool {
+	if source == "" {
+		return true
+	}
+	s.sourceMu.Lock()
+	defer s.sourceMu.Unlock()
+	if s.openBySource == nil {
+		s.openBySource = make(map[string][]openEntry)
+	}
+	if now.Sub(s.lastSourceSweep) >= time.Minute {
+		for key := range s.openBySource {
+			s.pruneSourceLocked(key, now)
+		}
+		s.lastSourceSweep = now
+	}
+	open := s.pruneSourceLocked(source, now)
+	if len(open) >= maxPendingChallengesPerSource {
+		return false
+	}
+	s.openBySource[source] = append(s.openBySource[source], openEntry{challengeID: challengeID, expiry: expiry})
+	return true
+}
+
+// markStored marks the reservation of challengeID as stored, so it may now be evicted.
+func (s *Service) markStored(source, challengeID string) {
+	if source == "" {
+		return
+	}
+	s.sourceMu.Lock()
+	defer s.sourceMu.Unlock()
+	open := s.openBySource[source]
+	for i := range open {
+		if open[i].challengeID == challengeID {
+			open[i].stored = true
+			return
+		}
+	}
+}
+
+// releaseSource drops the entry for challengeID from source, for a challenge that was not stored
+// as new. An empty challengeID (the reservation was never recorded) changes nothing.
+func (s *Service) releaseSource(source, challengeID string, _ time.Time) {
+	if source == "" || challengeID == "" {
+		return
+	}
+	s.sourceMu.Lock()
+	defer s.sourceMu.Unlock()
+	s.removeEntryLocked(source, challengeID)
+}
+
+// removeEntryLocked drops one open entry of source; the caller holds sourceMu.
+func (s *Service) removeEntryLocked(source, challengeID string) {
+	open := s.openBySource[source]
+	for i, e := range open {
+		if e.challengeID == challengeID {
+			open = append(open[:i], open[i+1:]...)
+			break
+		}
+	}
+	if len(open) == 0 {
+		delete(s.openBySource, source)
+	} else {
+		s.openBySource[source] = open
+	}
+}
+
+// pruneSourceLocked drops the expired entries of source; the caller holds sourceMu.
+func (s *Service) pruneSourceLocked(source string, now time.Time) []openEntry {
+	open := s.openBySource[source][:0]
+	for _, e := range s.openBySource[source] {
+		if e.expiry.After(now) {
+			open = append(open, e)
+		}
+	}
+	if len(open) == 0 {
+		delete(s.openBySource, source)
+		return nil
+	}
+	s.openBySource[source] = open
+	return open
+}
+
+// evictForNewcomer deletes excess open challenges to make room: first from the caller address
+// that holds the most of them, its oldest first. When this process does not track any, the oldest
+// open challenges of the table go instead.
+//
+// A tracked challenge that is already gone from the table (consumed by a completed join, or
+// swept as expired) frees no room: it is dropped from tracking and another victim is chosen.
+func (s *Service) evictForNewcomer(ctx context.Context, now time.Time, excess int, newcomerID string) error {
+	for excess > 0 {
+		victimSource, victimID := s.pickVictim(now, newcomerID)
+		if victimID == "" {
+			if err := s.repository.EvictOldestChallenges(ctx, now, 1); err != nil {
+				return err
+			}
+			excess--
+			continue
+		}
+		deleted, err := s.repository.DeleteChallenge(ctx, victimID)
+		if err != nil {
+			return err
+		}
+		s.sourceMu.Lock()
+		s.removeEntryLocked(victimSource, victimID)
+		s.sourceMu.Unlock()
+		if deleted {
+			excess--
+		}
+	}
+	return nil
+}
+
+// pickVictim returns the oldest open challenge of the address that holds the most, or nothing.
+// The newcomer's own reservation (skipID) is never chosen.
+func (s *Service) pickVictim(now time.Time, skipID string) (string, string) {
+	s.sourceMu.Lock()
+	defer s.sourceMu.Unlock()
+	var bestSource, bestID string
+	bestCount := 0
+	var bestExpiry time.Time
+	for source := range s.openBySource {
+		open := s.pruneSourceLocked(source, now)
+		others := open[:0:0]
+		for _, e := range open {
+			if e.challengeID != skipID && e.stored {
+				others = append(others, e)
+			}
+		}
+		open = others
+		if len(open) == 0 {
+			continue
+		}
+		oldest := open[0]
+		for _, e := range open[1:] {
+			if e.expiry.Before(oldest.expiry) {
+				oldest = e
+			}
+		}
+		switch {
+		case len(open) > bestCount,
+			len(open) == bestCount && oldest.expiry.Before(bestExpiry):
+			bestSource, bestID, bestCount, bestExpiry = source, oldest.challengeID, len(open), oldest.expiry
+		}
+	}
+	return bestSource, bestID
 }
 
 // hasChannelBinding reports whether the connection ctx arrived on can supply an
@@ -309,7 +738,24 @@ func (s *Service) CompleteJoin(ctx context.Context, request *controlplanev1.Comp
 	if err != nil {
 		return nil, repositoryError(err)
 	}
-	signed := append([]byte(joinDomain), challenge.Nonce...)
+	if s.chainGenesis == ([32]byte{}) {
+		return nil, status.Error(codes.Unavailable, "the chain genesis is not configured: joins are not accepted")
+	}
+	if challenge.JoinVersion != joinVersion || len(challenge.Account) != ed25519.PublicKeySize || len(challenge.Nonce) != 32 {
+		return nil, status.Error(codes.FailedPrecondition, "the challenge was begun without join version 2: update the Agent to join version 2")
+	}
+	// Every join sends its TLS key: a join without one is refused. The signed bytes are the same for a key and for the
+	// zeros of the old placeholder, so no signature changes with this rule.
+	if len(request.TlsPublicKey) != 32 {
+		return nil, status.Error(codes.InvalidArgument, "tls_public_key must be 32 bytes: every join sends its TLS key")
+	}
+	if len(request.TlsPublicKey) == 32 && bytes.Equal(request.TlsPublicKey, make([]byte, 32)) {
+		// 32 zero bytes sign the same message as "no TLS key", and that key is a point of small order.
+		return nil, status.Error(codes.InvalidArgument, "tls_public_key must not be all zeros")
+	}
+	// The signed message names the chain, the account, the key, the counter, the composite key, the TLS key and the
+	// endpoint (formats §3), so the signature cannot be moved to another network, account or key.
+	signed := JoinMessage(s.chainGenesis, challenge, request.TlsPublicKey)
 	if !ed25519.Verify(ed25519.PublicKey(challenge.PublicKey), signed, request.ChallengeSignature) {
 		return nil, status.Error(codes.Unauthenticated, "invalid challenge signature")
 	}
@@ -345,20 +791,54 @@ func (s *Service) CompleteJoin(ctx context.Context, request *controlplanev1.Comp
 	case len(request.CompositeSignature) > 0:
 		return nil, status.Error(codes.InvalidArgument, "composite_signature without a composite_public_key at BeginJoin")
 	}
+	// Both signatures verified: one read of the finalized chain, then the chain's rules (ADR-045 Amendment 9 §3). The
+	// read comes before the stored answer of a retried join, so a key replaced within the challenge's life is refused.
+	// A challenge pays for a bounded number of chain reads, so a signed challenge cannot be used to load the chain.
+	withinLimit, err := s.repository.ChargeChainRead(ctx, challenge.ChallengeID, maxChainReadsPerChallenge)
+	if err != nil {
+		return nil, repositoryError(err)
+	}
+	if !withinLimit {
+		return nil, status.Error(codes.ResourceExhausted, "this challenge has used its chain reads: begin the join again")
+	}
+	// The stored highest block is read before the chain, so a key read the 30 s pass stores in between cannot make an
+	// honest head look stale.
+	highest, err := s.repository.HighestKeyBlock(ctx)
+	if err != nil {
+		return nil, repositoryError(err)
+	}
+	state, err := s.readJoinChain(ctx, challenge.Account, challenge.PublicKey)
+	if err != nil {
+		return nil, err
+	}
+	// A head older than a key read already stored for any provider is stale, so it is refused before the rules.
+	if state.Block < highest {
+		return nil, status.Error(codes.Unavailable, "the chain head is older than a key read already stored: retry the join")
+	}
+	if err := checkChainJoin(state, challenge.Account, challenge.PublicKey, challenge.Rotations); err != nil {
+		// A definite refusal by the chain's rules uses the challenge up, so it cannot be tried again.
+		if _, deleteErr := s.repository.DeleteChallenge(ctx, challenge.ChallengeID); deleteErr != nil {
+			return nil, repositoryError(deleteErr)
+		}
+		return nil, err
+	}
 	capabilities, err := proto.Marshal(request.Capabilities)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, "invalid capabilities")
 	}
 	now := s.now().UTC()
-	providerDigest := sha256.Sum256(challenge.PublicKey)
+	// The provider is identified by its account (ADR-045 Amendment 9 §1): provider_id = sha256(account).
+	providerDigest := sha256.Sum256(challenge.Account)
 	completed, err := s.repository.CompleteJoin(ctx, Completion{
-		RequestID:    request.RequestId,
-		RequestHash:  completeRequestHash(request, capabilities),
-		Challenge:    challenge,
-		ProviderID:   hex.EncodeToString(providerDigest[:]),
-		Capabilities: capabilities,
-		RegisteredAt: now,
-		Status:       sharedv1.NodeStatus_NODE_STATUS_PENDING,
+		RequestID:      request.RequestId,
+		RequestHash:    completeRequestHash(request, capabilities),
+		Challenge:      challenge,
+		ProviderID:     hex.EncodeToString(providerDigest[:]),
+		Capabilities:   capabilities,
+		RegisteredAt:   now,
+		Status:         sharedv1.NodeStatus_NODE_STATUS_PENDING,
+		ChainBlock:     state.Block,
+		ChainRotations: challenge.Rotations,
 	})
 	if err != nil {
 		return nil, repositoryError(err)
@@ -367,8 +847,9 @@ func (s *Service) CompleteJoin(ctx context.Context, request *controlplanev1.Comp
 		if s.registrar == nil {
 			return nil, status.Error(codes.Unavailable, "blockchain registrar is unavailable")
 		}
-		var publicKey [ed25519.PublicKeySize]byte
-		copy(publicKey[:], challenge.PublicKey)
+		// The chain knows the provider by its account, not by the key in force, so the registration names the account.
+		var identity [ed25519.PublicKeySize]byte
+		copy(identity[:], challenge.Account)
 		// Logged before the attempt, not only after a failure: every join
 		// attempt must leave a trace. The dev-stack bug this replaces made
 		// retries after the first failure completely invisible (no log, no
@@ -376,7 +857,7 @@ func (s *Service) CompleteJoin(ctx context.Context, request *controlplanev1.Comp
 		// attempt-start line plus the outbox row's state is what makes a
 		// retry loop diagnosable.
 		slog.Info("provider blockchain registration started", "provider_id", completed.ProviderID)
-		extrinsicHash, blockHash, blockNumber, registerErr := s.registrar.EnsureActive(ctx, publicKey)
+		extrinsicHash, blockHash, blockNumber, registerErr := s.registrar.EnsureActive(ctx, identity)
 		if registerErr != nil {
 			slog.Error("provider blockchain registration failed", "provider_id", completed.ProviderID, "error", registerErr)
 			if errors.Is(registerErr, blockchainbridge.ErrActivationBondRequired) {
@@ -443,20 +924,28 @@ func (s *Service) CompleteJoin(ctx context.Context, request *controlplanev1.Comp
 	// that DOES ask and finds no CA configured gets a loud error, not a
 	// silently empty certificate_pem it would only discover was missing
 	// once it tries to dial with it.
-	if len(request.TlsPublicKey) == ed25519.PublicKeySize {
-		if s.ca == nil {
-			return nil, status.Error(codes.Unavailable, "certificate issuance is unavailable")
-		}
+	// Without a certificate authority the join completes with no certificate. The key was signed and checked above, and an
+	// Agent that enrols reports the missing certificate itself, so a Control Plane with no CA still takes its Agents.
+	if len(request.TlsPublicKey) == ed25519.PublicKeySize && s.ca != nil {
 		// A certificate is only issued while the challenge is live, including
 		// on a retry answered from the stored completion. now was read before
 		// registration, so a slow first join still gets its certificate.
 		if !now.Before(challenge.ExpiresAt) {
 			return nil, repositoryError(ErrChallengeExpired)
 		}
-		issued, err := s.ca.IssueLeaf(completed.ProviderID, ed25519.PublicKey(request.TlsPublicKey), now, pki.DefaultLeafTTL)
+		// a static identity (chain-verified, its name not a provider id) gets no leaf: nothing would name it, and the
+		// Agent would throw it away.
+		if peerID, _, chainVerified, ok := pki.PeerIdentity(ctx, s.ca); ok && chainVerified && !pki.IsProviderID(peerID) {
+			return response, nil
+		}
+		issued, err := s.ca.IssueLeaf(completed.ProviderID, ed25519.PublicKey(request.TlsPublicKey), now, s.certificateLifetime())
 		if err != nil {
 			slog.Error("leaf certificate issuance failed", "provider_id", completed.ProviderID, "error", err)
 			return nil, status.Error(codes.Internal, "certificate issuance failed")
+		}
+		if err := s.repository.RecordCertificate(ctx, issued.Serial, completed.ProviderID, challenge.Rotations, issued.ExpiresAt); err != nil {
+			slog.Error("leaf certificate record failed", "provider_id", completed.ProviderID, "error", err)
+			return nil, status.Error(codes.Internal, "certificate record failed")
 		}
 		response.CertificatePem = issued.CertificatePEM
 		response.CertificateExpiresAt = timestamppb.New(issued.ExpiresAt)
@@ -474,19 +963,21 @@ func (s *Service) ReportHeartbeat(ctx context.Context, request *controlplanev1.R
 	if err := s.checkHeartbeatPeer(ctx, request.Payload.ProviderId); err != nil {
 		return nil, err
 	}
-	identity, err := s.repository.ProviderIdentity(ctx, request.Payload.ProviderId)
-	if err != nil {
-		return nil, repositoryError(err)
-	}
 	payloadBytes, err := proto.MarshalOptions{Deterministic: true}.Marshal(request.Payload)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, "invalid heartbeat payload")
 	}
 	signed := append([]byte(heartbeatDomain), payloadBytes...)
+	identity, verified, err := s.identityWithRefresh(ctx, request.Payload.ProviderId, func(publicKey []byte) bool {
+		return len(publicKey) == ed25519.PublicKeySize && ed25519.Verify(ed25519.PublicKey(publicKey), signed, request.Signature)
+	})
+	if err != nil {
+		return nil, repositoryError(err)
+	}
 	if identity.Status != sharedv1.NodeStatus_NODE_STATUS_ACTIVE {
 		return nil, status.Error(codes.FailedPrecondition, "provider is not active")
 	}
-	if !ed25519.Verify(ed25519.PublicKey(identity.PublicKey), signed, request.Signature) {
+	if !verified {
 		return nil, status.Error(codes.Unauthenticated, "invalid heartbeat signature")
 	}
 	payloadHash := sha256.Sum256(payloadBytes)
@@ -646,7 +1137,7 @@ func validateHeartbeat(request *controlplanev1.ReportHeartbeatRequest, now time.
 	return nil
 }
 
-func validateBeginJoin(request *controlplanev1.BeginJoinRequest) error {
+func validateBeginJoin(request *controlplanev1.BeginJoinRequest, allowInternal bool) error {
 	if request == nil {
 		return errors.New("request is required")
 	}
@@ -655,6 +1146,15 @@ func validateBeginJoin(request *controlplanev1.BeginJoinRequest) error {
 	}
 	if len(request.PublicKey) != ed25519.PublicKeySize {
 		return fmt.Errorf("public_key must be %d bytes", ed25519.PublicKeySize)
+	}
+	if len(request.Account) != ed25519.PublicKeySize {
+		return fmt.Errorf("account must be %d bytes", ed25519.PublicKeySize)
+	}
+	if request.JoinVersion != joinVersion {
+		return fmt.Errorf("update the Agent to join version %d", joinVersion)
+	}
+	if request.Rotations > math.MaxUint32 {
+		return errors.New("rotations must fit in 32 bits: the chain counts rotations as u32")
 	}
 	if err := validateCompositePublicKey(request.PublicKey, request.CompositePublicKey); err != nil {
 		return err
@@ -673,9 +1173,18 @@ func validateBeginJoin(request *controlplanev1.BeginJoinRequest) error {
 		if port, err := strconv.ParseUint(endpoint.Port(), 10, 16); err != nil || port == 0 {
 			return errors.New("agent_endpoint must have a port from 1 to 65535")
 		}
+		// An address literal must be a public one: a provider must not steer the
+		// Control Plane or its validators at this host's own private or loopback services.
+		// Host names are not resolved here; that is a known limit.
+		if ip := net.ParseIP(endpoint.Hostname()); ip != nil && !allowInternal && internalAddress(ip) {
+			return errors.New("agent_endpoint must not be a private, loopback or link-local address")
+		}
 	}
 	return nil
 }
+
+// internalAddress reports whether ip is not a public unicast address.
+func internalAddress(ip net.IP) bool { return dialtarget.IsInternal(ip) }
 
 // validateCompositePublicKey checks the optional ADR-050 composite identity
 // key: it must be an Ed25519 + ML-DSA-65 key (the Agent identity's default
@@ -744,6 +1253,11 @@ func validateCapabilities(capabilities *sharedv1.ResourceCapability) error {
 
 func beginRequestHash(request *controlplanev1.BeginJoinRequest) [32]byte {
 	hash := sha256.New()
+	hash.Write(request.Account)
+	var fixed [12]byte
+	binary.BigEndian.PutUint64(fixed[:8], request.Rotations)
+	binary.BigEndian.PutUint32(fixed[8:], request.JoinVersion)
+	hash.Write(fixed[:])
 	hash.Write(request.PublicKey)
 	hash.Write([]byte{0})
 	hash.Write([]byte(request.ProtocolVersion))
@@ -781,20 +1295,33 @@ func completeRequestHash(request *controlplanev1.CompleteJoinRequest, capabiliti
 	// Applied over the fixed-width digest so it cannot be confused with the
 	// variable-length fields above, and only when present, so a request
 	// without a TLS key keeps the same hash across a deploy.
-	if len(request.TlsPublicKey) > 0 {
-		input := append([]byte(completeTLSKeyDomain), result[:]...)
-		result = sha256.Sum256(append(input, request.TlsPublicKey...))
-	}
+	// Always applied in v2: the TLS key is part of the signed join, so it is part of the request's identity too.
+	input := append([]byte(completeTLSKeyDomain), result[:]...)
+	result = sha256.Sum256(append(input, request.TlsPublicKey...))
 	return result
 }
 
 func repositoryError(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "40001":
+			return status.Error(codes.Unavailable, "the join conflicted with a concurrent write: retry the join")
+		case "23505":
+			return status.Error(codes.FailedPrecondition, "the join conflicts with a stored record: begin the join again")
+		}
+	}
 	switch {
 	case errors.Is(err, ErrConflict), errors.Is(err, ErrChallengeConsumed):
 		return status.Error(codes.AlreadyExists, err.Error())
 	case errors.Is(err, ErrProviderRevoked):
 		return status.Error(codes.PermissionDenied, err.Error())
-	case errors.Is(err, ErrCompositeKeyMismatch):
+	case errors.Is(err, ErrCompositeKeyMismatch), errors.Is(err, ErrKeyHeldElsewhere),
+		errors.Is(err, ErrKeyChangedAtCounter), errors.Is(err, ErrPendingNeedsComposite):
+		return status.Error(codes.FailedPrecondition, err.Error())
+	case errors.Is(err, ErrChainReadStale):
+		return status.Error(codes.Unavailable, err.Error())
+	case errors.Is(err, ErrKeyNotInForce), errors.Is(err, ErrKeyReadStale):
 		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, ErrChallengeNotFound):
 		return status.Error(codes.NotFound, err.Error())

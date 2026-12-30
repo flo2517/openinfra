@@ -72,16 +72,46 @@ pub fn write_private_key(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// there.
 #[cfg(unix)]
 pub fn sync_directory_of(path: &Path) -> io::Result<()> {
-    let directory = match path.parent() {
+    File::open(folder_of(path))?.sync_all()
+}
+
+/// The folder that holds `path`: its parent, or the current folder when `path` is a bare file name. A bare
+/// name has an empty parent, and opening an empty path fails with "No such file or directory".
+pub fn folder_of(path: &Path) -> &Path {
+    match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
-    };
-    File::open(directory)?.sync_all()
+    }
 }
 
 #[cfg(not(unix))]
 pub fn sync_directory_of(_path: &Path) -> io::Result<()> {
     Ok(())
+}
+
+/// Creates the directory, or tightens an existing one, so that only its owner
+/// can enter it (0700). It fails when the mode cannot be changed: the caller
+/// is about to keep private data there.
+#[cfg(unix)]
+pub fn ensure_private_directory(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+        _ => {}
+    }
+    if fs::metadata(path)?.permissions().mode() & 0o7777 == 0o700 {
+        return Ok(());
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(not(unix))]
+pub fn ensure_private_directory(path: &Path) -> io::Result<()> {
+    fs::create_dir_all(path)
 }
 
 #[cfg(all(test, unix))]
@@ -132,5 +162,25 @@ mod tests {
             read_private_key(&link),
             Err(KeyFileError::Exposed { mode: 0o644, .. })
         ));
+    }
+
+    #[test]
+    fn a_private_directory_is_created_or_tightened() {
+        let base = tempfile::tempdir().unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+
+        let created = base.path().join("parent/state");
+        ensure_private_directory(&created).unwrap();
+        assert_eq!(mode(&created), 0o700);
+
+        for before in [0o755, 0o770, 0o2775, 0o600] {
+            fs::set_permissions(&created, fs::Permissions::from_mode(before)).unwrap();
+            ensure_private_directory(&created).unwrap();
+            assert_eq!(mode(&created), 0o700, "from {before:o}");
+        }
+
+        let file = base.path().join("file");
+        fs::write(&file, b"kept").unwrap();
+        assert!(ensure_private_directory(&file.join("state")).is_err());
     }
 }

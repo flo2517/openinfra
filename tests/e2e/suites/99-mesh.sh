@@ -166,6 +166,11 @@ log "building the mailbox and tenantctl"
 ( cd "$repo_root/control-plane" && go build -o "$E2E_BIN_DIR/tenantctl" ./cmd/tenantctl )
 cargo build --quiet --manifest-path "$repo_root/provider-agent/Cargo.toml" -p agent-chain --example mesh_record \
   || fail "the record tool did not build"
+# The Docker read-back test is built here, inside the tools step's limit, so that its run below is only a run.
+cargo test --quiet --manifest-path "$repo_root/provider-agent/Cargo.toml" -p agent-executor --lib --no-run \
+  || fail "the executor's tests did not build"
+# The read-back test makes a container from alpine:3.20 on the runner's own Docker: pull it first (nothing else does).
+timeout 300 docker pull -q alpine:3.20 >/dev/null || fail "cannot pull alpine:3.20 for the Docker read-back test"
 forge="$repo_root/provider-agent/target/debug/examples/mesh_record"
 
 test_dir="$(mktemp -d)"
@@ -208,6 +213,25 @@ docker network rm "$link_net" >/dev/null 2>&1 || true
 docker network create --internal --subnet 11.99.0.0/24 "$link_net" >/dev/null || fail "cannot make the link"
 register_cleanup "docker network rm $link_net >/dev/null 2>&1 || true"
 
+# Each machine's engine is new and empty. The two images it needs are fetched once,
+# from the first registry that gives them, and served to both engines on the
+# host's bridge address: `docker load` would drop the digests they are asked by.
+# Without it, a machine asks Docker Hub.
+bridge_address="$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')"
+[[ -n "$bridge_address" ]] || fail "the default bridge has no gateway address"
+image_mirror="$bridge_address:29502"
+image_store="$test_dir/images"
+# What the workflow already brought to this runner is not fetched again.
+[[ ! -d "${RUNNER_TEMP:-/nonexistent}/shared-images" ]] || cp -r "$RUNNER_TEMP/shared-images" "$image_store"
+python3 "$repo_root/tests/e2e/tools/image_store.py" fetch "$image_store" "$image" "$probe_image" \
+  || log "the machines' images could not be fetched ahead: each machine asks Docker Hub"
+mkdir -p "$image_store"
+python3 "$repo_root/tests/e2e/tools/image_store.py" serve "$image_store" 29502 "$bridge_address" \
+  >"$test_dir/image-mirror.log" 2>&1 &
+register_cleanup "kill $! >/dev/null 2>&1 || true"
+wait_until 15 1 "the machines' image mirror" curl -fsS -o /dev/null "http://$image_mirror/v2/" \
+  || log "the image mirror did not answer: each machine asks Docker Hub"
+
 start_machine() { # index
   local m="$1" dir="$test_dir/machine-$1" name="${machine[$1]}"
   mkdir -p "$dir/cap"
@@ -216,6 +240,7 @@ start_machine() { # index
   register_cleanup "docker exec $name sh -c 'rm -rf /e2e/mesh /e2e/cap/* /e2e/docker.sock' >/dev/null 2>&1 || true"
   docker run -d --privileged --name "$name" -e DOCKER_TLS_CERTDIR= -v "$dir:/e2e" "$machine_image" \
     dockerd --host=unix:///e2e/docker.sock --default-address-pool "base=172.$((28 + m)).0.0/16,size=24" \
+    --registry-mirror "http://$image_mirror" \
     >/dev/null || fail "machine $m did not start"
   wait_until 60 1 "machine $m's Docker socket" docker exec "$name" test -S /e2e/docker.sock \
     || { docker logs "$name" 2>&1 | tail -20 >&2; fail "machine $m has no Docker engine"; }
@@ -481,7 +506,32 @@ datagrams="$(dm 0 run --rm --network none -v /e2e/cap:/cap --entrypoint tcpdump 
 running="$("${compose[@]}" ps --status running --services)" || fail "row 2: cannot list the services"
 ! grep -qx control-plane <<<"$running" \
   || fail "row 2: the control plane is running"
+# IP forwarding is off in each member's container after the attach: the value the container itself reports.
+for w in a b; do
+  [[ "$(in_container "$w" cat /proc/sys/net/ipv4/ip_forward)" == "0" ]] \
+    || fail "row 2: $w's container has IP forwarding on after the attach"
+done
 log "row 2  K8: two providers, content both ways, never in clear, no Control Plane: PASS"
+# Source address (DP103 tenant line): what a's container sees as the address of a fetch from b over the mesh.
+# Its nginx access log holds the peer address; the tenant line is written from this value, and it is only printed.
+fetches b a || fail "source line: b cannot fetch from a"
+# The nginx image links its access log to stdout, so the line is read from `docker logs`, not from the file: the
+# last /nonce request names the peer. Each read has a time limit, and the line is waited for a few seconds (it is
+# written after the response).
+source_line() { timeout 20 docker -H "unix://$(docker_socket "${on[a]}")" logs "${cont[a]}" 2>&1 | grep '"GET /nonce' | tail -1; }
+source_addr=""
+for _ in 1 2 3 4 5 6 7 8 9 10; do # at most 20 s: the line is written after the response
+  source_addr="$(source_line | awk '{print $1}')" || source_addr=""
+  [[ -n "$source_addr" ]] && break
+  sleep 2
+done
+[[ -n "$source_addr" ]] || fail "source line: a's log names no source address"
+log "source address of b's fetch as a sees it: $source_addr"
+# Docker read-back (DP103): the subnet of a real container and network, read back from the daemon.
+# Bounded: the test binary is built above, so this is a run of one test, with a time limit of its own.
+timeout 300 bash -c "cd '$repo_root/provider-agent' && cargo test --quiet -p agent-executor a_containers_subnet_is_read_back_from_docker -- --ignored" \
+  || fail "docker read-back: the subnet of a container was not read back, or the test timed out"
+log "docker read-back: PASS"
 
 # --- row 3 (C2, C8) ---------------------------------------------------------------
 for from in n o; do

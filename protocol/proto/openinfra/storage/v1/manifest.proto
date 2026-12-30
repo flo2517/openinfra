@@ -8,7 +8,8 @@ option go_package = "github.com/openinfra/network/protocol/generated/go/storage/
 // the tenant's own format: it is sealed before it leaves the tenant's machine,
 // no node reads it, and no service exchanges it.
 message BucketManifest {
-  // 1.
+  // 1, or 2 if an entry lists copies, so that a client that does not know of
+  // them refuses the manifest.
   uint32 version = 1;
   string bucket_name = 2;
   // 32 bytes. A reader requires it to match the pointer that named the
@@ -32,7 +33,7 @@ message BucketManifestEntry {
   string name = 1;
   // 16 bytes.
   bytes object_id = 2;
-  // 32 bytes.
+  // 32 bytes. Empty when each holder has its own ciphertext: see copies.
   bytes blob_id = 3;
   // The object's data key, wrapped to the tenant secrets root (ADR-068 §4).
   bytes wrapped_key = 4;
@@ -40,4 +41,15 @@ message BucketManifestEntry {
   int64 modified_unix = 6;
   // The nodes that hold the blob, as <account>@<host>:<port>.
   repeated string holders = 7;
+  // ADR-080 §1: what each holder has, in the order of holders.
+  repeated ObjectCopy copies = 8;
+}
+
+// One holder's own ciphertext of an object. Its key is derived from the
+// object's data key and copy_id.
+message ObjectCopy {
+  // 16 random bytes.
+  bytes copy_id = 1;
+  // 32 bytes.
+  bytes blob_id = 2;
 }

@@ -80,6 +80,8 @@ func payoutChain(t *testing.T, events []byte, before, after uint64, feeRate any)
 			result = map[string]any{"number": "0x5", "parentHash": hashAt(4)}
 		case "chain_getBlockHash":
 			result = hashAt(uint64(req.Params[0].(float64)))
+		case "system_accountNextIndex":
+			result = uint64(0)
 		case "state_getStorage":
 			atPayout := req.Params[1] == hashAt(3)
 			switch {

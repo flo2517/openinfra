@@ -9,7 +9,6 @@
 package queuestore
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -25,6 +24,7 @@ import (
 	"time"
 
 	"github.com/openinfra/network/internal/queueentry"
+	"github.com/openinfra/network/pkg/tenantclient"
 )
 
 // Limits from ADR-071 §1-§2 and the mailbox bound.
@@ -41,15 +41,20 @@ var (
 	ErrFork              = errors.New("fork: a different entry exists at this sequence")
 	ErrResourceExhausted = errors.New("RESOURCE_EXHAUSTED: queue cap reached")
 	ErrExpired           = errors.New("entry expired by retention")
-	ErrNotFound          = errors.New("entry not found")
-	ErrCorrupt           = errors.New("segment corrupt before its tail")
+	// ErrSkipsTip: the entry is past the next sequence, so this replica is behind (QG56).
+	ErrSkipsTip = errors.New("sequence skips the tip")
+	ErrNotFound = errors.New("entry not found")
+	ErrCorrupt  = errors.New("segment corrupt before its tail")
 )
 
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
 
 // Config controls the store. The zero value is disabled.
 type Config struct {
-	Enabled         bool
+	Enabled bool
+	// StateDir holds the tip records (QG31): beside the node's key, not beside the
+	// segments, so losing the queue directory does not lose the record. Empty: Dir.
+	StateDir        string
 	Dir             string
 	MaxSegmentBytes int64
 	MaxQueueBytes   int64
@@ -60,6 +65,13 @@ type Config struct {
 	// segment is freed only after retention has passed AND every entry in it is
 	// acked by every one of them (Amendment 5, "Space"). Nil or empty frees nothing.
 	Consumers func(queueID []byte) [][32]byte
+	// Policy reads the queue's consumers and its producers (ShortID of each composite key) in one call, so
+	// both come from the same state. A producer the policy no longer lists takes no entries, so its newest
+	// segment is freed too once acked and past retention. An empty producer list, or none, means
+	// every chain counts as listed: an unknown policy never frees a segment for that reason.
+	// When Policy is nil, Consumers and Producers are read separately.
+	Policy    func(queueID []byte) (consumers, producers [][32]byte)
+	Producers func(queueID []byte) [][32]byte
 	// BlockHeight returns the finalized block height. Leases are measured in
 	// blocks (ADR-060 §2), never in wall time. Lease calls fail without it.
 	BlockHeight func() uint64
@@ -115,14 +127,22 @@ type chain struct {
 
 // Store is a single-node queue store.
 type Store struct {
-	cfg    Config
-	mu     sync.Mutex
-	chains map[string]*chain // key: queueHex/producerHex
-	queues map[string]int64  // queueHex -> bytes
-	leases map[leaseKey]*leaseState
-	lfiles map[string]fsFile // queueHex -> leases.log
-	trunc  []TruncationReport
-	closed bool
+	cfg       Config
+	mu        sync.Mutex
+	chains    map[string]*chain // key: queueHex/producerHex
+	tips      map[string]tipRec // QG31: the durable tip per chain, from the state directory
+	lost      bool              // QG31: the tips show entries this directory does not hold
+	queues    map[string]int64  // queueHex -> bytes
+	limits    map[string]int64  // queueHex -> most bytes this replica holds for the queue (the owner's policy)
+	retention map[string]uint32 // queueHex -> retention in days the owner's policy states (SetQueueRetentionDays)
+	producers map[string]int    // queueHex -> the producers the policy lists, for the segment size
+	leases    map[leaseKey]*leaseState
+	// freedElsewhere marks entries that three providers say are gone from their replicas (ADR-084 Amendment 5,
+	// rule 4). It is kept only in memory: losing it after a restart keeps data longer, never frees it sooner.
+	freedElsewhere map[freedKey]bool
+	lfiles         map[string]fsFile // queueHex -> leases.log
+	trunc          []TruncationReport
+	closed         bool
 	// freedSegments counts segments Sweep has freed since the store opened.
 	freedSegments int64
 	// forkSuppressed counts conflicts refused without a rejection record (fork_record.go).
@@ -159,13 +179,23 @@ func Open(cfg Config) (*Store, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	s := &Store{cfg: cfg, chains: map[string]*chain{}, queues: map[string]int64{},
-		leases: map[leaseKey]*leaseState{}, lfiles: map[string]fsFile{}}
+	s := &Store{cfg: cfg, chains: map[string]*chain{}, queues: map[string]int64{}, limits: map[string]int64{}, producers: map[string]int{},
+		leases: map[leaseKey]*leaseState{}, lfiles: map[string]fsFile{}, tips: map[string]tipRec{},
+		freedElsewhere: map[freedKey]bool{}}
+	// QG121: the binding is checked before anything is read or cut. A store opened beside another state
+	// folder must not repair its own files on the way to the refusal.
+	if err := s.checkBinding(); err != nil {
+		return nil, err
+	}
 	if err := s.load(); err != nil {
 		s.Close()
 		return nil, err
 	}
 	if err := s.loadLeases(); err != nil {
+		s.Close()
+		return nil, err
+	}
+	if err := s.checkTips(); err != nil {
 		s.Close()
 		return nil, err
 	}
@@ -224,16 +254,22 @@ func (s *Store) Append(e queueentry.Entry, signature, ciphertext []byte) error {
 		if err != nil {
 			return err
 		}
-		if oldHash == entryHash && bytes.Equal(old.Ciphertext, ciphertext) && bytes.Equal(old.Signature, signature) {
+		if oldHash == entryHash {
+			// The same entry, perhaps signed again (composite signatures are hedged):
+			// no conflict, so nothing is recorded (QG19). The tip is ensured, since a
+			// confirmation needs it on disk (QG31).
+			if err := s.ensureTip(e.QueueID, e.ProducerKey, e.Sequence, entryHash); err != nil {
+				return err
+			}
 			return ErrAlreadyStored
 		}
 		// ADR-084 S3: the conflicting entry is kept durably as the proof of the fork.
-		if err := s.recordFork(e, signature, ciphertext); err != nil {
+		if err := s.recordFork(old, e, signature); err != nil {
 			return fmt.Errorf("%w; the rejection record was not written: %v", ErrFork, err)
 		}
 		return ErrFork
 	case e.Sequence != tip+1:
-		return fmt.Errorf("sequence %d skips the tip %d", e.Sequence, tip)
+		return fmt.Errorf("%w: sequence %d, tip %d", ErrSkipsTip, e.Sequence, tip)
 	}
 	if tip > 0 && e.PrevEntryHash != c.tipHash {
 		return errors.New("prev_entry_hash does not match the tip")
@@ -241,8 +277,20 @@ func (s *Store) Append(e queueentry.Entry, signature, ciphertext []byte) error {
 
 	now := s.cfg.Now()
 	frame := encodeFrame(e, signature, ciphertext, now.Unix())
-	if s.queues[qh]+int64(len(frame)) > s.cfg.MaxQueueBytes {
-		return ErrResourceExhausted
+	limit, ok := s.limits[qh]
+	if !ok {
+		limit = s.cfg.MaxQueueBytes
+	}
+	if s.queues[qh]+int64(len(frame)) > limit {
+		return fmt.Errorf("%w: this replica holds %d of its %d bytes for the queue; space comes back once every consumer has acknowledged the entries and they are past the store's retention (14 days)",
+			ErrResourceExhausted, s.queues[qh], limit)
+	}
+	if tip == 0 {
+		// QG39: the chain's first record (sequence 0) is durable before its first
+		// segment exists, so a kill between the two is not a lost vote.
+		if err := s.ensureTip(e.QueueID, e.ProducerKey, 0, [32]byte{}); err != nil {
+			return err
+		}
 	}
 	seg, err := s.activeSegment(c, qh, e.ProducerKey, int64(len(frame)))
 	if err != nil {
@@ -265,6 +313,9 @@ func (s *Store) Append(e queueentry.Entry, signature, ciphertext []byte) error {
 	c.tipHash = entryHash
 	c.bytes += int64(len(frame))
 	s.queues[qh] += int64(len(frame))
+	if err := s.ensureTip(e.QueueID, e.ProducerKey, e.Sequence, entryHash); err != nil {
+		return fmt.Errorf("record tip: %w", err)
+	}
 	return nil
 }
 
@@ -294,6 +345,18 @@ func (s *Store) Tip(queueID []byte, producer [32]byte) uint64 {
 	return 0
 }
 
+// FirstHeld returns the lowest sequence still stored for a chain (0 if none). Sequences below it were erased by
+// retention or by the sweep.
+func (s *Store) FirstHeld(queueID []byte, producer [32]byte) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, key := chainKey(queueID, producer)
+	if c := s.chains[key]; c != nil && c.tipSeq > 0 {
+		return c.firstSeq
+	}
+	return 0
+}
+
 // Sweep deletes whole sealed segments whose newest record is older than the
 // retention window. The newest segment of each chain is never deleted, so the
 // chain keeps its tip hash and stays appendable. It returns the number of
@@ -301,22 +364,28 @@ func (s *Store) Tip(queueID []byte, producer [32]byte) uint64 {
 func (s *Store) Sweep() (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	cutoff := s.cfg.Now().Add(-s.cfg.Retention).Unix()
 	removed := 0
 	for key, c := range s.chains {
+		cutoff := s.cutoffFor(c.queueHex)
 		qid, perr := hex.DecodeString(c.queueHex)
 		producer, herr := hex.DecodeString(c.producerHex)
-		if perr != nil || herr != nil || len(producer) != 32 || s.cfg.Consumers == nil {
+		if perr != nil || herr != nil || len(producer) != 32 {
 			continue
 		}
 		var pk [32]byte
 		copy(pk[:], producer)
-		consumers := s.cfg.Consumers(qid)
+		consumers, producers := s.policy(qid)
 		if len(consumers) == 0 {
 			continue
 		}
-		for len(c.segs) > 1 && c.segs[0].newest < cutoff && s.segmentAckedByAll(c, pk, consumers) {
+		unlisted := len(producers) > 0 && !containsKey(producers, pk)
+		for len(c.segs) > 0 && (len(c.segs) > 1 || unlisted) && c.segs[0].newest < cutoff && s.segmentAckedByAll(c, pk, consumers) {
 			seg := c.segs[0]
+			// QG40: the first retained sequence is durable before the file goes, so a
+			// missing oldest file is seen at open as expiry, never as a lost chain.
+			if err := s.writeChainTip(qid, pk, c.tipSeq, c.tipHash, c.firstSeq+uint64(seg.count)); err != nil {
+				return removed, err
+			}
 			if err := seg.f.Close(); err != nil {
 				return removed, err
 			}
@@ -326,6 +395,9 @@ func (s *Store) Sweep() (int, error) {
 			var freed int64
 			for _, l := range c.locs[:seg.count] {
 				freed += l.n
+			}
+			for i := 0; i < seg.count; i++ {
+				delete(s.freedElsewhere, freedKey{queue: c.queueHex, producer: pk, seq: c.firstSeq + uint64(i)})
 			}
 			c.locs = c.locs[seg.count:]
 			c.firstSeq += uint64(seg.count)
@@ -337,7 +409,32 @@ func (s *Store) Sweep() (int, error) {
 			s.freedSegments++
 		}
 	}
+	removed += s.sweepForkRecords(s.cutoffFor(""))
 	return removed, nil
+}
+
+// policy reads a queue's consumers and producers. See Config.Policy.
+func (s *Store) policy(qid []byte) (consumers, producers [][32]byte) {
+	if s.cfg.Policy != nil {
+		return s.cfg.Policy(qid)
+	}
+	if s.cfg.Consumers != nil {
+		consumers = s.cfg.Consumers(qid)
+	}
+	if s.cfg.Producers != nil {
+		producers = s.cfg.Producers(qid)
+	}
+	return consumers, producers
+}
+
+// containsKey reports whether key is in keys.
+func containsKey(keys [][32]byte, key [32]byte) bool {
+	for _, k := range keys {
+		if k == key {
+			return true
+		}
+	}
+	return false
 }
 
 // segmentAckedByAll reports whether every entry in the oldest segment of c is
@@ -348,6 +445,9 @@ func (s *Store) segmentAckedByAll(c *chain, producer [32]byte, consumers [][32]b
 	qh := c.queueHex
 	for i := 0; i < seg.count; i++ {
 		seq := c.firstSeq + uint64(i)
+		if s.freedElsewhere[freedKey{queue: qh, producer: producer, seq: seq}] {
+			continue
+		}
 		for _, con := range consumers {
 			st := s.leases[leaseKey{queue: qh, producer: producer, consumer: con, seq: seq}]
 			if st == nil || (!st.acked && !st.dead) {
@@ -390,7 +490,7 @@ func (s *Store) Close() {
 func (s *Store) activeSegment(c *chain, qh string, producer [32]byte, n int64) (*segment, error) {
 	if len(c.segs) > 0 {
 		last := c.segs[len(c.segs)-1]
-		if last.size+n <= s.cfg.MaxSegmentBytes || last.count == 0 {
+		if last.size+n <= s.segmentLimit(qh) || last.count == 0 {
 			return last, nil
 		}
 	}
@@ -416,6 +516,32 @@ func (s *Store) activeSegment(c *chain, qh string, producer [32]byte, n int64) (
 	c.segs = append(c.segs, seg)
 	return seg, nil
 }
+
+// segmentLimit is the most bytes one segment of a queue holds. A segment is a quarter of the queue's size per
+// producer (ADR-060 Amendment 8), at most the configured maximum and at least minSegmentBytes. A queue smaller than one configured segment would
+// otherwise keep its only segment for ever, and an acked queue would stay full. The newest segment of each
+// producer's chain is never freed, so the bytes it keeps are at most a quarter of the queue per producer.
+func (s *Store) segmentLimit(qh string) int64 {
+	max := s.cfg.MaxSegmentBytes
+	if lim := s.limits[qh]; lim > 0 {
+		p := int64(s.producers[qh])
+		if p < 1 {
+			p = 1
+		}
+		// A quarter of the size per producer: with P producers at most P newest segments stay, and
+		// there is always room for two entries.
+		sized := lim / (4 * p)
+		if sized < minSegmentBytes {
+			sized = minSegmentBytes
+		}
+		if sized < max {
+			max = sized
+		}
+	}
+	return max
+}
+
+const minSegmentBytes = 64 << 10
 
 func (s *Store) readLoc(l loc) (Stored, error) {
 	buf := make([]byte, l.n)
@@ -784,4 +910,60 @@ func readWhole(f fsFile) ([]byte, error) {
 		return nil, err
 	}
 	return buf[:n], nil
+}
+
+// SetQueueProducers records how many producers the queue's policy lists, which sets its segment size.
+func (s *Store) SetQueueProducers(queueID []byte, n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.producers == nil {
+		s.producers = map[string]int{}
+	}
+	s.producers[hex.EncodeToString(queueID)] = n
+}
+
+// SetQueueLimit sets the most bytes this replica holds for a queue: the owner's size from the signed policy.
+// A lower limit stops new entries only; entries already stored are never deleted for it.
+func (s *Store) SetQueueLimit(queueID []byte, max int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.limits[hex.EncodeToString(queueID)] = max
+}
+
+// QueueBytes is what this replica stores for a queue, in bytes.
+func (s *Store) QueueBytes(queueID []byte) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.queues[hex.EncodeToString(queueID)]
+}
+
+// maxRetentionDays caps what a policy may state: 14 days is the default and the maximum of ADR-060 Q3 and ADR-071
+// section 2. A longer one needs a storage-cost decision and an erasure review first. A bundle that was signed with
+// more is still served, with 14 days as before.
+const maxRetentionDays = tenantclient.MaxRetentionDays
+
+// SetQueueRetentionDays sets how long this replica keeps a queue's acknowledged entries, from the owner's
+// policy (ADR-060 retention). A change applies at the next sweep: a shorter window frees only what every
+// reader has acknowledged, and a longer one does not bring freed entries back. Zero leaves the default.
+func (s *Store) SetQueueRetentionDays(queueID []byte, days uint32) {
+	if days == 0 {
+		return
+	}
+	days = min(days, maxRetentionDays)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.retention == nil {
+		s.retention = map[string]uint32{}
+	}
+	s.retention[hex.EncodeToString(queueID)] = days
+}
+
+// cutoffFor is the newest-entry time before which a queue's segments may be freed: its policy's retention,
+// or the store's default for a queue without one. An empty queue id gives the default (fork records).
+func (s *Store) cutoffFor(qh string) int64 {
+	keep := s.cfg.Retention
+	if days, ok := s.retention[qh]; ok {
+		keep = time.Duration(days) * 24 * time.Hour
+	}
+	return s.cfg.Now().Add(-keep).Unix()
 }

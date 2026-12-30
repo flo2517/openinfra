@@ -301,9 +301,11 @@ signature with either half wrong, a tenant without `grant_key_id`, an exhausted 
 over or another provider's, and a node that cannot read the chain are refused;
 a grant never allows a write or a delete; Go and Rust agree on the signed grant through shared vectors.
 
-## Amendment 2: a write grant for an Agent that stores a tenant's logs (Proposed)
+## Amendment 2: a write grant for an Agent that stores a tenant's logs (Accepted)
 
 Refs #343 (the sink of [ADR-053](053-tenant-logs-metrics-alarms.md) Amendment 4), #58.
+
+Accepted on 2026-12-25 by the owner, who answered yes to the question put to him in the project chat. Point 1 names the node choice: the tenant's tool chooses the nodes, at least two, and at most one of them is the lease's own provider.
 
 ### Context
 
@@ -319,6 +321,9 @@ logs matter most when the provider is gone.
    genesis [32], lease u64, agent [32] (the provider account key the writes come from), streams u8
    (stdout 1, stderr 2, metrics 4), maximum bytes per day u64 and in total u64, expiry as a finalized
    height u64, node count u8 (at most 3), node accounts [32] each. No trailing bytes.
+   The tenant's tool chooses the nodes. It names at least two, and at most one of them is the lease's own
+   provider; the Agent opens no session with fewer than two. An account is not an operator: the tenant picks
+   nodes it knows to be run by different people.
 2. **Scope.** A node takes a grant only from a tenant it lists with the matching `grant_key_id`, only when
    the grant names that node's account and no account twice, and only over a connection authenticated with
    the agent key it names. That key is the account's present key on the finalized chain. It covers `observation/<lease>/<stream>/<segment>/<leaf>` of an allowed stream,
@@ -335,7 +340,7 @@ logs matter most when the provider is gone.
    day limit can be written across a boundary. The name is on disk before the put is acknowledged, and the
    counts are read back from the names, so a restart resets neither. The name is on disk before its bytes
    are put in place, so the node holds no granted bytes without a name. A write counts what it takes on
-   disk, its bytes and its leaf cache in whole 4 KiB blocks, as the quota does. The names a node keeps for
+   disk, its bytes and its leaf caches in whole 4 KiB blocks, as the quota does. The names a node keeps for
    one storage key are bounded, and their journals count against its quota. The same bytes under a held name
    succeed, with the height of the first acceptance, and are not counted again. Other bytes are refused.
 5. **Finding the logs again.** With its storage key, the tenant lists its names under a prefix that starts
@@ -427,8 +432,10 @@ link-local), unless `storage.allow_private_address`, for a test network, is set.
   tenant's storage key. It prints those that accept the tenant.
 - A provider can sign a third party's address. A run therefore contacts each `ip:port` **once**, however
   many accounts name it, and at most 256 addresses in all. It says when it stops at that limit. An
-  address looked up for a moved holder that does not answer is not tried again for a day, which is as
-  long as a record lasts.
+  address looked up for a moved holder that does not answer is not tried again for that holder for a
+  day, which is as long as a record lasts; it can still be tried for another holder. In one pass, one
+  `ip:port` is tried at most 8 times without an answer; a process that makes no passes starts over after an
+  hour.
 - When mailboxes disagree, do not answer or say their list is incomplete, the command says so. It never
   shows a short list as a whole one.
 - A holder that does not answer at its indexed address is looked up by account. The index takes the new
@@ -453,3 +460,61 @@ link-local), unless `storage.allow_private_address`, for a test network, is set.
 1. The record (Go and Rust, one shared vector) and the mailbox routes.
 2. The node's publication, off by default, and its documentation.
 3. The tenant's command and the lookup of a moved holder, with an end-to-end step.
+
+## Amendment 4: a write grant for an Agent that uploads a snapshot's objects (Proposed)
+
+Refs ADR-057 Amendment 3 (the object form) and its correction on who uploads, #58 and #343.
+
+Status: **Proposed**. Nothing here is implemented, and no grant of this kind may be issued or accepted until the owner decides. The owner's decision covers the scope, the expiry rules, the limits and who pays. The reviewers read this text before the owner does.
+
+### Context
+
+When a provider holds a tenant's volume, only the Agent has the data, so the Agent uploads the snapshot's sealed chunks (ADR-057 Amendment 3, correction). Amendment 2 of this ADR covers only the logs: names under `observation/<lease>/`, the streams stdout, stderr and metrics, and no other kind of write. A snapshot write does not fit that scope, so it needs its own grant kind.
+
+### Proposed decision
+
+1. **The grant is its own signed object.** The order of ADR-057 Amendment 4 names the genesis, the provider, the lease, the volume, the snapshot, the sequence, the consistency, the expiry and the wrapper hash. It names neither the storage nodes nor any limit, so the grant is a separate object. The tenant signs it with the composite of its storage key and an ML-DSA-65 key, as in Amendment 2 §1, under the context `openinfra/storage-snapshot-grant/v1`. Its layout is fixed and little-endian: `"OISG"`, version 1, genesis [32], lease u64, agent [32] (the provider account the writes come from), snapshot id [32], order sequence u64, expiry as a finalized height u64, maximum objects u32, maximum bytes u64, node count u8 (at most 3), node accounts [32] each. There are no trailing bytes. The grant's expiry is at most the order's expiry. A node takes the grant only for the snapshot and sequence it names. At least two of the named nodes are not run by the provider, so that the snapshot survives the provider; the tenant's client refuses a grant that names only the provider's own nodes. This is the rule Amendment 2 applies to logs.
+2. **Writer.** A node takes a grant only from a tenant it lists, with the matching `grant_key_id`, and only when the grant names that node's account and no account twice. It takes the write only over a connection authenticated with the agent account's present key on the finalized chain. A node that cannot read the chain refuses, and the writer retries, as Amendment 2 §2 and §3 do.
+3. **Names.** The grant covers only `snapshots/<snapshot_id>/chunks/<index>` for the snapshot it names. The index is the chunk's index in the snapshot's summary, canonical decimal without leading zeros, and below the grant's maximum objects. The manifest and signature names under the same snapshot are outside the grant, and this grant does not write them.
+4. **Write only, no overwrite.** The grant gives no right to read, list, delete or replace. A name, once accepted, is never replaced. The same bytes under an accepted name succeed and are not counted again; other bytes are refused. The tenant reads the snapshot with its own storage key (see 5), not with this grant.
+5. **The object form.** Each chunk is one sealed chunk of the snapshot's summary, stored as it is with the ordinary put under its name `snapshots/<snapshot_id>/chunks/<index>`, as in ADR-057 Amendment 3's alternative (a). Each chunk is 256 sealed blocks, 1,052,672 bytes, and every chunk but the last has that size. The last chunk may be smaller than the node's minimum of 65,552 bytes. It is then padded with random bytes to that minimum. The summary records each chunk's ciphertext length, so the tenant reads only that many bytes and the padding is never read as data. The tenant's storage key lists and reads `snapshots/<snapshot_id>/chunks/`, in addition to the `observation/` prefix that Amendment 2 §5 lists. The Agent cannot list or read it. No second key is wrapped per chunk, and the return does not carry object ids, blob ids or wrapped keys. ADR-057 Amendment 3 names `objects/<n>` for a 63-chunk packed object; that text is corrected to this name in the same change, before this amendment is accepted.
+6. **Lease and expiry.** At each put the node reads the lease on the finalized chain, as Amendment 2 does for logs: the lease's provider is the agent, and the finalized height is below both the grant's expiry and the lease's recorded end plus 1,200 blocks. The writes of a snapshot end at the grant's expiry. A grant cannot be withdrawn before it expires, as Amendment 2 says. Its expiry is at most 14,400 finalized blocks (12 hours at the 3-second block time) above the finalized height at the put, which the node can check.
+7. **Limits.** The grant names a maximum number of objects and a maximum number of bytes for the snapshot, and the node refuses a write past either. Each object is checked against the limit before it is stored.
+8. **Quota.** The bytes count against the storage key's quota on the node, as the logs do. A name is on disk before its bytes are put in place, so the node holds no granted bytes without a name.
+
+### Open for the owner
+
+- **Who pays for the space.** Option A: the tenant pays, and the bytes count against the tenant's quota on each node the grant names. This is the same as the logs today. Option B: the provider's storage payment (ADR-081) covers the bytes, and the tenant pays the provider for the snapshot. Recommended: option A, since it needs no new payment path. The owner decides; nothing is priced here.
+- **Whether the scope goes into v1.** Recommended: yes, for the write only: the provider's Agent uploads the chunks of its own snapshot order. The grant limits writing, not restoring. The tenant's client can restore a snapshot on any provider, the same or another (ADR-057 Amendment 3). What stays out of v1 is a provider fetching the chunks from a storage node by itself, without the tenant.
+- **Whether the grant is one kind or a second scope in Amendment 2.** Recommended: its own kind, so a logs grant can never write a snapshot name and the reverse.
+
+### Open before the code (not before this text)
+
+- **Padding must be stable.** The random padding of a small last chunk is fixed once, by the Agent, when it seals the chunk, and kept with the chunk. A retry after a restart sends the same bytes; otherwise the same name carries other bytes and is refused for good. The padding is not derived from the lease or the node.
+- **Counts survive a restart.** The object and byte counts are kept per storage key and snapshot, over all grants for it, on the node, and read back at start, as Amendment 2 §4 does for logs.
+- **ADR-057 Amendment 3.** Its name `objects/<n>` and its 63-chunk packing are corrected to the name and the form above, in the same change, before this amendment is accepted.
+
+### Consequences
+
+- A provider's Agent can write a tenant's snapshot objects without holding the tenant's key, and only for one order.
+- A node that does not list the grant's key refuses the write, as it does for logs.
+- Until the owner decides, a volume on a provider cannot be snapshotted; the Agent refuses the order.
+
+## Amendment 5: a storage node follows a customer's key (Accepted, 2026-12-26)
+
+Status: **Accepted** by the repository owner on 2026-12-30. Merged with the code that uses it (slice 2).
+
+**Why.** An operator lists a customer by a key (`public_key` and `grant_key_id`). After a change of key (ADR-045 Amendment 12), the customer signs with another key. Without this amendment, the customer's logs would stop, and could not be read back, until every operator had changed its list by hand.
+
+**Rule.** For a node that reads the chain, the listed `public_key` names an account, and the key in force for that account acts for it.
+
+1. **Log grants (Amendment 2, point 2).** The account is the `consumer` of the lease that the grant names, read on the finalized chain, never an account taken from the grant. The node must list that account with a `grant_key_id`. The Ed25519 half of the grant's key must be the account's key in force at the same finalized head as the lease. The ML-DSA half must be the one the operator listed: the short id of the listed `public_key` joined to that half equals `grant_key_id`. So the operator changes nothing, and a customer who changes the key keeps the same ML-DSA key for grants.
+2. **The customer's own calls** (put, read, list, delete). The key of the connection must be the key in force for a listed account. A replaced key is refused, also when it is the listed one. A listed storage key that is no account's key stays what it is.
+3. **Read grants (Amendment 1).** The same rule for the key that signs: the key in force for a listed account, with the listed ML-DSA half, or a listed storage key that was never replaced.
+4. **The replaced key's grants.** A log grant or a read grant signed by a replaced key is still taken until 28,800 finalized blocks after that key's own change, as the chain records it (`KeyHistory`), so that the logs and a restart do not stop while the customer signs again. A later change neither extends nor shortens it. The lease it names must be one of that account's own (`consumer`), and only the Agent it names can use it. It gives nothing else.
+5. **One customer.** Names, quota and limits stay those of the listed account. A change of key gives no second allowance and hides no object.
+6. **Reads.** The lease and the key are read at one finalized head. As in Amendment 1, an answer is reused for at most 6 seconds and a failed read for 1. A read that fails, or an entry that does not decode, is a refusal that the caller retries. It never means "never changed". So on a node that reads the chain, the customer's own calls now depend on the chain source too, and wait while it cannot be read.
+7. **A node that does not read the chain** takes no grant (Amendments 1 and 2) and keeps to the listed keys: its operator changes the list by hand.
+8. **Connections.** A node that reads the chain lets keys it does not list open a connection, within the limits of readers (Amendment 1, point 4), also when no customer has a `grant_key_id`. Once a call has shown that such a key acts for a listed account, its calls count against that account's limits.
+
+**Tests required.** New key accepted and replaced key refused for each call of point 2, from the first finalized head that holds the change. A grant by the new key with the listed ML-DSA half is accepted; with another ML-DSA half, refused. The replaced key's grant is taken before 28,800 blocks and refused after, also after a restart and a second change. A replaced key's grant for a lease of another customer is refused. A listed storage key that is no account's key works as before. A failed read is refused. The quota is the same before and after the change. Logs written before the change are read with the new key.

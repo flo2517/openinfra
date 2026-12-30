@@ -38,6 +38,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 )
 
@@ -242,7 +243,8 @@ func (r *Registrar) ScheduleWorkload(ctx context.Context, req ScheduleRequest) (
 	if err := r.lock(ctx); err != nil {
 		return ScheduledDecision{}, err
 	}
-	defer r.mu.Unlock()
+	unlock := sync.OnceFunc(r.mu.Unlock)
+	defer unlock()
 
 	// Replay first: a decision already on record is the answer, whatever the
 	// flag says now (the flag gates NEW decisions, ADR-038 §8).
@@ -277,13 +279,10 @@ func (r *Registrar) ScheduleWorkload(ctx context.Context, req ScheduleRequest) (
 	if err != nil {
 		return ScheduledDecision{}, fmt.Errorf("decode genesis hash: %w", err)
 	}
-	nonce, err := r.finalizedAccountNonce(ctx)
-	if err != nil {
-		return ScheduledDecision{}, err
-	}
-	if _, err := r.submitSigned(ctx, call, nonce, version, genesis); err != nil {
+	if _, err := r.submitOnce(ctx, fmt.Sprintf("schedule:%x", req.WorkloadIDHash), call, version, genesis); err != nil {
 		return ScheduledDecision{}, fmt.Errorf("submit schedule_workload: %w", err)
 	}
+	unlock()
 
 	for {
 		decision, found, err = r.finalizedScheduledWorkload(ctx, req.WorkloadIDHash)

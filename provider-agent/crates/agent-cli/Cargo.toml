@@ -3,6 +3,11 @@ name = "agent-cli"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+fast-challenges = ["agent-chain/fast-challenges"]
+# Test-only: forwards agent-core's short retention for the host test suite (see agent-core).
+test-short-retention = ["agent-core/test-short-retention"]
+
 [dependencies]
 ed25519-dalek = { version = "2.1" }
 sha2 = "0.10"
@@ -15,6 +20,7 @@ agent-snapshot = { path = "../agent-snapshot" }
 agent-inventory = { path = "../agent-inventory" }
 agent-mesh = { path = "../agent-mesh" }
 agent-storage = { path = "../agent-storage" }
+bollard = "0.15"
 clap = { version = "4.0", features = ["derive"] }
 anyhow = "1.0"
 tracing = "0.1"
@@ -56,6 +62,7 @@ tokio-rustls = "0.26"
 hyper-util = { version = "0.1", features = ["tokio"] }
 tower-service = "0.3"
 tokio-stream = "0.1"
+socket2 = "0.5"
 # authz.rs: ends a response stream when its caller loses access. The version
 # tonic 0.12 already uses.
 http-body = "1"
@@ -87,6 +94,10 @@ num-bigint = "0.4"
 async-trait = "0.1"
 
 [dev-dependencies]
+# Test-only: a paused clock, for the ingress watch's timing.
+tokio = { version = "1.0", features = ["full", "test-util"] }
+# Test-only: the Docker client the pull type takes; never connected in the tests.
+bollard = "0.15"
 # Test-only: a fixed-seed identity key file for the ADR-025 §2
 # cross-language heartbeat wire-bytes fixture.
 tempfile = "3"

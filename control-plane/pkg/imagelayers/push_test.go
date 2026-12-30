@@ -151,3 +151,19 @@ func TestAnOversizedLayerIsRefusedBeforeAnyUpload(t *testing.T) {
 		t.Fatalf("a refused push must write nothing, wrote %d objects", len(store.objects))
 	}
 }
+
+func TestIsLayerObject(t *testing.T) {
+	digest := strings.Repeat("a1", 32)
+	for name, want := range map[string]bool{
+		"layers/" + digest:               true,
+		"layers/" + digest + ".part-007": true,
+		"layers/" + digest + ".part-7":   false,
+		"layers/notes":                   false,
+		"backup/layers/" + digest:        false,
+		digest:                           false,
+	} {
+		if got := IsLayerObject(name); got != want {
+			t.Errorf("%q: %t", name, got)
+		}
+	}
+}

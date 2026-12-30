@@ -8,6 +8,7 @@ import (
 	"io"
 
 	"github.com/openinfra/network/internal/blockchainbridge"
+	"github.com/openinfra/network/internal/tenantcall"
 )
 
 // ParseExport reads one export file: exactly one JSON object of the format
@@ -69,8 +70,8 @@ func ParseExport(data []byte) (blockchainbridge.TenantExport, error) {
 var exportKeys = []string{
 	"format", "host", "genesis", "anchor", "anchor_number", "lease", "provider",
 	"provider_key_history", "consumer", "bridge", "resource_hash", "state", "end",
-	"terminal_block", "scheduled_at", "scope", "answer", "head", "head_hash",
-	"head_state", "head_terminal_block",
+	"terminal_block", "end_reason", "end_block", "scheduled_at", "scope", "answer", "head", "head_hash",
+	"head_state", "head_terminal_block", "head_end_reason", "head_end_block",
 }
 
 // optionalExportKeys may be absent; every other key is required.
@@ -80,6 +81,11 @@ var (
 	knownStates  = []string{"created", "active", "completed", "expired", "disputed"}
 	knownScopes  = []string{"consumer-signed", "custodial", "not-verified"}
 	knownAnswers = []string{"holds", "completed-by-other", "not-verified"}
+	knownEnds    = []string{
+		blockchainbridge.EndReasonNone, blockchainbridge.EndReasonNotRecorded,
+		tenantcall.EndTenantStopped.String(), tenantcall.EndProviderClosed.String(), tenantcall.EndTermOver.String(),
+		tenantcall.EndGovernanceRuling.String(), tenantcall.EndCancelledBeforeStart.String(), tenantcall.EndAbandonedBeforeStart.String(),
+	}
 )
 
 func checkExportFields(fields map[string]json.RawMessage) error {
@@ -105,6 +111,8 @@ func checkExportFields(fields map[string]json.RawMessage) error {
 		HeadState string `json:"head_state"`
 		Scope     string `json:"scope"`
 		Answer    string `json:"answer"`
+		End       string `json:"end_reason"`
+		HeadEnd   string `json:"head_end_reason"`
 	}
 	raw, err := json.Marshal(fields)
 	if err != nil {
@@ -124,6 +132,12 @@ func checkExportFields(fields map[string]json.RawMessage) error {
 	}
 	if !contains(knownAnswers, values.Answer) {
 		return fmt.Errorf("export: answer %q is not a known answer", values.Answer)
+	}
+	if !contains(knownEnds, values.End) {
+		return fmt.Errorf("export: end_reason %q is not a known end reason", values.End)
+	}
+	if !contains(knownEnds, values.HeadEnd) {
+		return fmt.Errorf("export: head_end_reason %q is not a known end reason", values.HeadEnd)
 	}
 	return nil
 }

@@ -11,6 +11,7 @@ members = [
     "crates/agent-storage",
     "crates/agent-tls",
     "crates/agent-cli",
+    "crates/agent-operator",
 ]
 resolver = "2"
 

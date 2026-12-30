@@ -56,6 +56,16 @@ func DoubleMapStorageKey(pallet, item string, first, second []byte) string {
 	return "0x" + hex.EncodeToString(append(key, blake2128Concat(second)...))
 }
 
+// Blake2128Concat is Substrate's Blake2_128Concat of a storage map key.
+func Blake2128Concat(value []byte) []byte {
+	return blake2128Concat(value)
+}
+
+// Twox64Concat is Substrate's Twox64Concat of a storage map key.
+func Twox64Concat(value []byte) []byte {
+	return append(twox64(value), value...)
+}
+
 func blake2128Concat(value []byte) []byte {
 	// A nil key is always valid; the constructor can only reject invalid key sizes.
 	digest, _ := blake2b.New(16, nil)

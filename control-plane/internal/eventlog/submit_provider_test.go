@@ -61,7 +61,7 @@ func countRows(t *testing.T, ctx context.Context, pool *pgxpool.Pool, query stri
 
 func providerEntry(t *testing.T, signer testSigner, subjectID string, anchor *eventlog.ChainAnchor) eventlog.Entry {
 	t.Helper()
-	return eventlog.Sign(signer, eventlog.SubjectWorkloadLifecycle, []byte(subjectID), 1, eventlog.ZeroHash, "RUNNING", []byte(`{"state":"RUNNING"}`), anchor)
+	return attestedEntry(t, signer, "provider-a:"+subjectID, anchor)
 }
 
 // TestSubmitProviderSignedStoresAnOwnedAnchoredEntry is the happy path the
@@ -141,7 +141,7 @@ func TestSubmitProviderSignedRefusesAnotherProvidersWorkload(t *testing.T) {
 	repository := eventlog.NewPostgresRepository(pool)
 	repository.SetChainAnchorChecker(anchorStub{anchored: true})
 
-	entry := providerEntry(t, intruder, workloadID, &eventlog.ChainAnchor{LeaseID: 7})
+	entry := attestedEntry(t, intruder, "provider-b:"+workloadID, &eventlog.ChainAnchor{LeaseID: 7})
 	err := repository.SubmitProviderSigned(ctx, "provider-b", entry, intruder.PublicKey())
 	var rejected *eventlog.ErrRejected
 	if !errors.As(err, &rejected) || !errors.Is(rejected.Reason, eventlog.ErrNotSubjectOwner) {
@@ -234,7 +234,7 @@ func TestSubmitProviderSignedRefusesADifferentEntryAtATakenSequence(t *testing.T
 	if err := repository.SubmitProviderSigned(ctx, "provider-a", running, signer.PublicKey()); err != nil {
 		t.Fatalf("first entry: %v", err)
 	}
-	stopped := eventlog.Sign(signer, eventlog.SubjectWorkloadLifecycle, []byte(workloadID), 1, eventlog.ZeroHash, "STOPPED", []byte(`{"state":"STOPPED"}`), &eventlog.ChainAnchor{LeaseID: 7})
+	stopped := eventlog.Sign(signer, eventlog.SubjectProviderAttested, []byte("provider-a:"+workloadID), 1, eventlog.ZeroHash, "STOPPED", []byte(`{"state":"STOPPED"}`), &eventlog.ChainAnchor{LeaseID: 7})
 	err := repository.SubmitProviderSigned(ctx, "provider-a", stopped, signer.PublicKey())
 	var rejected *eventlog.ErrRejected
 	if !errors.As(err, &rejected) || !errors.Is(rejected.Reason, eventlog.ErrSequenceTaken) {
@@ -285,7 +285,7 @@ func TestSubmitProviderSignedComparesTheWholeProviderID(t *testing.T) {
 	repository := eventlog.NewPostgresRepository(pool)
 	repository.SetChainAnchorChecker(anchorStub{anchored: true})
 
-	entry := providerEntry(t, signer, workloadID, &eventlog.ChainAnchor{LeaseID: 7})
+	entry := attestedEntry(t, signer, "provider:a:"+workloadID, &eventlog.ChainAnchor{LeaseID: 7})
 	if err := repository.SubmitProviderSigned(ctx, "provider", entry, signer.PublicKey()); err == nil {
 		t.Fatal("provider \"provider\" wrote a chain named for \"provider:a\"; want refusal")
 	}
@@ -306,8 +306,8 @@ func TestSubmitProviderSignedFailsClosedWhenAnchorCheckErrors(t *testing.T) {
 	repository := eventlog.NewPostgresRepository(pool)
 	repository.SetChainAnchorChecker(unreachableAnchors{})
 	entry := eventlog.Entry{
-		SubjectType: eventlog.SubjectWorkloadLifecycle,
-		SubjectID:   []byte("11111111-1111-1111-1111-111111111111"),
+		SubjectType: eventlog.SubjectProviderAttested,
+		SubjectID:   []byte("provider-a:11111111-1111-1111-1111-111111111111"),
 		Sequence:    2,
 		ChainAnchor: &eventlog.ChainAnchor{LeaseID: 7},
 	}
@@ -383,7 +383,6 @@ func TestSubmitProviderSignedRefusesAnUnrecordedWorkloadWithoutTheLease(t *testi
 		"no anchor":                    {holds, attested(id, nil)},
 		"workload id is not a UUID":    {holds, attested("not-a-uuid", anchor)},
 		"workload id is not canonical": {holds, attested("{"+id+"}", anchor)},
-		"the workload lifecycle class": {holds, providerEntry(t, signer, id, anchor)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			repository := eventlog.NewPostgresRepository(pool)
@@ -396,6 +395,25 @@ func TestSubmitProviderSignedRefusesAnUnrecordedWorkloadWithoutTheLease(t *testi
 				t.Fatalf("SubmitProviderSigned() = %v, want ErrNotSubjectOwner", err)
 			}
 		})
+	}
+	if n := countRows(t, ctx, pool, `SELECT count(*) FROM event_log`); n != 0 {
+		t.Fatalf("event_log rows = %d, want 0", n)
+	}
+}
+
+// The workload's lifecycle chain is the Control Plane's: not even the provider
+// that holds the workload can append to it.
+func TestSubmitProviderSignedRefusesTheWorkloadLifecycleChain(t *testing.T) {
+	ctx, pool := newEventLogTestPool(t)
+	signer := newTestSigner(t)
+	workloadID := seedProviderWorkload(t, ctx, pool, "provider-a", signer)
+	repository := eventlog.NewPostgresRepository(pool)
+	repository.SetChainAnchorChecker(anchorStub{anchored: true})
+
+	entry := eventlog.Sign(signer, eventlog.SubjectWorkloadLifecycle, []byte(workloadID), 1, eventlog.ZeroHash, "RUNNING", nil, &eventlog.ChainAnchor{LeaseID: 7})
+	err := repository.SubmitProviderSigned(ctx, "provider-a", entry, signer.PublicKey())
+	if !errors.Is(err, eventlog.ErrSubjectTypeNotProviderSignable) {
+		t.Fatalf("SubmitProviderSigned() = %v, want ErrSubjectTypeNotProviderSignable", err)
 	}
 	if n := countRows(t, ctx, pool, `SELECT count(*) FROM event_log`); n != 0 {
 		t.Fatalf("event_log rows = %d, want 0", n)

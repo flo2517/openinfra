@@ -66,7 +66,7 @@ func containerDeployItem() workloadapi.Workload {
 func TestDeployingPopulatesSecurityContextWhenAPortIsBound(t *testing.T) {
 	item := containerDeployItem()
 	store := &recordingStore{item: item}
-	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", PublicKey: make([]byte, 32)}}
+	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", Account: make([]byte, 32), PublicKey: make([]byte, 32)}}
 	dispatcher := &capturingDispatcher{}
 	worker := NewWorker(store, staticDirectory{provider}, successfulLeases{}, dispatcher, testRanker())
 	portMin := int32(443)
@@ -109,7 +109,7 @@ func TestDeployingLeavesSecurityContextNilForAWorkloadWithNoBoundPort(t *testing
 	// this workload never asked for).
 	item := containerDeployItem()
 	store := &recordingStore{item: item}
-	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", PublicKey: make([]byte, 32)}}
+	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", Account: make([]byte, 32), PublicKey: make([]byte, 32)}}
 	dispatcher := &capturingDispatcher{}
 	worker := NewWorker(store, staticDirectory{provider}, successfulLeases{}, dispatcher, testRanker())
 	worker.SetSecurityGroupResolver(&fakeSecurityGroupResolver{hasPort: false})
@@ -129,7 +129,7 @@ func TestDeployingLeavesSecurityContextNilWhenNoResolverIsConfigured(t *testing.
 	// it did before this field existed.
 	item := containerDeployItem()
 	store := &recordingStore{item: item}
-	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", PublicKey: make([]byte, 32)}}
+	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", Account: make([]byte, 32), PublicKey: make([]byte, 32)}}
 	dispatcher := &capturingDispatcher{}
 	worker := NewWorker(store, staticDirectory{provider}, successfulLeases{}, dispatcher, testRanker())
 
@@ -145,7 +145,7 @@ func TestDeployingLeavesSecurityContextNilWhenNoResolverIsConfigured(t *testing.
 func TestDeployingRetriesWhenSecurityGroupResolutionFails(t *testing.T) {
 	item := containerDeployItem()
 	store := &recordingStore{item: item}
-	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", PublicKey: make([]byte, 32)}}
+	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", Account: make([]byte, 32), PublicKey: make([]byte, 32)}}
 	dispatcher := &capturingDispatcher{}
 	worker := NewWorker(store, staticDirectory{provider}, successfulLeases{}, dispatcher, testRanker())
 	worker.SetSecurityGroupResolver(&fakeSecurityGroupResolver{err: errors.New("postgres unavailable")})
@@ -174,7 +174,7 @@ func TestDeployingUsesAttachWithAllowedIPsWhenAPortIsBound(t *testing.T) {
 	// shadow the override).
 	item := containerDeployItem()
 	store := &recordingStore{item: item}
-	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", PublicKey: make([]byte, 32)}}
+	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", Account: make([]byte, 32), PublicKey: make([]byte, 32)}}
 	dispatcher := &capturingDispatcher{}
 	worker := NewWorker(store, staticDirectory{provider}, successfulLeases{}, dispatcher, testRanker())
 	overlay := &capturingOverlay{}
@@ -199,7 +199,7 @@ func TestDeployingUsesAttachWithAllowedIPsWhenAPortIsBound(t *testing.T) {
 func TestDeployingUsesPlainAttachWhenNoPortIsBound(t *testing.T) {
 	item := containerDeployItem()
 	store := &recordingStore{item: item}
-	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", PublicKey: make([]byte, 32)}}
+	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", Account: make([]byte, 32), PublicKey: make([]byte, 32)}}
 	dispatcher := &capturingDispatcher{}
 	worker := NewWorker(store, staticDirectory{provider}, successfulLeases{}, dispatcher, testRanker())
 	overlay := &capturingOverlay{}
@@ -225,7 +225,7 @@ func TestDeployingUsesPlainAttachWhenTheOverlayDoesNotSupportAllowedIPs(t *testi
 	// type assertion in worker.go degrades gracefully.
 	item := containerDeployItem()
 	store := &recordingStore{item: item}
-	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", PublicKey: make([]byte, 32)}}
+	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", Account: make([]byte, 32), PublicKey: make([]byte, 32)}}
 	dispatcher := &capturingDispatcher{}
 	worker := NewWorker(store, staticDirectory{provider}, successfulLeases{}, dispatcher, testRanker())
 	worker.SetOverlay(stubOverlay{}) // implements only Attach/Revoke
@@ -239,5 +239,55 @@ func TestDeployingUsesPlainAttachWhenTheOverlayDoesNotSupportAllowedIPs(t *testi
 	// would) plus MarkRunning below having been reached is the assertion.
 	if dispatcher.request == nil {
 		t.Fatal("Deploy must still be dispatched")
+	}
+}
+
+// failingOverlay refuses the first attachments.
+type failingOverlay struct{ failures int }
+
+func (o *failingOverlay) Attach(context.Context, string, string, string, time.Time) error {
+	if o.failures == 0 {
+		return nil
+	}
+	o.failures--
+	return errors.New("attach workload namespace")
+}
+func (o *failingOverlay) Revoke(context.Context, string) error { return nil }
+
+type stopCountingDispatcher struct {
+	reconcilingDispatcher
+	stops int
+}
+
+func (d *stopCountingDispatcher) StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string, string) error {
+	d.stops++
+	return nil
+}
+
+// A stop makes the Agent delete the volumes, and nobody asked for one.
+func TestAFailedOverlayAttachmentIsRetriedAndNeverStopsTheWorkload(t *testing.T) {
+	item := containerDeployItem()
+	store := &recordingStore{item: item}
+	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052", Account: make([]byte, 32), PublicKey: make([]byte, 32)}}
+	dispatcher := &stopCountingDispatcher{}
+	worker := NewWorker(store, staticDirectory{provider}, successfulLeases{}, dispatcher, testRanker())
+	worker.SetOverlay(&failingOverlay{failures: 2})
+
+	if err := worker.processOne(context.Background()); err == nil {
+		t.Fatal("the failure must be reported")
+	}
+	if store.action != "retry" || store.retryCode != "OVERLAY_ATTACH_FAILED" {
+		t.Fatalf("got %s (%s), want a retry", store.action, store.retryCode)
+	}
+	store.item.AttemptCount = worker.retryPolicy.MaxAttempts - 1
+	if err := worker.processOne(context.Background()); err == nil || store.action != "mark-failed" {
+		t.Fatalf("got %s (%v), want the failure after the last attempt", store.action, err)
+	}
+	store.item.AttemptCount = 1
+	if err := worker.processOne(context.Background()); err != nil || store.action != "mark-running" {
+		t.Fatalf("got %s (%v), want RUNNING once attached", store.action, err)
+	}
+	if dispatcher.stops != 0 {
+		t.Fatalf("the workload was stopped %d times", dispatcher.stops)
 	}
 }

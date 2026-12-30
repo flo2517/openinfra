@@ -1,5 +1,6 @@
 mod authz;
 mod chain_allowlist;
+mod chain_clock;
 mod chain_reachability;
 mod channel_binding;
 mod disk_waiver;
@@ -8,13 +9,22 @@ mod endpoint_publish;
 mod event_emit;
 mod float;
 mod image_layers_source;
+mod ingress_glue;
 mod lease_records;
+mod log_grant;
+mod log_observer;
+mod log_sources;
+mod log_starter;
+mod log_wiring;
 mod mesh;
+mod metrics_sampler;
 mod mtls;
 mod network_mailboxes;
 mod network_policy;
 mod pki;
+mod probe_image;
 mod storage;
+mod storage_challenge;
 mod tenant_listener;
 
 use agent_api::{
@@ -27,7 +37,7 @@ use agent_core::{
     endpoint_pool::EndpointPool,
     identity::{Ed25519IdentityManager, IdentityManager},
     local_state::{LeafCertificate, LocalState, WorkloadPhase},
-    AgentConfig,
+    AgentConfig, ControlPlaneSettings, EndpointScope,
 };
 use agent_executor::DockerExecutor;
 use agent_inventory::InventoryManager;
@@ -35,7 +45,9 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use mtls::ValidatorAllowlist;
 use prost::Message;
+use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     env, fs,
     future::Future,
     net::SocketAddr,
@@ -47,25 +59,120 @@ use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-const JOIN_DOMAIN: &[u8] = b"openinfra-join-v1\0";
+/// Join message version 2 (ADR-045 Amendment 9 §3, formats §3): the only version a Control Plane accepts.
+const JOIN_DOMAIN: &[u8] = b"openinfra-join-v2\0";
+const JOIN_VERSION: u32 = 2;
 /// ADR-050 stage 1: composite signature context of the CompleteJoin
 /// challenge; must equal providerjoin.JoinCompositeContext on the Control Plane.
-const JOIN_COMPOSITE_CONTEXT: &str = "openinfra/join/v1";
+const JOIN_COMPOSITE_CONTEXT: &str = "openinfra/join/v2";
 /// ADR-050 stage 1 (RFC 9266): the context of the join composite signature when
 /// it also covers the TLS exporter value of the connection carrying it.
 /// Mirrors providerjoin.JoinBoundCompositeContext on the Control Plane.
-const JOIN_BOUND_COMPOSITE_CONTEXT: &str = "openinfra/join-tls/v1";
+const JOIN_BOUND_COMPOSITE_CONTEXT: &str = "openinfra/join-tls/v2";
+
+/// The message both halves of a join sign (formats §3): the join domain, the chain genesis, the challenge nonce (32
+/// bytes), the account, the key in force, the counter, the join version (u32, big-endian), the digest of the composite
+/// key (of nothing when there is none), the TLS key (zeros when there is none) and the digest of the agent endpoint.
+/// Every integer is big-endian. The Control Plane builds the same bytes (providerjoin.JoinMessage).
+#[derive(Clone, Copy)]
+struct JoinMessageFields<'a> {
+    genesis: &'a [u8; 32],
+    nonce: &'a [u8],
+    account: &'a [u8; 32],
+    public_key: &'a [u8; 32],
+    rotations: u64,
+    composite_public_key: &'a [u8],
+    tls_public_key: &'a [u8],
+    agent_endpoint: &'a str,
+}
+
+fn join_message_v2(fields: JoinMessageFields<'_>) -> Result<Vec<u8>> {
+    let JoinMessageFields {
+        genesis,
+        nonce,
+        account,
+        public_key,
+        rotations,
+        composite_public_key,
+        tls_public_key,
+        agent_endpoint,
+    } = fields;
+    let nonce: [u8; 32] = nonce
+        .try_into()
+        .context("the challenge nonce is not 32 bytes: the join is refused")?;
+    let tls: [u8; 32] = if tls_public_key.is_empty() {
+        [0; 32]
+    } else {
+        tls_public_key
+            .try_into()
+            .context("the TLS public key is not 32 bytes")?
+    };
+    let mut message = Vec::with_capacity(JOIN_DOMAIN.len() + 6 * 32 + 8 + 4);
+    message.extend_from_slice(JOIN_DOMAIN);
+    message.extend_from_slice(genesis);
+    message.extend_from_slice(&nonce);
+    message.extend_from_slice(account);
+    message.extend_from_slice(public_key);
+    message.extend_from_slice(&rotations.to_be_bytes());
+    message.extend_from_slice(&JOIN_VERSION.to_be_bytes());
+    message.extend_from_slice(&Sha256::digest(composite_public_key));
+    message.extend_from_slice(&tls);
+    message.extend_from_slice(&Sha256::digest(agent_endpoint.as_bytes()));
+    Ok(message)
+}
+
+/// ADR-045 Amendment 9 §3: the counter the chain shows for the account, read with the key in force at one
+/// finalized head. The head is read before and after the two reads, so they share it; a head that moved is read again.
+/// A key in force that is not this Agent's own refuses the join: the Agent does not sign for a key the chain has replaced.
+async fn read_join_rotations(
+    verifier: &dyn agent_chain::ChainVerifier,
+    account: [u8; 32],
+    own_key: [u8; 32],
+) -> Result<u64> {
+    for _ in 0..3 {
+        let before = verifier.finalized_head().await?;
+        let present = agent_chain::rotation::present_key(verifier, &account).await?;
+        let rotations = agent_chain::rotation::rotations_of(verifier, &account).await?;
+        let after = verifier.finalized_head().await?;
+        if before.number != after.number || before.hash != after.hash {
+            continue;
+        }
+        if present != own_key {
+            return Err(JoinRefusal(
+                "this key is not the key in force of the account on the chain: the account has rotated, \
+                 so this key cannot join; the join is refused. A rotation of the last five minutes may not \
+                 be in the chain's view yet: if so, run join again after a few minutes"
+                    .to_string(),
+            )
+            .into());
+        }
+        return Ok(rotations);
+    }
+    anyhow::bail!("the finalized head kept moving while the join read the chain: retry the join")
+}
 
 /// The composite join signature, and whether it is channel-bound. Bound
 /// (`signed || exporter`, under the bound context) only when the Control Plane
 /// advertised support and this connection's exporter value is known; otherwise
 /// the unbound form, which every Control Plane since slice 2 accepts.
+///
+/// With Portal groups only the bound form is signed (ADR-064 Amendment 2): it
+/// ties the answer to the connection it was asked on.
 fn composite_join_signature(
     composite_identity: &agent_core::composite::CompositeKeyPair,
     signed: &[u8],
     binding: Option<[u8; channel_binding::CHANNEL_BINDING_LEN]>,
     control_plane_supports_binding: bool,
+    must_bind: bool,
 ) -> Result<(Vec<u8>, bool)> {
+    if must_bind && (binding.is_none() || !control_plane_supports_binding) {
+        return Err(JoinRefusal(
+            "this Portal does not bind the join to the TLS connection: with `portals`, the Agent \
+             joins only one that does, over https"
+                .to_string(),
+        )
+        .into());
+    }
     match binding {
         Some(exporter) if control_plane_supports_binding => {
             let mut bound = signed.to_vec();
@@ -143,13 +250,56 @@ enum Commands {
         #[arg(long)]
         genesis_hex: String,
     },
+    /// Names the account that may mount a volume, for one made before the Agent
+    /// recorded it and that no record of the Agent shows. Run it with the Agent
+    /// stopped.
+    VolumeAccount {
+        /// The volume's UUID.
+        #[arg(long)]
+        volume_id: String,
+        /// The consumer account of the leases that may mount it: 32 bytes, hex.
+        #[arg(long)]
+        account_hex: String,
+    },
+    /// ADR-084 amendment 1: writes the replica certificate for this queue node's
+    /// key, signed offline by the provider's identity. The provider key never leaves
+    /// the Agent; the node loads the file. Refuses to overwrite an existing file.
+    ReplicaCertificate {
+        /// The chain's genesis block hash: 32 bytes, hex, with or without 0x.
+        #[arg(long)]
+        genesis_hex: String,
+        /// The provider account the certificate names: 32 bytes, hex.
+        #[arg(long)]
+        account_hex: String,
+        /// The queue node's Ed25519 public key: 32 bytes, hex (its replica_key).
+        #[arg(long)]
+        node_key_hex: String,
+        /// Unix seconds the certificate starts at. Defaults to now; refused more than
+        /// five minutes ahead (QG46).
+        #[arg(long)]
+        issued_at: Option<u64>,
+        /// Unix seconds it ends at: at most 7 days after issued_at.
+        #[arg(long)]
+        not_after: u64,
+        /// Where to write the certificate file (mode 0600, never overwritten).
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Withdraws this provider's offer: no new work is placed here until
+    /// `resume`, also after a restart. Workloads already placed run on. Works
+    /// with the Agent running or stopped, in any chain mode.
+    Pause,
+    /// Ends a pause: the provider offers its capacity again (not with
+    /// `chain_mode: off`, which offers nothing).
+    Resume,
     Doctor,
     Status,
     /// ADR-044 Amendment 1 rule 3: place this provider's on-chain bond
     /// (pallet-provider-registry's `bond_stake`, signed with the Agent's own
     /// key) as a ONE-SHOT -- in ANY chain mode, `off` included. The `off`
     /// promise holds: the daemon's chain loop stays mode-gated (an `off`
-    /// daemon builds no chain connection at all); this command is the
+    /// daemon builds a chain connection only to withdraw an offer left on the
+    /// chain, ADR-044 Amendment 8); this command is the
     /// operator's explicit one-shot action through the same submitter the
     /// automatic path uses.
     Bond {
@@ -263,10 +413,12 @@ fn parse_chain_mode(value: &str) -> std::result::Result<agent_core::ChainMode, S
 /// What a provider running with `chain_mode: off` must be told. In `off` the
 /// Agent signs no usage statement, releases no held charge and closes no escrow
 /// (ADR-029 Amendment 1/2: those loops start for `verify` and `pull` only), and
-/// nothing else submits them, so it earns nothing.
+/// nothing else submits them, so it earns nothing. It takes no new workload either
+/// (ADR-044 Amendment 8): it would never activate the lease.
 const UNPAID_NOTICE: &str = "This provider will not be paid: with chain_mode off the Agent \
     signs no usage statement, collects no held charge and closes no escrow, and nothing else \
-    does it for it.";
+    does it for it. It also publishes no offer and refuses new workloads; those already running \
+    go on.";
 
 /// `Some(notice)` when this chain mode leaves the provider unpaid.
 fn unpaid_notice(mode: agent_core::ChainMode) -> Option<&'static str> {
@@ -373,6 +525,37 @@ async fn isolation_status() -> String {
         Ok(()) => "OK".to_string(),
         Err(error) => format!("NOT ENFORCED ({error})"),
     }
+}
+
+/// ADR-058: whether a managed database is held here (a database record or a retained volume). Fails
+/// closed: when the state cannot be read, the maintenance is kept on.
+fn database_records_held(local_state: &LocalState) -> bool {
+    local_state.workloads().map_or(true, |records| {
+        records
+            .iter()
+            .any(|record| record.workload_id.starts_with("pgdb-"))
+    }) || local_state.volume_retentions().map_or(true, |entries| {
+        entries.iter().any(|(id, _)| id.starts_with("pgdb-"))
+    })
+}
+
+/// ADR-058: the prerequisites the managed database path relies on that the Agent can check itself.
+/// The chain reader is present by construction (the admission takes a verifier).
+async fn database_prerequisites_missing(secrets_dir: &std::path::Path) -> Vec<&'static str> {
+    use agent_executor::ContainerEngine;
+    let (disk_quota, isolation) = match probe_engine() {
+        Ok(engine) => (
+            engine.verify_disk_quota().await.is_ok(),
+            engine.verify_isolation().await.is_ok(),
+        ),
+        Err(_) => (false, false),
+    };
+    agent_pgdb::epoch_source::missing_database_prerequisites(
+        true,
+        secrets_dir.is_dir(),
+        disk_quota,
+        isolation,
+    )
 }
 
 async fn own_public_key(identity: &dyn IdentityManager) -> Result<[u8; 32]> {
@@ -488,6 +671,117 @@ async fn handle_activate() -> Result<()> {
     }
 }
 
+/// Announces the offer, then declares its attributes and GPUs, for a caller that
+/// runs no offer loop. True once the finalized chain carries all of it.
+async fn publish_offer(
+    verifier: &dyn agent_chain::ChainVerifier,
+    identity: &Ed25519IdentityManager,
+    account: &[u8; 32],
+    desired: &agent_chain::offer::DesiredOffer,
+) -> Result<bool, agent_chain::offer::OfferError> {
+    use agent_chain::offer::OfferOutcome;
+    let timing = agent_chain::submit::SubmitTiming::default();
+    // Three steps at most, then a confirming read.
+    for _ in 0..4 {
+        match agent_chain::offer::offer_once(verifier, identity, account, desired, &timing).await? {
+            OfferOutcome::Published(step) => info!(?step, "offer step landed (ADR-049 §2)"),
+            outcome => {
+                info!(?outcome, "nothing more to publish");
+                return Ok(outcome == OfferOutcome::InSync);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// ADR-044 Amendment 8: an Agent that starts in `off` takes back the offer that an
+/// earlier join or mode left. Nothing else in `off` uses the chain.
+fn spawn_left_offer_withdrawal(config: &AgentConfig, identity: Arc<Ed25519IdentityManager>) {
+    let chain = config.chain.clone();
+    if chain.source == agent_core::ChainSource::LightClient
+        && chain.chain_spec_path.as_os_str().is_empty()
+    {
+        warn!(
+            "chain_mode off with no chain.chain_spec_path: if this provider published an offer \
+             before, it still stands and attracts work that this Agent refuses. Set \
+             chain.chain_spec_path in config.yaml and restart the Agent to withdraw it"
+        );
+        return;
+    }
+    tokio::spawn(async move {
+        let account = match chain_account_from_identity(&identity).await {
+            Ok(account) => account,
+            Err(error) => {
+                error!(%error, "chain_mode off: no offer is withdrawn, this Agent's account cannot be read");
+                return;
+            }
+        };
+        agent_chain::offer::withdraw_left_offer(
+            || agent_chain::build_verifier_any_mode(&chain),
+            identity.as_ref(),
+            &account,
+            &agent_chain::submit::SubmitTiming::default(),
+        )
+        .await;
+    });
+}
+
+/// ADR-044 Amendment 7: the pause is recorded first, so that it holds even if
+/// the chain cannot be reached now; a running Agent then withdraws the offer.
+async fn handle_pause() -> Result<()> {
+    let config = load_config()?;
+    let state_path = &config.executor.state_path;
+    agent_core::pause::pause(state_path)
+        .map_err(|error| anyhow::anyhow!("nothing is paused, the pause was not saved: {error}"))?;
+    println!("Paused: this Agent offers nothing until `resume`, also after a restart. Workloads already placed run on.");
+    // A retry of the withdrawal is sent only while the pause is still in place (a `resume` during the wait stops it).
+    let still_paused = || agent_core::pause::is_paused(state_path).unwrap_or(false);
+    let withdrawn = async {
+        let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
+        let account = chain_account_from_identity(&identity).await?;
+        let verifier = agent_chain::build_verifier_any_mode(&config.chain).await?;
+        let timing = agent_chain::submit::SubmitTiming::default();
+        anyhow::Ok(
+            agent_chain::offer::withdraw_and_confirm_while(
+                verifier.as_ref(),
+                &identity,
+                &account,
+                &timing,
+                &still_paused,
+            )
+            .await?,
+        )
+    };
+    match withdrawn.await {
+        Ok(true) => {
+            println!("The finalized chain no longer carries this provider's offer.")
+        }
+        Ok(false) => println!("The finalized chain carries no offer of this provider."),
+        Err(error) => anyhow::bail!(
+            "the offer may still stand on the chain: {error}. If the pause is still in place, run \
+             `pause` again; a running Agent in verify or pull mode also withdraws it on its own loop"
+        ),
+    }
+    Ok(())
+}
+
+/// Ends a pause. In `verify` and `pull` the Agent's own loop offers again, since
+/// only it knows whether it takes new work; `off` offers nothing.
+async fn handle_resume() -> Result<()> {
+    let config = load_config()?;
+    agent_core::pause::resume(&config.executor.state_path)
+        .map_err(|error| anyhow::anyhow!("still paused, the pause was not removed: {error}"))?;
+    if config.chain.chain_mode != agent_core::ChainMode::Off {
+        println!("Resumed: a running Agent offers its capacity again within a minute, a stopped one when it starts.");
+        return Ok(());
+    }
+    println!(
+        "Resumed, but this Agent runs with chain_mode off: it offers nothing and takes no new \
+         workload until chain.chain_mode is pull (ADR-044 Amendment 8)."
+    );
+    Ok(())
+}
+
 /// The `host:port` the storage record carries. An address that no tenant would
 /// dial is refused: published, it would serve nobody and show the inside of the
 /// operator's network for good.
@@ -500,6 +794,71 @@ fn storage_address(advertised: &str, allow_private: bool) -> anyhow::Result<Stri
          set storage.allow_private_address only on a test network"
     );
     Ok(address)
+}
+
+/// ADR-052 amendment 2, stage 2: publishes this provider's signer statement to the mailboxes, while the
+/// provider enforces image signers (OPENINFRA_AGENT_IMAGE_SIGNATURE_ENFORCE=true). Off, nothing is published, except right after a
+/// start with it on: a statement that may still be served is taken back, so no customer pays on it.
+async fn publish_signer_statement(
+    config: &AgentConfig,
+    identity_manager: &Ed25519IdentityManager,
+    chain: Option<Arc<dyn agent_chain::ChainVerifier>>,
+    published_mailboxes: Option<&serde_json::Value>,
+) -> anyhow::Result<()> {
+    let enforcing = std::env::var("OPENINFRA_AGENT_IMAGE_SIGNATURE_ENFORCE")
+        .map(|value| value.trim() == "true")
+        .unwrap_or(false);
+    let state_path = PathBuf::from(format!(
+        "{}-signer-signed-at",
+        config.executor.state_path.display()
+    ));
+    if !enforcing
+        && !endpoint_publish::signed_within(
+            &state_path,
+            agent_core::signer_statement::PUBLISH_LIFETIME_SECS,
+        )
+    {
+        return Ok(());
+    }
+    let settings = endpoint_publish::Settings::load(published_mailboxes)?;
+    let (Some(settings), Some(verifier)) = (settings, chain) else {
+        if !enforcing {
+            return Ok(());
+        }
+        tracing::error!(
+            "image signature enforcement is on, but publishing the signer statement needs a chain (chain_mode) and mailboxes: it is NOT published, so tenants will refuse this provider's policies"
+        );
+        return Ok(());
+    };
+    let composite = identity_manager
+        .composite_identity()
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let mut ed25519 = [0u8; 32];
+    ed25519.copy_from_slice(&composite.public_key()[..32]);
+    let account = identity_manager.account().await?;
+    if enforcing {
+        info!("signer statements: published while this provider enforces image signers");
+    } else {
+        info!("signer statements: image signers are no longer enforced; the last statement is taken back");
+    }
+    endpoint_publish::spawn_signer(
+        settings,
+        composite,
+        ed25519,
+        account,
+        enforcing,
+        state_path,
+        move || {
+            let verifier = Arc::clone(&verifier);
+            async move {
+                verifier
+                    .signing_genesis_hash()
+                    .await
+                    .map_err(|error| anyhow::anyhow!("{error}"))
+            }
+        },
+    );
+    Ok(())
 }
 
 /// ADR-068 Amendment 3: with `storage.advertised_address` set, signs the
@@ -561,6 +920,12 @@ async fn handle_account() -> Result<()> {
     Ok(())
 }
 
+/// Whether `rotate-key` may run: an Agent with a Control Plane rotates only in pull or verify mode (ADR-045
+/// Amendment 9 §3). An Agent without one rotates in any mode.
+fn rotation_allowed_with_control_plane(enrolled: bool, mode: agent_core::ChainMode) -> bool {
+    !enrolled || mode != agent_core::ChainMode::Off
+}
+
 /// `agent-cli rotate-key` (ADR-049 Amendment 6). The new key is written to disk
 /// before anything is signed, and becomes the identity key once the finalized
 /// chain shows it.
@@ -570,22 +935,41 @@ async fn handle_rotate_key() -> Result<()> {
     // on signing with the key the chain is about to refuse.
     let state = LocalState::open(&config.executor.state_path)
         .context("open the Agent's state: stop the Agent before rotating its key")?;
+    let enrolled = config.agent.id.is_some()
+        || !config.control_plane.portal_keys.is_empty()
+        || config.control_plane.portal_keys_file.is_some()
+        || !config.control_plane.portals.is_empty()
+        || state.leaf_certificate()?.is_some();
     anyhow::ensure!(
-        config.agent.id.is_none()
-            && config.control_plane.portal_keys.is_empty()
-            && config.control_plane.portal_keys_file.is_none()
-            && state.leaf_certificate()?.is_none(),
-        "this Agent is set up with a Control Plane, which would not know the new key yet: \
-         rotation is not supported there (ADR-049 Amendment 6)"
+        rotation_allowed_with_control_plane(enrolled, config.chain.chain_mode),
+        "this Agent is set up with a Control Plane and its chain mode is off: a rotation is accepted there only \
+         in pull or verify mode (ADR-045 Amendment 9 §3)"
     );
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     let verifier = agent_chain::build_verifier_any_mode(&config.chain).await?;
+    // (#793): a rotation stopped part way is finished, and this run ends there: a second rotation would be
+    // a second paid one. A rotation that can no longer land is replaced by a new one below.
+    if agent_chain::rotation::finish_unfinished(
+        verifier.as_ref(),
+        &config.security.key_path,
+        &config.chain.encryption_key_path,
+        agent_chain::rotation::FINISH_POLL,
+    )
+    .await?
+    {
+        println!(
+            "A key rotation that was stopped part way is finished: the Agent signs with its new key. \
+             Start the Agent again. No new rotation was made."
+        );
+        return Ok(());
+    }
     agent_chain::rotation::rotate_once(
         verifier.as_ref(),
         &identity,
         &agent_chain::submit::SubmitTiming::default(),
     )
     .await?;
+    agent_chain::rotation::write_marker(&config.security.key_path)?;
     let identity = identity.adopt_next_key()?;
     println!(
         "Rotated: the provider account {} is now signed for by the key {}",
@@ -597,6 +981,7 @@ async fn handle_rotate_key() -> Result<()> {
     agent_chain::encryption::replace_key_pair(&config.chain.encryption_key_path).map_err(
         |error| anyhow::anyhow!("the signing key rotated, but not the encryption key: {error}"),
     )?;
+    agent_chain::rotation::clear_marker(&config.security.key_path)?;
     println!(
         "New encryption key: it is published when the Agent starts. The replaced ones stay in {} \
          to open running leases; delete that file once they have ended, and not before the \
@@ -864,6 +1249,97 @@ fn image_layers_switch_for_start(
     })
 }
 
+/// ADR-077, the default of the mirror switch. A provider's own setting always wins: true starts the
+/// layers (and refuses to start if they cannot run), false keeps them off. Without a setting they
+/// turn on only when a layer source, the Docker disk probe and a disk limit are all configured;
+/// otherwise they stay off and the state line says what to set.
+/// The bind the mirror uses unless the owner sets one.
+fn bind_for_default() -> String {
+    env::var("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR_BIND")
+        .unwrap_or_else(|_| "127.0.0.1:5055".to_string())
+}
+
+/// IL64: a mirror that cannot be served (its address taken) stops the start only when the owner
+/// turned the layers on. With the setting unset the layers stay off and the Agent starts.
+pub(crate) fn mirror_serve_failure_is_fatal(setting_unset: bool) -> bool {
+    !setting_unset
+}
+
+/// IL58: with the setting unset, the layers may start only when the switch accepts every
+/// condition. The same check the explicit switch makes, so a refusal here is a refusal there.
+pub(crate) fn unset_setting_check(
+    pull_mode: bool,
+    source: bool,
+    bind: &str,
+    disk_limit_bytes: Option<u64>,
+) -> Result<(), String> {
+    agent_core::image_layers_switch::check_switch(agent_core::image_layers_switch::SwitchInputs {
+        enabled: true,
+        pull_mode,
+        bind,
+        source_configured: source,
+        disk_limit_bytes,
+    })
+    .map(|_| ())
+}
+
+/// IL58: whether the Docker disk probe folder can be read right now (the same free-space read the
+/// layers use). No folder set is not an answer.
+pub(crate) fn probe_answers_at_start(probe: Option<&std::path::Path>) -> bool {
+    probe.is_some_and(|path| agent_core::layer_fetch::filesystem_space(path).is_ok())
+}
+
+/// IL58: a start is refused for layers that cannot read Docker's disk only when the owner turned
+/// them on. An unset switch never stops the Agent: its layers stay refused at each deploy.
+pub(crate) fn refuse_start_for_layers(explicit_on: bool) -> bool {
+    explicit_on
+}
+
+pub(crate) fn layers_mirror_default(
+    setting: Option<bool>,
+    source: bool,
+    probe_set: bool,
+    disk_limit: Option<u64>,
+) -> (bool, &'static str) {
+    match setting {
+        Some(true) => (true, "on: set by the provider"),
+        Some(false) => (false, "off: the provider turned it off"),
+        None if source && probe_set && disk_limit.is_some() => (
+            true,
+            "on: a layer source, the Docker disk probe and a disk limit are configured",
+        ),
+        None => (
+            false,
+            "off: nothing is configured; to turn it on set OPENINFRA_AGENT_IMAGE_LAYERS_STORAGE=true, OPENINFRA_AGENT_DOCKER_DISK_PROBE and OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES",
+        ),
+    }
+}
+
+/// ADR-077: the most bytes one image may unpack to, from OPENINFRA_AGENT_IMAGE_UNPACKED_BYTES
+/// (10 GiB by default). A zero or unreadable value keeps the default, and says so in the log
+/// (IL39), where the entry limit refuses to start.
+fn image_layers_unpacked_bytes() -> u64 {
+    let Ok(raw) = env::var("OPENINFRA_AGENT_IMAGE_UNPACKED_BYTES") else {
+        return agent_core::layer_fetch::DEFAULT_UNPACKED_CAP_BYTES;
+    };
+    match raw.trim().parse::<u64>() {
+        Ok(bytes) if bytes > 0 => bytes,
+        _ => {
+            warn!(value = %raw, "image layers: OPENINFRA_AGENT_IMAGE_UNPACKED_BYTES is not a positive number; the default is used");
+            agent_core::layer_fetch::DEFAULT_UNPACKED_CAP_BYTES
+        }
+    }
+}
+
+/// ADR-077: the disk floor the image must leave above its room, from the executor's floor setting
+/// for the disk that holds the layer folder.
+fn image_layers_disk_floor(dir: &std::path::Path) -> u64 {
+    let total = agent_core::layer_fetch::filesystem_space(dir)
+        .map(|(_, total)| total)
+        .unwrap_or(0);
+    agent_executor::disk_floor_for(agent_executor::disk_floor_setting(), total)
+}
+
 /// The image-wide entry limit (ADR-077, archive limits), from
 /// OPENINFRA_AGENT_IMAGE_LAYERS_MAX_ENTRIES. Unset means the library default.
 fn image_layers_max_entries() -> Option<u64> {
@@ -926,6 +1402,88 @@ mod image_layers_start_tests {
         assert!(matches!(started, Ok(Some(_))), "{started:?}");
     }
 
+    /// IL58 table: every condition of the layers, with the setting unset and then explicit. With
+    /// the setting unset the layers are on only in the full row, and no row stops the start (the
+    /// check's refusal is folded into "off"). Explicit on refuses exactly the rows the check refuses.
+    #[test]
+    fn the_unset_setting_never_stops_the_start_in_any_combination() {
+        // (pull, source, probe answers, disk limit, bind, expected on when unset)
+        type Row = (bool, bool, bool, Option<u64>, &'static str, bool);
+        let rows: [Row; 12] = [
+            (true, true, true, Some(1 << 30), "127.0.0.1:5055", true),
+            (false, true, true, Some(1 << 30), "127.0.0.1:5055", false),
+            (true, false, true, Some(1 << 30), "127.0.0.1:5055", false),
+            (true, true, false, Some(1 << 30), "127.0.0.1:5055", false),
+            (true, true, true, None, "127.0.0.1:5055", false),
+            (true, true, true, Some(0), "127.0.0.1:5055", false),
+            (true, true, true, Some(1 << 30), "0.0.0.0:5055", false),
+            (false, false, false, None, "0.0.0.0:5055", false),
+            (true, true, true, Some(1), "127.0.0.1:5055", true),
+            (false, true, true, None, "127.0.0.1:5055", false),
+            (true, false, false, Some(0), "0.0.0.0:5055", false),
+            (false, true, false, Some(1 << 30), "127.0.0.1:5055", false),
+        ];
+        for (pull, source, probe, limit, bind, expected) in rows {
+            let default_on = layers_mirror_default(None, source, probe, limit).0;
+            let checked = unset_setting_check(pull, source, bind, limit).is_ok();
+            let unset_on = default_on && checked;
+            assert_eq!(
+                unset_on, expected,
+                "unset: pull={pull} source={source} probe={probe} limit={limit:?} bind={bind}"
+            );
+            // Explicit on: the same rows are refused exactly where the check refuses.
+            let explicit = layers_mirror_default(Some(true), source, probe, limit).0;
+            assert!(explicit, "an explicit on is always on by the default rule");
+            assert_eq!(
+                unset_setting_check(pull, source, bind, limit).is_err(),
+                !checked
+            );
+        }
+    }
+
+    #[test]
+    fn a_taken_mirror_address_stops_the_start_only_when_the_owner_turned_the_layers_on() {
+        // IL64: unset, the layers stay off and the Agent starts; explicitly on, it refuses.
+        assert!(!mirror_serve_failure_is_fatal(true));
+        assert!(mirror_serve_failure_is_fatal(false));
+    }
+
+    #[test]
+    fn an_unset_switch_never_stops_the_agent_for_a_probe_that_does_not_answer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // No probe, or a probe folder that does not exist: not an answer.
+        assert!(!probe_answers_at_start(None));
+        assert!(!probe_answers_at_start(Some(&dir.path().join("missing"))));
+        // A readable folder answers.
+        assert!(probe_answers_at_start(Some(dir.path())));
+        // Unset and not answering: the layers stay off and the Agent starts.
+        let (on, _) = layers_mirror_default(None, true, false, Some(1 << 30));
+        assert!(!on);
+        assert!(!refuse_start_for_layers(false));
+        // Explicitly on: the start is refused, with the reason.
+        let (on, _) = layers_mirror_default(Some(true), true, false, Some(1 << 30));
+        assert!(on);
+        assert!(refuse_start_for_layers(true));
+    }
+
+    #[test]
+    fn the_layers_default_is_on_only_where_everything_is_configured() {
+        // A provider's own setting always wins, both ways.
+        assert!(layers_mirror_default(Some(true), false, false, None).0);
+        assert!(!layers_mirror_default(Some(false), true, true, Some(1)).0);
+        // Unset: on only with a source, the probe and a disk limit.
+        assert!(layers_mirror_default(None, true, true, Some(1 << 30)).0);
+        assert!(!layers_mirror_default(None, true, true, None).0);
+        assert!(!layers_mirror_default(None, true, false, Some(1 << 30)).0);
+        assert!(!layers_mirror_default(None, false, true, Some(1 << 30)).0);
+        // The off state from nothing names what to set.
+        let (_, state) = layers_mirror_default(None, false, false, None);
+        assert!(
+            state.contains("OPENINFRA_AGENT_IMAGE_LAYERS_STORAGE=true"),
+            "{state}"
+        );
+    }
+
     #[test]
     fn storage_and_the_dev_directory_together_refuse_to_start() {
         let dir = tempfile::tempdir().expect("dir");
@@ -954,6 +1512,16 @@ mod image_layers_start_tests {
         )
         .expect_err("refused");
         assert!(refused.contains("image layers source"), "{refused}");
+    }
+
+    #[test]
+    fn only_an_explicit_off_frees_the_kept_layers() {
+        // IL65: an empty setting leaves them alone (another Agent may use the same images).
+        assert!(!frees_kept_layers_at_start(false, None));
+        assert!(frees_kept_layers_at_start(false, Some(false)));
+        // On never frees them, and an explicit on never does either.
+        assert!(!frees_kept_layers_at_start(true, Some(false)));
+        assert!(!frees_kept_layers_at_start(false, Some(true)));
     }
 
     #[test]
@@ -1025,9 +1593,6 @@ impl agent_chain::partial::Sampler for SampleWithExecutor {
     }
 }
 
-/// ADR-077: starts the loopback OCI mirror when `OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR`
-/// is true. The bind must be loopback (default 127.0.0.1:5055). Until the layer fetch
-/// fills a store (piece 4), the mirror serves no blobs.
 /// ADR-077 I2: the function fetch over the configured layer source, answering liveness from the
 /// records. Without a liveness answer every lease reads as Unknown, which is NotYet: nothing is
 /// fetched or tied. `None` when no source directory is configured.
@@ -1037,6 +1602,8 @@ fn function_image_fetch(
 ) -> Option<Arc<dyn agent_core::function_tie::FunctionImageFetch>> {
     let limits = agent_core::layer_fetch::ImageLimits {
         disk_bytes: records.disk_limit_bytes,
+        unpacked_bytes: image_layers_unpacked_bytes(),
+        disk_floor_bytes: image_layers_disk_floor(&records.blob_dir),
         max_entries: image_layers_max_entries()
             .unwrap_or(agent_core::layer_fetch::ImageLimits::default().max_entries),
         ..Default::default()
@@ -1063,6 +1630,7 @@ fn image_layer_factory(
     verifier: Option<Arc<dyn agent_chain::ChainVerifier>>,
     provider: Option<[u8; 32]>,
     seed: [u8; 32],
+    allow_non_public: bool,
 ) -> Option<Arc<dyn agent_core::layer_fetch::LayerSourceFactory>> {
     if storage_source_on() {
         return Some(Arc::new(image_layers_source::StorageLayerFactory::new(
@@ -1071,12 +1639,39 @@ fn image_layer_factory(
             provider,
             seed,
             tokio::runtime::Handle::current(),
+            allow_non_public,
         )));
     }
     let dir = dev_dir_source()?;
     let source = agent_core::layer_dir_source::DirLayerSource::new(PathBuf::from(dir)).ok()?;
     let sources: Vec<agent_core::layer_fetch::SourceRef> = vec![Arc::new(source)];
     Some(agent_core::layer_fetch::fixed_sources(sources))
+}
+
+/// ADR-077: starts the loopback OCI mirror when `OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR`
+/// is true. The bind must be loopback (default 127.0.0.1:5055). Until the layer fetch
+/// fills a store (piece 4), the mirror serves no blobs.
+/// a build with the short retention may keep a database only on a state folder that is empty or that
+/// it marked itself. Any other folder, which may hold real tenant data, is refused.
+fn refuse_foreign_state_folder(path: &std::path::Path) -> anyhow::Result<()> {
+    const MARK: &str = ".test-short-retention";
+    if path.join(MARK).exists() {
+        return Ok(());
+    }
+    let empty = match std::fs::read_dir(path) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) => return Err(error.into()),
+    };
+    if !empty {
+        anyhow::bail!(
+            "this build has test-short-retention (60-second database retention): it refuses the state folder {} because it holds data it did not create. Use an empty folder.",
+            path.display()
+        );
+    }
+    std::fs::create_dir_all(path)?;
+    std::fs::write(path.join(MARK), b"test build\n")?;
+    Ok(())
 }
 
 async fn start_image_layers_mirror(
@@ -1089,10 +1684,42 @@ async fn start_image_layers_mirror(
         agent_executor::ImageLayerRecords,
     )>,
 > {
-    let enabled = parse_env::<bool>("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR")?.unwrap_or(false);
+    let mirror_setting = parse_env::<bool>("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR")?;
+    let disk_limit_setting = parse_env::<u64>("OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES")?;
+    let source_setting = storage_source_on() || dev_dir_source().is_some();
+    // IL58: an unset switch turns on only if the disk probe answers now. A probe that does not
+    // answer leaves the layers off, with a warning, and the Agent starts. An explicit "on" is
+    // checked again below and refuses to start with the reason.
+    let probe_path = env::var_os("OPENINFRA_AGENT_DOCKER_DISK_PROBE").map(PathBuf::from);
+    let probe_set = probe_path.is_some();
+    let probe_answers = probe_answers_at_start(probe_path.as_deref());
+    if mirror_setting.is_none() && source_setting && probe_set && !probe_answers {
+        warn!("image layers stay off: the Docker disk probe does not answer at start; set OPENINFRA_AGENT_DOCKER_DISK_PROBE to a folder on Docker's disk to turn them on");
+    }
+    let (mut enabled, state) = layers_mirror_default(
+        mirror_setting,
+        source_setting,
+        probe_set && probe_answers,
+        disk_limit_setting,
+    );
+    // IL58: with the setting unset, no layer condition may stop the start. A combination the switch
+    // would refuse (a chain mode other than pull, a disk limit of 0, a bind that is not loopback)
+    // leaves the layers off with a warning.
+    if mirror_setting.is_none() && enabled {
+        if let Err(reason) = unset_setting_check(
+            pull_mode,
+            source_setting,
+            &bind_for_default(),
+            disk_limit_setting,
+        ) {
+            warn!(%reason, "image layers stay off: a condition for them is not met");
+            enabled = false;
+        }
+    }
+    info!(state, "image layers");
     let bind = env::var("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR_BIND")
         .unwrap_or_else(|_| "127.0.0.1:5055".to_string());
-    let disk_limit_bytes = parse_env::<u64>("OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES")?;
+    let disk_limit_bytes = disk_limit_setting;
     if let Ok(raw) = env::var("OPENINFRA_AGENT_IMAGE_LAYERS_MAX_ENTRIES") {
         raw.parse::<u64>().map_err(|_| {
             anyhow::anyhow!(
@@ -1131,10 +1758,18 @@ async fn start_image_layers_mirror(
         agent_core::layer_blob_store::FolderBlobStore::new(blob_dir.clone())
             .map_err(|error| anyhow::anyhow!("image layers folder: {error}"))?,
     );
-    let (address, task) =
-        agent_core::lease_mirror::serve(leases.clone(), blobs, listener, liveness.clone())
-            .await
-            .map_err(|error| anyhow::anyhow!("image layers mirror: {error:?}"))?;
+    // IL64: with the setting unset, a mirror address that is already taken (another Agent on this
+    // machine) leaves the layers off with a warning; the Agent starts. An explicit on refuses.
+    let served =
+        agent_core::lease_mirror::serve(leases.clone(), blobs, listener, liveness.clone()).await;
+    let (address, task) = match served {
+        Ok(served) => served,
+        Err(error) if !mirror_serve_failure_is_fatal(mirror_setting.is_none()) => {
+            warn!(%bind, ?error, "image layers stay off: the mirror address cannot be served; the Agent starts without layers");
+            return Ok(None);
+        }
+        Err(error) => return Err(anyhow::anyhow!("image layers mirror: {error:?}")),
+    };
     info!("image layers mirror listening on {address} (loopback only)");
     let records = agent_executor::ImageLayerRecords {
         records: leases,
@@ -1146,7 +1781,16 @@ async fn start_image_layers_mirror(
     Ok(Some((task, records)))
 }
 
+/// IL65: a start frees the layers kept while the switch was on only when the owner turned the
+/// switch off explicitly. With the setting empty another Agent on this machine may use the same
+/// images, so nothing is removed.
+pub(crate) fn frees_kept_layers_at_start(layers_on: bool, setting: Option<bool>) -> bool {
+    !layers_on && setting == Some(false)
+}
+
 async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
+    // one board for the epoch timer and the database admission, so both see the same epoch.
+    let epoch_board = Arc::new(agent_pgdb::epoch_source::EpochBoard::new());
     // The mTLS Agent takes its Portal keys from config.yaml, so it starts only
     // on one that no other account can write.
     let config = if dev {
@@ -1154,7 +1798,12 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     } else {
         load_trusted_config()?
     };
+    let allow_non_public_dev = config.chain.allow_non_public_locators_dev;
     warn_if_unpaid(config.chain.chain_mode, "start");
+    if let Some(notice) = agent_chain::key_change_period::period_override_notice() {
+        warn!("{notice}");
+        eprintln!("WARNING (start): {notice}");
+    }
     // ADR-079: refused before anything starts.
     disk_waiver::check_vm_backend(
         config.executor.vm_enabled,
@@ -1198,6 +1847,21 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // disconnect gate is dropped in `pull` mode inside agent-api (ADR-044
     // §5 amending ADR-028 §2: the chain is the anchor for new work).
     let chain_verifier = agent_chain::build_verifier(&config.chain).await?;
+    // ADR-053 OW1b: the tenant log switch is off by default. With it on, a missing setting refuses the
+    // start, and the message names each one (log_wiring).
+    let log_switch = log_wiring::enabled_from_env();
+    // The observer the executor is given now; its real sources are installed later in the start, once
+    // the delivery exists. With the switch off it is not given at all.
+    let log_late = Arc::new(log_wiring::LateObserver::default());
+    // ADR-057 Amendment 8: the snapshot loop is off unless the owner turns it on. When it is on and a
+    // piece it needs is missing, the Agent refuses to start, and the error names each missing piece.
+    agent_snapshot::wiring::preflight(
+        agent_snapshot::run::enabled_from_env(),
+        agent_snapshot::wiring::Needs {
+            chain_verifier: chain_verifier.is_some(),
+        },
+    )
+    .map_err(|message| anyhow::anyhow!(message))?;
     // Minimum terms are read from the chain: without one, every deploy would
     // be refused, so say so at start instead.
     if config.chain.payment.is_some() && chain_verifier.is_none() {
@@ -1211,10 +1875,45 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         .unwrap_or_else(|| std::path::Path::new("."))
         .join("image-layers");
     let pull_mode = matches!(config.chain.chain_mode, agent_core::ChainMode::Pull);
+    // (#793): a rotation stopped part way is finished before the identity is loaded, so the
+    // Agent signs with the key in force and goes on in this run. A rotation that can no longer land starts
+    // the Agent with the key in force; while it may still land, the start waits for the chain.
+    {
+        let probe = Ed25519IdentityManager::new(config.security.key_path.clone())?;
+        let pending = probe.next_key_path().exists()
+            || agent_chain::rotation::marker_exists(&config.security.key_path);
+        if pending {
+            let Some(verifier) = chain_verifier.as_ref() else {
+                anyhow::bail!(
+                    "a key rotation was stopped part way, and it needs the chain to finish: \
+                     configure the chain, then start the Agent again"
+                );
+            };
+            let finished = agent_chain::rotation::finish_unfinished(
+                verifier.as_ref(),
+                &config.security.key_path,
+                &config.chain.encryption_key_path,
+                agent_chain::rotation::FINISH_POLL,
+            )
+            .await?;
+            if finished {
+                info!("a key rotation that was stopped part way is finished: the Agent signs with its new key");
+            } else if probe.next_key_path().exists() {
+                warn!(
+                    "a key rotation did not land before its deadline and was not finished: the Agent starts \
+                     with the key in force. Run `rotate-key` to rotate again"
+                );
+            }
+        }
+    }
     let identity_manager = Arc::new(Ed25519IdentityManager::new(
         config.security.key_path.clone(),
     )?);
     let inventory_manager = Arc::new(InventoryManager::new());
+    // a test build with the short retention runs only on an empty state folder, or one it marked itself.
+    if agent_core::local_state::SHORT_RETENTION_BUILD {
+        refuse_foreign_state_folder(&config.executor.state_path)?;
+    }
     let local_state = Arc::new(LocalState::open(&config.executor.state_path)?);
     if chain_verifier.is_some() {
         local_state.expect_chain();
@@ -1228,35 +1927,30 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                 .ok()
                 .as_deref(),
         );
-        if switch {
-            match verifier.signing_genesis_hash().await {
-                Ok(genesis) => {
-                    let _timer = agent_pgdb::epoch_source::start_epoch_timer(
-                        true,
-                        verifier,
-                        genesis,
-                        Arc::new(agent_pgdb::epoch_source::EpochBoard::new()),
-                        local_state.clone(),
-                        std::time::Duration::from_secs(5),
-                    );
-                    info!("the managed database epoch timer is on");
-                }
-                Err(error) => {
-                    warn!(%error, "the managed database epoch timer could not read the genesis hash")
-                }
-            }
+        // ADR-058: the maintenance also runs for a held database with the switch off.
+        let held = database_records_held(&local_state);
+        if agent_pgdb::epoch_source::database_maintenance_runs(switch, held) {
+            // The light client gives the genesis hash only once it is synced, so the read is repeated.
+            let board = Arc::clone(&epoch_board);
+            let state = local_state.clone();
+            let period = std::time::Duration::from_secs(5);
+            tokio::spawn(async move {
+                let genesis = agent_pgdb::epoch_source::genesis_when_ready(
+                    || verifier.signing_genesis_hash(),
+                    period,
+                )
+                .await;
+                let _timer = agent_pgdb::epoch_source::start_epoch_timer(
+                    true, verifier, genesis, board, state, period,
+                );
+                info!("the managed database epoch timer is on");
+            });
         }
     }
     // Every provider-signed write is for this account, the one the provider
     // was registered under; the identity key signs for it (ADR-044 §1.2,
     // and through `act_as` once rotated). Derived once, whenever a verifier
     // exists.
-    if identity_manager.next_key_path().exists() {
-        warn!(
-            "a key rotation is unfinished: stop the Agent and run `openinfra-agent rotate-key`. \
-             If the chain has already taken the new key, nothing this Agent signs is accepted"
-        );
-    }
     let chain_account: Option<[u8; 32]> = if chain_verifier.is_some() {
         Some(identity_manager.account().await?)
     } else {
@@ -1294,6 +1988,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // ADR-077 storage source inputs, taken before the verifier and identity move below.
     let layer_verifier = chain_verifier.clone();
     let layer_seed = identity_manager.ed25519_seed();
+    let image_layers_folder = image_layers_dir.clone();
     let image_layers =
         start_image_layers_mirror(image_layers_dir, pull_mode, image_layers_liveness).await?;
     // ADR-077 I2: the records a function's tie is checked against, and the mirror address they
@@ -1436,6 +2131,16 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         }
         _ => None,
     };
+    // ADR-053 OW1b: with the tenant log switch on, a missing setting refuses the start, and the
+    // message names each one. Checked once the encryption key is known, before the executor is built.
+    log_wiring::check_for_start(
+        &config,
+        log_switch,
+        chain_verifier.is_some(),
+        encryption_keypair.is_some(),
+        chain_account.is_some(),
+    )
+    .map_err(|reason| anyhow::anyhow!(reason))?;
     // ADR-044 Amendment 2: an Agent in verify or pull whose chain stays unreachable says so,
     // with the reason and what to check, instead of sitting idle.
     if let Some(verifier) = chain_verifier.as_ref() {
@@ -1453,6 +2158,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         encryption_keypair
             .as_ref()
             .map(|(private, _)| private.clone()),
+        previous_encryption_keys.clone(),
     )? {
         Some(mesh) => mesh.spawn()?,
         None => mesh::take_down(&config),
@@ -1497,12 +2203,14 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             // declared total capacity, which the Control Plane's old
             // reconciler also took from the join-time report.
             match storage::host_inventory(&inventory_manager, &config) {
-                Ok(inventory) => agent_chain::offer::spawn_offer_loop(
+                Ok(inventory) => agent_chain::offer::spawn_offer_loop_live(
                     Arc::clone(verifier),
                     identity_manager.clone(),
                     account,
-                    inventory_offer(&config, &inventory),
+                    offer_reader(&config, &inventory),
                     Arc::clone(&local_state),
+                    config.executor.state_path.clone(),
+                    probe_image::spawn_until_present(config.executor.isolation_probe_image.clone()),
                 ),
                 Err(error) => warn!(
                     %error,
@@ -1517,6 +2225,9 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                  bond_stake is the Agent's own write, MinProviderStake is the floor)"
             );
         }
+    }
+    if config.chain.chain_mode == agent_core::ChainMode::Off {
+        spawn_left_offer_withdrawal(&config, Arc::clone(&identity_manager));
     }
     // Issue #228 Phase B (ADR-044 §4/§2) + ADR-045 §4 (issue #229 slice 2):
     // `chain_mode = pull` adds the autonomous pieces on top of verify's
@@ -1569,54 +2280,127 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // process and one Arc<LocalState> handle -- this needs no new
     // cross-task coordination primitive beyond another Arc-backed clone.
     let disconnect_state = DisconnectState::new();
-    let heartbeat_config = config.clone();
-    let heartbeat_state = Arc::clone(&local_state);
-    let heartbeat_allowlist = validator_allowlist.clone();
-    let heartbeat_disconnect_state = disconnect_state.clone();
-    tokio::spawn(async move {
-        loop {
-            match report_heartbeat_with_state(
-                &heartbeat_config,
-                dev,
-                &heartbeat_state,
-                &heartbeat_allowlist,
-            )
-            .await
-            {
-                Ok(()) => heartbeat_disconnect_state.record_success(),
-                Err(error) => {
-                    error!(%error, "background heartbeat failed");
-                    // ADR-028 §1: "failed" covers any error from the
-                    // heartbeat call above -- a network error, an
-                    // unreachable Control Plane, an expired mTLS
-                    // certificate, or a non-2xx gRPC status all surface as
-                    // an Err here already, so this one call site captures
-                    // every case the ADR describes.
-                    if heartbeat_disconnect_state.record_failure() {
-                        warn!(
-                            "3 consecutive heartbeat failures: declaring this Agent disconnected \
-                             from the Control Plane; refusing new Deploy commands until \
-                             reconnected"
-                        );
+    // The stored leaf is used only by an Agent that enrols: a --dev Agent or one with TLS_CERT_FILE never stores a new
+    // leaf, so an old one is not a reason to join again. Say so in the log when TLS_CERT_FILE is set.
+    let static_identity = env::var("TLS_CERT_FILE").is_ok();
+    let stored_leaf_used = stored_leaf_is_used(dev, static_identity);
+    if static_identity {
+        info!("TLS_CERT_FILE is set: the stored leaf is not used, so its expiry is not checked");
+    }
+    // ADR-064 Amendment 2: each Portal is heartbeated on its own, with its own
+    // certificate and its own connected state.
+    for portal in config.control_plane.contacted_portals() {
+        let mut heartbeat_config = config.clone();
+        heartbeat_config.control_plane = config.control_plane.for_portal(portal);
+        let heartbeat_state = Arc::clone(&local_state);
+        let heartbeat_allowlist = validator_allowlist.clone();
+        let heartbeat_disconnect_state = match portal {
+            Some(account) => disconnect_state.portal(account),
+            None => disconnect_state.clone(),
+        };
+        let heartbeat_chain = chain_verifier.clone();
+        let renewal_config = heartbeat_config.clone();
+        tokio::spawn(async move {
+            // Consecutive joins again that did not end in a stored certificate.
+            let mut rejoin_attempts: u32 = 0;
+            // The one error for a refusal that a join cannot cure while TLS_CERT_FILE is set: said once, not on every
+            // heartbeat, and again for a later refusal once a heartbeat was accepted in between.
+            let mut static_identity_reported = false;
+            loop {
+                // An expired leaf is not sent to the Control Plane, whose answer would never come back.
+                let outcome =
+                    if stored_leaf_used && leaf_expired_on_this_clock(&heartbeat_state, portal) {
+                        Err(anyhow::Error::new(LeafExpired))
+                    } else {
+                        report_heartbeat_with_state(
+                            &heartbeat_config,
+                            dev,
+                            &heartbeat_state,
+                            &heartbeat_allowlist,
+                        )
+                        .await
+                    };
+                match outcome {
+                    Ok(()) => {
+                        // The count restarts only when a heartbeat is accepted: a
+                        // join that stored a certificate the Control Plane then
+                        // refuses again must keep backing off.
+                        rejoin_attempts = 0;
+                        static_identity_reported = false;
+                        heartbeat_disconnect_state.record_success()
+                    }
+                    Err(error) => {
+                        let portal_account = portal.map(hex::encode);
+                        error!(%error, ?portal_account, "background heartbeat failed");
+                        // ADR-028 §1: "failed" covers any error from the
+                        // heartbeat call above -- a network error, an
+                        // unreachable Control Plane, an expired mTLS
+                        // certificate, or a non-2xx gRPC status all surface as
+                        // an Err here already, so this one call site captures
+                        // every case the ADR describes.
+                        if heartbeat_disconnect_state.record_failure() {
+                            warn!(
+                                "3 consecutive heartbeat failures: declaring this Agent \
+                                 disconnected from the Control Plane; refusing new Deploy \
+                                 commands until reconnected"
+                            );
+                        }
+                        // The Control Plane refused this Agent's certificate, or the
+                        // certificate has run out on this Agent's clock, not
+                        // this Agent's own fault. The Agent joins again by itself, on a
+                        // growing jittered wait, and stores the new leaf in the state it
+                        // holds open. Containers that run are not touched by a join.
+                        match rejoin_action(static_identity, &error) {
+                            RejoinAction::RefuseStaticIdentity => {
+                                if !std::mem::replace(&mut static_identity_reported, true) {
+                                    error!("{}", static_identity_advice(&heartbeat_state, portal));
+                                }
+                            }
+                            RejoinAction::JoinAgain => {
+                                let delay = rejoin_delay(rejoin_attempts, jitter_fraction());
+                                rejoin_attempts = rejoin_attempts.saturating_add(1);
+                                warn!(
+                                wait_secs = delay.as_secs(),
+                                "this Agent's certificate was refused or has expired: joining again"
+                            );
+                                tokio::time::sleep(delay).await;
+                                match join_with_state(
+                                    dev,
+                                    Some(heartbeat_state.as_ref()),
+                                    heartbeat_chain.clone(),
+                                    portal,
+                                )
+                                .await
+                                {
+                                    Ok(()) if static_identity => {
+                                        info!("joined again: no new certificate is stored while TLS_CERT_FILE is set");
+                                    }
+                                    Ok(()) => info!("joined again: the new certificate is stored"),
+                                    Err(error) => {
+                                        error!(%error, "joining again failed; the next heartbeat asks again");
+                                    }
+                                }
+                            }
+                            RejoinAction::None => {}
+                        }
                     }
                 }
+                tokio::time::sleep(Duration::from_secs(15)).await;
             }
-            tokio::time::sleep(Duration::from_secs(15)).await;
-        }
-    });
-    // ADR-027 §3: renews the persisted mTLS leaf certificate once 50% of
-    // its lifetime has elapsed, with bounded backoff on failure -- the
-    // same long-running-process shape the heartbeat loop above already
-    // uses. A no-op poll loop (not spawned conditionally) when this Agent
-    // hasn't enrolled yet or the Control Plane isn't running in ADR-027
-    // mTLS PKI mode: run_renewal_loop's first check is always "is there a
-    // persisted leaf certificate at all."
-    let renewal_config = config.clone();
-    let renewal_state = Arc::clone(&local_state);
-    let renewal_identity = Arc::clone(&identity_manager);
-    tokio::spawn(async move {
-        run_renewal_loop(renewal_config, dev, renewal_state, renewal_identity).await;
-    });
+        });
+        // ADR-027 §3: renews the persisted mTLS leaf certificate once 50% of
+        // its lifetime has elapsed, with bounded backoff on failure -- the
+        // same long-running-process shape the heartbeat loop above already
+        // uses. A no-op poll loop (not spawned conditionally) when this Agent
+        // hasn't enrolled yet or the Control Plane isn't running in ADR-027
+        // mTLS PKI mode: run_renewal_loop's first check is always "is there a
+        // persisted leaf certificate at all."
+        let renewal_state = Arc::clone(&local_state);
+        let renewal_identity = Arc::clone(&identity_manager);
+        tokio::spawn(async move {
+            run_renewal_loop(renewal_config, dev, renewal_state, renewal_identity).await;
+        });
+    }
     // A pause record a crash left is recovered before any container starts. It runs
     // on a blocking thread, because the Docker runtime makes its own tokio runtime. A
     // failure is logged inside, and the Agent starts anyway.
@@ -1668,6 +2452,14 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             executor_settings.allow_unenforced_disk_quota_dev = false;
         }
     }
+    // ADR-039 Amendment 7: the executor marks what it stops at the end of a term only when
+    // something below writes the signed entry.
+    if provider_events_enabled()
+        && config.agent.id.is_some()
+        && config.chain.chain_mode != agent_core::ChainMode::Off
+    {
+        local_state.enable_term_end_marks();
+    }
     let docker_executor = {
         let executor = DockerExecutor::connect_with_gate_and_mirror(
             Arc::clone(&local_state),
@@ -1681,22 +2473,126 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         .with_gpu_devices(enumerated_gpu_refs(
             &config.executor,
             &agent_inventory::NvidiaSmiProbe,
-        ));
+        ))
+        // Unreadable at start, no room is offered: no new volume until a restart.
+        .with_offered_disk(match storage::host_inventory(&inventory_manager, &config) {
+            Ok(inventory) => inventory.total_storage_gb.saturating_mul(1 << 30),
+            Err(error) => {
+                warn!(%error, "the offered disk is not known: no new volume is made");
+                0
+            }
+        });
+        // ADR-053 OW1b: with the switch on, the executor tells the log observer about each container.
+        let executor = if log_switch {
+            executor
+                .with_observer(Arc::clone(&log_late) as Arc<dyn agent_executor::WorkloadObserver>)
+        } else {
+            executor
+        };
+        // the sweep reads the finalized chain's clock; with no chain there is none, so it deletes nothing.
+        let executor = match chain_verifier.as_ref() {
+            Some(verifier) => executor
+                .with_chain_clock(Arc::new(chain_clock::ChainTimeClock(Arc::clone(verifier))))
+                // ADR-034 Amendment 1: and the finalized leases, for the unused volumes.
+                .with_finalized_leases(Arc::new(chain_clock::ChainTimeClock(Arc::clone(verifier)))),
+            None => executor,
+        };
+        // A database whose end had no tenant keeps its volume with no entry: each start names it.
+        executor.warn_unowned_database_volumes();
+        // Test-only build: the database volumes are kept for 60 seconds, not 7 days. This build is for the
+        // host test suite; say so at every start.
+        if agent_core::local_state::SHORT_RETENTION_BUILD {
+            warn!("TEST BUILD: database volume and unused volume retention is 60 seconds (test-short-retention); do not run this build with real tenant data");
+        }
         // ADR-077: with the mirror on, lease end removes its references, and start-up
         // removes the stale ones (J5). A failure here is logged, not a start-up refusal.
         let executor = match image_layers.as_ref() {
             Some((_, records)) => executor.with_image_layers(records.clone()),
             None => executor,
         };
+        // IL42: with the layers on, Docker's data root must be readable: otherwise the room of the
+        // layers would be checked on the wrong disk. Refuse to start, and say what to mount.
+        let layers_explicit = env::var_os("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR").is_some();
+        if image_layers.is_some()
+            && !executor.publish_docker_root().await
+            && refuse_start_for_layers(layers_explicit)
+        {
+            anyhow::bail!(
+                "image layers are on, but this Agent cannot read Docker's data root or its free space: mount Docker's data root folder (usually /var/lib/docker) into this Agent read-only, or turn the layers off"
+            );
+        }
         if let Err(error) = executor.reconcile_image_layers().await {
             warn!(%error, "image layers: start-up cleanup failed");
         }
+        // ADR-077 switch off: the layers this Agent kept while the switch was on are freed. IL65:
+        // only an explicit off does it. With the setting empty a second Agent on this machine may
+        // use the same images, so nothing is removed.
+        let setting = parse_env::<bool>("OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR")
+            .ok()
+            .flatten();
+        if frees_kept_layers_at_start(image_layers.is_some(), setting) {
+            let freed = executor
+                .free_layers_left_by_switch_off(&image_layers_folder)
+                .await;
+            if freed > 0 {
+                info!(
+                    freed,
+                    "image layers are off: freed the layers kept while they were on"
+                );
+            }
+        }
+        // IL40 fallback: a Docker disk below floor + four ordinary pulls + one image is a warning, not a refusal.
+        if let Some(needed) = executor
+            .docker_room_shortfall_at_start(image_layers_unpacked_bytes())
+            .await
+        {
+            warn!(
+                needed,
+                "image layers are on, but Docker's disk is smaller than the room four ordinary pulls at once and one image need: layer pulls wait until ordinary pulls end. Free disk needed: the floor, plus 4 x OPENINFRA_AGENT_MAX_IMAGE_PULL_BYTES, plus one image at twice OPENINFRA_AGENT_IMAGE_UNPACKED_BYTES (10 GiB by default: its unpacked layers and their compressed copy). Images already stored are not counted. See the provider guide"
+            );
+        }
         Arc::new(executor)
     };
+    // IL63: with the layers on and Docker's root not read at start (Docker not ready yet), the root
+    // is read again every 10 seconds until it answers. Until then every layer deploy is refused.
+    if image_layers.is_some() && !docker_executor.publish_docker_root().await {
+        warn!("image layers: Docker's root is not read yet; layer deploys are refused until it is, and it is read again every 10 seconds");
+        let retry = Arc::clone(&docker_executor);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                if retry.publish_docker_root().await {
+                    info!("image layers: Docker's root is read; layer deploys are admitted again");
+                    break;
+                }
+            }
+        });
+    }
+    let watched_executor = Arc::clone(&docker_executor);
+    tokio::spawn(async move { watched_executor.watch_containers().await });
+
+    // Managed databases share the executor's operation lock with the gate.
+    let managed_operations = docker_executor.operation_lock();
+    // The managed databases' start step runs on the Docker executor (ADR-058, ADR-035 §3).
+    let managed_executor = Arc::clone(&docker_executor);
     // ADR-028 §3: reuses the same 15s cadence as the heartbeat loop above
     // (no new timer). Runs unconditionally, connected or not -- see
     // DockerExecutor::enforce_lease_expiry's own doc comment for why this
     // is deliberately not gated on disconnect_state.
+    // the database volume sweep has its own task, so a long wipe never holds up the lease pass.
+    let sweep_executor = Arc::clone(&docker_executor);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+        loop {
+            tick.tick().await;
+            if let Err(error) = sweep_executor.sweep_expired_database_volumes().await {
+                tracing::warn!(%error, "the database volume sweep failed; will retry");
+            }
+            if let Err(error) = sweep_executor.sweep_unused_volumes().await {
+                tracing::warn!(%error, "the sweep of unused volumes failed; will retry");
+            }
+        }
+    });
     let lease_expiry_executor = Arc::clone(&docker_executor);
     // FN3: the function sweep releases an ended function's layers through the executor.
     let function_release_executor = Arc::clone(&docker_executor);
@@ -1722,47 +2618,169 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // KVM-capable host with vm_enabled=false must still never be offered
     // a VM deploy locally, which RoutingExecutor enforces by simply never
     // holding a VmExecutor to route to (see ExecutorError::VmDisabled).
-    let vm_executor: Option<Arc<agent_executor::vm::VmExecutor>> = if config.executor.vm_enabled {
-        let vm = Arc::new(
-            agent_executor::vm::VmExecutor::connect(
-                Arc::clone(&local_state),
-                config.executor.clone(),
-            )
-            .await?,
-        );
-        let lease_expiry_vm = Arc::clone(&vm);
+    // a VM the Agent cannot manage never takes the containers down with it. With the option
+    // on, the VM executor starts; with it off but VMs left, a stop-only executor takes their lease
+    // ends and refuses new VMs. If it cannot start, the containers go on, and each pass logs the
+    // VMs that may still run.
+    // the VMs left are listed whatever the option says, so a failed start names them too.
+    let holding =
+        agent_executor::vm::vms_holding_capacity(&local_state, &config.executor.vm_sockets_dir)?;
+    // the VM executor is bound when it comes up. Until then, a VM request is refused with its
+    // final reason, and the start is retried at each pass: an isolation table or a firmware that
+    // appears after the Agent started is enough to bring the VMs under control.
+    // VMs are off and none has a record: this host's VM tables go, unless a VMM still runs.
+    if !config.executor.vm_enabled && holding.is_empty() {
+        match network_policy::remove_vm_tables_if_none_runs() {
+            Ok(0) => {}
+            Ok(removed) => info!(removed, "the VM tables of a host with VMs off were removed"),
+            Err(error) => warn!(%error, "the VM tables of a host with VMs off are kept"),
+        }
+    }
+    let late_vm = agent_executor::LateVmExecutor::default();
+    if config.executor.vm_enabled || !holding.is_empty() {
+        let vm_settings = config.executor.clone();
+        // The chain reader for the ordered storage of each VM's lease (ADR-078 Amendment 3).
+        let ordered_chain = chain_verifier.clone();
+        let vm_sockets_dir = config.executor.vm_sockets_dir.clone();
+        let vm_state = Arc::clone(&local_state);
+        let late = late_vm.clone();
+        let vm_option_on = config.executor.vm_enabled;
+        // the VM executor the lease pass follows. It is replaced in place when the full start
+        // succeeds, so the lease pass runs once, whichever executor is bound.
+        let current_vm: Arc<std::sync::Mutex<Option<Arc<agent_executor::vm::VmExecutor>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let lease_loop_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
         tokio::spawn(async move {
+            let mut first = true;
+            let mut stop_only_bound = false;
             loop {
-                match lease_expiry_vm
-                    .enforce_lease_expiry(std::time::SystemTime::now())
+                if !first {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                }
+                first = false;
+                // a state that cannot be read is a failed pass, not "no VM left".
+                let holding =
+                    match agent_executor::vm::vms_holding_capacity(&vm_state, &vm_sockets_dir) {
+                        Ok(holding) => holding,
+                        Err(error) => {
+                            warn!(%error, "cannot read the VM records; this pass is retried");
+                            continue;
+                        }
+                    };
+                if !vm_option_on && holding.is_empty() {
+                    // The option is off and no VM is left: nothing to start or to retry.
+                    return;
+                }
+                let start = if vm_option_on {
+                    agent_executor::vm::VmExecutor::connect(
+                        Arc::clone(&vm_state),
+                        vm_settings.clone(),
+                        ordered_chain.clone(),
+                    )
                     .await
-                {
-                    Ok(stopped) if !stopped.is_empty() => {
-                        info!(?stopped, "stopped VM workloads past their lease_end");
+                } else {
+                    agent_executor::vm::VmExecutor::connect_stop_only(
+                        Arc::clone(&vm_state),
+                        vm_settings.clone(),
+                    )
+                    .await
+                };
+                let bind = |vm: Arc<agent_executor::vm::VmExecutor>| {
+                    late.set(Arc::clone(&vm) as Arc<dyn agent_api::Executor>);
+                    *current_vm.lock().expect("current VM lock") = Some(vm);
+                    if !lease_loop_started.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        let current = Arc::clone(&current_vm);
+                        tokio::spawn(async move {
+                            loop {
+                                let vm = current.lock().expect("current VM lock").clone();
+                                if let Some(vm) = vm {
+                                    if let Err(error) = vm.watch_isolation().await {
+                                        error!(%error, "could not look again at the isolation table");
+                                    }
+                                    if let Err(error) = vm.recheck_lost().await {
+                                        error!(%error, "could not look again at the lost VMs");
+                                    }
+                                    match vm
+                                        .enforce_lease_expiry(std::time::SystemTime::now())
+                                        .await
+                                    {
+                                        Ok(stopped) if !stopped.is_empty() => {
+                                            info!(
+                                                ?stopped,
+                                                "stopped VM workloads past their lease_end"
+                                            );
+                                        }
+                                        Ok(_) => {}
+                                        Err(error) => {
+                                            error!(%error, "VM lease-expiry enforcement pass failed");
+                                        }
+                                    }
+                                }
+                                tokio::time::sleep(Duration::from_secs(15)).await;
+                            }
+                        });
                     }
-                    Ok(_) => {}
+                };
+                match start {
+                    Ok(vm) => {
+                        let vm = Arc::new(vm);
+                        let full = vm_option_on;
+                        bind(vm);
+                        // with the option off, the stop-only executor is bound once and the task ends;
+                        // looping would bind a new one every pass beside the lease pass.
+                        if full {
+                            VM_BACKEND_UP.store(true, std::sync::atomic::Ordering::SeqCst);
+                            info!("the VM backend is up");
+                        }
+                        return;
+                    }
                     Err(error) => {
-                        error!(%error, "VM lease-expiry enforcement pass failed");
+                        error!(
+                            %error,
+                            ?holding,
+                            "the VM executor could not start; the containers go on and no VM is taken, and the start is retried"
+                        );
+                        // VMs left while the full start fails are still followed: a stop-only
+                        // executor takes their lease ends, and the full start is retried.
+                        if vm_option_on && !holding.is_empty() && !stop_only_bound {
+                            match agent_executor::vm::VmExecutor::connect_stop_only(
+                                Arc::clone(&vm_state),
+                                vm_settings.clone(),
+                            )
+                            .await
+                            {
+                                Ok(vm) => {
+                                    bind(Arc::new(vm));
+                                    stop_only_bound = true;
+                                    warn!(?holding, "the VM start failed: these VMs are followed by a stop-only executor until it succeeds");
+                                }
+                                Err(error) => {
+                                    error!(%error, ?holding, "these VMs may still run, unmanaged by this Agent until the start succeeds");
+                                }
+                            }
+                        }
                     }
                 }
-                tokio::time::sleep(Duration::from_secs(15)).await;
             }
         });
-        Some(vm)
-    } else {
-        None
-    };
+    }
+    let vm_executor: Option<Arc<dyn agent_api::Executor>> =
+        Some(Arc::new(late_vm.clone()) as Arc<dyn agent_api::Executor>);
     // ADR-061 Stage 1: one invocation service per process, empty unless functions are enabled.
     // FN7: delivered and restored functions wait here until their image is fetched and pulled.
     let pending_ties = Arc::new(agent_api::functionsweep::PendingTies::default());
     let function_service = Arc::new(agent_core::invocation_service::InvocationService::new(
         Vec::new(),
     ));
-    let executor: Arc<dyn Executor> = Arc::new(agent_executor::RoutingExecutor::new(
-        docker_executor,
-        vm_executor.map(|vm| vm as Arc<dyn Executor>),
-        Arc::clone(&local_state),
-    ));
+    let docker_for_resume = Arc::clone(&docker_executor);
+    let executor: Arc<dyn Executor> = Arc::new(
+        agent_executor::RoutingExecutor::new(
+            docker_executor,
+            vm_executor,
+            Arc::clone(&local_state),
+        )
+        .with_vm_folder(config.executor.vm_sockets_dir.clone()),
+    );
     // ADR-029 Amendment 1: the Agent collects its own held escrow charges once
     // their hold ends (release_payout), within the configured daily fee budget,
     // and closes the escrow of a finished workload that nobody else closed.
@@ -1828,6 +2846,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // to sign for. Each attestation names a lease that is on chain, so without a
     // chain verifier there is nothing to anchor to and nothing is attested.
     // Off by default: the Agent sends nothing new until the flag is set.
+    let silent_portals = event_emit::SilentPortals::default();
     let provider_events = match (
         provider_events_enabled(),
         config.agent.id.clone(),
@@ -1841,6 +2860,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     config: config.clone(),
                     dev,
                     state: Arc::clone(&local_state),
+                    silent: silent_portals.clone(),
                 }),
                 local_state.clone(),
                 Arc::new(agent_api::providerevents::ChainLeaseAnchors::new(verifier)),
@@ -1848,12 +2868,42 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     config: config.clone(),
                     dev,
                     state: Arc::clone(&local_state),
+                    silent: silent_portals.clone(),
                 }),
                 emitter_settings,
             ),
         )),
         _ => None,
     };
+
+    // ADR-028 Amendment 1: a lease's end is estimated again while its chain can be read.
+    if let (Some(verifier), Some(account)) = (chain_verifier.as_ref(), chain_account) {
+        tokio::spawn(
+            agent_api::leaseclock::LeaseClock::new(
+                Arc::clone(verifier),
+                Arc::clone(&local_state),
+                account,
+            )
+            .run(),
+        );
+    }
+
+    // ADR-039 Amendment 7: the signed stop of a workload whose term ended.
+    if let (Some(verifier), Some(account), Some(emitter)) = (
+        chain_verifier.as_ref(),
+        chain_account,
+        provider_events.as_ref(),
+    ) {
+        tokio::spawn(
+            agent_api::termend::TermEndWriter::new(
+                Arc::clone(verifier),
+                Arc::clone(&local_state),
+                account,
+                Arc::clone(emitter) as Arc<dyn agent_api::termend::TermEndSink>,
+            )
+            .run(),
+        );
+    }
 
     // ADR-029 Amendment 2 §3: warn, then stop, a workload whose escrow can pay
     // nothing more. The warning is also a signed NOTICE when attestation is on
@@ -1929,6 +2979,77 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                         Arc::clone(verifier),
                         Arc::clone(&local_state),
                     );
+                    // Managed databases (ADR-058, ADR-075): off by default. With the switch on, new databases
+                    // are admitted (behind the prerequisite gate). With it off, no new one is admitted, but a
+                    // held database keeps its maintenance: the fence, the start loop and the erase run.
+                    // DP126: the path is started by a retry every minute until it starts, so a chain or Docker
+                    // that does not answer at start does not leave the held databases unfenced until a restart.
+                    let switch = agent_pgdb::epoch_source::managed_databases_switch(
+                        std::env::var(agent_pgdb::epoch_source::MANAGED_DATABASES_ENV)
+                            .ok()
+                            .as_deref(),
+                    );
+                    if agent_pgdb::epoch_source::database_maintenance_runs(
+                        switch,
+                        database_records_held(&local_state),
+                    ) {
+                        let deferred = Arc::new(agent_pgdb::epoch_source::DeferredAdmission::new());
+                        {
+                            let deferred = Arc::clone(&deferred);
+                            let operations = Arc::clone(&managed_operations);
+                            let executor = Arc::clone(&managed_executor);
+                            let settings = config.executor.clone();
+                            let verifier = Arc::clone(verifier);
+                            let state = Arc::clone(&local_state);
+                            let board = Arc::clone(&epoch_board);
+                            let pause = pause_gate.clone();
+                            tokio::spawn(async move {
+                                loop {
+                                    match managed_database_admission(
+                                        Arc::clone(&operations),
+                                        Arc::clone(&executor),
+                                        &settings,
+                                        &verifier,
+                                        &state,
+                                        account,
+                                        pause.clone(),
+                                        Arc::clone(&board),
+                                    )
+                                    .await
+                                    {
+                                        Ok(admission) => {
+                                            deferred.set(admission);
+                                            info!("the managed database path is running");
+                                            break;
+                                        }
+                                        Err(error) => warn!(
+                                            %error,
+                                            "the managed database path has not started; no new database is admitted, and the held ones are not maintained, until it does: trying again in a minute"
+                                        ),
+                                    }
+                                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                                }
+                            });
+                        }
+                        if switch {
+                            handler = handler.with_database_admission(deferred);
+                            warn!(
+                                "managed databases are ON and experimental: a database does not survive a \
+                                 host reboot in this build, because its encrypted copy is not in it yet"
+                            );
+                        } else {
+                            // ADR-058: off means no new one. The held ones are served from their records, so the
+                            // admission stays attached for them; SwitchOffAdmission refuses every other lease.
+                            let inner: Arc<dyn agent_api::specdelivery::DatabaseAdmission> =
+                                deferred;
+                            handler = handler.with_database_admission(Arc::new(
+                                agent_pgdb::epoch_source::SwitchOffAdmission { inner },
+                            ));
+                            info!(
+                                "managed databases are off: no new one is admitted; the held ones are served and kept"
+                            );
+                        }
+                    }
                     // ADR-039 Amendment 1: RUNNING for each pull deploy, when the
                     // attestation switch is on (no emitter, no record).
                     if let Some(emitter) = provider_events.clone() {
@@ -1972,6 +3093,8 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                         })?;
                         let limits = agent_core::layer_fetch::ImageLimits {
                             disk_bytes: records.disk_limit_bytes,
+                            unpacked_bytes: image_layers_unpacked_bytes(),
+                            disk_floor_bytes: image_layers_disk_floor(&records.blob_dir),
                             max_entries: image_layers_max_entries().unwrap_or(
                                 agent_core::layer_fetch::ImageLimits::default().max_entries,
                             ),
@@ -1994,6 +3117,11 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                             docker,
                             records.records.clone(),
                             records.mirror.clone(),
+                        );
+                        image_layers_source::sweep_unused_at_start(
+                            &records.blob_dir,
+                            &local_state,
+                            &records.mirror,
                         );
                         handler = handler.with_image_layers(Arc::new(
                             image_layers_source::OrdinaryImagePrepare::new(
@@ -2022,17 +3150,81 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                             },
                         )
                         .map_err(|error| anyhow::anyhow!("operator-configured mailboxes: {error}"))?
-                        .with_previous_keys(previous_encryption_keys.clone()),
+                        .with_previous_keys(previous_encryption_keys.clone())
+                        .with_key_changes(
+                            agent_chain::key_change_store::KeyChangeStore::new(
+                                config
+                                    .executor
+                                    .state_path
+                                    .parent()
+                                    .unwrap_or_else(|| std::path::Path::new("."))
+                                    .join("key-changes"),
+                            ),
+                        ),
                     ))
                 }
                 None => None,
             };
+            // ADR-053 OW1b: with the switch on, the log sources read grants and the directory through the
+            // spec's delivery, and the observer goes into the slot the executor was given.
+            if let (true, Some(verifier), Some(account)) =
+                (log_switch, chain_verifier.as_ref(), chain_account)
+            {
+                let Some(delivery) = delivery.clone() else {
+                    anyhow::bail!(
+                        "tenant logs: no delivery to read grants with (the start check should have refused this)"
+                    );
+                };
+                let sources = Arc::new(log_sources::ChainLogSources::new(
+                    Arc::clone(verifier),
+                    delivery,
+                    account,
+                    tokio::runtime::Handle::current(),
+                    config.chain.mailboxes.clone(),
+                    agent_chain::delivery::DeliveryOptions {
+                        allow_non_public_locators_dev: config.chain.allow_non_public_locators_dev,
+                        resolver: None,
+                        operator_ca: config.chain.mailbox_ca_bundles()?,
+                    },
+                    agent_chain::key_change_store::KeyChangeStore::new(
+                        config
+                            .executor
+                            .state_path
+                            .parent()
+                            .unwrap_or_else(|| std::path::Path::new("."))
+                            .join("key-changes"),
+                    ),
+                ));
+                let observer = Arc::new(log_wiring::build_observer(log_wiring::ObserverInputs {
+                    sources,
+                    docker: agent_executor::connect_docker()?,
+                    engine: Some(docker_for_resume.engine()),
+                    signer: Arc::new(identity_manager.composite_identity()?),
+                    ed25519_seed: identity_manager.ed25519_seed(),
+                    agent: account,
+                    base_dir: config.executor.state_path.with_file_name("tenant-logs"),
+                    runtime: tokio::runtime::Handle::current(),
+                    metrics: log_wiring::metrics_enabled_from_env(),
+                }));
+                // ADR-044 Amendment 10: a session whose key is replaced ends with that key's period, within a minute.
+                crate::log_observer::spawn_replaced_check(
+                    Arc::clone(&observer),
+                    std::time::Duration::from_secs(60),
+                );
+                log_late.set(observer);
+                // SG78: a container already running at this start is told again, and the observer
+                // gets it now; a remembered call is not told twice (the executor's own record decides).
+                docker_for_resume
+                    .resume_observer()
+                    .map_err(|error| anyhow::anyhow!("tenant logs: resume: {error:?}"))?;
+            }
             layer_delivery = delivery.clone();
             if let Some(factory) = image_layer_factory(
                 layer_delivery.clone(),
                 layer_verifier.clone(),
                 chain_account,
                 layer_seed,
+                allow_non_public_dev,
             ) {
                 let _ = layer_source_slot.set(factory);
             }
@@ -2058,6 +3250,40 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             } else {
                 info!("secret-sync: off (secret_sync.enabled is not set): no pass runs");
             }
+            // ADR-069 Amendment 5: the ingress pass, off unless OPENINFRA_AGENT_INGRESS_PORT_RANGE is set.
+            let ingress_state = config
+                .executor
+                .state_path
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            match ingress_glue::from_env(|k| env::var(k).ok(), &ingress_state) {
+                Ok(None) => {}
+                Ok(Some(cfg)) => match (delivery.clone(), sync_key.clone()) {
+                    (Some(ingress_delivery), Some(key)) => {
+                        // ADR-069 Amendment 6: the challenge answer needs the Agent's composite key.
+                        // Its chain reads are retried in the background, so they never end the Agent.
+                        ingress_glue::spawn(
+                            cfg,
+                            Arc::clone(verifier),
+                            ingress_delivery,
+                            Arc::clone(&local_state),
+                            key,
+                            previous_encryption_keys.clone(),
+                            account,
+                            ingress_glue::ChallengeSetup {
+                                composite: identity_manager.composite_identity()?,
+                                account,
+                            },
+                        )?
+                    }
+                    _ => warn!(
+                        "ingress: the port range is set, but this Agent has no encryption key or \
+                         delivery component: the ingress pass is not running"
+                    ),
+                },
+                Err(e) => anyhow::bail!("ingress: {e}"),
+            }
             // ADR-043 K5: the terminal-lease sweep stops containers through the
             // same executor the gRPC Stop uses.
             agent_chain::pull::PullWatcher::spawn_with_terminal_stop(
@@ -2081,6 +3307,9 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             );
         }
     }
+    // ADR-053 OW1b: with the switch on, the observer must be installed on every start path (SG79).
+    log_wiring::ensure_observer(log_switch, log_late.is_set())
+        .map_err(|reason| anyhow::anyhow!(reason))?;
     let (event_bus, mut events) = tokio::sync::mpsc::channel(100);
     let event_executor = Arc::clone(&executor);
 
@@ -2088,11 +3317,13 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         while let Some(event) = events.recv().await {
             match event {
                 AgentEvent::CmdDeploy { request, responder } => {
-                    let result = event_executor
-                        .deploy(request)
-                        .await
-                        .map_err(|e| e.to_string());
-                    let _ = responder.send(result);
+                    // The deployment's place is taken before the next event is handled, so a stop
+                    // behind it finds the workload. Its pull and start run in their own task, so a
+                    // slow pull does not hold up the events behind it (PQ1).
+                    let finish = Arc::clone(&event_executor).begin_deploy(request).await;
+                    tokio::spawn(async move {
+                        let _ = responder.send(finish.await);
+                    });
                 }
                 AgentEvent::CmdStop {
                     workload_id,
@@ -2128,6 +3359,13 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         )
         .await?;
     }
+    publish_signer_statement(
+        &config,
+        &identity_manager,
+        chain_verifier.clone(),
+        published_mailboxes.as_ref(),
+    )
+    .await?;
 
     let addr: SocketAddr = config.agent.listen_address.parse()?;
     let functions_settings = config.functions.clone();
@@ -2146,7 +3384,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     let publisher_key_path = config.security.key_path.clone();
     let publisher_state_path = config.executor.state_path.clone();
     let server = AgentGrpcServer {
-        config,
+        config: config.clone(),
         event_bus,
         identity_manager,
         inventory_manager,
@@ -2160,6 +3398,9 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         confirmations: confirmation_submitter.clone(),
         local_state: Arc::clone(&local_state),
         provider_events,
+        // With several Portal keys pinned, a stop names its lease; with key
+        // groups, a Portal acts on its account's leases only.
+        pinned_portals: authz::keys_view(dev, &portals),
     };
 
     // tonic's default per-message limit (4 MiB, both directions) predates
@@ -2274,11 +3515,13 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     match agent_core::endpoint_publisher::record_endpoint(&lease_endpoint) {
                         Err(error) => error!(%error, "lease records are NOT published: the advertised endpoint is refused"),
                         Ok(host_port) => {
-                            let seed = Ed25519IdentityManager::new(lease_key_path.clone())?.ed25519_seed();
-                            let pin = endpoint_publish::tls_key_pin(
-                                std::str::from_utf8(&certificate)
-                                    .map_err(|_| anyhow::anyhow!("the serving certificate is not PEM"))?,
-                            )?;
+                            let lease_identity = Ed25519IdentityManager::new(lease_key_path.clone())?;
+                            let seed = lease_identity.ed25519_seed();
+                            // CF17: the record names the Agent's composite key by its BLAKE2b-256 (ADR-050
+                            // short id), the key that signs the statement the gateway pins. The TLS key pin
+                            // above is the endpoint record's own key, not this one.
+                            let fingerprint = lease_identity.composite_identity()?.short_id();
+                            info!(fingerprint = %hex::encode(fingerprint), "lease record key fingerprint (BLAKE2b-256 of the composite public key)");
                             let store_path = PathBuf::from(format!(
                                 "{}-lease-signed-at",
                                 lease_state_path.display()
@@ -2286,7 +3529,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                             let inputs = lease_records::Inputs {
                                 account: chain_account.unwrap_or_default(),
                                 seed,
-                                key_fingerprint: pin,
+                                key_fingerprint: fingerprint,
                                 host_port,
                                 store_path,
                             };
@@ -2303,8 +3546,9 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             },
         }
         // A removed or added key applies without a restart.
-        authz::spawn_reload(portals.clone(), || {
-            Ok(load_trusted_config()?.control_plane.load_portal_keys()?)
+        let running = config.clone();
+        authz::spawn_reload(portals.clone(), move || {
+            authz::reread_portal_keys(&running, &load_trusted_config()?)
         });
         info!(%addr, portal_keys = portals.len(), "gRPC server listening with mandatory mTLS (pinned Portal keys and active Network Validator keys)");
         // One gate around the whole router: every registered service sits behind
@@ -2417,6 +3661,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                             layer_verifier.clone(),
                             chain_account,
                             layer_seed,
+                            allow_non_public_dev,
                         )
                         .and_then(|factory| function_image_fetch(records, factory))
                     })
@@ -2461,13 +3706,31 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                         >,
                     > = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
                     // FN20: the chain is read for housekeeping at most once per 15 s, bounded.
+                    // IL13: the sweep's own waiting and preparing sets, seen by the function release.
+                    {
+                        let view_waiting = Arc::clone(&waiting);
+                        let view_preparing = Arc::clone(&preparing);
+                        // IL55: both sets are read under both locks, in the sweep's order (waiting, then
+                        // preparing), so an entry moving between them is seen in one of the two.
+                        tie_queue.set_sweep_view(Arc::new(move |lease| {
+                            match (view_waiting.lock(), view_preparing.lock()) {
+                                (Ok(queued), Ok(in_progress)) => {
+                                    queued.contains_key(&lease) || in_progress.contains_key(&lease)
+                                }
+                                _ => true,
+                            }
+                        }));
+                    }
                     let mut last_housekeeping: u64 = 0;
                     // FN21: where the next refused-lease window starts, so every refusal is reached.
                     let mut refused_offset: usize = 0;
                     loop {
-                        let incoming = tie_queue.take();
-                        let preparing_now = preparing.lock().map(|p| p.clone()).unwrap_or_default();
+                        // IL55: the waiting lock is taken before the queue is emptied, so a delivery
+                        // is in the queue or in waiting at every moment a reader looks.
+                        let mut preparing_now = Default::default();
                         if let Ok(mut queued) = waiting.lock() {
+                            let incoming = tie_queue.take();
+                            preparing_now = preparing.lock().map(|p| p.clone()).unwrap_or_default();
                             agent_api::functionsweep::merge_delivery(
                                 &mut queued,
                                 &preparing_now,
@@ -2565,32 +3828,35 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                             }
                         }
                         loop {
+                            // A slot first, so a lease is never taken without one to run it.
+                            let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+                                break;
+                            };
                             // The function due first whose tenant is not already being prepared. A
-                            // function that is not due yet takes no place (FN14).
+                            // function that is not due yet takes no place (FN14). It leaves waiting and
+                            // enters preparing under the same locks (waiting, busy, preparing), so no
+                            // held lease is in neither set while it is taken (IL13).
                             let next = {
                                 let Ok(mut queued) = waiting.lock() else {
                                     break;
                                 };
                                 let Ok(in_flight) = busy.lock() else { break };
+                                let Ok(mut in_progress) = preparing.lock() else {
+                                    break;
+                                };
                                 let candidate = agent_api::functionsweep::next_due(
                                     &queued,
                                     &in_flight,
                                     agent_api::specdelivery::now_unix(),
                                 );
                                 candidate.and_then(|lease| {
-                                    queued.remove(&lease).map(|entry| (lease, entry))
+                                    queued.remove(&lease).map(|entry| {
+                                        in_progress.insert(lease, entry.declaration.clone());
+                                        (lease, entry)
+                                    })
                                 })
                             };
                             let Some((lease, entry)) = next else { break };
-                            let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
-                                if let Ok(mut queued) = waiting.lock() {
-                                    queued.entry(lease).or_insert(entry);
-                                }
-                                break;
-                            };
-                            if let Ok(mut in_progress) = preparing.lock() {
-                                in_progress.insert(lease, entry.declaration.clone());
-                            }
                             let task_preparing = Arc::clone(&preparing);
                             let tenant = entry.declaration.tenant;
                             if let (Some(t), Ok(mut in_flight)) = (tenant, busy.lock()) {
@@ -2600,9 +3866,11 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                             let task_busy = Arc::clone(&busy);
                             let chain = Arc::clone(&chain);
                             let service = Arc::clone(&tie_service);
+                            let service_after = Arc::clone(&tie_service);
                             let state = Arc::clone(&tie_state);
                             let fetch = Arc::clone(&tie_fetch);
                             let pull = Arc::clone(&tie_pull);
+                            let pull_after = Arc::clone(&tie_pull);
                             let confirm = tie_confirm.clone();
                             let release = Arc::clone(&tie_release);
                             let registry =
@@ -2679,6 +3947,18 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                                         error!(%error, lease, "preparing a function failed; it stays refused");
                                     }
                                 }
+                                // IL13 (the pull that ends after its release): the records are checked again
+                                // now, and the pulled reference is forgotten unless the sweep still wants it.
+                                let waiting_now = task_waiting
+                                    .lock()
+                                    .map(|queued| queued.contains_key(&lease))
+                                    .unwrap_or(true);
+                                if !agent_api::functionsweep::pull_still_wanted(
+                                    waiting_now,
+                                    service_after.contains(lease),
+                                ) {
+                                    pull_after.forget(lease).await;
+                                }
                             });
                         }
                         tie_queue.wait(std::time::Duration::from_secs(15)).await;
@@ -2739,6 +4019,8 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             layer = layer.with_shared_tenant_gate(gate.clone());
         }
         let router = tonic::transport::Server::builder()
+            .http2_keepalive_interval(Some(mtls::HTTP2_KEEPALIVE_INTERVAL))
+            .http2_keepalive_timeout(Some(mtls::HTTP2_KEEPALIVE_TIMEOUT))
             .layer(layer)
             .add_service(service);
         if tenant_listener_settings.enabled {
@@ -2779,18 +4061,44 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
 }
 
 async fn handle_join(dev: bool) -> Result<()> {
-    let config = load_config()?;
+    let mut failed = None;
+    // ADR-064 Amendment 2: each Portal is joined on its own and issues its own certificate.
+    for portal in load_config()?.control_plane.contacted_portals() {
+        if let Some(account) = portal {
+            println!("Joining the Portal of account {}", hex::encode(account));
+        }
+        if let Err(error) = join_with_state(dev, None, None, portal).await {
+            error!(%error, "join failed");
+            failed = Some(error);
+        }
+    }
+    failed.map_or(Ok(()), Err)
+}
+
+/// The join. A daemon that already holds the state open passes its handle in
+///: a second open is refused while that lock is held, and the issued
+/// leaf then goes into the daemon's own state, where the heartbeat reads it.
+async fn join_with_state(
+    dev: bool,
+    open_state: Option<&LocalState>,
+    daemon_chain: Option<Arc<dyn agent_chain::ChainVerifier>>,
+    portal: Option<[u8; 32]>,
+) -> Result<()> {
+    let mut config = load_config()?;
+    config.control_plane = config.control_plane.for_portal(portal);
     warn_if_unpaid(config.chain.chain_mode, "join");
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     // The bond step records the marker through one handle when it can get one
     // (issue #283 class: never two handles in one process). A running Agent
     // holding the directory does not stop the join from placing the bond.
-    let bond_access = open_bond_state_access(&config.executor.state_path);
-    anyhow::ensure!(
-        identity.acts_for().await?.is_none(),
-        "this Agent's key was rotated: joining a Control Plane with a rotated key is not supported \
-         yet (ADR-049 Amendment 6)"
-    );
+    let bond_access = match open_state {
+        Some(_) => BondStateAccess::HeldByAgent,
+        None => open_bond_state_access(&config.executor.state_path),
+    };
+    // A join the daemon runs gets the certificate and nothing else. It never
+    // registers, bonds or activates the provider, and it leaves the offer to the
+    // daemon's own loop: those are the operator's steps.
+    let certificate_only = open_state.is_some();
     let public_key = hex::decode(identity.get_public_key().await?)?;
     // ADR-050 stage 1: the composite Ed25519 + ML-DSA-65 identity built on
     // the same Ed25519 key (provider id unchanged). A Control Plane that
@@ -2837,7 +4145,8 @@ async fn handle_join(dev: bool) -> Result<()> {
     let ((channel, join_binding), join_index) =
         connect_control_plane_with_failover(&config, |url| {
             let join_identity = join_identity.clone();
-            async move { connect_control_plane_for_join(&url, dev, join_identity).await }
+            let settings = &config.control_plane;
+            async move { connect_control_plane_for_join(settings, &url, dev, join_identity).await }
         })
         .await?;
     record_endpoint_success(&config, join_index);
@@ -2882,8 +4191,62 @@ async fn handle_join(dev: bool) -> Result<()> {
         }
     };
 
+    // The join reads its genesis, key in force and counter from this Agent's own chain in every chain mode; the
+    // Control Plane's answer is never a source (formats §3). The verifier is built on first use inside the loop.
+    // A join that runs inside the daemon reuses the daemon's light client: a second one walks from genesis
+    // again, up to 600 s per try, while the heartbeat loop waits. A join with no daemon builds its own.
+    let mut join_chain: Option<Arc<dyn agent_chain::ChainVerifier>> = daemon_chain;
+    // The join always sends a TLS key (formats §3).
+    let join_tls_key = join_tls_public_key(bootstrap.as_ref())?;
+    let own_key: [u8; 32] = public_key
+        .as_slice()
+        .try_into()
+        .context("this Agent's public key is not 32 bytes")?;
+
+    // The whole join has one bound: every attempt's chain wait ends at this one deadline.
+    let join_deadline = tokio::time::Instant::now() + JOIN_CHAIN_READY_BOUND;
     let mut joined_response = None;
     for attempt in 1..=JOIN_MAX_ATTEMPTS {
+        // The genesis, key in force and counter come from this Agent's own chain, read for this attempt (formats §3). An
+        // unreachable chain is said plainly and retried on the join's backoff; it does not end the join by itself.
+        let (genesis, rotations) = match join_chain_inputs(
+            &mut join_chain,
+            &config,
+            account,
+            own_key,
+            join_deadline,
+        )
+        .await
+        {
+            Ok(values) => {
+                if bond_verifier.is_none() {
+                    bond_verifier = join_chain.clone();
+                }
+                values
+            }
+            Err(error) => {
+                if error.downcast_ref::<JoinRefusal>().is_some() {
+                    return Err(error);
+                }
+                warn!(
+                    attempt,
+                    %error,
+                    "the join cannot read this Agent's chain (genesis, key in force, counter): a join needs \
+                     a chain source, also in chain mode off; retrying on a bounded backoff"
+                );
+                if attempt == JOIN_MAX_ATTEMPTS {
+                    anyhow::bail!(
+                            "join did not complete after {JOIN_MAX_ATTEMPTS} attempts: this Agent's \
+                             chain could not be read ({error}); check that the chain node is reachable \
+                             and that the chain settings in config.yaml are right"
+                        );
+                }
+                let backoff = (JOIN_RETRY_BASE_BACKOFF * 2u32.saturating_pow(attempt as u32 - 1))
+                    .min(JOIN_RETRY_MAX_BACKOFF);
+                tokio::time::sleep(backoff).await;
+                continue;
+            }
+        };
         let mut begin_request = tonic::Request::new(controlplanev1::BeginJoinRequest {
             request_id: Uuid::new_v4().to_string(),
             public_key: public_key.clone(),
@@ -2891,16 +4254,52 @@ async fn handle_join(dev: bool) -> Result<()> {
             agent_version: config.agent.agent_version.clone(),
             agent_endpoint: config.agent.advertised_endpoint.clone(),
             composite_public_key: composite_identity.public_key(),
+            account: account.to_vec(),
+            rotations,
+            join_version: JOIN_VERSION,
         });
         begin_request.set_timeout(Duration::from_secs(10));
         let challenge = match client.begin_join(begin_request).await {
             Ok(response) => response.into_inner(),
+            Err(status) if is_passing_join_fault(&status) => {
+                warn!(attempt, %status, "join: the Control Plane asked for a retry; retrying on a bounded backoff");
+                if attempt == JOIN_MAX_ATTEMPTS {
+                    anyhow::bail!(
+                        "join did not complete after {JOIN_MAX_ATTEMPTS} attempts: the Control Plane kept asking \
+                         for a retry ({status})"
+                    );
+                }
+                let backoff = (JOIN_RETRY_BASE_BACKOFF * 2u32.saturating_pow(attempt as u32 - 1))
+                    .min(JOIN_RETRY_MAX_BACKOFF);
+                tokio::time::sleep(backoff).await;
+                continue;
+            }
             Err(status) => return Err(status.into()),
         };
+        // The genesis the Control Plane names must be this Agent's own chain's. An answer naming another chain is never used.
+        if !challenge.chain_genesis.is_empty()
+            && challenge.chain_genesis.as_slice() != genesis.as_slice()
+        {
+            return Err(JoinRefusal(format!(
+                "this Control Plane follows another chain: its genesis {} is not this Agent's {}; the join is stopped",
+                hex::encode(&challenge.chain_genesis),
+                hex::encode(genesis)
+            ))
+            .into());
+        }
 
-        let mut signed = Vec::with_capacity(JOIN_DOMAIN.len() + challenge.challenge_nonce.len());
-        signed.extend_from_slice(JOIN_DOMAIN);
-        signed.extend_from_slice(&challenge.challenge_nonce);
+        let tls_public_key = join_tls_key.to_vec();
+        let composite_public_key = composite_identity.public_key();
+        let signed = join_message_v2(JoinMessageFields {
+            genesis: &genesis,
+            nonce: &challenge.challenge_nonce,
+            account: &account,
+            public_key: &own_key,
+            rotations,
+            composite_public_key: &composite_public_key,
+            tls_public_key: &tls_public_key,
+            agent_endpoint: &config.agent.advertised_endpoint,
+        })?;
         let signature = identity.sign(&signed).await?;
         // The exporter value is read after BeginJoin, so the connection it
         // belongs to is the one that carried BeginJoin and will carry CompleteJoin.
@@ -2909,6 +4308,7 @@ async fn handle_join(dev: bool) -> Result<()> {
             &signed,
             join_binding.as_ref().and_then(|cell| cell.get()),
             challenge.tls_channel_binding_supported,
+            !config.control_plane.portals.is_empty(),
         )?;
 
         let mut complete_request = tonic::Request::new(controlplanev1::CompleteJoinRequest {
@@ -2918,10 +4318,7 @@ async fn handle_join(dev: bool) -> Result<()> {
             composite_signature,
             tls_channel_binding,
             capabilities: Some(resource_capability(&config, &inventory)),
-            tls_public_key: bootstrap
-                .as_ref()
-                .map(|keypair| keypair.public_key_raw.to_vec())
-                .unwrap_or_default(),
+            tls_public_key: join_tls_key.to_vec(),
         });
         // Registration may span multiple manually sealed blocks before finality.
         complete_request.set_timeout(Duration::from_secs(30));
@@ -2931,6 +4328,7 @@ async fn handle_join(dev: bool) -> Result<()> {
                 break;
             }
             Err(status) if is_registration_self_service_precondition(&status) => {
+                stop_at_operator_step(certificate_only, "registration", &status)?;
                 // ADR-049 stage D (issue #337): the Control Plane no longer
                 // registers a provider on its behalf. Submit the Agent's own
                 // register_provider, then retry the join (which then verifies,
@@ -2983,6 +4381,7 @@ async fn handle_join(dev: bool) -> Result<()> {
                 tokio::time::sleep(backoff).await;
             }
             Err(status) if is_verification_governed_precondition(&status) => {
+                stop_at_operator_step(certificate_only, "verification", &status)?;
                 // ADR-049 Amendment 3: the validators verify the provider
                 // through a governance proposal; there is nothing for the
                 // Agent to submit. Wait on a bounded backoff and retry.
@@ -3005,6 +4404,7 @@ async fn handle_join(dev: bool) -> Result<()> {
                 tokio::time::sleep(backoff).await;
             }
             Err(status) if is_activation_bond_precondition(&status) => {
+                stop_at_operator_step(certificate_only, "bond", &status)?;
                 warn!(
                     attempt,
                     %status,
@@ -3091,6 +4491,7 @@ async fn handle_join(dev: bool) -> Result<()> {
                 tokio::time::sleep(backoff).await;
             }
             Err(status) if is_activation_self_service_precondition(&status) => {
+                stop_at_operator_step(certificate_only, "activation", &status)?;
                 // ADR-049 stage C (issue #401): the Control Plane registered,
                 // verified and saw the bond, but only the provider's OWN
                 // activate() can make it Active. Submit it with the Agent's
@@ -3140,6 +4541,18 @@ async fn handle_join(dev: bool) -> Result<()> {
                     .min(JOIN_RETRY_MAX_BACKOFF);
                 tokio::time::sleep(backoff).await;
             }
+            Err(status) if is_passing_join_fault(&status) => {
+                warn!(attempt, %status, "join: the Control Plane asked for a retry; retrying on a bounded backoff");
+                if attempt == JOIN_MAX_ATTEMPTS {
+                    anyhow::bail!(
+                        "join did not complete after {JOIN_MAX_ATTEMPTS} attempts: the Control Plane kept asking \
+                         for a retry ({status})"
+                    );
+                }
+                let backoff = (JOIN_RETRY_BASE_BACKOFF * 2u32.saturating_pow(attempt as u32 - 1))
+                    .min(JOIN_RETRY_MAX_BACKOFF);
+                tokio::time::sleep(backoff).await;
+            }
             Err(status) => return Err(status.into()),
         }
     }
@@ -3151,7 +4564,21 @@ async fn handle_join(dev: bool) -> Result<()> {
     if joined.status != sharedv1::NodeStatus::Active as i32 {
         anyhow::bail!("Control Plane returned non-active provider status")
     }
-    record_provider_id(std::path::Path::new("config.yaml"), &joined.provider_id)?;
+    if bootstrap.is_some() && joined.certificate_pem.is_empty() {
+        anyhow::bail!(
+            "the Control Plane issued no certificate for this enrolling Agent: it has no certificate authority \
+             (CA_KEY_FILE), so nothing was stored; ask the operator to configure the Control Plane's CA, then run join again"
+        );
+    }
+    // The answer is checked before anything is written: the id, and a certificate this Agent would store.
+    store_join_answer(
+        std::path::Path::new("config.yaml"),
+        &account,
+        &join_tls_key,
+        &joined.provider_id,
+        &joined.certificate_pem,
+        bootstrap.is_some(),
+    )?;
 
     // ADR-027 §2/§5: persist the issued leaf identity so heartbeat/start
     // use it instead of any static TLS_CERT_FILE from here on, and so the
@@ -3170,56 +4597,57 @@ async fn handle_join(dev: bool) -> Result<()> {
         let serial = pki::leaf_certificate_serial(&joined.certificate_pem)?;
         // The leaf certificate is the join's own write: it reuses the bond step's
         // handle when there is one, and otherwise opens the state as before.
-        let state = match bond_access {
-            BondStateAccess::Writer(state) => *state,
-            _ => LocalState::open_bounded(&config.executor.state_path)?,
+        let owned_state;
+        let state: &LocalState = match (open_state, bond_access) {
+            (Some(state), _) => state,
+            (None, BondStateAccess::Writer(state)) => {
+                owned_state = *state;
+                &owned_state
+            }
+            (None, _) => {
+                owned_state = LocalState::open_bounded(&config.executor.state_path)?;
+                &owned_state
+            }
         };
-        state.store_leaf_certificate(&LeafCertificate {
-            private_key_pem: keypair.private_key_pem.clone(),
-            certificate_pem: joined.certificate_pem.clone(),
-            serial,
-            expires_at_unix,
-        })?;
+        state.store_leaf_certificate_of(
+            portal,
+            &LeafCertificate {
+                private_key_pem: keypair.private_key_pem.clone(),
+                certificate_pem: joined.certificate_pem.clone(),
+                serial,
+                expires_at_unix,
+            },
+        )?;
         info!("mTLS leaf certificate issued and persisted (ADR-027 enrollment)");
     }
 
     // ADR-049 §2 (issue #337): the Control Plane no longer publishes offers, so
     // a provider that just became Active publishes its own right away -- the
-    // join's one-shot, best effort (never fails the join), covering Agents in
-    // `chain_mode: off` that run no offer loop. The daemon's loop in
+    // join's one-shot, best effort (never fails the join). The daemon's loop in
     // verify/pull modes keeps the offer in sync afterwards.
-    if !bond_verifier_unavailable {
+    if config.chain.chain_mode == agent_core::ChainMode::Off {
+        info!("chain_mode off: the join publishes no offer (ADR-044 Amendment 8)");
+    } else if !agent_core::pause::takes_work(&config.executor.state_path) {
+        info!("paused by the operator: the join publishes no offer");
+    } else if certificate_only {
+        info!("the automatic join leaves the offer to the daemon's own loop");
+    } else if let Err(error) = probe_image::ensure(&config.executor.isolation_probe_image).await {
+        warn!(
+            %error,
+            "the join publishes no offer: this host cannot start a workload yet; the verify/pull-mode \
+             daemon publishes it once it can"
+        );
+    } else if !bond_verifier_unavailable {
         ensure_join_verifier(&config, &mut bond_verifier, &mut bond_verifier_unavailable).await;
         if let Some(verifier) = bond_verifier.as_ref() {
             let desired = inventory_offer(&config, &inventory);
-            // announce, then declare attributes, then a confirming read.
-            for _ in 0..3 {
-                match agent_chain::offer::offer_once(
-                    &**verifier,
-                    &identity,
-                    &account,
-                    &desired,
-                    &agent_chain::submit::SubmitTiming::default(),
-                )
-                .await
-                {
-                    Ok(agent_chain::offer::OfferOutcome::Published(step)) => {
-                        info!(?step, "join offer step landed (ADR-049 §2)");
-                    }
-                    Ok(outcome) => {
-                        info!(?outcome, "join offer step: nothing more to publish");
-                        break;
-                    }
-                    Err(error) => {
-                        warn!(
-                            %error,
-                            "DEGRADED: the join's offer step did not publish this \
-                             provider's on-chain offer; a verify/pull-mode daemon \
-                             publishes it, or re-run join"
-                        );
-                        break;
-                    }
-                }
+            if let Err(error) = publish_offer(&**verifier, &identity, &account, &desired).await {
+                warn!(
+                    %error,
+                    "DEGRADED: the join's offer step did not publish this \
+                     provider's on-chain offer; a verify/pull-mode daemon \
+                     publishes it, or re-run join"
+                );
             }
         }
     }
@@ -3242,6 +4670,160 @@ async fn handle_join(dev: bool) -> Result<()> {
 /// this amendment), never to a wrong bond -- the safe direction. The match
 /// is case-insensitive on "bond" under `FailedPrecondition`, the one
 /// CompleteJoin error class that carries it.
+/// The Control Plane's "try again" answers. They are passing faults (a head older than a stored read, a concurrent
+/// write, the registrar, places per address, a deadline), so the join retries them. Everything else stays final.
+fn is_passing_join_fault(status: &tonic::Status) -> bool {
+    matches!(
+        status.code(),
+        tonic::Code::Unavailable
+            | tonic::Code::ResourceExhausted
+            | tonic::Code::DeadlineExceeded
+            | tonic::Code::Aborted
+            // tonic reports the Agent's own call timeout as Cancelled, and a
+            // reply it cannot classify as Unknown; both are transport-side
+            // faults, not the Control Plane's answer.
+            | tonic::Code::Cancelled
+            | tonic::Code::Unknown
+    )
+}
+
+/// The trailer the Control Plane sends with a refusal the Agent acts on by itself
+///: the certificate is not on record, or was issued before a key rotation.
+const JOIN_AGAIN_TRAILER: &str = "openinfra-refusal";
+const JOIN_AGAIN_VALUE: &str = "join-again";
+
+/// This Agent's own leaf certificate has run out by its own clock. The TLS handshake then fails with no answer
+/// from the Control Plane, so no trailer can come back: the Agent joins again by itself, on the same waits as a refusal.
+#[derive(Debug)]
+struct LeafExpired;
+
+impl std::fmt::Display for LeafExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "this Agent's certificate has expired on its own clock")
+    }
+}
+
+impl std::error::Error for LeafExpired {}
+
+/// Whether the stored leaf has run out by this Agent's own clock. Nothing stored, or a leaf that cannot be read,
+/// is left to the heartbeat, which reports it as it does now.
+fn leaf_expired_on_this_clock(state: &LocalState, portal: Option<[u8; 32]>) -> bool {
+    let Ok(Some(leaf)) = state.leaf_certificate_of(portal) else {
+        return false;
+    };
+    let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        return false;
+    };
+    pki::leaf_expired(&leaf.certificate_pem, now.as_secs() as i64).unwrap_or(false)
+}
+
+/// Whether the stored leaf is used at all: not by a --dev Agent, and not by one that has TLS_CERT_FILE set.
+fn stored_leaf_is_used(dev: bool, tls_cert_file_set: bool) -> bool {
+    !dev && !tls_cert_file_set
+}
+
+/// The Control Plane's refusal text for a certificate issued before a key rotation (the Control Plane's pki registry).
+const PRE_ROTATION_REFUSAL: &str = "issued before a key rotation";
+
+/// What a failed heartbeat makes this Agent do about its certificate.
+#[derive(Debug, PartialEq, Eq)]
+enum RejoinAction {
+    /// Join again by itself: the stored certificate is what the Control Plane refused, and the join stores a new one.
+    JoinAgain,
+    /// TLS_CERT_FILE is set, so a join stores no new certificate, and the next heartbeat presents the refused one again: joining
+    /// again cannot cure a refusal for a certificate issued before a key rotation. The operator must change the setting.
+    RefuseStaticIdentity,
+    /// Nothing to do about the certificate (a transport fault, or a refusal this Agent does not act on by itself).
+    None,
+}
+
+/// What the operator is told when a join cannot cure the refusal because TLS_CERT_FILE is set. A certificate that an earlier
+/// join stored is presented before the one of TLS_CERT_FILE (`control_plane_client_identity`), so the text names the right one.
+fn static_identity_advice(state: &LocalState, portal: Option<[u8; 32]>) -> String {
+    let presented = match state.leaf_certificate_of(portal) {
+        Ok(Some(_)) => "the certificate that an earlier join stored, not the one of TLS_CERT_FILE",
+        _ => "the certificate of TLS_CERT_FILE",
+    };
+    format!(
+        "the Control Plane refuses this Agent's certificate. This Agent presents {presented}, and a join stores no new \
+         certificate while TLS_CERT_FILE is set, so the Agent cannot recover by itself. Unset TLS_CERT_FILE and TLS_KEY_FILE \
+         in this Agent's environment and restart it: it then joins again and presents the certificate it stores. Its \
+         containers keep running, and its heartbeats go on."
+    )
+}
+
+/// Decides the rejoin for one failed heartbeat. The provider's configured identity is never replaced by another one.
+fn rejoin_action(static_identity: bool, error: &anyhow::Error) -> RejoinAction {
+    if static_identity && refused_before_rotation(error) {
+        return RejoinAction::RefuseStaticIdentity;
+    }
+    if asks_to_join_again(error) {
+        return RejoinAction::JoinAgain;
+    }
+    RejoinAction::None
+}
+
+/// Whether the Control Plane refused this Agent's certificate because it was issued before a key rotation.
+fn refused_before_rotation(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<tonic::Status>().is_some_and(|status| {
+        status
+            .metadata()
+            .get(JOIN_AGAIN_TRAILER)
+            .and_then(|value| value.to_str().ok())
+            == Some(JOIN_AGAIN_VALUE)
+            && status.message().contains(PRE_ROTATION_REFUSAL)
+    })
+}
+
+/// Whether a failed heartbeat asks this Agent to join again by itself: a refusal the Control Plane marked with its
+/// trailer, or the Agent's own expired leaf.
+fn asks_to_join_again(error: &anyhow::Error) -> bool {
+    if error.downcast_ref::<LeafExpired>().is_some() {
+        return true;
+    }
+    error.downcast_ref::<tonic::Status>().is_some_and(|status| {
+        status
+            .metadata()
+            .get(JOIN_AGAIN_TRAILER)
+            .and_then(|value| value.to_str().ok())
+            == Some(JOIN_AGAIN_VALUE)
+    })
+}
+
+/// Stops a join the daemon runs at an operator step: registration, bond,
+/// verification or activation. Only the operator's own join may place those;
+/// the automatic join reports the reason and submits nothing.
+fn stop_at_operator_step(certificate_only: bool, step: &str, status: &tonic::Status) -> Result<()> {
+    if certificate_only {
+        anyhow::bail!(
+            "the automatic join stops at the {step} step, which only the operator's join may run \
+             (run `openinfra-agent join` by hand): {status}"
+        );
+    }
+    Ok(())
+}
+
+const REJOIN_BASE_DELAY: Duration = Duration::from_secs(5);
+const REJOIN_MAX_DELAY: Duration = Duration::from_secs(600);
+
+/// The wait before the Agent's n-th join again (n counts from 0). It doubles
+/// from 5 s up to 10 min; `jitter` in [0, 1] takes between half of that wait and
+/// all of it, so Agents refused together do not all join at the same moment.
+fn rejoin_delay(attempt: u32, jitter: f64) -> Duration {
+    let ceiling = REJOIN_BASE_DELAY
+        .saturating_mul(1u32 << attempt.min(16))
+        .min(REJOIN_MAX_DELAY);
+    ceiling.mul_f64(0.5 + 0.5 * jitter.clamp(0.0, 1.0))
+}
+
+/// A uniform value in [0, 1] from a fresh random UUID.
+fn jitter_fraction() -> f64 {
+    let bytes = *uuid::Uuid::new_v4().as_bytes();
+    let mut head = [0u8; 8];
+    head.copy_from_slice(&bytes[..8]);
+    u64::from_le_bytes(head) as f64 / u64::MAX as f64
+}
+
 fn is_activation_bond_precondition(status: &tonic::Status) -> bool {
     status.code() == tonic::Code::FailedPrecondition
         && status.message().to_ascii_lowercase().contains("bond")
@@ -3249,6 +4831,22 @@ fn is_activation_bond_precondition(status: &tonic::Status) -> bool {
 
 /// What this Agent publishes as its on-chain offer, from its host inventory and
 /// zone (ADR-049 §2): shared by the daemon's offer loop and the join's one-shot.
+/// the offer is read at each pass, since the VM backend may start after the Agent did.
+fn offer_reader(
+    config: &AgentConfig,
+    inventory: &agent_inventory::SystemResources,
+) -> impl Fn() -> agent_chain::offer::DesiredOffer + Send + 'static {
+    // Everything but the VM backend's state is fixed for the Agent's life.
+    let base = inventory_offer(config, inventory);
+    let vm_capable = inventory.virtualization_capable && config.executor.vm_enabled;
+    move || {
+        let mut offer = base.clone();
+        offer.virtualization_capable =
+            vm_capable && VM_BACKEND_UP.load(std::sync::atomic::Ordering::SeqCst);
+        offer
+    }
+}
+
 fn inventory_offer(
     config: &AgentConfig,
     inventory: &agent_inventory::SystemResources,
@@ -3258,7 +4856,10 @@ fn inventory_offer(
         inventory.total_memory_mb,
         inventory.total_storage_gb,
         &config.agent.zone,
-        inventory.virtualization_capable,
+        // a VM-capable offer needs the VM option too; the KVM probe alone is not that.
+        inventory.virtualization_capable
+            && config.executor.vm_enabled
+            && VM_BACKEND_UP.load(std::sync::atomic::Ordering::SeqCst),
     );
     // Offer GPUs only if this Agent would actually pass them through.
     if !config.executor.gpu_passthrough {
@@ -3341,6 +4942,185 @@ async fn ensure_join_verifier(
     }
 }
 
+/// The TLS public key the join sends (formats §3): an enrolling Agent's bootstrap key, the key of the static certificate
+/// of a TLS_CERT_FILE Agent, or, in development, a key made at start that no connection uses.
+fn join_tls_public_key(bootstrap: Option<&pki::FreshKeypair>) -> Result<[u8; 32]> {
+    if let Some(keypair) = bootstrap {
+        return Ok(keypair.public_key_raw);
+    }
+    match env::var("TLS_CERT_FILE") {
+        Ok(path) => {
+            let pem =
+                fs::read(&path).with_context(|| format!("TLS_CERT_FILE {path} cannot be read"))?;
+            let chain = mtls::load_cert_chain(&pem)?;
+            let leaf = chain
+                .first()
+                .context("TLS_CERT_FILE holds no certificate")?;
+            mtls::extract_ed25519_raw_public_key(leaf.as_ref()).context(
+                "the static certificate's key is not Ed25519: the join needs its public key",
+            )
+        }
+        Err(_) => Ok(pki::generate_leaf_keypair()?.public_key_raw),
+    }
+}
+
+/// The genesis this join signs for, and the counter the chain shows for the account, from this Agent's own chain. The
+/// verifier is built on first use, and dropped after any failure so the next attempt builds a fresh one.
+async fn join_chain_inputs(
+    slot: &mut Option<Arc<dyn agent_chain::ChainVerifier>>,
+    config: &AgentConfig,
+    account: [u8; 32],
+    own_key: [u8; 32],
+    join_deadline: tokio::time::Instant,
+) -> Result<([u8; 32], u64)> {
+    // One client serves the whole join and is kept over errors: a light client walks from genesis at each start, so a new
+    // one would begin again at zero. Only a client that could not be built is built again.
+    if slot.is_none() {
+        let built = agent_chain::build_verifier_any_mode(&config.chain)
+            .await
+            .map_err(|error| match error {
+                agent_chain::ChainError::ChainSpec(_) | agent_chain::ChainError::Source(_) => {
+                    anyhow::Error::new(JoinRefusal(format!(
+                        "this Agent's chain source cannot be built, and waiting cannot change that: {error}"
+                    )))
+                }
+                other => anyhow::Error::from(other),
+            })?;
+        *slot = Some(built);
+    }
+    let verifier = slot
+        .clone()
+        .context("the join's chain verifier was not built")?;
+    // A client that is still syncing is waited for, so a head that is still behind is never read as the present one.
+    // readiness() alone does not prove that: a client at genesis can pass it, so the finalized head's own clock must be
+    // close to this one as well. Only after the bound does the join refuse.
+    let remaining = join_deadline.saturating_duration_since(tokio::time::Instant::now());
+    wait_until_ready(
+        || {
+            join_probe(chain_caught_up(verifier.as_ref()), async {
+                verifier.readiness().await.map_err(anyhow::Error::from)
+            })
+        },
+        remaining,
+        Duration::from_secs(5),
+        chain_refusal,
+    )
+    .await?;
+    let genesis = verifier.signing_genesis_hash().await?;
+    let rotations = read_join_rotations(verifier.as_ref(), account, own_key).await?;
+    Ok((genesis, rotations))
+}
+
+/// One readiness probe of the join, in the order the refusal rule needs: the finalized head's clock first, and the
+/// readiness only after it. A version mismatch read from a head that is still behind is therefore waited for, and it is
+/// final only on a probe whose clock check passed.
+async fn join_probe<C, R>(clock: C, readiness: R) -> Result<()>
+where
+    C: std::future::Future<Output = Result<()>>,
+    R: std::future::Future<Output = Result<()>>,
+{
+    clock.await?;
+    readiness.await?;
+    Ok(())
+}
+
+/// The finalized head's `Timestamp::Now` must be no more than `JOIN_MAX_CHAIN_LAG` behind this clock. A block time that far
+/// behind means the client has not caught up, whatever its readiness says.
+async fn chain_caught_up(verifier: &dyn agent_chain::ChainVerifier) -> Result<()> {
+    let bytes = verifier
+        .read_storage_finalized(&agent_chain::codec::timestamp_now_storage_key())
+        .await?
+        .context("Timestamp::Now has no value at the finalized head")?;
+    let chain_ms = agent_chain::codec::decode_timestamp_now(&bytes)?;
+    let local_ms = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis(),
+    )?;
+    check_chain_clock(chain_ms, local_ms)
+}
+
+/// Pure form of the clock check in `chain_caught_up`: both times in milliseconds since the Unix epoch.
+fn check_chain_clock(chain_ms: u64, local_ms: u64) -> Result<()> {
+    let behind_ms = local_ms.saturating_sub(chain_ms);
+    anyhow::ensure!(
+        u128::from(behind_ms) <= JOIN_MAX_CHAIN_LAG.as_millis(),
+        "the finalized head is {} s behind this clock: the chain is still catching up",
+        behind_ms / 1000
+    );
+    Ok(())
+}
+
+/// How long one join waits for its chain to be ready (a light client's first sync takes minutes).
+const JOIN_CHAIN_READY_BOUND: Duration = Duration::from_secs(600);
+
+/// How far the finalized head's clock may trail this one before the join waits for the chain to catch up.
+const JOIN_MAX_CHAIN_LAG: Duration = Duration::from_secs(300);
+
+/// A refusal that ends the join at once, with its own words: a key the chain has replaced, or a Control Plane that follows
+/// another chain. Retrying cannot change either.
+#[derive(Debug)]
+struct JoinRefusal(String);
+
+impl std::fmt::Display for JoinRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for JoinRefusal {}
+
+/// A readiness failure that waiting cannot change ends the join at once: a runtime version this Agent was not built
+/// for, or an eclipse refusal. Other failures (no finalized head yet, a head that lags or stalls) are waited for.
+fn chain_refusal(error: &anyhow::Error) -> Option<anyhow::Error> {
+    let fatal = matches!(
+        error.downcast_ref::<agent_chain::ChainError>(),
+        Some(agent_chain::ChainError::Readiness(
+            agent_chain::verifier::ReadinessRefusal::SpecVersionMismatch { .. }
+                | agent_chain::verifier::ReadinessRefusal::TransactionVersionMismatch { .. }
+                | agent_chain::verifier::ReadinessRefusal::EclipseRisk { .. },
+        ))
+    );
+    fatal.then(|| {
+        anyhow::Error::new(JoinRefusal(format!(
+            "this Agent's chain cannot serve the join, and waiting cannot change that: {error}"
+        )))
+    })
+}
+
+/// Polls `probe` until it succeeds, every `interval`, for at most `bound`. Each failure is reported with its own words.
+async fn wait_until_ready<F, Fut, E>(
+    mut probe: F,
+    bound: Duration,
+    interval: Duration,
+    refusal: impl Fn(&E) -> Option<anyhow::Error>,
+) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<(), E>>,
+    E: std::fmt::Display,
+{
+    let deadline = tokio::time::Instant::now() + bound;
+    loop {
+        match probe().await {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                if let Some(refused) = refusal(&error) {
+                    return Err(refused);
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    anyhow::bail!(
+                        "this Agent's chain is not ready after {} s: {error}",
+                        bound.as_secs()
+                    );
+                }
+                info!(%error, "join: this Agent's chain is not ready yet; the join waits for it");
+                tokio::time::sleep(interval).await;
+            }
+        }
+    }
+}
+
 /// ADR-053 Amendment 4: signs the provider's key statement with the local
 /// composite identity, bound to the given genesis.
 fn parse_genesis(genesis_hex: &str) -> Result<[u8; 32]> {
@@ -3365,12 +5145,113 @@ fn handle_confirm_chain(genesis_hex: &str) -> Result<()> {
     Ok(())
 }
 
-fn handle_provider_key_statement(genesis_hex: &str, out: Option<&std::path::Path>) -> Result<()> {
+/// Only a volume that has no account takes one.
+fn give_volume_account(
+    state_path: &std::path::Path,
+    volume_id: &str,
+    account: [u8; 32],
+) -> Result<()> {
+    if volume_id.len() != 36 || uuid::Uuid::parse_str(volume_id).is_err() {
+        anyhow::bail!("--volume-id must be a UUID");
+    }
+    let state = LocalState::open(state_path).map_err(|error| {
+        anyhow::anyhow!("could not open the Agent's state (is the Agent stopped?): {error}")
+    })?;
+    let name = agent_core::local_state::docker_volume_name(volume_id);
+    if !state.claim_volume(&name, account)? {
+        anyhow::bail!("{name} already belongs to another account");
+    }
+    Ok(())
+}
+
+fn parse_hex32(flag: &str, value: &str) -> Result<[u8; 32]> {
+    let bytes = hex::decode(value.trim_start_matches("0x"))
+        .map_err(|error| anyhow::anyhow!("{flag} is not hex: {error}"))?;
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("{flag} must be 32 bytes"))
+}
+
+/// ADR-084 amendment 1: the replica certificate, written offline. The identity signs
+/// it with its present key; the account is the one the certificate names.
+/// QG45: a certificate names only this provider's own account, the one the identity
+/// acts for. Another account would be a certificate the producer refuses.
+fn ensure_certificate_account(own: [u8; 32], account: [u8; 32]) -> Result<()> {
+    if own != account {
+        anyhow::bail!("--account-hex is not this provider's account; a certificate names only its own account");
+    }
+    Ok(())
+}
+
+/// QG46: a certificate may not start more than five minutes ahead of now, so a stolen
+/// set of files cannot hold a run of later weeks.
+fn resolve_issued_at(requested: Option<u64>, now: u64) -> Result<u64> {
+    let issued = requested.unwrap_or(now);
+    if issued > now + 300 {
+        anyhow::bail!("--issued-at is more than five minutes ahead of now");
+    }
+    Ok(issued)
+}
+
+async fn handle_replica_certificate(
+    genesis_hex: &str,
+    account_hex: &str,
+    node_key_hex: &str,
+    issued_at: Option<u64>,
+    not_after: u64,
+    out: &std::path::Path,
+) -> Result<()> {
+    let config = load_config()?;
+    let genesis = parse_hex32("--genesis-hex", genesis_hex)?;
+    let account = parse_hex32("--account-hex", account_hex)?;
+    let node_key = parse_hex32("--node-key-hex", node_key_hex)?;
+    let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
+    ensure_certificate_account(identity.account().await?, account)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let issued_at = resolve_issued_at(issued_at, now)?;
+    let cert = agent_core::queue_replica_cert::issue(
+        &identity, account, genesis, node_key, issued_at, not_after,
+    )?;
+    let file = agent_core::queue_replica_cert::CertificateFile::from(&cert);
+    let mut body = serde_json::to_vec_pretty(&file)?;
+    body.push(b'\n');
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut handle = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(out)
+        .map_err(|error| anyhow::anyhow!("write {}: {error}", out.display()))?;
+    handle.write_all(&body)?;
+    handle.sync_all()?;
+    println!("wrote the replica certificate to {}", out.display());
+    Ok(())
+}
+
+async fn handle_provider_key_statement(
+    genesis_hex: &str,
+    out: Option<&std::path::Path>,
+) -> Result<()> {
     let config = load_config()?;
     let genesis = parse_genesis(genesis_hex)?;
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     let key = identity.composite_identity()?;
-    let statement = agent_core::provider_key_statement::sign_statement(&key, &genesis)?;
+    // Version 2 binds the account and the counter, both read with the key in force at one finalized head.
+    let chain = agent_chain::build_verifier_any_mode(&config.chain).await?;
+    if chain.signing_genesis_hash().await? != genesis {
+        anyhow::bail!("the genesis hash given is not this chain's genesis hash");
+    }
+    let account = chain_account_from_identity(&identity).await?;
+    let own: [u8; 32] = key.public_key()[..32].try_into()?;
+    let (present, rotations) = agent_chain::rotation::key_in_force(&*chain, &account).await?;
+    if present != own {
+        anyhow::bail!("this Agent's key is not the key in force for its account on this chain, so it cannot make a statement");
+    }
+    let statement =
+        agent_core::provider_key_statement::sign_statement_v2(&key, &genesis, &account, rotations)?;
     match out {
         Some(path) => {
             use std::io::Write;
@@ -3396,7 +5277,18 @@ async fn handle_heartbeat(dev: bool) -> Result<()> {
     // A one-shot `heartbeat` CLI invocation has no running mTLS server to
     // update, so this allowlist handle is discarded after the call; it
     // only matters to the long-running loop `handle_start` spawns.
-    report_heartbeat_with_state(&config, dev, &state, &ValidatorAllowlist::new()).await
+    let mut failed = None;
+    for portal in config.control_plane.contacted_portals() {
+        let mut link = config.clone();
+        link.control_plane = config.control_plane.for_portal(portal);
+        if let Err(error) =
+            report_heartbeat_with_state(&link, dev, &state, &ValidatorAllowlist::new()).await
+        {
+            error!(%error, "heartbeat failed");
+            failed = Some(error);
+        }
+    }
+    failed.map_or(Ok(()), Err)
 }
 
 async fn report_heartbeat_with_state(
@@ -3413,6 +5305,36 @@ async fn report_heartbeat_with_state(
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     let inventory = storage::host_inventory(&InventoryManager::new(), config)?;
     let sequence = state.next_heartbeat_sequence()?;
+    // ADR-027 §3: present the persisted Control-Plane-issued leaf
+    // certificate once enrolled, instead of the static TLS_CERT_FILE
+    // identity every earlier Agent still falls back to.
+    let identity_override =
+        control_plane_client_identity(state, config.control_plane.sole_portal())?;
+    if let (Some(account), None) = (config.control_plane.sole_portal(), &identity_override) {
+        anyhow::ensure!(
+            env::var("TLS_CERT_FILE").is_ok(),
+            "no certificate for the Portal of account {}: stop the Agent and run `openinfra-agent join`",
+            hex::encode(account)
+        );
+    }
+    // Connected before the payload is built: what it lists depends on whose
+    // address answers (ADR-064 Amendment 2).
+    let (channel, index) =
+        connect_control_plane_with_failover(config, |url| {
+            let identity_override = identity_override.clone();
+            let settings = &config.control_plane;
+            async move {
+                connect_control_plane_with_identity(settings, &url, dev, identity_override).await
+            }
+        })
+        .await?;
+    let url = with_pool(config, |pool| pool.url(index).map(str::to_owned)).unwrap_or_default();
+    let shown = workloads_shown_to(config, &url, state);
+    let is_shown = |id: &str| shown.as_ref().is_none_or(|ids| ids.contains(id));
+    let mut workload_bandwidth = workload_bandwidth_usage(state).await;
+    workload_bandwidth.retain(|usage| is_shown(&usage.workload_id));
+    let mut workload_status = workload_status_summary(state);
+    workload_status.retain(|summary| is_shown(&summary.workload_id));
     let observed_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
     let payload = controlplanev1::HeartbeatSigningPayload {
         request_id: Uuid::new_v4().to_string(),
@@ -3423,22 +5345,13 @@ async fn report_heartbeat_with_state(
             nanos: observed_at.subsec_nanos().try_into()?,
         }),
         capabilities: Some(resource_capability(config, &inventory)),
-        workload_bandwidth: workload_bandwidth_usage(state).await,
-        workload_status: workload_status_summary(state),
+        workload_bandwidth,
+        workload_status,
     };
     let mut signed = Vec::with_capacity(HEARTBEAT_DOMAIN.len() + payload.encoded_len());
     signed.extend_from_slice(HEARTBEAT_DOMAIN);
     payload.encode(&mut signed)?;
     let signature = identity.sign(&signed).await?;
-    // ADR-027 §3: present the persisted Control-Plane-issued leaf
-    // certificate once enrolled, instead of the static TLS_CERT_FILE
-    // identity every earlier Agent still falls back to.
-    let identity_override = control_plane_client_identity(state)?;
-    let (channel, index) = connect_control_plane_with_failover(config, |url| {
-        let identity_override = identity_override.clone();
-        async move { connect_control_plane_with_identity(&url, dev, identity_override).await }
-    })
-    .await?;
     let mut client =
         controlplanev1::control_plane_service_client::ControlPlaneServiceClient::new(channel);
     let mut request = tonic::Request::new(controlplanev1::ReportHeartbeatRequest {
@@ -3506,7 +5419,7 @@ async fn run_renewal_loop(
     const POLL_INTERVAL: Duration = Duration::from_secs(60);
     let mut backoff = pki::RENEWAL_BACKOFF_BASE;
     loop {
-        let leaf = match state.leaf_certificate() {
+        let leaf = match state.leaf_certificate_of(config.control_plane.sole_portal()) {
             Ok(Some(leaf)) => leaf,
             Ok(None) => {
                 // Not yet enrolled (or talking to a Control Plane not
@@ -3596,11 +5509,15 @@ async fn attempt_renewal(
         current.certificate_pem.clone(),
         current.private_key_pem.clone(),
     ));
-    let (channel, index) = connect_control_plane_with_failover(config, |url| {
-        let renewal_identity = renewal_identity.clone();
-        async move { connect_control_plane_with_identity(&url, dev, renewal_identity).await }
-    })
-    .await?;
+    let (channel, index) =
+        connect_control_plane_with_failover(config, |url| {
+            let renewal_identity = renewal_identity.clone();
+            let settings = &config.control_plane;
+            async move {
+                connect_control_plane_with_identity(settings, &url, dev, renewal_identity).await
+            }
+        })
+        .await?;
     let mut client =
         controlplanev1::control_plane_service_client::ControlPlaneServiceClient::new(channel);
     let mut request = tonic::Request::new(controlplanev1::RenewCertificateRequest {
@@ -3631,12 +5548,15 @@ async fn attempt_renewal(
         .as_ref()
         .map(|timestamp| timestamp.seconds)
         .ok_or_else(|| anyhow::anyhow!("renewed certificate response has no expiry"))?;
-    state.store_leaf_certificate(&LeafCertificate {
-        private_key_pem: new_keypair.private_key_pem,
-        certificate_pem: response.certificate_pem,
-        serial: response.certificate_serial,
-        expires_at_unix,
-    })?;
+    state.store_leaf_certificate_of(
+        config.control_plane.sole_portal(),
+        &LeafCertificate {
+            private_key_pem: new_keypair.private_key_pem,
+            certificate_pem: response.certificate_pem,
+            serial: response.certificate_serial,
+            expires_at_unix,
+        },
+    )?;
     Ok(expires_at_unix)
 }
 
@@ -3703,6 +5623,25 @@ async fn workload_bandwidth_usage(
         .collect()
 }
 
+/// ADR-064 Amendment 2: the workloads a heartbeat sent to `url` may list.
+/// `None`: all of them. A state that cannot be read lists none.
+fn workloads_shown_to(
+    config: &AgentConfig,
+    url: &str,
+    state: &LocalState,
+) -> Option<std::collections::HashSet<String>> {
+    match config.control_plane.endpoint_scope(url) {
+        EndpointScope::Everything => None,
+        EndpointScope::Nothing => Some(Default::default()),
+        EndpointScope::Account(account) => {
+            Some(state.workload_ids_of(account).unwrap_or_else(|error| {
+                warn!(%error, "cannot tell whose workloads are held: this heartbeat lists none");
+                Default::default()
+            }))
+        }
+    }
+}
+
 /// ADR-028 §4: this heartbeat's `workload_status` snapshot -- every
 /// locally-known workload, always, not a special "resuming after
 /// disconnect" message. Bounded by exactly the same set `LocalState`
@@ -3721,7 +5660,7 @@ fn workload_status_summary(state: &LocalState) -> Vec<controlplanev1::WorkloadSt
     };
     workloads
         .into_iter()
-        // DP13/DP10: a managed database's record is not a tenant workload; the Control Plane has no
+        // a managed database's record is not a tenant workload; the Control Plane has no
         // workload of that id, so it is left out of the heartbeat instead of confusing its view.
         .filter(|record| !agent_core::local_state::is_database_record_id(&record.workload_id))
         .map(|record| controlplanev1::WorkloadStatusSummary {
@@ -3751,7 +5690,7 @@ fn map_workload_phase(
         WorkloadPhase::Lost => Wire::Lost,
         // A retained database volume is an ended database: the Control Plane sees it as stopped.
         WorkloadPhase::Retained => Wire::Stopped,
-        // DP26: a database the write gate paused is not running; the Control Plane sees it as stopped.
+        // a database the write gate paused is not running; the Control Plane sees it as stopped.
         WorkloadPhase::Fenced => Wire::Stopped,
     }
 }
@@ -3776,19 +5715,34 @@ fn resource_capability(
         } else {
             None
         };
+    // Paused, or in `off`: nothing is free, so the Control Plane's scheduler places
+    // nothing here either. The totals stay, and with them what already runs.
+    let paused = config.chain.chain_mode == agent_core::ChainMode::Off
+        || !agent_core::pause::takes_work(&config.executor.state_path);
     sharedv1::ResourceCapability {
         cpu_total: inventory.cpu_cores,
-        cpu_available: inventory.cpu_cores,
+        cpu_available: if paused { 0.0 } else { inventory.cpu_cores },
         ram_total_mb: inventory.total_memory_mb,
-        ram_available_mb: inventory.available_memory_mb,
+        ram_available_mb: if paused {
+            0
+        } else {
+            inventory.available_memory_mb
+        },
         storage_total_gb: inventory.total_storage_gb,
-        storage_available_gb: inventory.available_storage_gb,
+        storage_available_gb: if paused {
+            0
+        } else {
+            inventory.available_storage_gb
+        },
         bandwidth,
         zone: config.agent.zone.clone(),
         // ADR-033 §7: sourced straight from the same fail-closed
         // KVM_GET_API_VERSION probe InventoryManager::get_inventory just
         // ran -- never separately re-derived or defaulted true here.
-        virtualization_capable: inventory.virtualization_capable,
+        // VM-capable only with the VM option on; the KVM probe alone says nothing about it.
+        virtualization_capable: inventory.virtualization_capable
+            && config.executor.vm_enabled
+            && VM_BACKEND_UP.load(std::sync::atomic::Ordering::SeqCst),
         // ADR-054 §3.2-3.3: GPU inventory rides the same ResourceCapability.
         // Sent only as enumerated by the Agent; a discovery error is logged and
         // sent as zero devices (fail closed), never as a guess.
@@ -3968,6 +5922,26 @@ fn apply_executor_env_overrides(config: &mut AgentConfig) -> Result<()> {
     if let Some(value) = parse_env("OPENINFRA_AGENT_MAX_VM_WORKLOADS")? {
         config.executor.max_vm_workloads = value;
     }
+    if let Some(value) = parse_env("OPENINFRA_AGENT_VM_DISK_LIMIT_BYTES")? {
+        config.executor.vm_disk_limit_bytes = value;
+    }
+    if let Ok(value) = std::env::var("OPENINFRA_AGENT_VM_SUBNET") {
+        config.executor.vm_subnet = Some(value);
+    }
+    if let Ok(value) = std::env::var("OPENINFRA_AGENT_VM_ID_RANGE") {
+        config.executor.vm_id_range = Some(value);
+    }
+    if let Ok(value) = std::env::var("OPENINFRA_AGENT_VM_FIRMWARE") {
+        config.executor.vm_firmware = Some(std::path::PathBuf::from(value));
+    }
+    if let Ok(value) = std::env::var("OPENINFRA_AGENT_VM_SERIAL_LOG") {
+        config.executor.vm_serial_log = matches!(value.as_str(), "1" | "true");
+    }
+    // Empty is unset: compose passes a variable it was not given as an empty one.
+    if let Ok(value) = std::env::var("OPENINFRA_AGENT_VM_IMAGE_TRUST_ROOT") {
+        config.executor.vm_image_trust_root =
+            (!value.is_empty()).then(|| std::path::PathBuf::from(value));
+    }
     Ok(())
 }
 
@@ -4014,11 +5988,40 @@ fn persist_config_at(path: &std::path::Path, config: &AgentConfig) -> Result<()>
 
 /// Writes the id a join returned. A join retries for minutes, so the file is
 /// read again here: writing back what was read at its start would undo an edit
-/// the operator made meanwhile, such as `chain_mode`.
+/// the operator made meanwhile, such as `chain_mode`. A file that already
+/// names the id is not written: an Agent with several Portals may join them
+/// again at the same moment, and those joins share one temporary file.
 fn record_provider_id(path: &std::path::Path, provider_id: &str) -> Result<()> {
     let mut config = parse_config(&fs::read_to_string(path)?)?;
+    if config.agent.id.as_deref() == Some(provider_id) {
+        return Ok(());
+    }
     config.agent.id = Some(provider_id.to_string());
     persist_config_at(path, &config)
+}
+
+/// Checks a join's answer, then writes its provider id. The id must be sha256 of this account, and a certificate that the
+/// Agent would store must name that id and carry this Agent's own TLS key. A refused answer writes nothing, so config.yaml
+/// keeps what it had.
+fn store_join_answer(
+    path: &std::path::Path,
+    account: &[u8; 32],
+    tls_public_key: &[u8; 32],
+    provider_id: &str,
+    certificate_pem: &str,
+    stores_certificate: bool,
+) -> Result<()> {
+    let expected = hex::encode(Sha256::digest(account));
+    anyhow::ensure!(
+        provider_id == expected,
+        "the Control Plane answered provider id {provider_id}, but this account's provider id is {expected}: nothing was stored"
+    );
+    if stores_certificate && !certificate_pem.is_empty() {
+        pki::check_leaf_identity(certificate_pem, tls_public_key, &expected).context(
+            "the certificate the Control Plane returned is not this Agent's: nothing was stored",
+        )?;
+    }
+    record_provider_id(path, provider_id)
 }
 
 /// Whatever the umask, the Agent's own config.yaml must pass
@@ -4036,18 +6039,19 @@ fn drop_shared_write(_: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// ADR-064 §4: the process-wide endpoint pool, built once from the configured
-/// list so quarantine state survives across heartbeat, renewal and join calls.
-fn control_plane_pool(config: &AgentConfig) -> &'static Mutex<EndpointPool> {
-    static POOL: OnceLock<Mutex<EndpointPool>> = OnceLock::new();
-    POOL.get_or_init(|| Mutex::new(EndpointPool::new(&config.control_plane.endpoint_list())))
-}
-
+/// ADR-064 §4: one process-wide endpoint pool per configured list (each Portal
+/// has its own, ADR-064 Amendment 2), so quarantine state survives across
+/// heartbeat, renewal and join calls.
 fn with_pool<R>(config: &AgentConfig, f: impl FnOnce(&mut EndpointPool) -> R) -> R {
-    let mut pool = control_plane_pool(config)
+    static POOLS: OnceLock<Mutex<HashMap<Vec<String>, EndpointPool>>> = OnceLock::new();
+    let mut pools = POOLS
+        .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    f(&mut pool)
+    let pool = pools
+        .entry(config.control_plane.endpoint_list())
+        .or_insert_with_key(|list| EndpointPool::new(list));
+    f(pool)
 }
 
 fn record_endpoint_success(config: &AgentConfig, index: usize) {
@@ -4058,13 +6062,11 @@ fn record_endpoint_failure(config: &AgentConfig, index: usize) {
     with_pool(config, |pool| pool.record_failure(index, Instant::now()));
 }
 
-/// ADR-064 §4: tries the configured endpoints in order, at most once each per
-/// call, and returns the first connection `connect` establishes together with
-/// its index. A failed connection is recorded against its endpoint, which
-/// quarantines it after repeated failures. Callers record the outcome of the
-/// request that follows: success clears the endpoint's streak, failure counts.
-async fn connect_control_plane_with_failover<T, F, Fut>(
+/// [`connect_control_plane_with_failover`] among the endpoints of one
+/// Portal's account (ADR-064 Amendment 2), or among all of them with `None`.
+async fn connect_control_plane_of<T, F, Fut>(
     config: &AgentConfig,
+    account: Option<[u8; 32]>,
     mut connect: F,
 ) -> Result<(T, usize)>
 where
@@ -4077,6 +6079,11 @@ where
         let Some(url) = with_pool(config, |pool| pool.url(index).map(str::to_owned)) else {
             continue;
         };
+        if account.is_some_and(|account| {
+            config.control_plane.endpoint_scope(&url) != EndpointScope::Account(account)
+        }) {
+            continue;
+        }
         match connect(url.clone()).await {
             Ok(connected) => return Ok((connected, index)),
             Err(error) => {
@@ -4089,6 +6096,22 @@ where
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no Control Plane endpoint configured")))
 }
 
+/// ADR-064 §4: tries the configured endpoints in order, at most once each per
+/// call, and returns the first connection `connect` establishes together with
+/// its index. A failed connection is recorded against its endpoint, which
+/// quarantines it after repeated failures. Callers record the outcome of the
+/// request that follows: success clears the endpoint's streak, failure counts.
+async fn connect_control_plane_with_failover<T, F, Fut>(
+    config: &AgentConfig,
+    connect: F,
+) -> Result<(T, usize)>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    connect_control_plane_of(config, None, connect).await
+}
+
 /// Connects to the Control Plane. `identity_override`, when set to
 /// `(certificate_pem, private_key_pem)`, is presented as the client's
 /// mTLS identity instead of reading `TLS_CERT_FILE`/`TLS_KEY_FILE` from
@@ -4099,6 +6122,7 @@ where
 /// unaffected either way: both cases still need to verify the Control
 /// Plane's own long-lived server identity against the same CA.
 async fn connect_control_plane_with_identity(
+    settings: &ControlPlaneSettings,
     endpoint: &str,
     dev: bool,
     identity_override: Option<(String, String)>,
@@ -4127,8 +6151,7 @@ async fn connect_control_plane_with_identity(
                 fs::read(env::var("TLS_KEY_FILE")?)?,
             ),
         };
-        let ca = fs::read(env::var("TLS_CA_FILE")?)?;
-        let domain = env::var("TLS_SERVER_NAME")?;
+        let (ca, domain) = server_trust(settings, endpoint)?;
         connection = connection.tls_config(
             ClientTlsConfig::new()
                 .identity(Identity::from_pem(certificate, private_key))
@@ -4144,6 +6167,22 @@ async fn connect_control_plane_with_identity(
     Ok(connection.connect().await?)
 }
 
+/// The CA and server name an address is checked against: those of its Portal
+/// (ADR-064 Amendment 2), or the one pair of a single Portal.
+fn server_trust(settings: &ControlPlaneSettings, endpoint: &str) -> Result<(Vec<u8>, String)> {
+    const MAX_CA_BYTES: u64 = 64 * 1024;
+    let (name, ca_file) = match settings.portal_trust(endpoint) {
+        Some((name, ca_file)) => (name.to_string(), ca_file),
+        None if settings.portals.is_empty() => (env::var("TLS_SERVER_NAME")?, None),
+        None => anyhow::bail!("{endpoint} belongs to no Portal of control_plane.portals"),
+    };
+    let ca = match ca_file {
+        Some(path) => agent_core::trusted_file::read_trusted(path, MAX_CA_BYTES)?.into_bytes(),
+        None => fs::read(env::var("TLS_CA_FILE")?)?,
+    };
+    Ok((ca, name))
+}
+
 /// The join's connection (ADR-050 stage 1, RFC 9266). Over `https://` it uses
 /// `channel_binding::BoundTlsConnector`, so the exporter value of the
 /// connection carrying BeginJoin and CompleteJoin is available for the
@@ -4152,13 +6191,14 @@ async fn connect_control_plane_with_identity(
 /// only root, the same client identity, TLS 1.3, the ADR-048 crypto provider).
 /// Any other endpoint (plaintext `--dev`) has no TLS session, hence no binding.
 async fn connect_control_plane_for_join(
+    settings: &ControlPlaneSettings,
     endpoint: &str,
     dev: bool,
     identity_override: Option<(String, String)>,
 ) -> Result<(Channel, Option<channel_binding::BindingCell>)> {
     if !endpoint.starts_with("https://") {
         return Ok((
-            connect_control_plane_with_identity(endpoint, dev, identity_override).await?,
+            connect_control_plane_with_identity(settings, endpoint, dev, identity_override).await?,
             None,
         ));
     }
@@ -4171,11 +6211,10 @@ async fn connect_control_plane_for_join(
             fs::read(env::var("TLS_KEY_FILE")?)?,
         ),
     };
-    let ca = fs::read(env::var("TLS_CA_FILE")?)?;
-    let domain = env::var("TLS_SERVER_NAME")?;
+    let (ca, domain) = server_trust(settings, endpoint)?;
     let config = channel_binding::client_config(&ca, &certificate, &private_key)?;
     let server_name = rustls::pki_types::ServerName::try_from(domain)
-        .map_err(|error| anyhow::anyhow!("TLS_SERVER_NAME is not a valid server name: {error}"))?;
+        .map_err(|error| anyhow::anyhow!("not a valid server name: {error}"))?;
     let connector = channel_binding::BoundTlsConnector::new(Arc::new(config), server_name);
     let binding = connector.binding();
     // The connector does the TLS itself, so tonic is given an `http://` URI
@@ -4199,9 +6238,12 @@ async fn connect_control_plane_for_join(
 /// `TLS_CERT_FILE`/`TLS_KEY_FILE`, matching every Agent that hasn't
 /// enrolled (or is talking to a Control Plane not running in ADR-027 mTLS
 /// PKI mode) unaffected.
-fn control_plane_client_identity(state: &LocalState) -> Result<Option<(String, String)>> {
+fn control_plane_client_identity(
+    state: &LocalState,
+    portal: Option<[u8; 32]>,
+) -> Result<Option<(String, String)>> {
     Ok(state
-        .leaf_certificate()?
+        .leaf_certificate_of(portal)?
         .map(|leaf| (leaf.certificate_pem, leaf.private_key_pem)))
 }
 
@@ -4222,6 +6264,21 @@ impl agent_chain::pull::LeaseActions for ExecutorLeaseActions {
         self.executor
             .stop(workload_id)
             .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn stop_at_term(&self, workload_id: &str) -> Result<(), String> {
+        self.executor
+            .stop_at_term(workload_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn stop_disputed(&self, workload_id: &str) -> Result<(), String> {
+        self.executor
+            .stop_keeping_volumes(workload_id)
+            .await
+            .map(|_stopped_now| ())
             .map_err(|error| error.to_string())
     }
 
@@ -4577,9 +6634,37 @@ async fn main() -> Result<()> {
         } => handle_init(chain_spec, chain_mode).await?,
         Commands::Doctor => handle_doctor().await?,
         Commands::ProviderKeyStatement { genesis_hex, out } => {
-            handle_provider_key_statement(&genesis_hex, out.as_deref())?
+            handle_provider_key_statement(&genesis_hex, out.as_deref()).await?
+        }
+        Commands::ReplicaCertificate {
+            genesis_hex,
+            account_hex,
+            node_key_hex,
+            issued_at,
+            not_after,
+            out,
+        } => {
+            handle_replica_certificate(
+                &genesis_hex,
+                &account_hex,
+                &node_key_hex,
+                issued_at,
+                not_after,
+                &out,
+            )
+            .await?
         }
         Commands::ConfirmChain { genesis_hex } => handle_confirm_chain(&genesis_hex)?,
+        Commands::VolumeAccount {
+            volume_id,
+            account_hex,
+        } => {
+            let account = parse_hex32("--account-hex", &account_hex)?;
+            give_volume_account(&load_config()?.executor.state_path, &volume_id, account)?;
+            println!("volume {volume_id} now belongs to account {account_hex}");
+        }
+        Commands::Pause => handle_pause().await?,
+        Commands::Resume => handle_resume().await?,
         Commands::Start { lease_records } => handle_start(cli.dev, lease_records).await?,
         Commands::Join => handle_join(cli.dev).await?,
         Commands::Heartbeat => handle_heartbeat(cli.dev).await?,
@@ -4681,6 +6766,16 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn only_a_volume_without_an_account_takes_one() {
+        let directory = tempfile::tempdir().expect("directory");
+        let id = "6f0e3f0a-0000-4000-8000-000000000000";
+        give_volume_account(directory.path(), id, [1; 32]).expect("no account yet");
+        give_volume_account(directory.path(), id, [1; 32]).expect("the same one");
+        assert!(give_volume_account(directory.path(), id, [2; 32]).is_err());
+        assert!(give_volume_account(directory.path(), "data", [1; 32]).is_err());
+    }
     use std::sync::Mutex;
 
     fn write_spec(dir: &std::path::Path) -> PathBuf {
@@ -4699,6 +6794,7 @@ mod tests {
     fn only_off_mode_is_told_it_will_not_be_paid() {
         let notice = unpaid_notice(agent_core::ChainMode::Off).expect("a notice");
         assert!(notice.contains("will not be paid"));
+        assert!(notice.contains("refuses new workloads"));
         assert!(unpaid_notice(agent_core::ChainMode::Verify).is_none());
         assert!(unpaid_notice(agent_core::ChainMode::Pull).is_none());
     }
@@ -4771,6 +6867,38 @@ mod tests {
         assert!(parse_chain_mode("banana").is_err());
     }
 
+    /// The log switch's start check, on a config read by the real loader (ADR-053 OW1b).
+    #[test]
+    fn the_log_switch_checks_a_config_read_by_the_real_loader() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        persist_config_at(&path, &AgentConfig::default()).unwrap();
+        let read = || parse_config(&fs::read_to_string(&path).unwrap()).unwrap();
+
+        assert!(log_wiring::check_for_start(&read(), false, false, false, false).is_ok());
+
+        let error = log_wiring::check_for_start(&read(), true, false, false, false).unwrap_err();
+        assert!(error.contains("OPENINFRA_TENANT_LOGS_ENABLED"));
+        assert!(error.contains("a chain source"));
+        assert!(error.contains("storage mailbox"));
+        assert!(error.contains("encryption key"));
+
+        let mut configured = read();
+        configured.chain.mailboxes = vec!["https://storage.example:8443".to_string()];
+        configured.chain.chain_mode = agent_core::ChainMode::Pull;
+        let error = log_wiring::check_for_start(&configured, true, true, false, true).unwrap_err();
+        assert!(error.contains("encryption key"));
+        assert!(!error.contains("storage mailbox"));
+
+        // Verify mode starts the log path nowhere (SG79): it is refused, not silent.
+        let mut verify = configured.clone();
+        verify.chain.chain_mode = agent_core::ChainMode::Verify;
+        let error = log_wiring::check_for_start(&verify, true, true, true, true).unwrap_err();
+        assert!(error.contains("pull"));
+
+        assert!(log_wiring::check_for_start(&configured, true, true, true, true).is_ok());
+    }
+
     /// The operator moves `chain_mode` while a join is still retrying: the id goes
     /// into the file as it is when the join ends, not as it was when it started.
     #[test]
@@ -4794,6 +6922,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_join_that_returns_the_recorded_id_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        persist_config_at(&path, &AgentConfig::default()).unwrap();
+        record_provider_id(&path, "ab").unwrap();
+        // A comment would be lost by any write of the file.
+        let recorded = fs::read_to_string(&path).unwrap() + "# kept\n";
+        fs::write(&path, &recorded).unwrap();
+
+        record_provider_id(&path, "ab").unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), recorded);
+    }
+
     /// A missing or invalid chain spec fails at init, never at first start,
     /// and never silently falls back to `off`.
     #[test]
@@ -4811,7 +6954,7 @@ mod tests {
     /// vectors are pinned to.
     #[test]
     fn join_challenge_composite_signature_uses_the_shared_context() {
-        assert_eq!(JOIN_COMPOSITE_CONTEXT, "openinfra/join/v1");
+        assert_eq!(JOIN_COMPOSITE_CONTEXT, "openinfra/join/v2");
         let directory = tempfile::tempdir().unwrap();
         let identity =
             Ed25519IdentityManager::generate(directory.path().join("identity.key")).unwrap();
@@ -4834,7 +6977,7 @@ mod tests {
     /// other case the unbound form is kept (dual-accept, mixed versions).
     #[test]
     fn join_composite_signature_binds_only_when_supported_and_known() {
-        assert_eq!(JOIN_BOUND_COMPOSITE_CONTEXT, "openinfra/join-tls/v1");
+        assert_eq!(JOIN_BOUND_COMPOSITE_CONTEXT, "openinfra/join-tls/v2");
         let directory = tempfile::tempdir().unwrap();
         let identity =
             Ed25519IdentityManager::generate(directory.path().join("identity.key")).unwrap();
@@ -4848,7 +6991,7 @@ mod tests {
         };
 
         let (signature, bound) =
-            composite_join_signature(&composite, &signed, Some(exporter), true).unwrap();
+            composite_join_signature(&composite, &signed, Some(exporter), true, false).unwrap();
         assert!(bound);
         let mut bound_message = signed.clone();
         bound_message.extend_from_slice(&exporter);
@@ -4869,10 +7012,17 @@ mod tests {
 
         for (binding, supported) in [(Some(exporter), false), (None, true), (None, false)] {
             let (signature, bound) =
-                composite_join_signature(&composite, &signed, binding, supported).unwrap();
+                composite_join_signature(&composite, &signed, binding, supported, false).unwrap();
             assert!(!bound, "binding={binding:?} supported={supported}");
             assert!(verify(JOIN_COMPOSITE_CONTEXT, &signed, &signature));
+            // With Portal groups nothing unbound is signed.
+            let refused = composite_join_signature(&composite, &signed, binding, supported, true)
+                .unwrap_err();
+            assert!(refused.downcast_ref::<JoinRefusal>().is_some());
         }
+        let (_, bound) =
+            composite_join_signature(&composite, &signed, Some(exporter), true, true).unwrap();
+        assert!(bound);
     }
 
     /// The two join preconditions are told apart by the Control Plane's
@@ -4926,17 +7076,21 @@ mod tests {
 
     #[tokio::test]
     async fn plaintext_endpoint_requires_dev_mode() {
-        let error = connect_control_plane_with_identity("http://127.0.0.1:50051", false, None)
-            .await
-            .expect_err("plaintext must be rejected");
+        let settings: ControlPlaneSettings = serde_yaml::from_str("{}").expect("settings");
+        let error =
+            connect_control_plane_with_identity(&settings, "http://127.0.0.1:50051", false, None)
+                .await
+                .expect_err("plaintext must be rejected");
         assert!(error.to_string().contains("require --dev"));
     }
 
     #[tokio::test]
     async fn plaintext_endpoint_rejects_non_loopback() {
-        let error = connect_control_plane_with_identity("http://192.0.2.1:50051", true, None)
-            .await
-            .expect_err("non-loopback plaintext must be rejected");
+        let settings: ControlPlaneSettings = serde_yaml::from_str("{}").expect("settings");
+        let error =
+            connect_control_plane_with_identity(&settings, "http://192.0.2.1:50051", true, None)
+                .await
+                .expect_err("non-loopback plaintext must be rejected");
         assert!(error.to_string().contains("loopback"));
     }
 
@@ -5097,6 +7251,46 @@ mod tests {
         assert_eq!(config.executor.max_egress_mbps, 100);
         assert!(config.executor.vm_enabled);
         assert_eq!(config.executor.max_vm_workloads, 2);
+    }
+
+    #[test]
+    fn an_agent_paused_or_in_off_reports_nothing_free_and_keeps_its_totals() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut config = AgentConfig::default();
+        config.executor.state_path = dir.path().join("state");
+        config.chain.chain_mode = agent_core::ChainMode::Pull;
+        let inventory = agent_inventory::SystemResources {
+            cpu_cores: 8.0,
+            total_memory_mb: 16_000,
+            available_memory_mb: 12_000,
+            total_storage_gb: 100,
+            available_storage_gb: 40,
+            virtualization_capable: false,
+            gpu: Default::default(),
+        };
+        let free = |config: &AgentConfig| {
+            let reported = resource_capability(config, &inventory);
+            assert_eq!(
+                (
+                    reported.cpu_total,
+                    reported.ram_total_mb,
+                    reported.storage_total_gb
+                ),
+                (8.0, 16_000, 100)
+            );
+            (
+                reported.cpu_available,
+                reported.ram_available_mb,
+                reported.storage_available_gb,
+            )
+        };
+        assert_eq!(free(&config), (8.0, 12_000, 40));
+        agent_core::pause::pause(&config.executor.state_path).expect("pause");
+        assert_eq!(free(&config), (0.0, 0, 0));
+        agent_core::pause::resume(&config.executor.state_path).expect("resume");
+        assert_eq!(free(&config), (8.0, 12_000, 40));
+        config.chain.chain_mode = agent_core::ChainMode::Off;
+        assert_eq!(free(&config), (0.0, 0, 0));
     }
 
     #[test]
@@ -5581,5 +7775,892 @@ mod bond_state_access_tests {
         let access = open_bond_state_access(&path);
         assert!(matches!(access, BondStateAccess::Writer(_)));
         assert!(bond_marker_notice(agent_core::ChainMode::Off, &access).is_none());
+    }
+}
+
+#[cfg(test)]
+mod replica_certificate_checks {
+    use super::{ensure_certificate_account, resolve_issued_at};
+
+    #[test]
+    fn only_the_providers_own_account_is_accepted() {
+        // QG45
+        assert!(ensure_certificate_account([1; 32], [1; 32]).is_ok());
+        assert!(ensure_certificate_account([1; 32], [2; 32]).is_err());
+    }
+
+    #[test]
+    fn issued_at_defaults_to_now_and_refuses_the_future() {
+        // QG46
+        assert_eq!(resolve_issued_at(None, 1_000).unwrap(), 1_000);
+        assert_eq!(resolve_issued_at(Some(1_300), 1_000).unwrap(), 1_300);
+        assert!(resolve_issued_at(Some(1_301), 1_000).is_err());
+        assert!(resolve_issued_at(Some(1_000 + 365 * 24 * 3600), 1_000).is_err());
+    }
+}
+
+/// `Some(reason)` when this process has neither root nor CAP_CHOWN in its effective set.
+fn missing_chown_right() -> Option<&'static str> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let cap_eff = status
+        .lines()
+        .find_map(|line| line.strip_prefix("CapEff:"))
+        .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())?;
+    const CAP_CHOWN: u64 = 1 << 0;
+    if cap_eff & CAP_CHOWN == 0 {
+        Some("lacks CAP_CHOWN (run it as root, or grant CAP_CHOWN): it cannot hand a database's server key to the image's user")
+    } else {
+        None
+    }
+}
+
+/// The security-group step of a managed database start: the tenant's groups, then Running (agent-pgdb
+/// `started`, executor `managed_started`).
+struct TenantGroupsHook(Arc<DockerExecutor>);
+
+#[async_trait::async_trait]
+impl agent_pgdb::started::StartedHook for TenantGroupsHook {
+    async fn starting(&self, container_id: &str) -> Result<(), String> {
+        self.0.owe_managed_groups(container_id).map(|_| ())
+    }
+    async fn started(&self, container_id: &str) -> Result<(), String> {
+        self.0.managed_started(container_id).await
+    }
+}
+
+/// The database admission the delivery uses when managed databases are on (see the switch above). It reads
+/// the chain through the Agent's verifier, takes the same policy and limits as the executor, and holds the
+/// executor's operation lock for the database gate.
+#[allow(clippy::too_many_arguments)] // the admission takes the Agent's handles, one each
+async fn managed_database_admission(
+    operations: Arc<tokio::sync::Mutex<()>>,
+    executor: Arc<DockerExecutor>,
+    settings: &agent_core::ExecutorSettings,
+    verifier: &Arc<dyn agent_chain::verifier::ChainVerifier>,
+    local_state: &Arc<LocalState>,
+    account: [u8; 32],
+    pause_gate: agent_core::gate::Gate,
+    board: Arc<agent_pgdb::epoch_source::EpochBoard>,
+) -> Result<Arc<dyn agent_api::specdelivery::DatabaseAdmission>> {
+    // a database's server key goes to the image's user, which needs chown: root or CAP_CHOWN.
+    // Checked here, so a missing right is named at start, not at the first database.
+    if let Some(missing) = missing_chown_right() {
+        anyhow::bail!("managed databases are on, but this Agent {missing}");
+    }
+    // ADR-058: the switch stays on only with every prerequisite present; otherwise the Agent refuses
+    // to start and names what is missing, so databases are never on half-configured.
+    let missing = database_prerequisites_missing(&settings.secrets_dir).await;
+    if !missing.is_empty() {
+        warn!(
+            "managed databases are on, but {} missing: new databases are refused until it is back",
+            missing.join(", ")
+        );
+    }
+    let gate = Arc::new(agent_pgdb::epoch_source::PrerequisiteGate::new(missing));
+    let genesis = verifier.signing_genesis_hash().await.map_err(|error| {
+        anyhow::anyhow!("managed databases need the chain's genesis hash: {error}")
+    })?;
+    // The same pause gate as the Agent's, so a snapshot's pause stops a database start too,
+    // and the same probe image as the Agent's own engine.
+    let engine = agent_executor::BollardEngine::connect_with_gate(pause_gate)
+        .map_err(|error| anyhow::anyhow!("connect to Docker for managed databases: {error}"))?
+        .with_probe_image(settings.isolation_probe_image.clone());
+    // the Agent's start: a setup container a crashed Agent left is stopped, confirmed and removed.
+    // A refusal is logged and the start goes on: the database it belonged to stays refused.
+    match agent_pgdb::setup_cleanup::clear_unfinished_setups(&engine, local_state.as_ref()).await {
+        Ok(removed) if !removed.is_empty() => {
+            info!(
+                count = removed.len(),
+                "removed setup containers a crashed Agent left"
+            )
+        }
+        Ok(_) => {}
+        Err(error) => warn!(%error, "leftover database setup containers were not cleared"),
+    }
+    let policy = agent_executor::TenantNetworkPolicy::from_settings(settings).map_err(|error| {
+        anyhow::anyhow!("the tenant network policy for managed databases: {error}")
+    })?;
+    let chain: Arc<dyn agent_pgdb::epoch_source::EpochChain> = Arc::new(
+        agent_pgdb::epoch_source::VerifierChain(Arc::clone(verifier)),
+    );
+    const MIB: i64 = 1024 * 1024;
+    // Every start of a managed database goes through the tenant's groups (fail closed: the hook is set).
+    let engine = agent_pgdb::started::GuardedEngine::new(
+        Arc::new(engine),
+        Some(Arc::new(TenantGroupsHook(executor))),
+    );
+    let admission = Arc::new(agent_pgdb::epoch_source::PgDatabaseAdmission {
+        engine: Arc::new(engine),
+        store: agent_executor::SecretStore::new(settings.secrets_dir.clone()),
+        chain: Some(chain),
+        genesis,
+        board,
+        operations,
+        // The writer the chain reads is "0x" and lowercase hex (agent-pgdb epoch_source.rs); `me` must match it.
+        me: format!(
+            "0x{}",
+            account
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        ),
+        enabled: true,
+        container_bytes: settings.max_container_disk_mb * MIB,
+        max_staleness_ms: 60_000,
+        policy: Arc::new(policy),
+        state: Arc::clone(local_state),
+        max_workloads: settings.max_workloads,
+        // At most one volume's worth of the cap for each workload slot; a volume beyond it is refused.
+        disk_capacity_bytes: settings.max_volume_disk_mb * MIB * settings.max_workloads as i64,
+        lease_chain: Some(Arc::clone(verifier)),
+    });
+    // The check is repeated, so new databases open by themselves once what is missing is back.
+    // Started after every step that can fail: this function is tried again, and one loop is enough.
+    {
+        let gate = Arc::clone(&gate);
+        let secrets_dir = settings.secrets_dir.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let missing = database_prerequisites_missing(&secrets_dir).await;
+                match gate.update(missing) {
+                    Some(agent_pgdb::epoch_source::GateChange::Closed(names)) => warn!(
+                        "new managed databases are refused: {} missing",
+                        names.join(", ")
+                    ),
+                    Some(agent_pgdb::epoch_source::GateChange::Opened) => {
+                        info!("new managed databases are accepted again")
+                    }
+                    None => {}
+                }
+            }
+        });
+    }
+    // DP50: the write fence and the start loop are separate tasks, so a slow or silent chain read in the start
+    // pass cannot delay the fence. The fence publishes its state after each pass; the start pass reads a copy
+    // and, before any start, the fence's own record under the operation lock (A), which is authoritative.
+    let origin = std::time::Instant::now();
+    let fence_state = Arc::new(tokio::sync::Mutex::new(
+        agent_pgdb::caller::GateMemory::new(),
+    ));
+    {
+        let fence_admission = Arc::clone(&admission);
+        let fence_state = Arc::clone(&fence_state);
+        tokio::spawn(async move {
+            let mut memory = agent_pgdb::caller::GateMemory::new();
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                // read by the gate after each database's lock, not before the wait for it (DP37).
+                let clock = || origin.elapsed().as_millis() as u64;
+                match fence_admission.gate_pass(&mut memory, &clock).await {
+                    Ok(pass) => {
+                        for id in &pass.stopped {
+                            warn!(workload = %id, "the write gate stopped a managed database: its fence refuses writes");
+                        }
+                        for id in &pass.restarted {
+                            info!(workload = %id, "the write gate started a managed database again");
+                        }
+                    }
+                    Err(error) => warn!(%error, "the write gate pass failed; the next one runs"),
+                }
+                *fence_state.lock().await = memory.clone();
+            }
+        });
+    }
+    {
+        let start_admission = Arc::clone(&admission);
+        tokio::spawn(async move {
+            let mut start_memory = agent_pgdb::epoch_source::StartMemory::new();
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let fence_copy = fence_state.lock().await.clone();
+                // The start loop: restarts a database whose container stopped on its own, after the
+                // fence record, the fence and the lease check on the finalized chain.
+                let pass = start_admission
+                    .start_pass(&mut start_memory, &fence_copy, origin)
+                    .await;
+                for id in &pass.started {
+                    info!(workload = %id, "the start loop started a managed database again");
+                }
+                for (id, reason) in &pass.refused {
+                    warn!(workload = %id, %reason, "the start loop started nothing");
+                }
+            }
+        });
+    }
+    Ok(Arc::new(agent_pgdb::epoch_source::GatedAdmission {
+        inner: admission,
+        gate,
+    }))
+}
+
+#[cfg(test)]
+mod image_layers_room_settings_tests {
+    use super::*;
+
+    #[test]
+    fn the_unpacked_cap_is_ten_gib_unless_the_provider_sets_it() {
+        // The variable is read on each call; the test only asserts the default when it is unset.
+        if std::env::var("OPENINFRA_AGENT_IMAGE_UNPACKED_BYTES").is_err() {
+            assert_eq!(image_layers_unpacked_bytes(), 10 * 1024 * 1024 * 1024);
+        }
+    }
+}
+
+/// The chain wait and the refusal that ends a join, tested without a chain.
+#[cfg(test)]
+mod join_chain_wait {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_chain_that_is_still_syncing_is_waited_for_on_the_same_probe() {
+        let calls = std::cell::Cell::new(0u32);
+        let result = wait_until_ready(
+            || {
+                let attempt = calls.get() + 1;
+                calls.set(attempt);
+                async move {
+                    if attempt <= 3 {
+                        Err("not synced")
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+            |_: &&str| None,
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(
+            calls.get(),
+            4,
+            "one probe per attempt, the same wait throughout"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_chain_that_never_gets_ready_ends_the_wait_within_its_bound() {
+        let calls = std::cell::Cell::new(0u32);
+        let result = wait_until_ready(
+            || {
+                calls.set(calls.get() + 1);
+                async { Err::<(), _>("still behind") }
+            },
+            Duration::ZERO,
+            Duration::from_millis(1),
+            |_: &&str| None,
+        )
+        .await;
+        let error = result.expect_err("a chain that never syncs must end the wait");
+        assert!(error.to_string().contains("still behind"));
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn a_refusal_keeps_its_own_words_and_is_found_again() {
+        let error: anyhow::Error = JoinRefusal("another chain".to_string()).into();
+        assert!(error.downcast_ref::<JoinRefusal>().is_some());
+        assert_eq!(error.to_string(), "another chain");
+    }
+}
+
+/// The join message is checked against the vectors the Control Plane wrote (formats §5), not against itself.
+#[cfg(test)]
+mod a3_formats_vectors {
+    use super::*;
+
+    const VECTORS: &str = include_str!("../../../../control-plane/testdata/a3-formats.json");
+
+    fn bytes_of(value: &serde_json::Value) -> Vec<u8> {
+        hex::decode(value.as_str().expect("hex string")).expect("valid hex")
+    }
+
+    #[test]
+    fn the_join_message_matches_the_control_plane_vectors() {
+        let file: serde_json::Value = serde_json::from_str(VECTORS).expect("vectors parse");
+        assert_eq!(
+            file["join_domain"].as_str().unwrap(),
+            hex::encode(JOIN_DOMAIN)
+        );
+        assert_eq!(
+            file["composite_context"].as_str().unwrap(),
+            JOIN_COMPOSITE_CONTEXT
+        );
+        assert_eq!(
+            file["bound_composite_context"].as_str().unwrap(),
+            JOIN_BOUND_COMPOSITE_CONTEXT
+        );
+        let joins = file["joins"].as_array().expect("joins");
+        assert!(!joins.is_empty());
+        for vector in joins {
+            let genesis: [u8; 32] = bytes_of(&vector["chain_genesis"]).try_into().unwrap();
+            let account: [u8; 32] = bytes_of(&vector["account"]).try_into().unwrap();
+            let key: [u8; 32] = bytes_of(&vector["public_key"]).try_into().unwrap();
+            let nonce = bytes_of(&vector["challenge_nonce"]);
+            let composite = bytes_of(&vector["composite_public_key"]);
+            let tls = bytes_of(&vector["tls_public_key"]);
+            let endpoint = vector["agent_endpoint"].as_str().unwrap();
+            let rotations = vector["rotations"].as_u64().unwrap();
+            assert_eq!(
+                vector["join_version"].as_u64().unwrap(),
+                JOIN_VERSION as u64
+            );
+            let got = join_message_v2(JoinMessageFields {
+                genesis: &genesis,
+                nonce: &nonce,
+                account: &account,
+                public_key: &key,
+                rotations,
+                composite_public_key: &composite,
+                tls_public_key: &tls,
+                agent_endpoint: endpoint,
+            })
+            .expect("message");
+            assert_eq!(
+                hex::encode(&got),
+                vector["signed_message"].as_str().unwrap(),
+                "{}",
+                vector["name"]
+            );
+            assert_eq!(got.len(), JOIN_DOMAIN.len() + 7 * 32 + 12);
+        }
+    }
+
+    #[test]
+    fn a_challenge_nonce_that_is_not_32_bytes_is_refused_before_signing() {
+        let genesis = [0x11; 32];
+        let account = [0x33; 32];
+        for length in [0usize, 31, 33] {
+            let nonce = vec![0x22; length];
+            let refused = join_message_v2(JoinMessageFields {
+                genesis: &genesis,
+                nonce: &nonce,
+                account: &account,
+                public_key: &account,
+                rotations: 0,
+                composite_public_key: &[],
+                tls_public_key: &[],
+                agent_endpoint: "",
+            });
+            assert!(refused.is_err(), "a {length}-byte nonce was signed");
+        }
+    }
+
+    #[test]
+    fn an_absent_tls_key_signs_as_zeros() {
+        let genesis = [0x11; 32];
+        let account = [0x33; 32];
+        let nonce = [0x22; 32];
+        let fields = |tls: &'static [u8]| JoinMessageFields {
+            genesis: &genesis,
+            nonce: &nonce,
+            account: &account,
+            public_key: &account,
+            rotations: 0,
+            composite_public_key: &[],
+            tls_public_key: tls,
+            agent_endpoint: "",
+        };
+        let absent = join_message_v2(fields(&[])).unwrap();
+        let zeros = join_message_v2(fields(&[0; 32])).unwrap();
+        assert_eq!(absent, zeros);
+    }
+}
+
+#[cfg(test)]
+mod join_chain_clock {
+    use super::check_chain_clock;
+
+    const NOW_MS: u64 = 1_800_000_000_000;
+
+    #[test]
+    fn a_head_in_step_with_the_clock_passes() {
+        assert!(check_chain_clock(NOW_MS, NOW_MS).is_ok());
+        assert!(
+            check_chain_clock(NOW_MS + 10_000, NOW_MS).is_ok(),
+            "a head ahead of this clock is not behind it"
+        );
+    }
+
+    #[test]
+    fn a_head_just_inside_the_lag_passes() {
+        assert!(check_chain_clock(NOW_MS - 299_000, NOW_MS).is_ok());
+    }
+
+    #[test]
+    fn a_head_further_behind_than_the_lag_is_not_caught_up() {
+        let error = check_chain_clock(NOW_MS - 301_000, NOW_MS)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("still catching up"), "{error}");
+    }
+
+    #[test]
+    fn a_client_at_genesis_is_not_caught_up() {
+        // Timestamp::Now is 0 at genesis: the client that is "ready" at block 0 must not pass.
+        assert!(check_chain_clock(0, NOW_MS).is_err());
+    }
+}
+
+#[cfg(test)]
+mod join_answer {
+    use super::store_join_answer;
+    use sha2::{Digest, Sha256};
+
+    fn config_file(dir: &tempfile::TempDir) -> std::path::PathBuf {
+        let path = dir.path().join("config.yaml");
+        super::persist_config_at(&path, &super::AgentConfig::default()).unwrap();
+        path
+    }
+
+    fn provider_id(account: &[u8; 32]) -> String {
+        hex::encode(Sha256::digest(account))
+    }
+
+    fn certificate_for(key: &super::pki::FreshKeypair, name: &str) -> String {
+        super::pki::certificate_naming(key, name)
+    }
+
+    #[test]
+    fn a_wrong_provider_id_leaves_config_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = config_file(&dir);
+        let before = std::fs::read_to_string(&path).unwrap();
+        let account = [7u8; 32];
+        let tls = [9u8; 32];
+        let error = store_join_answer(&path, &account, &tls, &"ab".repeat(32), "", false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("nothing was stored"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn the_right_id_is_written_without_a_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = config_file(&dir);
+        let account = [7u8; 32];
+        let id = provider_id(&account);
+        store_join_answer(&path, &account, &[9u8; 32], &id, "", true).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains(&format!("id: {id}")), "{written}");
+    }
+
+    #[test]
+    fn a_certificate_for_another_key_or_name_is_not_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let account = [7u8; 32];
+        let id = provider_id(&account);
+        let own = super::pki::generate_leaf_keypair().unwrap();
+        let other = super::pki::generate_leaf_keypair().unwrap();
+
+        let wrong_name = certificate_for(&own, "not-this-provider");
+        let path = config_file(&dir);
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            store_join_answer(&path, &account, &own.public_key_raw, &id, &wrong_name, true)
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        let wrong_key = certificate_for(&other, &id);
+        assert!(
+            store_join_answer(&path, &account, &own.public_key_raw, &id, &wrong_key, true).is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        let right = certificate_for(&own, &id);
+        store_join_answer(&path, &account, &own.public_key_raw, &id, &right, true).unwrap();
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains(&format!("id: {id}")));
+    }
+}
+
+#[cfg(test)]
+mod join_chain_refusals {
+    use super::{chain_refusal, wait_until_ready, JoinRefusal};
+    use agent_chain::verifier::ReadinessRefusal;
+    use agent_chain::ChainError;
+    use std::time::Duration;
+
+    fn readiness(refusal: ReadinessRefusal) -> anyhow::Error {
+        anyhow::Error::from(ChainError::Readiness(refusal))
+    }
+
+    #[test]
+    fn a_runtime_or_eclipse_refusal_ends_the_join_and_a_sync_gap_is_waited_for() {
+        assert!(
+            chain_refusal(&readiness(ReadinessRefusal::SpecVersionMismatch {
+                expected: 1,
+                actual: 2,
+            }))
+            .is_some()
+        );
+        assert!(
+            chain_refusal(&readiness(ReadinessRefusal::TransactionVersionMismatch {
+                expected: 1,
+                actual: 2,
+            }))
+            .is_some()
+        );
+        assert!(chain_refusal(&readiness(ReadinessRefusal::EclipseRisk {
+            boot_peers: 1,
+            minimum: 2,
+            pinned: false,
+        }))
+        .is_some());
+        assert!(chain_refusal(&readiness(ReadinessRefusal::NoFinalizedHead)).is_none());
+        assert!(
+            chain_refusal(&readiness(ReadinessRefusal::FinalityLag { lag: 9, max: 3 })).is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_stops_the_wait_at_its_first_probe() {
+        let calls = std::cell::Cell::new(0u32);
+        let result = wait_until_ready(
+            || {
+                calls.set(calls.get() + 1);
+                async {
+                    Err::<(), _>(readiness(ReadinessRefusal::SpecVersionMismatch {
+                        expected: 1,
+                        actual: 2,
+                    }))
+                }
+            },
+            Duration::from_secs(600),
+            Duration::from_millis(1),
+            chain_refusal,
+        )
+        .await;
+        let error = result.expect_err("a refusal ends the wait");
+        assert!(error.downcast_ref::<JoinRefusal>().is_some(), "{error}");
+        assert_eq!(calls.get(), 1, "a refusal is never waited out");
+    }
+}
+
+#[cfg(test)]
+mod join_probe_order {
+    use super::{chain_refusal, is_passing_join_fault, join_probe, wait_until_ready, JoinRefusal};
+    use agent_chain::verifier::ReadinessRefusal;
+    use agent_chain::ChainError;
+    use anyhow::{anyhow, Result};
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    fn mismatch() -> anyhow::Error {
+        anyhow::Error::from(ChainError::Readiness(
+            ReadinessRefusal::SpecVersionMismatch {
+                expected: 1,
+                actual: 2,
+            },
+        ))
+    }
+
+    /// Runs the join's wait with one scripted probe per call: `script(n)` gives (the head's clock is current, the readiness
+    /// passes) for the n-th call. The readiness is only reached once the clock is current.
+    async fn run(script: impl Fn(u32) -> (bool, bool)) -> (Result<()>, u32) {
+        let calls = Cell::new(0u32);
+        let result = wait_until_ready(
+            || {
+                let n = calls.get();
+                calls.set(n + 1);
+                let (clock_current, readiness_passes) = script(n);
+                join_probe(
+                    async move {
+                        if clock_current {
+                            Ok(())
+                        } else {
+                            Err(anyhow!("the finalized head is 400 s behind this clock"))
+                        }
+                    },
+                    async move {
+                        if readiness_passes {
+                            Ok(())
+                        } else {
+                            Err(mismatch())
+                        }
+                    },
+                )
+            },
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+            chain_refusal,
+        )
+        .await;
+        (result, calls.get())
+    }
+
+    #[tokio::test]
+    async fn an_old_version_behind_the_clock_is_waited_for_and_the_same_client_joins() {
+        // First probe: the head is still behind, so the old version it shows is not read as final.
+        let (result, calls) = run(|n| if n == 0 { (false, false) } else { (true, true) }).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(calls, 2);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_version_at_a_current_head_ends_the_join_at_once() {
+        let (result, calls) = run(|_| (true, false)).await;
+        let error = result.expect_err("a wrong version at a current head is final");
+        assert!(error.downcast_ref::<JoinRefusal>().is_some(), "{error}");
+        assert_eq!(calls, 1);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_version_is_final_only_once_the_clock_has_passed() {
+        let (result, calls) = run(|n| {
+            if n == 0 {
+                (false, false)
+            } else {
+                (true, false)
+            }
+        })
+        .await;
+        let error = result.expect_err("the second probe's clock passed, so the version is final");
+        assert!(error.downcast_ref::<JoinRefusal>().is_some(), "{error}");
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn an_automatic_join_stops_at_every_operator_step_and_submits_nothing() {
+        use super::stop_at_operator_step;
+        let status = tonic::Status::new(tonic::Code::FailedPrecondition, "precondition");
+        // Each operator step, asked of the automatic join, stops it with the step named.
+        for step in ["registration", "verification", "bond", "activation"] {
+            let error = stop_at_operator_step(true, step, &status)
+                .expect_err("an automatic join must not run the step");
+            assert!(error.to_string().contains(step), "{error}");
+        }
+        // The operator's own join is not stopped.
+        for step in ["registration", "verification", "bond", "activation"] {
+            assert!(
+                stop_at_operator_step(false, step, &status).is_ok(),
+                "{step}"
+            );
+        }
+    }
+
+    // The stored leaf is checked only where it is used: never by --dev, never with TLS_CERT_FILE set.
+    #[test]
+    fn the_stored_leaf_is_used_only_by_an_enrolling_agent() {
+        assert!(crate::stored_leaf_is_used(false, false));
+        assert!(!crate::stored_leaf_is_used(true, false));
+        assert!(!crate::stored_leaf_is_used(false, true));
+        assert!(!crate::stored_leaf_is_used(true, true));
+    }
+
+    // A rotation with a Control Plane needs pull or verify mode; without one, any mode.
+    #[test]
+    fn rotate_key_with_a_control_plane_needs_pull_or_verify() {
+        use agent_core::ChainMode;
+        assert!(!crate::rotation_allowed_with_control_plane(
+            true,
+            ChainMode::Off
+        ));
+        assert!(crate::rotation_allowed_with_control_plane(
+            true,
+            ChainMode::Pull
+        ));
+        assert!(crate::rotation_allowed_with_control_plane(
+            true,
+            ChainMode::Verify
+        ));
+        assert!(crate::rotation_allowed_with_control_plane(
+            false,
+            ChainMode::Off
+        ));
+    }
+
+    // An expired leaf asks for a join again too, though no trailer can come back for it.
+    #[test]
+    fn an_expired_own_leaf_asks_to_join_again() {
+        assert!(super::asks_to_join_again(&anyhow::Error::new(
+            super::LeafExpired
+        )));
+    }
+
+    #[test]
+    fn a_join_again_refusal_is_recognised_only_by_its_trailer() {
+        use super::{asks_to_join_again, JOIN_AGAIN_TRAILER, JOIN_AGAIN_VALUE};
+        let mut refused = tonic::Status::new(tonic::Code::Unauthenticated, "must join again");
+        refused
+            .metadata_mut()
+            .insert(JOIN_AGAIN_TRAILER, JOIN_AGAIN_VALUE.parse().unwrap());
+        assert!(asks_to_join_again(&anyhow::Error::new(refused)));
+
+        // The same code without the trailer is a refusal the Agent does not act on.
+        let plain = tonic::Status::new(tonic::Code::Unauthenticated, "must join again");
+        assert!(!asks_to_join_again(&anyhow::Error::new(plain)));
+
+        // Another trailer value, and a non-gRPC error, are not a join-again request.
+        let mut other = tonic::Status::new(tonic::Code::Unauthenticated, "x");
+        other
+            .metadata_mut()
+            .insert(JOIN_AGAIN_TRAILER, "try-later".parse().unwrap());
+        assert!(!asks_to_join_again(&anyhow::Error::new(other)));
+        assert!(!asks_to_join_again(&anyhow::anyhow!("connection reset")));
+    }
+
+    fn join_again_refusal(message: &str) -> anyhow::Error {
+        use super::{JOIN_AGAIN_TRAILER, JOIN_AGAIN_VALUE};
+        let mut status = tonic::Status::new(tonic::Code::Unauthenticated, message.to_string());
+        status
+            .metadata_mut()
+            .insert(JOIN_AGAIN_TRAILER, JOIN_AGAIN_VALUE.parse().unwrap());
+        anyhow::Error::new(status)
+    }
+
+    #[test]
+    fn a_static_identity_refused_before_a_rotation_is_not_joined_again() {
+        use super::{rejoin_action, RejoinAction};
+        let refusal = join_again_refusal("this certificate was issued before a key rotation");
+        assert_eq!(
+            rejoin_action(true, &refusal),
+            RejoinAction::RefuseStaticIdentity
+        );
+    }
+
+    #[test]
+    fn the_advice_names_the_certificate_the_agent_really_presents() {
+        use super::{control_plane_client_identity, static_identity_advice};
+        let dir = tempfile::tempdir().unwrap();
+        let state = super::LocalState::open(dir.path().join("state")).unwrap();
+        assert!(control_plane_client_identity(&state, None)
+            .unwrap()
+            .is_none());
+        assert!(static_identity_advice(&state, None)
+            .contains("presents the certificate of TLS_CERT_FILE,"));
+        state
+            .store_leaf_certificate_of(
+                None,
+                &super::LeafCertificate {
+                    private_key_pem: "key".to_string(),
+                    certificate_pem: "certificate".to_string(),
+                    serial: "1".to_string(),
+                    expires_at_unix: 1,
+                },
+            )
+            .unwrap();
+        assert!(control_plane_client_identity(&state, None)
+            .unwrap()
+            .is_some());
+        assert!(static_identity_advice(&state, None).contains("not the one of TLS_CERT_FILE"));
+    }
+
+    #[test]
+    fn a_stored_identity_refused_before_a_rotation_still_joins_again() {
+        use super::{rejoin_action, RejoinAction};
+        let refusal = join_again_refusal("this certificate was issued before a key rotation");
+        assert_eq!(rejoin_action(false, &refusal), RejoinAction::JoinAgain);
+    }
+
+    #[test]
+    fn a_static_identity_refused_for_another_reason_keeps_the_join_again_path() {
+        use super::{rejoin_action, RejoinAction};
+        let refusal = join_again_refusal("this certificate is not on record for its provider");
+        assert_eq!(rejoin_action(true, &refusal), RejoinAction::JoinAgain);
+    }
+
+    #[test]
+    fn a_transport_fault_asks_for_nothing_on_either_identity() {
+        use super::{rejoin_action, RejoinAction};
+        let fault = anyhow::anyhow!("connection reset");
+        assert_eq!(rejoin_action(true, &fault), RejoinAction::None);
+        assert_eq!(rejoin_action(false, &fault), RejoinAction::None);
+    }
+
+    #[test]
+    fn the_refusal_text_must_match_as_well_as_the_trailer() {
+        use super::refused_before_rotation;
+        let mut untagged = tonic::Status::new(
+            tonic::Code::Unauthenticated,
+            "this certificate was issued before a key rotation".to_string(),
+        );
+        assert!(!refused_before_rotation(&anyhow::Error::new(
+            untagged.clone()
+        )));
+        untagged
+            .metadata_mut()
+            .insert(super::JOIN_AGAIN_TRAILER, "try-later".parse().unwrap());
+        assert!(!refused_before_rotation(&anyhow::Error::new(untagged)));
+    }
+
+    #[test]
+    fn the_rejoin_wait_doubles_with_jitter_and_stops_at_ten_minutes() {
+        use super::rejoin_delay;
+        use std::time::Duration;
+        // The whole wait is at the ceiling; jitter 0 takes half of it.
+        assert_eq!(rejoin_delay(0, 1.0), Duration::from_secs(5));
+        assert_eq!(rejoin_delay(0, 0.0), Duration::from_millis(2_500));
+        assert_eq!(rejoin_delay(1, 1.0), Duration::from_secs(10));
+        assert_eq!(rejoin_delay(3, 1.0), Duration::from_secs(40));
+        // The ceiling never exceeds ten minutes, however many joins failed.
+        assert_eq!(rejoin_delay(7, 1.0), Duration::from_secs(600));
+        assert_eq!(rejoin_delay(u32::MAX, 1.0), Duration::from_secs(600));
+        // Out-of-range jitter is clamped, so the wait stays in its band.
+        assert_eq!(rejoin_delay(2, 5.0), Duration::from_secs(20));
+        assert_eq!(rejoin_delay(2, -1.0), Duration::from_secs(10));
+    }
+
+    #[test]
+    fn only_the_control_planes_try_again_answers_are_retried() {
+        for code in [
+            tonic::Code::Unavailable,
+            tonic::Code::ResourceExhausted,
+            tonic::Code::DeadlineExceeded,
+            tonic::Code::Aborted,
+            tonic::Code::Cancelled,
+            tonic::Code::Unknown,
+        ] {
+            assert!(
+                is_passing_join_fault(&tonic::Status::new(code, "try again")),
+                "{code:?}"
+            );
+        }
+        for code in [
+            tonic::Code::InvalidArgument,
+            tonic::Code::Unauthenticated,
+            tonic::Code::PermissionDenied,
+            tonic::Code::FailedPrecondition,
+            tonic::Code::Internal,
+        ] {
+            assert!(
+                !is_passing_join_fault(&tonic::Status::new(code, "final")),
+                "{code:?}"
+            );
+        }
+    }
+}
+
+/// set once the VM backend has started. An offer or a capability says VM-capable only with
+/// the option on AND this set, so a provider whose backend has not come up says so.
+pub static VM_BACKEND_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+mod database_hold_tests {
+    use super::database_records_held;
+    use agent_core::local_state::LocalState;
+
+    /// ADR-058: a database whose lease has ended, with only its kept volume left, still counts as held,
+    /// so its maintenance (and with it the erase clock) keeps running with the switch off.
+    #[test]
+    fn dp_a_kept_volume_after_the_lease_end_still_counts_as_held() {
+        let dir = tempfile::tempdir().expect("dir");
+        let state = LocalState::open(dir.path().join("state")).expect("state");
+        assert!(
+            !database_records_held(&state),
+            "nothing held on a fresh Agent"
+        );
+        let id = "pgdb-00000000-0000-0000-0000-000000000001";
+        state
+            .end_database_retention(id, Some([7; 32]), true, 1_000_000)
+            .expect("the retention is recorded");
+        assert!(database_records_held(&state));
     }
 }

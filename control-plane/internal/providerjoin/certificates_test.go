@@ -85,6 +85,14 @@ func issueTestLeaf(t *testing.T, ca *pki.CA, providerID string, now time.Time, t
 	return cert, issued
 }
 
+// recordTestLeaf records a leaf the way a join does: the serial, the provider, and the counter the provider holds now.
+func recordTestLeaf(t *testing.T, repository *memoryRepository, providerID string, issued pki.IssuedCertificate) {
+	t.Helper()
+	if err := repository.RecordCertificate(context.Background(), issued.Serial, providerID, repository.providerRotations[providerID], issued.ExpiresAt); err != nil {
+		t.Fatalf("record leaf: %v", err)
+	}
+}
+
 func mustEd25519Public(t *testing.T) ed25519.PublicKey {
 	t.Helper()
 	pub, _, err := ed25519.GenerateKey(rand.Reader)
@@ -152,16 +160,16 @@ func TestCompleteJoinIssuesCertificateWhenTLSPublicKeyProvided(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generate identity: %v", err)
 	}
-	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.SetCertificateAuthority(newFixtureCA(t))
 	begin, err := service.BeginJoin(context.Background(), &controlplanev1.BeginJoinRequest{
-		RequestId: uuid.NewString(), PublicKey: publicKey, ProtocolVersion: "1", AgentVersion: "0.1.0",
+		RequestId: uuid.NewString(), PublicKey: publicKey, Account: publicKey, JoinVersion: 2, ProtocolVersion: "1", AgentVersion: "0.1.0",
 	})
 	if err != nil {
 		t.Fatalf("begin join: %v", err)
 	}
-	signature := ed25519.Sign(privateKey, append([]byte(joinDomain), begin.ChallengeNonce...))
 	tlsPub := mustEd25519Public(t)
+	signature := ed25519.Sign(privateKey, joinSigned(begin, publicKey, nil, "", tlsPub))
 	completed, err := service.CompleteJoin(context.Background(), &controlplanev1.CompleteJoinRequest{
 		RequestId: uuid.NewString(), ChallengeId: begin.ChallengeId, ChallengeSignature: signature,
 		Capabilities: &sharedv1.ResourceCapability{CpuTotal: 8, RamTotalMb: 16_384},
@@ -178,26 +186,31 @@ func TestCompleteJoinIssuesCertificateWhenTLSPublicKeyProvided(t *testing.T) {
 	}
 }
 
-func TestCompleteJoinFailsLoudlyWhenTLSPublicKeyProvidedButNoCA(t *testing.T) {
+func TestCompleteJoinWithoutACertificateAuthorityCompletesWithNoCertificate(t *testing.T) {
 	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatalf("generate identity: %v", err)
 	}
-	service := NewService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(newMemoryRepository(), newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service.SetCertificateAuthority(nil)
 	begin, err := service.BeginJoin(context.Background(), &controlplanev1.BeginJoinRequest{
-		RequestId: uuid.NewString(), PublicKey: publicKey, ProtocolVersion: "1", AgentVersion: "0.1.0",
+		RequestId: uuid.NewString(), PublicKey: publicKey, Account: publicKey, JoinVersion: 2, ProtocolVersion: "1", AgentVersion: "0.1.0",
 	})
 	if err != nil {
 		t.Fatalf("begin join: %v", err)
 	}
-	signature := ed25519.Sign(privateKey, append([]byte(joinDomain), begin.ChallengeNonce...))
-	_, err = service.CompleteJoin(context.Background(), &controlplanev1.CompleteJoinRequest{
+	tlsPub := mustEd25519Public(t)
+	signature := ed25519.Sign(privateKey, joinSigned(begin, publicKey, nil, "", tlsPub))
+	completed, err := service.CompleteJoin(context.Background(), &controlplanev1.CompleteJoinRequest{
 		RequestId: uuid.NewString(), ChallengeId: begin.ChallengeId, ChallengeSignature: signature,
 		Capabilities: &sharedv1.ResourceCapability{CpuTotal: 8, RamTotalMb: 16_384},
-		TlsPublicKey: mustEd25519Public(t),
+		TlsPublicKey: tlsPub,
 	})
-	if status.Code(err) != codes.Unavailable {
-		t.Fatalf("code = %s, want Unavailable", status.Code(err))
+	if err != nil {
+		t.Fatalf("join without a certificate authority: %v", err)
+	}
+	if completed.CertificatePem != "" {
+		t.Fatal("a Control Plane without a certificate authority issued a certificate")
 	}
 }
 
@@ -206,8 +219,9 @@ func TestRenewCertificateHappyPath(t *testing.T) {
 	repository, providerID, _, priv := providerFixture(sharedv1.NodeStatus_NODE_STATUS_ACTIVE)
 	now := time.Now().UTC()
 	leaf, issued := issueTestLeaf(t, ca, providerID, now, pki.DefaultLeafTTL)
+	recordTestLeaf(t, repository, providerID, issued)
 
-	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return now.Add(12 * time.Hour) }
 	service.SetCertificateAuthority(ca)
 	service.SetRenewalNonceStore(newMemoryNonceStore())
@@ -250,7 +264,7 @@ func TestRenewCertificateRejectsBootstrapConnection(t *testing.T) {
 	der, _ := x509.CreateCertificate(rand.Reader, template, template, selfSignedPub, selfSignedPriv)
 	bootstrapCert, _ := x509.ParseCertificate(der)
 
-	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return now }
 	service.SetCertificateAuthority(ca)
 	service.SetRenewalNonceStore(newMemoryNonceStore())
@@ -273,8 +287,9 @@ func TestRenewCertificateRejectsSerialMismatch(t *testing.T) {
 	repository, providerID, _, priv := providerFixture(sharedv1.NodeStatus_NODE_STATUS_ACTIVE)
 	now := time.Now().UTC()
 	leaf, issued := issueTestLeaf(t, ca, providerID, now, pki.DefaultLeafTTL)
+	recordTestLeaf(t, repository, providerID, issued)
 
-	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return now }
 	service.SetCertificateAuthority(ca)
 	service.SetRenewalNonceStore(newMemoryNonceStore())
@@ -298,8 +313,9 @@ func TestRenewCertificateRejectsReplayedNonce(t *testing.T) {
 	repository, providerID, _, priv := providerFixture(sharedv1.NodeStatus_NODE_STATUS_ACTIVE)
 	now := time.Now().UTC()
 	leaf, issued := issueTestLeaf(t, ca, providerID, now, pki.DefaultLeafTTL)
+	recordTestLeaf(t, repository, providerID, issued)
 
-	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return now }
 	service.SetCertificateAuthority(ca)
 	service.SetRenewalNonceStore(newMemoryNonceStore())
@@ -325,8 +341,9 @@ func TestRenewCertificateRejectsClockSkewBeyondTolerance(t *testing.T) {
 	repository, providerID, _, priv := providerFixture(sharedv1.NodeStatus_NODE_STATUS_ACTIVE)
 	now := time.Now().UTC()
 	leaf, issued := issueTestLeaf(t, ca, providerID, now, pki.DefaultLeafTTL)
+	recordTestLeaf(t, repository, providerID, issued)
 
-	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return now }
 	service.SetCertificateAuthority(ca)
 	service.SetRenewalNonceStore(newMemoryNonceStore())
@@ -349,8 +366,9 @@ func TestRenewCertificateRejectsRevokedProvider(t *testing.T) {
 	repository, providerID, _, priv := providerFixture(sharedv1.NodeStatus_NODE_STATUS_REVOKED)
 	now := time.Now().UTC()
 	leaf, issued := issueTestLeaf(t, ca, providerID, now, pki.DefaultLeafTTL)
+	recordTestLeaf(t, repository, providerID, issued)
 
-	service := NewService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
 	service.now = func() time.Time { return now }
 	service.SetCertificateAuthority(ca)
 	service.SetRenewalNonceStore(newMemoryNonceStore())
@@ -365,5 +383,121 @@ func TestRenewCertificateRejectsRevokedProvider(t *testing.T) {
 	_, err := service.RenewCertificate(leafPeerContext(leaf), request)
 	if status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("code = %s, want FailedPrecondition", status.Code(err))
+	}
+}
+
+func TestRenewCertificateRefusesAfterTheKeyRotated(t *testing.T) {
+	ca := newFixtureCA(t)
+	repository, providerID, _, priv := providerFixture(sharedv1.NodeStatus_NODE_STATUS_ACTIVE)
+	now := time.Now().UTC()
+	leaf, issued := issueTestLeaf(t, ca, providerID, now, pki.DefaultLeafTTL)
+	recordTestLeaf(t, repository, providerID, issued)
+	// The provider rotated after this certificate was recorded: its counter moved on.
+	repository.providerRotations[providerID] = 1
+
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service.now = func() time.Time { return now }
+	service.SetCertificateAuthority(ca)
+	service.SetRenewalNonceStore(newMemoryNonceStore())
+	newKey := mustEd25519Public(t)
+	timestamp := timestamppb.New(now)
+	request := &controlplanev1.RenewCertificateRequest{
+		RequestId: uuid.NewString(), ProviderId: providerID, NewTlsPublicKey: newKey,
+		CurrentCertificateSerial: issued.Serial, Timestamp: timestamp, Nonce: 1,
+		Signature: signRenewal(priv, newKey, issued.Serial, timestamp, 1),
+	}
+	_, err := service.RenewCertificate(leafPeerContext(leaf), request)
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("renewal after a rotation: code = %s, want FailedPrecondition (%v)", status.Code(err), err)
+	}
+	if _, _, found, _ := repository.CertificateRecord(context.Background(), issued.Serial); !found {
+		t.Fatal("the refused renewal must not change the record of the certificate that asked")
+	}
+}
+
+func TestRenewCertificateRefusesACertificateWithNoRecord(t *testing.T) {
+	ca := newFixtureCA(t)
+	repository, providerID, _, priv := providerFixture(sharedv1.NodeStatus_NODE_STATUS_ACTIVE)
+	now := time.Now().UTC()
+	leaf, issued := issueTestLeaf(t, ca, providerID, now, pki.DefaultLeafTTL)
+
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service.now = func() time.Time { return now }
+	service.SetCertificateAuthority(ca)
+	service.SetRenewalNonceStore(newMemoryNonceStore())
+	newKey := mustEd25519Public(t)
+	timestamp := timestamppb.New(now)
+	request := &controlplanev1.RenewCertificateRequest{
+		RequestId: uuid.NewString(), ProviderId: providerID, NewTlsPublicKey: newKey,
+		CurrentCertificateSerial: issued.Serial, Timestamp: timestamp, Nonce: 1,
+		Signature: signRenewal(priv, newKey, issued.Serial, timestamp, 1),
+	}
+	if _, err := service.RenewCertificate(leafPeerContext(leaf), request); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("renewal of an unrecorded certificate: code = %s, want Unauthenticated (%v)", status.Code(err), err)
+	}
+}
+
+func TestCompleteJoinSendsNoCertificateWhenTheRecordFails(t *testing.T) {
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate identity: %v", err)
+	}
+	repository := newMemoryRepository()
+	repository.failRecordCertificate = true
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service.SetCertificateAuthority(newFixtureCA(t))
+	begin, err := service.BeginJoin(context.Background(), &controlplanev1.BeginJoinRequest{
+		RequestId: uuid.NewString(), PublicKey: publicKey, Account: publicKey, JoinVersion: 2, ProtocolVersion: "1", AgentVersion: "0.1.0",
+	})
+	if err != nil {
+		t.Fatalf("begin join: %v", err)
+	}
+	tlsPub := mustEd25519Public(t)
+	signature := ed25519.Sign(privateKey, joinSigned(begin, publicKey, nil, "", tlsPub))
+	completed, err := service.CompleteJoin(context.Background(), &controlplanev1.CompleteJoinRequest{
+		RequestId: uuid.NewString(), ChallengeId: begin.ChallengeId, ChallengeSignature: signature,
+		Capabilities: &sharedv1.ResourceCapability{CpuTotal: 8, RamTotalMb: 16_384},
+		TlsPublicKey: tlsPub,
+	})
+	if err == nil {
+		t.Fatalf("a failed certificate record must fail the join, got a response with certificate %q", completed.GetCertificatePem())
+	}
+	if completed != nil {
+		t.Fatal("no certificate may be returned when its serial is not recorded")
+	}
+}
+
+// a join from a static identity (chain-verified, its name not a provider id) gets no leaf, and none is recorded.
+func TestCompleteJoinIssuesNoLeafToAStaticIdentity(t *testing.T) {
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate identity: %v", err)
+	}
+	ca := newFixtureCA(t)
+	staticCert, _ := issueTestLeaf(t, ca, "dev-agent-static", time.Now().UTC(), pki.DefaultLeafTTL)
+	repository := newMemoryRepository()
+	service := newJoinTestService(repository, newMemoryHeartbeatStore(), &memoryRegistrar{})
+	service.SetCertificateAuthority(ca)
+	begin, err := service.BeginJoin(context.Background(), &controlplanev1.BeginJoinRequest{
+		RequestId: uuid.NewString(), PublicKey: publicKey, Account: publicKey, JoinVersion: 2, ProtocolVersion: "1", AgentVersion: "0.1.0",
+	})
+	if err != nil {
+		t.Fatalf("begin join: %v", err)
+	}
+	tlsPub := mustEd25519Public(t)
+	signature := ed25519.Sign(privateKey, joinSigned(begin, publicKey, nil, "", tlsPub))
+	completed, err := service.CompleteJoin(leafPeerContext(staticCert), &controlplanev1.CompleteJoinRequest{
+		RequestId: uuid.NewString(), ChallengeId: begin.ChallengeId, ChallengeSignature: signature,
+		Capabilities: &sharedv1.ResourceCapability{CpuTotal: 8, RamTotalMb: 16_384},
+		TlsPublicKey: tlsPub,
+	})
+	if err != nil {
+		t.Fatalf("complete join: %v", err)
+	}
+	if completed.GetCertificatePem() != "" {
+		t.Fatal("a static identity must get no certificate")
+	}
+	if len(repository.certificates) != 0 {
+		t.Fatalf("a static identity's join recorded %d certificate(s), want none", len(repository.certificates))
 	}
 }

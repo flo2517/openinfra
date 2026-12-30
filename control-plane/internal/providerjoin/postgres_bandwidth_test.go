@@ -72,12 +72,12 @@ func seedProvider(t *testing.T, ctx context.Context, pool *pgxpool.Pool, provide
 // silently excluded, not persisted -- exactly the property under test
 // elsewhere, but every *other* test in this file needs a real row for its
 // workload_id to survive that filter at all.
-func seedWorkload(t *testing.T, ctx context.Context, pool *pgxpool.Pool, workloadID string) {
+func seedWorkload(t *testing.T, ctx context.Context, pool *pgxpool.Pool, providerID, workloadID string) {
 	t.Helper()
 	_, err := pool.Exec(ctx, `
-		INSERT INTO workloads (workload_id, request_id, request_hash, definition, image, state)
-		VALUES ($1, $2, $3, 'definition', 'test-image', 'REQUESTED')`,
-		workloadID, uuid.NewString(), []byte("01234567890123456789012345678901"))
+		INSERT INTO workloads (workload_id, request_id, request_hash, definition, image, state, provider_id)
+		VALUES ($1, $2, $3, 'definition', 'test-image', 'REQUESTED', $4)`,
+		workloadID, uuid.NewString(), []byte("01234567890123456789012345678901"), providerID)
 	if err != nil {
 		t.Fatalf("seed workload: %v", err)
 	}
@@ -106,7 +106,7 @@ func TestRecordUsageUpsertsLatestCumulativeCounters(t *testing.T) {
 	providerID := uuid.NewString()
 	seedProvider(t, ctx, pool, providerID)
 	workloadID := uuid.NewString()
-	seedWorkload(t, ctx, pool, workloadID)
+	seedWorkload(t, ctx, pool, providerID, workloadID)
 	windowStartedAt := timestamppb.New(time.Unix(1_700_000_000, 0).UTC())
 
 	if err := store.RecordUsage(ctx, providerID, []*controlplanev1.WorkloadBandwidthUsage{{
@@ -142,7 +142,7 @@ func TestRecordUsageDiscardsADecreasedCounterWithinTheSameWindow(t *testing.T) {
 	providerID := uuid.NewString()
 	seedProvider(t, ctx, pool, providerID)
 	workloadID := uuid.NewString()
-	seedWorkload(t, ctx, pool, workloadID)
+	seedWorkload(t, ctx, pool, providerID, workloadID)
 	windowStartedAt := timestamppb.New(time.Unix(1_700_000_000, 0).UTC())
 
 	if err := store.RecordUsage(ctx, providerID, []*controlplanev1.WorkloadBandwidthUsage{{
@@ -176,7 +176,7 @@ func TestRecordUsageTreatsAChangedWindowAsANewSeriesEvenIfLower(t *testing.T) {
 	providerID := uuid.NewString()
 	seedProvider(t, ctx, pool, providerID)
 	workloadID := uuid.NewString()
-	seedWorkload(t, ctx, pool, workloadID)
+	seedWorkload(t, ctx, pool, providerID, workloadID)
 	firstWindow := timestamppb.New(time.Unix(1_700_000_000, 0).UTC())
 	restartedWindow := timestamppb.New(time.Unix(1_700_001_000, 0).UTC())
 
@@ -217,14 +217,14 @@ func TestRecordUsageIsolatesOneBadEntryFromTheRestOfTheSameHeartbeat(t *testing.
 	providerID := uuid.NewString()
 	seedProvider(t, ctx, pool, providerID)
 	goodWorkloadID := uuid.NewString()
-	seedWorkload(t, ctx, pool, goodWorkloadID)
+	seedWorkload(t, ctx, pool, providerID, goodWorkloadID)
 	overflowingWorkloadID := uuid.NewString()
 	// Seeded too, deliberately: this test's isolation property is about
 	// the range overflow specifically, not incidentally about the JOIN's
 	// separate existence filter (see TestRecordUsageSkipsAnEntryForAn-
 	// UnknownWorkload for that one) -- both entries are otherwise
 	// well-formed rows.
-	seedWorkload(t, ctx, pool, overflowingWorkloadID)
+	seedWorkload(t, ctx, pool, providerID, overflowingWorkloadID)
 	windowStartedAt := timestamppb.New(time.Unix(1_700_000_000, 0).UTC())
 
 	err := store.RecordUsage(ctx, providerID, []*controlplanev1.WorkloadBandwidthUsage{
@@ -265,7 +265,7 @@ func TestRecordUsageSkipsAnEntryForAnUnknownWorkload(t *testing.T) {
 	providerID := uuid.NewString()
 	seedProvider(t, ctx, pool, providerID)
 	knownWorkloadID := uuid.NewString()
-	seedWorkload(t, ctx, pool, knownWorkloadID)
+	seedWorkload(t, ctx, pool, providerID, knownWorkloadID)
 	unknownWorkloadID := uuid.NewString() // deliberately never seeded into workloads
 	windowStartedAt := timestamppb.New(time.Unix(1_700_000_000, 0).UTC())
 
@@ -291,5 +291,48 @@ func TestRecordUsageSkipsAnEntryForAnUnknownWorkload(t *testing.T) {
 	}
 	if count != 0 {
 		t.Fatalf("the unknown workload_id must not have been persisted, found %d rows", count)
+	}
+}
+
+// a provider's bandwidth report counts only for workloads placed on that provider.
+// Another provider's workload id is dropped from the report, not recorded under the
+// reporter, and the placed provider's own report is still recorded.
+func TestRecordUsageIgnoresAWorkloadPlacedOnAnotherProvider(t *testing.T) {
+	ctx, pool := newTestPool(t)
+	store := providerjoin.NewPostgresBandwidthUsageStore(pool)
+	owner := uuid.NewString()
+	reporter := uuid.NewString()
+	seedProvider(t, ctx, pool, owner)
+	// seedProvider uses one fixed public key, so the second provider gets its own.
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO providers (provider_id, public_key, protocol_version, agent_version, agent_endpoint, capabilities, status, registered_at)
+		VALUES ($1, $2, '1', '0.1.0', '', '{}', 0, now())`,
+		reporter, []byte("fedcba9876543210fedcba9876543210")); err != nil {
+		t.Fatalf("seed second provider: %v", err)
+	}
+	workloadID := uuid.NewString()
+	seedWorkload(t, ctx, pool, owner, workloadID)
+	windowStartedAt := timestamppb.New(time.Unix(1_700_000_000, 0).UTC())
+
+	if err := store.RecordUsage(ctx, reporter, []*controlplanev1.WorkloadBandwidthUsage{
+		{WorkloadId: workloadID, IngressBytesTotal: 7, EgressBytesTotal: 9, WindowStartedAt: windowStartedAt},
+	}); err != nil {
+		t.Fatalf("record usage from the other provider: %v", err)
+	}
+	var count int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM workload_bandwidth_usage WHERE workload_id = $1 AND provider_id = $2`, workloadID, reporter).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("a report for a workload placed elsewhere must not be recorded under the reporter, found %d rows", count)
+	}
+
+	if err := store.RecordUsage(ctx, owner, []*controlplanev1.WorkloadBandwidthUsage{
+		{WorkloadId: workloadID, IngressBytesTotal: 7, EgressBytesTotal: 9, WindowStartedAt: windowStartedAt},
+	}); err != nil {
+		t.Fatalf("record usage from the placed provider: %v", err)
+	}
+	if ingress, egress, _ := readUsage(t, ctx, pool, owner, workloadID); ingress != 7 || egress != 9 {
+		t.Fatalf("the placed provider's own report: ingress=%d egress=%d, want 7/9", ingress, egress)
 	}
 }

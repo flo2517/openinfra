@@ -40,7 +40,9 @@ import (
 	"fmt"
 	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/specdomain"
+	"net/url"
 	"regexp"
+	"strings"
 
 	"github.com/google/uuid"
 	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
@@ -65,9 +67,15 @@ type SpecInputs struct {
 	WorkloadID string
 	// Image is the OCI reference (container runtime) -- required.
 	Image string
+	// ImageLayersDigest, when set, makes this an ordinary container whose image comes from the
+	// lease's image layers (ADR-077, DeployRequest field 17): the manifest digest, which Image
+	// must be pinned to. The Agent fetches the layers and runs the mirror reference they make.
+	ImageLayersDigest string
 	// CPUCores / MemoryMB / EgressMbps are the limits the Agent will enforce
 	// (the on-chain requirements bound them -- check 3; the types mirror
-	// agent.proto's ResourceLimits: float / int64 / int32).
+	// agent.proto's ResourceLimits: float / int64 / int32). EgressMbps
+	// limits what the workload sends, and separately what it receives, but
+	// not where the provider's Agent cannot run tc; 0 means no limit.
 	CPUCores   float32
 	MemoryMB   int64
 	EgressMbps int32
@@ -79,6 +87,14 @@ type SpecInputs struct {
 	// security_context fields ride the same serialization whenever a
 	// producer fills them).
 	Runtime agentv1.Runtime
+	// VM, when set, makes this a VM workload (ADR-033 §4/§9): the spec carries runtime VM and the
+	// qcow2 image's https URL and SHA-256, and no OCI image. The same request, signed, is what a
+	// provider runs as a VM; a container spec can never carry it, and the reverse.
+	VM *VMInputs
+	// Volumes are mounted in the workload (ADR-034). The Agent creates a volume
+	// for the lease's consumer, and mounts it only for that account's leases.
+	// A VM, function or database spec takes none.
+	Volumes []*agentv1.VolumeAttachment
 	// Secrets are the deploy-time secrets of ADR-051 §3: named values the
 	// Agent writes into the workload's secret mount. They ride in the sealed
 	// spec only (the same envelope and the same salted commitment as every
@@ -96,11 +112,92 @@ type SpecInputs struct {
 	// (ADR-052 §4). They ride in the sealed spec, so the spec_hash commits to
 	// them. Optional: an unsigned spec encodes to its pre-change bytes.
 	ImageSignatures []*agentv1.ImageSignature
+	// ImageSignerPolicy, when set, is the signer policy of ADR-052 amendment 2. The caller checks it
+	// before payment (CheckSignerPolicy); the Agent checks it again at deployment.
+	ImageSignerPolicy *agentv1.ImageSignerPolicy
 	// Function, when set, makes this a serverless function spec (ADR-045 Amendment 5,
 	// ADR-061 Stage 1): one function under one reserved lease. The image is then
 	// carried by the function block, so Image must be empty, and deploy-time secrets
 	// are not accepted (Stage 1 has none).
 	Function *FunctionInputs
+	// Database, when set, makes this a managed PostgreSQL 18 database (ADR-058, field 19). The database
+	// block carries its image, limits and the tenant's pinned key; the three database secrets
+	// (server.crt, server.key, scram_verifier) ride the sealed spec like any other secret.
+	Database *DatabaseInputs
+}
+
+// DatabaseInputs is the managed database block of a spec (ADR-058, ADR-075 Amendment 2).
+type DatabaseInputs struct {
+	// Image is name@sha256:<64 lowercase hex>. A tag is refused.
+	Image string
+	// StorageBytes, MemoryBytes, NanoCPUs and PidsLimit are the database's own limits, added to the
+	// workload's commitment by the Agent (DP8).
+	StorageBytes uint64
+	MemoryBytes  int64
+	NanoCPUs     int64
+	PidsLimit    int64
+	// ServerKey is the SHA-256 of the server certificate's SPKI (32 bytes): the pin clients check.
+	ServerKey []byte
+	// GroupID is the tenant's random 32-byte group id (ADR-075 Amendment 2), kept by the tenant.
+	GroupID []byte
+}
+
+// VMInputs is a VM workload's image: the qcow2 file's https URL and its SHA-256 (64 lowercase hex).
+type VMInputs struct {
+	ImageURL    string
+	ImageSHA256 string
+}
+
+// MaxVMImageURLBytes bounds a VM image URL in the sealed spec.
+const MaxVMImageURLBytes = 2048
+
+var vmSHA256 = regexp.MustCompile(`^[a-f0-9]{64}$`)
+
+// ValidateVM checks a VM image: an https URL without user information, and a 64-hex SHA-256.
+func ValidateVM(vm VMInputs) error {
+	if len(vm.ImageURL) == 0 || len(vm.ImageURL) > MaxVMImageURLBytes || strings.ContainsAny(vm.ImageURL, " \t\r\n") {
+		return fmt.Errorf("tenantclient: the VM image URL must be 1..=%d bytes with no spaces", MaxVMImageURLBytes)
+	}
+	u, err := url.Parse(vm.ImageURL)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
+		return errors.New("tenantclient: the VM image must be an https URL with no user information")
+	}
+	if !vmSHA256.MatchString(vm.ImageSHA256) {
+		return errors.New("tenantclient: the VM image SHA-256 must be 64 lowercase hex digits")
+	}
+	return nil
+}
+
+// DatabaseSecretNames are the only secrets a database spec carries (DP16 revision 3).
+var DatabaseSecretNames = []string{"server.crt", "server.key", "scram_verifier"}
+
+// ValidateDatabase checks a database block before anything is signed or sent.
+func ValidateDatabase(d DatabaseInputs) error {
+	if !digestRef.MatchString(d.Image) {
+		return fmt.Errorf("tenantclient: the database image must be name@sha256:<64 lowercase hex>; a tag is refused")
+	}
+	if len(d.ServerKey) != 32 {
+		return fmt.Errorf("tenantclient: the database server key pin must be 32 bytes, got %d", len(d.ServerKey))
+	}
+	if len(d.GroupID) != 32 {
+		return fmt.Errorf("tenantclient: the database group id must be 32 bytes, got %d", len(d.GroupID))
+	}
+	if allZero(d.GroupID) {
+		return fmt.Errorf("tenantclient: the database group id must not be all zero")
+	}
+	if d.StorageBytes == 0 || d.MemoryBytes <= 0 || d.NanoCPUs <= 0 || d.PidsLimit <= 0 {
+		return fmt.Errorf("tenantclient: the database limits must be positive")
+	}
+	return nil
+}
+
+func allZero(b []byte) bool {
+	for _, x := range b {
+		if x != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // FunctionInputs is the function block of a serverless spec (ADR-045 Amendment 5).
@@ -127,6 +224,8 @@ const (
 // ErrInvalidFunction is returned for a function block the Agent would refuse.
 var ErrInvalidFunction = errors.New("tenantclient: invalid function block")
 
+var bareDigest = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+
 var digestRef = regexp.MustCompile(`^[a-z0-9]+([._/:-][a-z0-9]+)*@sha256:[0-9a-f]{64}$`)
 
 // ValidateFunction checks a function block before anything is signed or sent, with the
@@ -143,6 +242,10 @@ func ValidateFunction(f FunctionInputs) error {
 	}
 	return nil
 }
+
+// ErrSignerPolicyKind refuses a signer policy on a workload whose image signatures nobody checks (ADR-052
+// amendment 2).
+var ErrSignerPolicyKind = errors.New("tenantclient: image signatures are not checked for this kind of workload: a VM or a managed database takes no signer policy")
 
 // ErrSpecTooLarge is returned when a spec carrying secrets would not fit one
 // sealed mailbox envelope (tenantsecrets.MaxEnvelopeBytes, 256 KiB).
@@ -179,6 +282,38 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 	if err := ValidateWorkloadID(inputs.WorkloadID); err != nil {
 		return nil, err
 	}
+	// IL47: a database block and image layers are never signed together: every Agent refuses that
+	// combination (IL31), so the client refuses it before anything is signed.
+	if inputs.Database != nil && inputs.ImageLayersDigest != "" {
+		return nil, fmt.Errorf("tenantclient: a database spec takes no image layers")
+	}
+	// Volumes are mounted in a container only: with any of these blocks they would be signed and
+	// then not mounted, so the data the tenant meant to keep would be lost.
+	if len(inputs.Volumes) > 0 && (inputs.VM != nil || inputs.Function != nil || inputs.Database != nil) {
+		return nil, fmt.Errorf("tenantclient: a VM, a function or a database spec takes no volumes")
+	}
+	// Image signatures are checked for a container and for a function only: with a policy, every provider
+	// refuses a VM and a managed database, so the client refuses them before anything is signed or paid.
+	if inputs.ImageSignerPolicy != nil && (inputs.VM != nil || inputs.Database != nil) {
+		return nil, ErrSignerPolicyKind
+	}
+	if inputs.VM != nil {
+		// A VM spec is a VM and nothing else: no OCI image, no block, no layers, no secrets.
+		if inputs.Image != "" || inputs.Database != nil || inputs.Function != nil || inputs.ImageLayersDigest != "" {
+			return nil, fmt.Errorf("tenantclient: a VM spec takes its qcow2 image in the VM block and no other image or block")
+		}
+		if len(inputs.Secrets) > 0 {
+			return nil, fmt.Errorf("tenantclient: a VM spec takes no deploy-time secrets")
+		}
+		if inputs.Runtime != agentv1.Runtime_RUNTIME_UNSPECIFIED && inputs.Runtime != agentv1.Runtime_RUNTIME_VM {
+			return nil, fmt.Errorf("tenantclient: a VM spec's runtime is VM, not %v", inputs.Runtime)
+		}
+		if err := ValidateVM(*inputs.VM); err != nil {
+			return nil, err
+		}
+	} else if inputs.Runtime == agentv1.Runtime_RUNTIME_VM {
+		return nil, fmt.Errorf("tenantclient: a VM runtime needs the VM block (the qcow2 URL and its SHA-256)")
+	}
 	if inputs.Function != nil {
 		if inputs.Image != "" {
 			return nil, fmt.Errorf("tenantclient: a function spec carries its image in the function block, not in Image")
@@ -189,8 +324,33 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 		if err := ValidateFunction(*inputs.Function); err != nil {
 			return nil, err
 		}
-	} else if inputs.Image == "" {
+	} else if inputs.VM == nil && inputs.Image == "" && inputs.Database == nil {
 		return nil, fmt.Errorf("tenantclient: the spec needs an image")
+	}
+	if inputs.Database != nil {
+		if inputs.Function != nil {
+			return nil, fmt.Errorf("tenantclient: a database spec cannot also be a function")
+		}
+		if err := ValidateDatabase(*inputs.Database); err != nil {
+			return nil, err
+		}
+		if inputs.Image != "" && inputs.Image != inputs.Database.Image {
+			return nil, fmt.Errorf("tenantclient: a database spec's image is its database image")
+		}
+		if !sameNames(inputs.Secrets, DatabaseSecretNames) {
+			return nil, fmt.Errorf("tenantclient: a database spec carries exactly the secrets %v", DatabaseSecretNames)
+		}
+	}
+	if inputs.ImageLayersDigest != "" {
+		if inputs.Function != nil {
+			return nil, fmt.Errorf("tenantclient: a function spec takes no image layers")
+		}
+		if !bareDigest.MatchString(inputs.ImageLayersDigest) {
+			return nil, fmt.Errorf("tenantclient: the image layers digest must be sha256:<64 lowercase hex>")
+		}
+		if !strings.HasSuffix(inputs.Image, "@"+inputs.ImageLayersDigest) {
+			return nil, fmt.Errorf("tenantclient: the image must be pinned to the image layers digest %s", inputs.ImageLayersDigest)
+		}
 	}
 	if inputs.GPUCount < 0 || inputs.GPUCount > MaxGPUsPerWorkload {
 		return nil, fmt.Errorf("tenantclient: the GPU count must be between 0 and %d, got %d", MaxGPUsPerWorkload, inputs.GPUCount)
@@ -213,11 +373,25 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 			EgressMbps: inputs.EgressMbps,
 			GpuCount:   inputs.GPUCount,
 		},
-		Runtime:         inputs.Runtime,
-		ImageSignatures: inputs.ImageSignatures,
+		Runtime:           inputs.Runtime,
+		ImageSignatures:   inputs.ImageSignatures,
+		ImageSignerPolicy: inputs.ImageSignerPolicy,
+		Volumes:           inputs.Volumes,
 		// lease_id / lease_end / scheduling_block_hash: deliberately empty
 		// -- the Agent overwrites them from the finalized chain (the module
 		// doc's chain-fills-the-lease-sourced-fields rule).
+	}
+	if inputs.VM != nil {
+		request.Runtime = agentv1.Runtime_RUNTIME_VM
+		request.Image = ""
+		request.Vm = &agentv1.VmSpec{VmImageUrl: inputs.VM.ImageURL, VmImageSha256: inputs.VM.ImageSHA256}
+	}
+	if inputs.Database != nil {
+		request.Image = inputs.Database.Image
+		request.Database = DatabaseBlock(*inputs.Database)
+	}
+	if inputs.ImageLayersDigest != "" {
+		request.ImageLayers = &agentv1.ImageLayers{ManifestDigest: inputs.ImageLayersDigest}
 	}
 	if inputs.Function != nil {
 		request.Function = &agentv1.FunctionSpec{
@@ -268,4 +442,40 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 // lease's resource_hash becomes.
 func SpecHash(specBytes []byte) ([32]byte, error) {
 	return specdomain.Commitment(specBytes)
+}
+
+// sameNames reports whether the secrets carry exactly the names given, each once.
+func sameNames(secrets []tenantsecrets.Secret, names []string) bool {
+	if len(secrets) != len(names) {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, secret := range secrets {
+		seen[secret.Name] = true
+	}
+	for _, name := range names {
+		if !seen[name] {
+			return false
+		}
+	}
+	return len(seen) == len(names)
+}
+
+// DatabaseBlock is the spec's database block for these inputs. The engine and version are the constants the
+// group hash uses, so the order and its record name the same engine (the Agent accepts only these).
+func DatabaseBlock(d DatabaseInputs) *agentv1.DatabaseBlock {
+	return &agentv1.DatabaseBlock{
+		Engine:       DatabaseEngine,
+		Version:      DatabaseEngineVersion,
+		Image:        d.Image,
+		Members:      1,
+		StorageBytes: d.StorageBytes,
+		MemoryBytes:  d.MemoryBytes,
+		NanoCpus:     d.NanoCPUs,
+		PidsLimit:    d.PidsLimit,
+		Username:     "tenant",
+		Database:     "app",
+		ServerKey:    append([]byte(nil), d.ServerKey...),
+		GroupId:      append([]byte(nil), d.GroupID...),
+	}
 }

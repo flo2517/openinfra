@@ -35,11 +35,13 @@ pub mod attestation_payload;
 pub mod escrowwatch;
 pub mod functions;
 pub mod functionsweep;
+pub mod leaseclock;
 pub mod providerevents;
 pub mod secrets;
 pub mod specdelivery;
 pub mod tenant_call;
 pub mod tenant_envelope;
+pub mod termend;
 
 pub use openinfra::agent::v1 as proto;
 
@@ -53,8 +55,8 @@ use agent_core::local_state::UsageTotals;
 use agent_core::{
     disconnect::DisconnectState,
     identity::IdentityManager,
-    local_state::{LocalState, LocalStateError},
-    AgentConfig, ChainMode,
+    local_state::{docker_volume_name, LocalState, LocalStateError},
+    AgentConfig, ChainMode, PortalKeys, PortalRight,
 };
 use agent_inventory::InventoryManager;
 use async_trait::async_trait;
@@ -70,12 +72,68 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 use tracing::{error, info, warn};
 
+/// The Control Plane takes "not found" for a workload that is stopped, so only a
+/// record that does not exist is answered that way.
+fn not_pinned() -> Status {
+    Status::permission_denied("this caller is not a pinned Portal")
+}
+
+fn record_read_error(error: LocalStateError) -> Status {
+    match error {
+        LocalStateError::WorkloadNotFound(_) => Status::not_found("workload not found"),
+        error => Status::internal(error.to_string()),
+    }
+}
+
+/// A deployment the Agent cannot start now (its image pull limits are full). Nothing was reserved,
+/// written or sent to Docker, so the same request can be sent again as it is.
+#[derive(Debug)]
+pub struct BusyRefusal(pub String);
+
+impl std::fmt::Display for BusyRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BusyRefusal {}
+
+/// A counted end of an image pull on this provider: the place is given up here (CP28 (c)). The answer carries
+/// `gave_up`, so the Control Plane ends the attempt without another try here.
+#[derive(Debug)]
+pub struct GaveUpRefusal(pub String);
+
+impl std::fmt::Display for GaveUpRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GaveUpRefusal {}
+
+/// The answer to a deployment that the Agent refused for a reason other than busy. CP28 (c): a counted end sets
+/// `gave_up` (by its type, never by its text), so the Control Plane ends the attempt here; any other refusal keeps
+/// the retry it had.
+fn refusal_response(error: &anyhow::Error) -> DeployResponse {
+    DeployResponse {
+        success: false,
+        container_id: "".to_string(),
+        error: error.to_string(),
+        gave_up: error.is::<GaveUpRefusal>(),
+    }
+}
+
 fn executor_status_error(error: anyhow::Error) -> Status {
     if matches!(
         error.downcast_ref::<LocalStateError>(),
         Some(LocalStateError::WorkloadNotFound(_))
     ) {
         return Status::not_found(error.to_string());
+    }
+    // A deployment the Agent cannot start now is sent as ResourceExhausted, so the Control Plane
+    // can wait for it without counting an attempt.
+    if let Some(BusyRefusal(reason)) = error.downcast_ref::<BusyRefusal>() {
+        return Status::resource_exhausted(reason.clone());
     }
     Status::internal(format!("Executor error: {error:?}"))
 }
@@ -140,7 +198,8 @@ const METERING_COMPOSITE_CONTEXT: &str = "openinfra/metering/v1";
 pub enum AgentEvent {
     CmdDeploy {
         request: DeployRequest,
-        responder: oneshot::Sender<Result<String, String>>,
+        // The typed error is kept (not a string) so a busy refusal reaches the RPC as its own status.
+        responder: oneshot::Sender<anyhow::Result<String>>,
     },
     CmdStop {
         workload_id: String,
@@ -187,8 +246,22 @@ pub struct UsageSample {
     pub final_statement: bool,
 }
 
+/// The rest of a deployment whose place has been taken (see `Executor::begin_deploy`).
+pub type DeployFinish =
+    std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<String>> + Send>>;
+
 #[async_trait]
 pub trait Executor: Send + Sync {
+    /// Takes the deployment's place, then returns the rest of it, so the caller can take its next
+    /// event before a slow step (an image pull) finishes. A caller that waits for this before it
+    /// handles the next event keeps the order of one workload's events. The default takes no place
+    /// early: the whole deploy is the returned future.
+    async fn begin_deploy(self: Arc<Self>, req: DeployRequest) -> DeployFinish
+    where
+        Self: 'static,
+    {
+        Box::pin(async move { self.deploy(req).await })
+    }
     async fn deploy(&self, req: DeployRequest) -> anyhow::Result<String>;
     /// `deploy` for a request whose tenant the Agent verified itself
     /// (`VerifiedSpec::tenant`). The default ignores the tenant, so the
@@ -199,6 +272,17 @@ pub trait Executor: Send + Sync {
         _tenant: agent_core::TenantAccount,
     ) -> anyhow::Result<String> {
         self.deploy(req).await
+    }
+    /// ADR-058: records the managed database's container as the tenant workload's own container, so the
+    /// lease's consumers find the one that runs. The default refuses: an executor that cannot record it
+    /// cannot take a database spec.
+    async fn attach_managed_container(
+        &self,
+        _req: &DeployRequest,
+        _tenant: agent_core::TenantAccount,
+        _container_id: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("this executor cannot record a managed database container")
     }
     /// The executor's own request checks, run before any layer is fetched for the request (IL11).
     /// The default accepts it.
@@ -217,6 +301,25 @@ pub trait Executor: Send + Sync {
         Ok(false)
     }
     async fn stop(&self, workload_id: &str) -> anyhow::Result<()>;
+    /// The lease of a workload that has no record here, as its container says.
+    /// The default knows none.
+    async fn unrecorded_lease(&self, _workload_id: &str) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+    /// Whether a container of this workload exists, with or without a record.
+    async fn has_container(&self, _workload_id: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    /// Whether the volume of this `volume_id` exists on the host.
+    async fn has_volume(&self, _volume_id: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    /// `stop` for a lease whose term is over. A workload that runs is first
+    /// marked, so that its signed STOPPED entry is written once the finalized
+    /// chain shows the end (ADR-039 Amendment 7). The default marks nothing.
+    async fn stop_at_term(&self, workload_id: &str) -> anyhow::Result<()> {
+        self.stop(workload_id).await
+    }
     async fn get_status(&self, workload_id: &str) -> anyhow::Result<WorkloadStatus>;
     /// `now`/`max_period_seconds` are passed down rather than read
     /// internally so the caller (agent-api's `get_usage_summary` RPC
@@ -242,6 +345,13 @@ pub trait Executor: Send + Sync {
     /// overrides this for real.
     async fn delete_volume(&self, _volume_id: &str) -> anyhow::Result<()> {
         anyhow::bail!("this executor does not support Cinder volumes")
+    }
+    /// Stops a workload for good and keeps its container and its volumes: they
+    /// go at the lease's end or the tenant's stop. For a disputed lease, and
+    /// for a deployment the Control Plane gave up on. Returns whether it was
+    /// stopped now: not when it was over already, nor when a stop is under way.
+    async fn stop_keeping_volumes(&self, _workload_id: &str) -> anyhow::Result<bool> {
+        anyhow::bail!("this executor cannot stop a workload and keep its data")
     }
     /// Makes a stopped, failed or lost workload final, before its lease is
     /// closed (ADR-029 Amendment 1): nothing may run it again. `true` once it
@@ -288,6 +398,9 @@ pub struct AgentGrpcServer {
     /// attestations. `None` when the Agent has not joined (no provider id), so
     /// nothing is attested.
     pub provider_events: Option<Arc<providerevents::ProviderEventEmitter>>,
+    /// How many Portal keys are pinned now. With several, a stop names its
+    /// lease. `None` counts as one.
+    pub pinned_portals: Option<Arc<dyn Fn() -> PortalKeys + Send + Sync>>,
 }
 
 /// Sentinel key for a MeasureBandwidth caller this handler could not
@@ -452,6 +565,214 @@ const METERING_FLOOR_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// This Agent's gRPC service implementation.
 impl AgentGrpcServer {
+    /// ADR-064 Amendment 2: what the caller's pinned key may act on.
+    fn portal_right<T>(&self, request: &Request<T>) -> PortalRight {
+        match self.pinned_portals.as_ref() {
+            Some(keys) => keys().right_of(&caller_public_key(request)),
+            None => PortalRight::Any,
+        }
+    }
+
+    /// The consumer account of a lease of this Agent. It never changes, so a
+    /// kept one is used before the chain is read.
+    async fn consumer_of_lease(&self, lease_id: &str) -> Result<[u8; 32], Status> {
+        let failed =
+            |error: LocalStateError| Status::internal(format!("local state failed: {error}"));
+        if let Some(consumer) = self.local_state.lease_consumer(lease_id).map_err(failed)? {
+            return Ok(consumer);
+        }
+        let not_ours = || Status::permission_denied("the chain has no such lease for this Agent");
+        let id: u64 = lease_id.parse().map_err(|_| not_ours())?;
+        let chain = self.chain.as_ref().ok_or_else(|| {
+            Status::failed_precondition("this Agent has no chain to read the lease from")
+        })?;
+        let account = self.chain_account().await?;
+        let timeout = Duration::from_secs(self.config.chain.verification_timeout_secs);
+        let lease = tokio::time::timeout(timeout, chain.read_lease(id))
+            .await
+            .map_err(|_| Status::unavailable("reading the chain timed out"))?
+            .map_err(|error| Status::unavailable(format!("could not read lease {id}: {error}")))?
+            .filter(|lease| lease.provider == account)
+            .ok_or_else(not_ours)?;
+        self.local_state
+            .note_lease_consumer(lease_id, lease.consumer)
+            .map_err(failed)?;
+        Ok(lease.consumer)
+    }
+
+    /// Refuses a workload held for another account, or with nothing that says
+    /// whose it is. Returns whether anything of it is held here.
+    async fn check_held_by(&self, account: [u8; 32], workload_id: &str) -> Result<bool, Status> {
+        let internal = |error: String| Status::internal(error);
+        let lease = match self.local_state.workload(workload_id) {
+            Ok(record) if self.local_state.is_named(&record) => record.lease_id,
+            Ok(_) => {
+                return Err(Status::permission_denied(
+                    "the workload is of another chain, and no Portal may act on it",
+                ))
+            }
+            Err(LocalStateError::WorkloadNotFound(_)) => {
+                if !self
+                    .executor
+                    .has_container(workload_id)
+                    .await
+                    .map_err(|error| internal(error.to_string()))?
+                {
+                    return Ok(false);
+                }
+                self.executor
+                    .unrecorded_lease(workload_id)
+                    .await
+                    .map_err(|error| internal(error.to_string()))?
+                    .unwrap_or_default()
+            }
+            Err(error) => return Err(internal(error.to_string())),
+        };
+        if self.consumer_of_lease(&lease).await? != account {
+            return Err(Status::permission_denied(
+                "the workload is held for another account",
+            ));
+        }
+        Ok(true)
+    }
+
+    /// ADR-064 Amendment 2: a Portal reads only its account's workloads.
+    async fn check_portal_read(&self, right: PortalRight, workload_id: &str) -> Result<(), Status> {
+        match right {
+            PortalRight::Any => Ok(()),
+            PortalRight::Nobody => Err(not_pinned()),
+            PortalRight::Account(account) => {
+                if self.check_held_by(account, workload_id).await? {
+                    Ok(())
+                } else {
+                    Err(Status::not_found("no such workload"))
+                }
+            }
+        }
+    }
+
+    /// Whether this caller may stop the workload. `false`: nothing of it is
+    /// held, and there is nothing to stop.
+    async fn check_portal_stop(
+        &self,
+        right: PortalRight,
+        workload_id: &str,
+        lease_id: &str,
+    ) -> Result<bool, Status> {
+        let account = match right {
+            PortalRight::Any => {
+                self.check_stop_lease(workload_id, lease_id).await?;
+                return Ok(true);
+            }
+            PortalRight::Account(account) => account,
+            PortalRight::Nobody => return Err(not_pinned()),
+        };
+        if lease_id.is_empty() {
+            return Err(Status::failed_precondition(
+                "name the workload's lease: this Agent serves several Portals",
+            ));
+        }
+        self.check_stop_lease(workload_id, lease_id).await?;
+        if self.consumer_of_lease(lease_id).await? != account {
+            return Err(Status::permission_denied(
+                "the lease is not one of this Portal's account",
+            ));
+        }
+        // Marked before what is held is read: from here on no deployment under
+        // this lease takes the workload.
+        self.local_state
+            .give_up_lease_workload(lease_id, workload_id)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        self.check_held_by(account, workload_id).await
+    }
+
+    /// The executor mounts a volume only for the account it was made for.
+    /// Keeps the account of this lease, and reads it for the records that
+    /// mounted a volume of this request before it was kept. A chain that
+    /// cannot be read asks the caller to try again.
+    async fn note_consumers(
+        &self,
+        chain: &dyn ChainVerifier,
+        req: &DeployRequest,
+        consumer: [u8; 32],
+        account: &[u8; 32],
+    ) -> Result<(), Status> {
+        let failed =
+            |error: LocalStateError| Status::internal(format!("local state failed: {error}"));
+        self.local_state
+            .note_lease_consumer(&req.lease_id, consumer)
+            .map_err(failed)?;
+        let asked: Vec<String> = req
+            .volumes
+            .iter()
+            .map(|volume| docker_volume_name(&volume.volume_id))
+            .collect();
+        if asked.is_empty() {
+            return Ok(());
+        }
+        for record in self.local_state.workloads().map_err(failed)? {
+            if record.tenant.is_some()
+                || !self.local_state.is_named(&record)
+                || !record
+                    .volume_mounts
+                    .iter()
+                    .any(|used| asked.contains(&used.volume_name))
+                || self
+                    .local_state
+                    .lease_consumer(&record.lease_id)
+                    .map_err(failed)?
+                    .is_some()
+            {
+                continue;
+            }
+            let Ok(lease_id) = record.lease_id.parse::<u64>() else {
+                continue;
+            };
+            let lease = chain.read_lease(lease_id).await.map_err(|error| {
+                Status::unavailable(format!("could not read lease {lease_id}: {error}"))
+            })?;
+            if let Some(lease) = lease.filter(|lease| lease.provider == *account) {
+                self.local_state
+                    .note_lease_consumer(&record.lease_id, lease.consumer)
+                    .map_err(failed)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A stop is made under the workload's lease (ADR-064: several Portals may
+    /// serve one Agent). Another lease is refused, and so is none when several
+    /// Portal keys are pinned. Checked before anything is given up.
+    async fn check_stop_lease(&self, workload_id: &str, lease_id: &str) -> Result<(), Status> {
+        if lease_id.is_empty() {
+            if self
+                .pinned_portals
+                .as_ref()
+                .is_some_and(|keys| keys().len() > 1)
+            {
+                return Err(Status::failed_precondition(
+                    "name the workload's lease: this Agent serves several Portals",
+                ));
+            }
+            return Ok(());
+        }
+        let held = match self.local_state.workload(workload_id) {
+            Ok(record) => Some(record.lease_id),
+            Err(LocalStateError::WorkloadNotFound(_)) => self
+                .executor
+                .unrecorded_lease(workload_id)
+                .await
+                .map_err(|error| Status::internal(error.to_string()))?,
+            Err(error) => return Err(Status::internal(error.to_string())),
+        };
+        if held.is_some_and(|held| !held.is_empty() && held != lease_id) {
+            return Err(Status::failed_precondition(
+                "the workload is held under another lease",
+            ));
+        }
+        Ok(())
+    }
+
     /// The chain this Agent's metering statements are for.
     async fn metering_genesis_hash(&self) -> Result<[u8; 32], Status> {
         let Some(chain) = self.chain.as_ref() else {
@@ -506,6 +827,38 @@ impl AgentGrpcServer {
         {
             warn!(workload_id, %error, "could not store the settled usage totals");
         }
+    }
+
+    /// ADR-044 Amendment 8: with `chain_mode: off` no new workload starts here.
+    /// Only the provider's own Agent activates a lease, and one in `off` never
+    /// does. A workload this Agent already runs is not new: its deployment may be
+    /// sent again, and gets the same answer as before the switch to `off`.
+    fn check_takes_new_work(&self, req: &DeployRequest) -> Result<(), Status> {
+        if self.config.chain.chain_mode != ChainMode::Off {
+            return Ok(());
+        }
+        let records = self
+            .local_state
+            .workloads_for_lease(&req.lease_id)
+            .map_err(|error| Status::internal(format!("local state read failed: {error}")))?;
+        if records
+            .iter()
+            .any(|record| record.workload_id == req.workload_id && record.phase.consumes_capacity())
+        {
+            return Ok(());
+        }
+        warn!(
+            lease_id = %req.lease_id,
+            workload_id = %req.workload_id,
+            "deploy refused: chain_mode is off, so this Agent would never activate the lease; set \
+             chain.chain_mode to pull and chain.chain_spec_path in config.yaml, then restart it"
+        );
+        Err(Status::failed_precondition(format!(
+            "chain_mode_off (lease_id={}, workload_id={}): this Agent runs with chain_mode off and \
+             takes no new workload, because it could not activate the lease. Its operator sets \
+             chain.chain_mode to pull and chain.chain_spec_path in config.yaml, then restarts it",
+            req.lease_id, req.workload_id
+        )))
     }
 
     /// The provider's minimum terms (`[chain.payment]`), for a workload not
@@ -682,12 +1035,22 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                 "image layers (field 17) are not supported by this Agent yet",
             ));
         }
+        // ADR-052 amendment 2: the push path does not check image signatures, so it refuses a policy
+        // rather than run the image unchecked.
+        if request.get_ref().image_signer_policy.is_some() {
+            return Err(Status::failed_precondition(
+                specdelivery::SIGNATURE_REASON_KIND,
+            ));
+        }
         // ADR-057 Amendment 4: a tenant key arrives only through a verified spec (field 20),
         // so the push path refuses it, as it refuses field 19.
         if !request.get_ref().tenant_public_key.is_empty() {
             return Err(Status::failed_precondition(
                 "a tenant public key (field 20) is accepted only in a verified spec, not on the push path",
             ));
+        }
+        if let Err(message) = refuse_unmounted_volumes(request.get_ref()) {
+            return Err(Status::failed_precondition(message));
         }
         // ADR-058 (tenant side, amendment 3): the database block is refused on the push path too.
         if let Err(message) = secrets::refuse_database_block(request.get_ref().database.as_ref()) {
@@ -718,14 +1081,27 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
         // returns `Some` for `Pull` or its error fails startup); the unit
         // test below builds that combination deliberately as a seam isolating
         // THIS gate, not as a production shape.
-        if self.config.chain.chain_mode != ChainMode::Pull
-            && self.disconnect_state.is_disconnected()
-        {
+        let right = self.portal_right(&request);
+        // With several Portals, the caller's own heartbeat decides.
+        let link = match right {
+            PortalRight::Account(account) => self.disconnect_state.portal(account),
+            PortalRight::Any | PortalRight::Nobody => self.disconnect_state.clone(),
+        };
+        if self.config.chain.chain_mode != ChainMode::Pull && link.is_disconnected() {
             return Err(Status::failed_precondition(
                 "agent is disconnected from the Control Plane, refusing new work",
             ));
         }
 
+        match right {
+            PortalRight::Nobody => return Err(not_pinned()),
+            PortalRight::Account(_) if self.chain.is_none() => {
+                return Err(Status::failed_precondition(
+                    "this Agent serves several Portals and has no chain to tell their leases apart",
+                ))
+            }
+            _ => {}
+        }
         let req = request.into_inner();
         info!(
             "gRPC: DeployRequest received for workload {}",
@@ -755,11 +1131,14 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
             return Err(Status::invalid_argument(message));
         }
 
+        self.check_takes_new_work(&req)?;
+
         // Issue #228 Phase A slice 2 (ADR-044 §3, design §3.1): the chain
         // verification runs strictly AFTER the disconnect gate above and
         // BEFORE the CmdDeploy event -- before the executor is called, for
-        // both runtimes. `chain_mode = off` (chain/confirmations None) keeps
-        // today's behaviour exactly (required test 9); in `verify` mode a
+        // both runtimes. `chain_mode = off` (chain/confirmations None) has no
+        // chain to ask, and let only a workload it already runs pass above; in
+        // `verify` mode a
         // push executes only if it matches a finalized lease naming this
         // Agent, and every failure is an explicit named refusal -- never a
         // silent fallback to trusting the push (design §3.4).
@@ -807,12 +1186,24 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                     );
                     return Err(refusal.into_status(&req));
                 }
-                Ok(Ok(())) => {
+                Ok(Ok(consumer)) => {
                     info!(
                         lease_id = %req.lease_id,
                         workload_id = %req.workload_id,
                         "deploy passed chain verification (check 0 readiness + checks 1-4)"
                     );
+                    if let PortalRight::Account(own) = right {
+                        if consumer != own {
+                            return Err(Status::permission_denied(
+                                "the lease is not one of this Portal's account",
+                            ));
+                        }
+                        self.check_held_by(own, &req.workload_id).await?;
+                    }
+                    let noted = self.note_consumers(&**chain, &req, consumer, &account);
+                    tokio::time::timeout(timeout, noted)
+                        .await
+                        .map_err(|_| Status::unavailable("reading the chain timed out"))??;
                 }
             }
         }
@@ -900,13 +1291,17 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
                     success: true,
                     container_id,
                     error: "".to_string(),
+                    gave_up: false,
                 }))
             }
-            Ok(Ok(Err(e))) => Ok(Response::new(DeployResponse {
-                success: false,
-                container_id: "".to_string(),
-                error: e,
-            })),
+            // PQ6: a busy refusal is a gRPC ResourceExhausted, so the Control Plane waits for it
+            // without counting an attempt. Any other refusal stays a response, as before.
+            Ok(Ok(Err(e))) => {
+                if let Some(BusyRefusal(reason)) = e.downcast_ref::<BusyRefusal>() {
+                    return Err(Status::resource_exhausted(reason.clone()));
+                }
+                Ok(Response::new(refusal_response(&e)))
+            }
             Ok(Err(_)) => Err(Status::internal(
                 "Responder dropped without sending response",
             )),
@@ -1062,10 +1457,13 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
         &self,
         request: Request<GetUsageSummaryRequest>,
     ) -> Result<Response<GetUsageSummaryResponse>, Status> {
+        let right = self.portal_right(&request);
         let req = request.into_inner();
         if req.workload_id.is_empty() || req.workload_id.len() > MAX_CHALLENGE_ID {
             return Err(Status::invalid_argument("workload_id is empty or too long"));
         }
+        // Before anything moves: a sample advances the sequence and the period.
+        self.check_portal_read(right, &req.workload_id).await?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_secs())
@@ -1146,9 +1544,36 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
         &self,
         request: Request<DeleteVolumeRequest>,
     ) -> Result<Response<DeleteVolumeResponse>, Status> {
+        let right = self.portal_right(&request);
         let req = request.into_inner();
         if req.volume_id.is_empty() || req.volume_id.len() > MAX_CHALLENGE_ID {
             return Err(Status::invalid_argument("volume_id is empty or too long"));
+        }
+        if right == PortalRight::Nobody {
+            return Err(not_pinned());
+        }
+        if let PortalRight::Account(own) = right {
+            let name = docker_volume_name(&req.volume_id);
+            let owner = self
+                .local_state
+                .volume_consumer(&name)
+                .map_err(|error| Status::internal(error.to_string()))?;
+            if owner != Some(own) {
+                let exists = self
+                    .executor
+                    .has_volume(&req.volume_id)
+                    .await
+                    .map_err(|error| Status::internal(error.to_string()))?;
+                if owner.is_some() || exists {
+                    return Err(Status::permission_denied(
+                        "the volume is not one of this Portal's account",
+                    ));
+                }
+                return Ok(Response::new(DeleteVolumeResponse {
+                    success: true,
+                    error: String::new(),
+                }));
+            }
         }
         match self.executor.delete_volume(&req.volume_id).await {
             Ok(()) => Ok(Response::new(DeleteVolumeResponse {
@@ -1171,11 +1596,30 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
         // Control Plane can still open an inbound connection to this
         // server). agent-executor::DockerExecutor::stop is idempotent for
         // an already-Stopped/Failed/unknown workload_id (ADR-028 §4).
+        let right = self.portal_right(&request);
         let req = request.into_inner();
         info!(
             "gRPC: StopRequest received for workload {}",
             req.workload_id
         );
+
+        if req.workload_id.is_empty() || req.workload_id.len() > 64 {
+            return Err(Status::invalid_argument("invalid workload id"));
+        }
+        if !self
+            .check_portal_stop(right, &req.workload_id, &req.lease_id)
+            .await?
+        {
+            return Ok(Response::new(StopResponse {
+                success: true,
+                error: "".to_string(),
+            }));
+        }
+        // As for `stop_keeping_data`: no deployment that comes later, or that
+        // was still waiting, starts it.
+        self.local_state
+            .give_up_workload(&req.workload_id)
+            .map_err(|error| Status::internal(error.to_string()))?;
 
         let (tx, rx) = oneshot::channel();
 
@@ -1227,12 +1671,81 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
         }
     }
 
+    /// A workload that no longer runs is left as it is. No deployment that
+    /// comes later, or that was still waiting, starts it.
+    async fn stop_keeping_data(
+        &self,
+        request: Request<StopKeepingDataRequest>,
+    ) -> Result<Response<StopKeepingDataResponse>, Status> {
+        let right = self.portal_right(&request);
+        let StopKeepingDataRequest {
+            workload_id,
+            lease_id,
+        } = request.into_inner();
+        if workload_id.is_empty() || workload_id.len() > 64 {
+            return Err(Status::invalid_argument("invalid workload id"));
+        }
+        if !self
+            .check_portal_stop(right, &workload_id, &lease_id)
+            .await?
+        {
+            return Err(record_read_error(LocalStateError::WorkloadNotFound(
+                workload_id,
+            )));
+        }
+        // Before the record is read: from here on, one that is missing stays so.
+        self.local_state
+            .give_up_workload(&workload_id)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let before = self
+            .local_state
+            .workload(&workload_id)
+            .map_err(record_read_error)?;
+        info!("gRPC: StopKeepingData received for workload {workload_id}");
+        let refused = |error: String| {
+            Ok(Response::new(StopKeepingDataResponse {
+                success: false,
+                error,
+            }))
+        };
+        let stopped_now = match self.executor.stop_keeping_volumes(&workload_id).await {
+            Ok(stopped_now) => stopped_now,
+            Err(error) => return refused(error.to_string()),
+        };
+        // An earlier stop has not finished, so the container may still run: the
+        // caller has to ask again.
+        if self
+            .local_state
+            .workload(&workload_id)
+            .is_ok_and(|record| record.phase == agent_core::local_state::WorkloadPhase::Stopping)
+        {
+            return refused("an earlier stop of this workload has not finished".to_string());
+        }
+        if let (Some(emitter), Ok(lease_id), true) = (
+            self.provider_events.as_ref(),
+            before.lease_id.parse::<u64>(),
+            stopped_now,
+        ) {
+            // As for `stop`: the container stopped because the Control Plane asked.
+            let payload = crate::attestation_payload::stopped(
+                crate::attestation_payload::StopReason::ControlPlaneRequested,
+            );
+            emitter.record(&workload_id, lease_id, "STOPPED", payload);
+        }
+        Ok(Response::new(StopKeepingDataResponse {
+            success: true,
+            error: String::new(),
+        }))
+    }
+
     async fn get_workload_status(
         &self,
         request: Request<GetWorkloadStatusRequest>,
     ) -> Result<Response<GetWorkloadStatusResponse>, Status> {
+        let right = self.portal_right(&request);
         let req = request.into_inner();
         info!("gRPC: GetWorkloadStatus requested for {}", req.workload_id);
+        self.check_portal_read(right, &req.workload_id).await?;
 
         let status = self
             .executor
@@ -1276,6 +1789,27 @@ impl provider_agent_service_server::ProviderAgentService for AgentGrpcServer {
 //     (verification_timeout_secs, default 10 s); expiry = refusal, never a
 //     hang and never a pass.
 // ---------------------------------------------------------------------------
+
+/// Volumes are mounted in a container only. With a VM, a function or a database they would be
+/// signed and then not mounted, and what the tenant meant to keep would be lost, so such a request
+/// is refused.
+pub(crate) fn refuse_unmounted_volumes(req: &DeployRequest) -> Result<(), String> {
+    if req.volumes.is_empty() {
+        return Ok(());
+    }
+    let what = if req.runtime == proto::Runtime::Vm as i32 {
+        "a VM"
+    } else if req.function.is_some() {
+        "a function"
+    } else if req.database.is_some() {
+        "a database"
+    } else {
+        return Ok(());
+    };
+    Err(format!(
+        "volumes are not mounted in {what}, so this DeployRequest is refused and nothing was created"
+    ))
+}
 
 /// What a deploy asks for, in the units of the escrow's usage limits: the
 /// committed definition's requirements, or the pushed limits where higher.
@@ -1466,12 +2000,23 @@ fn verification_error(error: impl std::fmt::Display) -> PreDeployRefusal {
 /// never invalidate a decision already made). `account` is this Agent's
 /// on-chain account (its identity public key). Returns `Ok(())` only when
 /// every check passed; every failure is a named [`PreDeployRefusal`].
+/// DP14: a managed database shares its lease with the workload that placed it, under its own record id. That
+/// record is not a workload of the lease, so it does not count as a deployment of the lease here.
+fn workloads_of_lease_without_databases(
+    records: Vec<agent_core::local_state::WorkloadRecord>,
+) -> Vec<agent_core::local_state::WorkloadRecord> {
+    records
+        .into_iter()
+        .filter(|record| !agent_core::local_state::is_database_record_id(&record.workload_id))
+        .collect()
+}
+
 async fn run_predeploy_verification(
     chain: &dyn ChainVerifier,
     local_state: &LocalState,
     req: &DeployRequest,
     account: &[u8; 32],
-) -> Result<(), PreDeployRefusal> {
+) -> Result<[u8; 32], PreDeployRefusal> {
     // -- Check 0: chain readiness (design §3.2) ----------------------------
     // Synced (a source without a finalized head refuses), runtime-version
     // exact-match, and the ADR-044 §5 lag gate. This is also what makes
@@ -1752,11 +2297,13 @@ async fn run_predeploy_verification(
         .map_err(|error| {
             PreDeployRefusal::VerificationError(format!("local state read failed: {error}"))
         })?;
-    let records = local_state
-        .workloads_for_lease(&req.lease_id)
-        .map_err(|error| {
-            PreDeployRefusal::VerificationError(format!("local state read failed: {error}"))
-        })?;
+    let records = workloads_of_lease_without_databases(
+        local_state
+            .workloads_for_lease(&req.lease_id)
+            .map_err(|error| {
+                PreDeployRefusal::VerificationError(format!("local state read failed: {error}"))
+            })?,
+    );
     if confirmation != 0
         && !records
             .iter()
@@ -1797,7 +2344,8 @@ async fn run_predeploy_verification(
         .expect_workload(&req.workload_id, &req.lease_id, lease.resource_hash)
         .map_err(|error| {
             PreDeployRefusal::VerificationError(format!("local state write failed: {error}"))
-        })
+        })?;
+    Ok(lease.consumer)
 }
 
 #[cfg(test)]
@@ -1817,6 +2365,30 @@ mod tests {
     }
 
     #[test]
+    fn a_counted_give_up_sets_gave_up_and_other_refusals_do_not() {
+        let counted = anyhow::Error::new(GaveUpRefusal(
+            "the image pull of workload w made no progress for 30s; the place is given up"
+                .to_string(),
+        ));
+        let response = refusal_response(&counted);
+        assert!(!response.success && response.gave_up);
+        assert_eq!(response.error, counted.to_string());
+        // The text alone does not make a counted end: only the type does.
+        let text_only = anyhow::anyhow!("the place is given up");
+        assert!(!refusal_response(&text_only).gave_up);
+        let other = anyhow::anyhow!("lease 7 is not open");
+        assert!(!refusal_response(&other).gave_up);
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_is_not_an_unknown_workload() {
+        let unknown = record_read_error(LocalStateError::WorkloadNotFound("w1".to_string()));
+        assert_eq!(unknown.code(), tonic::Code::NotFound);
+        let unreadable = record_read_error(LocalStateError::LockPoisoned);
+        assert_eq!(unreadable.code(), tonic::Code::Internal);
+    }
+
+    #[test]
     fn other_executor_errors_remain_internal() {
         let status = executor_status_error(anyhow::anyhow!("Docker unavailable"));
 
@@ -1832,6 +2404,10 @@ mod tests {
         }
         async fn stop(&self, _workload_id: &str) -> anyhow::Result<()> {
             unimplemented!("not exercised by MeasureBandwidth tests")
+        }
+        async fn stop_keeping_volumes(&self, workload_id: &str) -> anyhow::Result<bool> {
+            anyhow::ensure!(workload_id != "refused", "refused by the test executor");
+            Ok(workload_id == "w1")
         }
         async fn get_status(&self, _workload_id: &str) -> anyhow::Result<WorkloadStatus> {
             unimplemented!("not exercised by MeasureBandwidth tests")
@@ -1918,6 +2494,7 @@ mod tests {
             confirmations: None,
             local_state,
             provider_events: None,
+            pinned_portals: None,
         };
         (server, dir)
     }
@@ -1974,6 +2551,13 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
+    /// The default mode is `off`, which takes no new workload.
+    fn verify_config() -> AgentConfig {
+        let mut config = AgentConfig::default();
+        config.chain.chain_mode = ChainMode::Verify;
+        config
+    }
+
     fn attesting_server(
         executor: Arc<dyn Executor>,
         event_bus: mpsc::Sender<AgentEvent>,
@@ -2012,7 +2596,7 @@ mod tests {
             Arc::new(NoStoredHead),
         ));
         let server = AgentGrpcServer {
-            config: AgentConfig::default(),
+            config: verify_config(),
             event_bus,
             identity_manager: identity,
             inventory_manager: Arc::new(InventoryManager::new()),
@@ -2023,8 +2607,67 @@ mod tests {
             confirmations: None,
             local_state,
             provider_events: Some(emitter),
+            pinned_portals: None,
         };
         (server, identity_dir)
+    }
+
+    /// PQ6: a busy refusal from the executor reaches the Control Plane as ResourceExhausted on the
+    /// Deploy RPC, not as a response with success false, which the Control Plane would count.
+    #[tokio::test]
+    async fn a_busy_refusal_is_sent_as_resource_exhausted_on_the_rpc() {
+        let events = Arc::new(RecordingEvents::default());
+        let (event_bus, mut receiver) = mpsc::channel(4);
+        let (server, _dir) = attesting_server(Arc::new(NoopExecutor), event_bus, events.clone());
+        tokio::spawn(async move {
+            if let Some(AgentEvent::CmdDeploy { responder, .. }) = receiver.recv().await {
+                let _ = responder.send(Err(anyhow::Error::new(BusyRefusal(
+                    "this Agent has as many image pulls in progress as it allows; retry later"
+                        .to_string(),
+                ))));
+            }
+        });
+        let status = provider_agent_service_server::ProviderAgentService::deploy(
+            &server,
+            Request::new(deploy_request(
+                "workload-busy",
+                "b",
+                "busybox:1.36",
+                Vec::new(),
+                None,
+            )),
+        )
+        .await
+        .expect_err("a busy refusal is an RPC error, not a response");
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+    }
+
+    /// Any other refusal stays a response with success false, as before.
+    #[tokio::test]
+    async fn another_refusal_stays_a_response_not_an_rpc_error() {
+        let events = Arc::new(RecordingEvents::default());
+        let (event_bus, mut receiver) = mpsc::channel(4);
+        let (server, _dir) = attesting_server(Arc::new(NoopExecutor), event_bus, events.clone());
+        tokio::spawn(async move {
+            if let Some(AgentEvent::CmdDeploy { responder, .. }) = receiver.recv().await {
+                let _ = responder.send(Err(anyhow::anyhow!("image is not pinned")));
+            }
+        });
+        let response = provider_agent_service_server::ProviderAgentService::deploy(
+            &server,
+            Request::new(deploy_request(
+                "workload-refused",
+                "c",
+                "busybox:1.36",
+                Vec::new(),
+                None,
+            )),
+        )
+        .await
+        .expect("a refusal is a response")
+        .into_inner();
+        assert!(!response.success);
+        assert!(response.error.contains("not pinned"));
     }
 
     #[tokio::test]
@@ -2149,6 +2792,7 @@ mod tests {
             &server,
             Request::new(StopRequest {
                 workload_id: "w1".to_string(),
+                ..Default::default()
             }),
         )
         .await
@@ -2179,6 +2823,7 @@ mod tests {
             &server,
             Request::new(StopRequest {
                 workload_id: "w1".to_string(),
+                ..Default::default()
             }),
         )
         .await
@@ -2195,6 +2840,376 @@ mod tests {
         assert_eq!(sent[0].sequence, 1);
     }
 
+    /// Knows a container of lease 5 for any workload that has no record.
+    struct ForgottenContainer;
+
+    #[async_trait]
+    impl Executor for ForgottenContainer {
+        async fn deploy(&self, _req: DeployRequest) -> anyhow::Result<String> {
+            anyhow::bail!("not used")
+        }
+        async fn stop(&self, _workload_id: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn unrecorded_lease(&self, _workload_id: &str) -> anyhow::Result<Option<String>> {
+            Ok(Some("5".to_string()))
+        }
+        async fn get_status(&self, _workload_id: &str) -> anyhow::Result<WorkloadStatus> {
+            anyhow::bail!("not used")
+        }
+        async fn usage_summary(
+            &self,
+            _workload_id: &str,
+            _now: u64,
+            _max_period_seconds: u64,
+        ) -> anyhow::Result<UsageSample> {
+            anyhow::bail!("not used")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_under_another_lease_is_refused_and_nothing_is_given_up() {
+        let events = Arc::new(RecordingEvents::default());
+        let (event_bus, mut receiver) = mpsc::channel(4);
+        let (mut server, _dir) = attesting_server(Arc::new(ForgottenContainer), event_bus, events);
+        server
+            .local_state
+            .reserve_workload(&workload_record("w1", "9", WorkloadPhase::Running), 8)
+            .expect("reserve workload");
+        tokio::spawn(async move {
+            while let Some(AgentEvent::CmdStop { responder, .. }) = receiver.recv().await {
+                let _ = responder.send(Ok(()));
+            }
+        });
+        async fn stop(server: &AgentGrpcServer, workload_id: &str, lease_id: &str) -> tonic::Code {
+            provider_agent_service_server::ProviderAgentService::stop(
+                server,
+                Request::new(StopRequest {
+                    workload_id: workload_id.to_string(),
+                    lease_id: lease_id.to_string(),
+                }),
+            )
+            .await
+            .map_or_else(|status| status.code(), |_| tonic::Code::Ok)
+        }
+        let refused = tonic::Code::FailedPrecondition;
+
+        // A recorded workload, then one known only by its container.
+        for (workload_id, lease_id) in [("w1", "8"), ("forgotten", "6")] {
+            assert_eq!(stop(&server, workload_id, lease_id).await, refused);
+            let kept = provider_agent_service_server::ProviderAgentService::stop_keeping_data(
+                &server,
+                Request::new(StopKeepingDataRequest {
+                    workload_id: workload_id.to_string(),
+                    lease_id: lease_id.to_string(),
+                }),
+            )
+            .await;
+            assert_eq!(kept.expect_err("refused").code(), refused);
+            assert!(!server.local_state.is_given_up(workload_id).expect("read"));
+        }
+        // With one Portal key, a Control Plane that names no lease is still obeyed.
+        server.pinned_portals = Some(flat_keys(&[1, 2]));
+        assert_eq!(stop(&server, "w1", "").await, refused);
+        assert!(!server.local_state.is_given_up("w1").expect("read"));
+        assert_eq!(stop(&server, "w1", "9").await, tonic::Code::Ok);
+        assert_eq!(stop(&server, "forgotten", "5").await, tonic::Code::Ok);
+        server.pinned_portals = Some(flat_keys(&[1]));
+        assert_eq!(stop(&server, "w1", "").await, tonic::Code::Ok);
+    }
+
+    type KeysView = Arc<dyn Fn() -> PortalKeys + Send + Sync>;
+
+    fn flat_keys(keys: &[u8]) -> KeysView {
+        let keys: PortalKeys = keys.iter().map(|byte| [*byte; 32]).collect();
+        Arc::new(move || keys.clone())
+    }
+
+    /// Two Portals. A request with no certificate, as here, is the first one's.
+    fn two_portals(first: [u8; 32], second: [u8; 32]) -> KeysView {
+        let group = |account: [u8; 32], key: [u8; 32]| agent_core::PortalGroup {
+            account: hex::encode(account),
+            keys: vec![hex::encode(key)],
+            endpoints: Vec::new(),
+            server_name: None,
+            ca_file: None,
+        };
+        let keys = PortalKeys::load_with_groups(
+            &[],
+            None,
+            &[group(first, UNKNOWN_CALLER), group(second, [9; 32])],
+        )
+        .expect("groups");
+        Arc::new(move || keys.clone())
+    }
+
+    #[tokio::test]
+    async fn a_portal_acts_only_on_its_accounts_workloads_and_volumes() {
+        use provider_agent_service_server::ProviderAgentService as Service;
+        let events = Arc::new(RecordingEvents::default());
+        let (event_bus, mut receiver) = mpsc::channel(4);
+        let (mut server, _dir) = attesting_server(Arc::new(NoopExecutor), event_bus, events);
+        let (own, other) = ([1u8; 32], [2u8; 32]);
+        server.pinned_portals = Some(two_portals(own, other));
+        for (workload_id, lease_id) in [("mine", "8"), ("theirs", "9")] {
+            server
+                .local_state
+                .reserve_workload(
+                    &workload_record(workload_id, lease_id, WorkloadPhase::Running),
+                    8,
+                )
+                .expect("reserve workload");
+        }
+        for (lease_id, consumer) in [("8", own), ("9", other), ("10", own)] {
+            server
+                .local_state
+                .note_lease_consumer(lease_id, consumer)
+                .expect("note");
+        }
+        tokio::spawn(async move {
+            while let Some(AgentEvent::CmdStop { responder, .. }) = receiver.recv().await {
+                let _ = responder.send(Ok(()));
+            }
+        });
+        let stop = |workload_id: &str, lease_id: &str| {
+            Service::stop(
+                &server,
+                Request::new(StopRequest {
+                    workload_id: workload_id.to_string(),
+                    lease_id: lease_id.to_string(),
+                }),
+            )
+        };
+        let code = |result: Result<Response<StopResponse>, Status>| {
+            result.map_or_else(|status| status.code(), |_| tonic::Code::Ok)
+        };
+
+        // Another account's workload, under its lease or under one of one's own.
+        assert_eq!(
+            code(stop("theirs", "9").await),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            code(stop("theirs", "10").await),
+            tonic::Code::FailedPrecondition
+        );
+        let kept = Service::stop_keeping_data(
+            &server,
+            Request::new(StopKeepingDataRequest {
+                workload_id: "theirs".to_string(),
+                lease_id: "9".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(
+            kept.expect_err("refused").code(),
+            tonic::Code::PermissionDenied
+        );
+        assert!(!server.local_state.is_given_up("theirs").expect("read"));
+        assert_eq!(
+            code(stop("mine", "").await),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(code(stop("mine", "8").await), tonic::Code::Ok);
+
+        // Giving up a workload not held yet closes it under that lease only.
+        assert_eq!(code(stop("later", "10").await), tonic::Code::Ok);
+        assert!(!server.local_state.is_given_up("later").expect("read"));
+        let under = |lease_id: &str| {
+            server.local_state.reserve_workload(
+                &workload_record("later", lease_id, WorkloadPhase::Provisioning),
+                8,
+            )
+        };
+        assert!(under("10").is_err());
+        under("9").expect("another lease takes the workload id");
+
+        let delete = |volume_id: &str| {
+            Service::delete_volume(
+                &server,
+                Request::new(DeleteVolumeRequest {
+                    volume_id: volume_id.to_string(),
+                }),
+            )
+        };
+        let volume = "33333333-3333-3333-3333-333333333333";
+        server
+            .local_state
+            .claim_volume(&docker_volume_name(volume), other)
+            .expect("claim");
+        assert_eq!(
+            delete(volume).await.expect_err("refused").code(),
+            tonic::Code::PermissionDenied
+        );
+        // One that is nowhere is deleted already.
+        let gone = delete("44444444-4444-4444-4444-444444444444")
+            .await
+            .expect("answered");
+        assert!(gone.into_inner().success);
+
+        // Status and usage are read by the workload's own Portal only.
+        for (workload_id, refusal) in [
+            ("theirs", tonic::Code::PermissionDenied),
+            ("absent", tonic::Code::NotFound),
+        ] {
+            let status = Service::get_workload_status(
+                &server,
+                Request::new(GetWorkloadStatusRequest {
+                    workload_id: workload_id.to_string(),
+                }),
+            )
+            .await;
+            assert_eq!(status.expect_err("refused").code(), refusal);
+            let usage = Service::get_usage_summary(
+                &server,
+                Request::new(GetUsageSummaryRequest {
+                    workload_id: workload_id.to_string(),
+                }),
+            )
+            .await;
+            assert_eq!(usage.expect_err("refused").code(), refusal);
+        }
+        server
+            .check_portal_read(PortalRight::Account(own), "mine")
+            .await
+            .expect("its own workload");
+    }
+
+    #[tokio::test]
+    async fn a_portal_deploys_only_under_its_accounts_leases() {
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let image =
+            "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        let definition = definition(2.0, 4096, None);
+        let chain = Arc::new(MockChain::new());
+        let lease = lease_for(account, &definition, image);
+        chain.with_lease(7, &lease);
+        let (mut server, mut receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(chain as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        let request = || {
+            Request::new(deploy_request(
+                "workload-7",
+                "7",
+                image,
+                definition.clone(),
+                None,
+            ))
+        };
+
+        server.pinned_portals = Some(two_portals([0x55; 32], lease.consumer));
+        let status = server.deploy(request()).await.expect_err("refused");
+        assert_eq!(status.code(), tonic::Code::PermissionDenied, "{status:?}");
+        assert!(receiver.try_recv().is_err());
+
+        server.pinned_portals = Some(two_portals(lease.consumer, [0x55; 32]));
+        let response = drive_deploy(server, receiver, request())
+            .await
+            .expect("its own lease");
+        assert!(response.success);
+    }
+
+    #[tokio::test]
+    async fn a_stop_that_keeps_the_data_is_attested_once() {
+        let events = Arc::new(RecordingEvents::default());
+        // Nothing reads the event bus: it never becomes a `Stop`.
+        let (event_bus, _receiver) = mpsc::channel(4);
+        let (server, _dir) = attesting_server(Arc::new(NoopExecutor), event_bus, events.clone());
+        for (workload_id, lease_id, phase) in [
+            ("w1", "9", WorkloadPhase::Running),
+            ("refused", "10", WorkloadPhase::Running),
+            ("w2", "11", WorkloadPhase::Failed),
+            ("stopping", "12", WorkloadPhase::Stopping),
+        ] {
+            server
+                .local_state
+                .reserve_workload(&workload_record(workload_id, lease_id, phase), 8)
+                .expect("reserve workload");
+        }
+        let stop = |workload_id: &str| {
+            provider_agent_service_server::ProviderAgentService::stop_keeping_data(
+                &server,
+                Request::new(StopKeepingDataRequest {
+                    workload_id: workload_id.to_string(),
+                    ..Default::default()
+                }),
+            )
+        };
+
+        assert!(!stop("refused").await.expect("answer").into_inner().success);
+        // Its container may still run, so the caller has to ask again.
+        let under_way = stop("stopping").await.expect("answer").into_inner();
+        assert!(!under_way.success && !under_way.error.is_empty());
+        assert!(stop("w2").await.expect("answer").into_inner().success);
+        assert!(stop("w1").await.expect("answer").into_inner().success);
+        let unknown = stop("unknown").await.expect_err("unknown workload");
+        assert_eq!(unknown.code(), tonic::Code::NotFound);
+        // A deployment that was still waiting, with a record or without one,
+        // starts nothing after the answer.
+        for (workload_id, lease_id) in [("w1", "9"), ("w2", "11"), ("unknown", "13")] {
+            let waiting = workload_record(workload_id, lease_id, WorkloadPhase::Provisioning);
+            assert!(matches!(
+                server.local_state.reserve_workload(&waiting, 8),
+                Err(LocalStateError::WorkloadGivenUp(_))
+            ));
+        }
+
+        settle(&events, 1).await;
+        let sent = events.0.lock().unwrap();
+        assert_eq!(sent.len(), 1, "only what ran and was stopped");
+        assert_eq!(sent[0].event_type, "STOPPED");
+        assert_eq!(sent[0].subject_id, b"provider-a:w1".to_vec());
+    }
+
+    #[tokio::test]
+    async fn no_deployment_starts_after_a_stop() {
+        let (event_bus, mut receiver) = mpsc::channel(4);
+        let (server, _dir) = attesting_server(
+            Arc::new(NoopExecutor),
+            event_bus,
+            Arc::new(RecordingEvents::default()),
+        );
+        let local_state = server.local_state.clone();
+        let waiting = |id: &str| workload_record(id, "9", WorkloadPhase::Provisioning);
+        // Refused from before the stop runs, so none slips in behind it.
+        let refused = {
+            let local_state = local_state.clone();
+            let waiting = waiting("unknown");
+            tokio::spawn(async move {
+                let Some(AgentEvent::CmdStop { responder, .. }) = receiver.recv().await else {
+                    panic!("expected a stop");
+                };
+                let reserved = local_state.reserve_workload(&waiting, 8);
+                let _ = responder.send(Ok(()));
+                matches!(reserved, Err(LocalStateError::WorkloadGivenUp(_)))
+            })
+        };
+        let stop = |workload_id: String| {
+            provider_agent_service_server::ProviderAgentService::stop(
+                &server,
+                Request::new(StopRequest {
+                    workload_id,
+                    ..Default::default()
+                }),
+            )
+        };
+
+        for bad in [String::new(), "w".repeat(65)] {
+            let error = stop(bad).await.expect_err("invalid id");
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        }
+        let answer = stop("unknown".to_string()).await.expect("answer");
+        assert!(answer.into_inner().success);
+        assert!(refused.await.expect("joined"));
+        local_state
+            .reserve_workload(&waiting("another"), 8)
+            .expect("another workload");
+    }
+
     #[tokio::test]
     async fn a_refused_stop_is_not_attested() {
         let events = Arc::new(RecordingEvents::default());
@@ -2209,6 +3224,7 @@ mod tests {
             &server,
             Request::new(StopRequest {
                 workload_id: "w1".to_string(),
+                ..Default::default()
             }),
         )
         .await
@@ -2227,7 +3243,7 @@ mod tests {
             agent_core::local_state::LocalState::open(state_dir.path()).expect("open state"),
         );
         let server = Arc::new(AgentGrpcServer {
-            config: AgentConfig::default(),
+            config: verify_config(),
             event_bus,
             identity_manager: identity,
             inventory_manager: Arc::new(InventoryManager::new()),
@@ -2238,6 +3254,7 @@ mod tests {
             confirmations: None,
             local_state,
             provider_events: None,
+            pinned_portals: None,
         });
         server.disconnect_state.record_failure();
         server.disconnect_state.record_failure();
@@ -2347,6 +3364,69 @@ mod tests {
         );
     }
 
+    /// ADR-052 amendment 2: the push path checks no image signature, so it refuses a policy.
+    #[tokio::test]
+    async fn deploy_over_the_push_path_refuses_a_signer_policy_and_never_reaches_the_executor() {
+        let (identity, _dir) = test_identity();
+        let (server, _dir) = test_server(identity);
+        let status = server
+            .deploy(Request::new(DeployRequest {
+                workload_id: "22222222-2222-2222-2222-222222222222".to_string(),
+                lease_id: "1".to_string(),
+                image: "busybox:1.36".to_string(),
+                image_signer_policy: Some(Default::default()),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("a push carrying a signer policy must be refused");
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            status
+                .message()
+                .contains("not checked for this kind of workload"),
+            "{}",
+            status.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn deploy_over_the_push_path_refuses_volumes_that_would_not_be_mounted() {
+        let (identity, _dir) = test_identity();
+        let (server, _dir) = test_server(identity);
+        let volumes = vec![proto::VolumeAttachment {
+            volume_id: "33333333-3333-3333-3333-333333333333".to_string(),
+            mount_path: "/data".to_string(),
+            read_only: false,
+        }];
+        let base = DeployRequest {
+            workload_id: "22222222-2222-2222-2222-222222222222".to_string(),
+            lease_id: "1".to_string(),
+            image: "busybox:1.36".to_string(),
+            volumes,
+            ..Default::default()
+        };
+        let mut vm = base.clone();
+        vm.runtime = proto::Runtime::Vm as i32;
+        let mut function = base.clone();
+        function.function = Some(Default::default());
+        for (request, what) in [(vm, "a VM"), (function, "a function")] {
+            let status = server
+                .deploy(Request::new(request))
+                .await
+                .expect_err("the volumes would not be mounted");
+            assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+            assert!(
+                status.message().contains(&format!("not mounted in {what}")),
+                "{}",
+                status.message()
+            );
+        }
+        let mut database = base.clone();
+        database.database = Some(Default::default());
+        assert!(refuse_unmounted_volumes(&database).is_err());
+        assert!(refuse_unmounted_volumes(&base).is_ok());
+    }
+
     #[tokio::test]
     async fn deploy_is_allowed_again_immediately_after_reconnecting() {
         let (identity, _dir) = test_identity();
@@ -2392,6 +3472,7 @@ mod tests {
             confirmations: None,
             local_state,
             provider_events: None,
+            pinned_portals: None,
         });
         for _ in 0..agent_core::disconnect::DISCONNECT_THRESHOLD {
             server.disconnect_state.record_failure();
@@ -3211,7 +4292,22 @@ mod tests {
         }
     }
 
-    fn workload_record(workload_id: &str, lease_id: &str, phase: WorkloadPhase) -> WorkloadRecord {
+    #[test]
+    fn dp14_a_database_record_of_the_lease_is_not_a_workload_of_it() {
+        let records = vec![
+            workload_record("pgdb-abc", "7", WorkloadPhase::Running),
+            workload_record("w-1", "7", WorkloadPhase::Running),
+        ];
+        let kept = super::workloads_of_lease_without_databases(records);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].workload_id, "w-1");
+    }
+
+    pub(crate) fn workload_record(
+        workload_id: &str,
+        lease_id: &str,
+        phase: WorkloadPhase,
+    ) -> WorkloadRecord {
         WorkloadRecord {
             tenant: None,
             tenant_network: false,
@@ -3231,6 +4327,7 @@ mod tests {
             egress_mbps: 0,
             rate_limited: false,
             lease_end: Some(17_000_003_600),
+            first_lease_end: None,
             volume_mounts: Vec::new(),
             security_group_rules: None,
             security_groups_applied: false,
@@ -3272,12 +4369,16 @@ mod tests {
         identity: Arc<dyn IdentityManager>,
         chain: Option<Arc<dyn ChainVerifier>>,
         confirmations: Option<Arc<ConfirmationSubmitter>>,
-        config: AgentConfig,
+        mut config: AgentConfig,
     ) -> (
         AgentGrpcServer,
         mpsc::Receiver<AgentEvent>,
         tempfile::TempDir,
     ) {
+        // agent-cli builds a chain in `verify` and `pull` only.
+        if chain.is_some() && config.chain.chain_mode == ChainMode::Off {
+            config.chain.chain_mode = ChainMode::Verify;
+        }
         let (event_bus, receiver) = mpsc::channel(4);
         let dir = tempfile::tempdir().expect("tempdir");
         let local_state =
@@ -3294,6 +4395,7 @@ mod tests {
             confirmations,
             local_state,
             provider_events: None,
+            pinned_portals: None,
         };
         (server, receiver, dir)
     }
@@ -3381,6 +4483,108 @@ mod tests {
             status.message()
         );
         // Strictly before the executor: the event bus was never touched.
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_pushed_deploy_keeps_its_leases_consumer_and_reads_that_of_older_volumes() {
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let image =
+            "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        let definition = definition(2.0, 4096, None);
+        let chain = MockChain::new();
+        chain.with_lease(7, &lease_for(account, &definition, image));
+        // The lease of a volume an older record mounts, and another provider's.
+        let older = Lease {
+            consumer: [0x33; 32],
+            ..lease_for(account, &definition, image)
+        };
+        chain.with_lease(5, &older);
+        let elsewhere = Lease {
+            provider: [0x44; 32],
+            ..older.clone()
+        };
+        chain.with_lease(6, &elsewhere);
+        let (server, receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(Arc::new(chain) as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        for (workload_id, lease_id) in [("older", "5"), ("elsewhere", "6")] {
+            let mut record = workload_record(workload_id, lease_id, WorkloadPhase::Stopped);
+            record.volume_mounts = vec![agent_core::local_state::VolumeMount {
+                volume_name: docker_volume_name("6f0e3f0a-0000-4000-8000-000000000000"),
+                mount_path: "/data".to_string(),
+                read_only: false,
+            }];
+            server
+                .local_state
+                .reserve_workload(&record, 8)
+                .expect("reserve");
+        }
+        let mut request = deploy_request("workload-7", "7", image, definition, None);
+        request.volumes = vec![crate::proto::VolumeAttachment {
+            volume_id: "6f0e3f0a-0000-4000-8000-000000000000".to_string(),
+            mount_path: "/data".to_string(),
+            ..Default::default()
+        }];
+        let local_state = server.local_state.clone();
+        drive_deploy(server, receiver, Request::new(request))
+            .await
+            .expect("deploy");
+
+        let kept = |lease_id| local_state.lease_consumer(lease_id).expect("read");
+        assert_eq!(kept("7"), Some([0x22; 32]));
+        assert_eq!(kept("5"), Some([0x33; 32]));
+        assert_eq!(kept("6"), None, "another provider's lease says nothing");
+    }
+
+    #[tokio::test]
+    async fn a_lease_that_cannot_be_read_asks_for_another_try() {
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let image =
+            "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        let definition = definition(2.0, 4096, None);
+        let chain = MockChain::new();
+        chain.with_lease(7, &lease_for(account, &definition, image));
+        chain
+            .storage
+            .lock()
+            .unwrap()
+            .insert(codec::leases_storage_key(5), vec![0xff]);
+        let (server, mut receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(Arc::new(chain) as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        let volume_id = "6f0e3f0a-0000-4000-8000-000000000000";
+        let mut record = workload_record("older", "5", WorkloadPhase::Stopped);
+        record.volume_mounts = vec![agent_core::local_state::VolumeMount {
+            volume_name: docker_volume_name(volume_id),
+            mount_path: "/data".to_string(),
+            read_only: false,
+        }];
+        server
+            .local_state
+            .reserve_workload(&record, 8)
+            .expect("reserve");
+        let mut request = deploy_request("workload-7", "7", image, definition, None);
+        request.volumes = vec![crate::proto::VolumeAttachment {
+            volume_id: volume_id.to_string(),
+            mount_path: "/data".to_string(),
+            ..Default::default()
+        }];
+
+        let status = server
+            .deploy(Request::new(request))
+            .await
+            .expect_err("not now");
+
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
         assert!(receiver.try_recv().is_err());
     }
 
@@ -4760,6 +5964,75 @@ mod tests {
         );
     }
 
+    /// Queues as the emitter does.
+    struct TermEndQueue(Arc<LocalState>);
+
+    impl termend::TermEndSink for TermEndQueue {
+        fn term_ended(&self, workload_id: &str, _lease_id: u64) -> anyhow::Result<()> {
+            self.0.queue_term_end(workload_id, b"entry")?;
+            Ok(())
+        }
+    }
+
+    /// ADR-039 Amendment 7. The mock's finalized head is block 100.
+    #[tokio::test]
+    async fn the_end_of_a_term_is_written_once_the_finalized_chain_shows_it() {
+        use LeaseState::{Active, Completed, Created, Disputed, Expired};
+        let provider = [0x11; 32];
+        // What the chain says, then the entries written and the marks left.
+        for (case, lease, entries, marks) in [
+            ("active", Some((provider, Active, 100)), 1, 0),
+            ("expired", Some((provider, Expired, 100)), 1, 0),
+            ("disputed", Some((provider, Disputed, 100)), 1, 0),
+            ("one block early", Some((provider, Active, 101)), 0, 1),
+            ("unreadable", None, 0, 1),
+            ("completed", Some((provider, Completed, 100)), 0, 0),
+            ("never started", Some((provider, Created, 100)), 0, 0),
+            ("another provider's", Some(([0x12; 32], Active, 100)), 0, 0),
+        ] {
+            let chain = Arc::new(MockChain::new());
+            let bytes = lease.map_or(vec![1], |(provider, state, end)| {
+                Lease {
+                    provider,
+                    consumer: [0x22; 32],
+                    resource_hash: [0x33; 32],
+                    start: 1,
+                    end,
+                    state,
+                }
+                .encode()
+            });
+            chain
+                .storage
+                .lock()
+                .unwrap()
+                .insert(codec::leases_storage_key(7), bytes);
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = Arc::new(LocalState::open(dir.path().join("s")).expect("local state"));
+            state.enable_term_end_marks();
+            let mut record = workload_record("workload-7", "7", WorkloadPhase::Running);
+            state.reserve_workload(&record, 4).expect("reserve");
+            state.note_term_over("workload-7", 7).expect("note");
+            state.mark_term_end(&record).expect("mark");
+            let writer = termend::TermEndWriter::new(
+                Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+                Arc::clone(&state),
+                provider,
+                Arc::new(TermEndQueue(Arc::clone(&state))),
+            );
+            let written = || state.pending_attestations().unwrap().len();
+            writer.poll().await;
+            assert_eq!(written(), 0, "{case}: the stop has not finished");
+            assert_eq!(state.term_ends().unwrap().len(), 1, "{case}");
+            record.phase = WorkloadPhase::Stopped;
+            state.store_workload(&record).expect("store");
+            writer.poll().await;
+            writer.poll().await;
+            assert_eq!(written(), entries, "{case}");
+            assert_eq!(state.term_ends().unwrap().len(), marks, "{case}");
+        }
+    }
+
     /// A stop that fails is not written: the entry would claim a stop that
     /// did not happen. The watch tries again on its next wait.
     #[tokio::test]
@@ -5032,31 +6305,57 @@ mod tests {
         );
     }
 
-    // --- chain_mode = off (ADR-044 required test 9) -------------------------
+    // --- chain_mode = off (ADR-044 Amendment 8) ----------------------------
+
+    /// No chain, no confirmation queue: agent-cli's `off` wiring.
+    #[tokio::test]
+    async fn off_refuses_a_new_workload_and_says_how_to_change_it() {
+        let (identity, _dir) = test_identity();
+        let (server, mut receiver, _state_dir) =
+            verify_test_server(identity, None, None, AgentConfig::default());
+        // Neither an unknown workload, nor one that no longer runs, nor another
+        // workload on the lease of one that runs.
+        for (id, lease, phase) in [
+            ("workload-8", "8", WorkloadPhase::Failed),
+            ("workload-9", "9", WorkloadPhase::Running),
+        ] {
+            server
+                .local_state
+                .reserve_workload(&workload_record(id, lease, phase), 8)
+                .expect("reserve");
+        }
+        for (id, lease) in [("workload-7", "7"), ("workload-8", "8"), ("other", "9")] {
+            let request = deploy_request(id, lease, "busybox:1.36", Vec::new(), None);
+            let status = provider_agent_service_server::ProviderAgentService::deploy(
+                &server,
+                Request::new(request),
+            )
+            .await
+            .expect_err("off takes no new workload");
+            assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+            for said in ["chain_mode_off", id, "chain.chain_mode to pull"] {
+                assert!(status.message().contains(said), "{status}");
+            }
+        }
+        assert!(receiver.try_recv().is_err(), "nothing reached the executor");
+    }
 
     #[tokio::test]
-    async fn chain_mode_off_behaves_exactly_as_today() {
-        // No chain, no confirmation queue (agent-cli's `off` wiring): a push
-        // that verify mode would refuse on every count -- unparseable
-        // lease_id, empty definition, no limits -- reaches the event bus and
-        // deploys exactly as before this slice existed.
+    async fn off_still_answers_for_a_workload_that_already_runs() {
         let (identity, _dir) = test_identity();
         let (server, receiver, _state_dir) =
             verify_test_server(identity, None, None, AgentConfig::default());
-        let response = drive_deploy(
-            server,
-            receiver,
-            Request::new(deploy_request(
-                "workload-7",
-                "not-a-u64",
-                "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111",
-                Vec::new(),
-                None,
-            )),
-        )
-        .await
-        .expect("off mode changes nothing: the deploy proceeds untouched");
-        assert!(response.success);
+        server
+            .local_state
+            .reserve_workload(
+                &workload_record("workload-7", "7", WorkloadPhase::Running),
+                8,
+            )
+            .expect("reserve");
+        let request = deploy_request("workload-7", "7", "busybox:1.36", Vec::new(), None);
+        let response = drive_deploy(server, receiver, Request::new(request))
+            .await
+            .expect("a workload placed before the switch to off is not new");
         assert_eq!(response.container_id, "container-1");
     }
 }
@@ -5090,10 +6389,13 @@ mod image_layers_field_tests {
         bytes
     }
 
-    // F17-1: this build refuses a spec carrying field 17, with the real supported list
-    // and the generated type. Turning the mirror on means editing this test.
+    // F17-1: the spec check admits field 17 (ADR-077) with the real supported list and the
+    // generated type. What still refuses it is the layers source, which is off by default: the
+    // handler refuses it with "source is off" (specdelivery's
+    // an_ordinary_spec_with_layers_is_refused_while_the_source_is_off), and the push path refuses
+    // field 17 outright.
     #[test]
-    fn a_spec_carrying_field_17_is_refused_by_this_build() {
+    fn a_spec_carrying_field_17_passes_the_spec_check_and_is_left_to_the_layers_source() {
         let request = DeployRequest {
             image_layers: Some(ImageLayers {
                 manifest_digest: format!("sha256:{}", "a".repeat(64)),
@@ -5101,14 +6403,11 @@ mod image_layers_field_tests {
             ..Default::default()
         };
         let spec = with_salt(&request);
-        let refused = agent_chain::codec::admit_spec_fields(
+        let admitted = agent_chain::codec::admit_spec_fields(
             &spec,
             agent_chain::delivery::SUPPORTED_DEPLOY_FIELDS,
         );
-        assert!(
-            matches!(refused, Err(ref e) if e.contains("17")),
-            "{refused:?}"
-        );
+        assert!(admitted.is_ok(), "{admitted:?}");
     }
 
     #[test]
@@ -5208,5 +6507,24 @@ mod image_signature_carrier_tests {
             verify_image_signature(&carried.publisher_public_key, &digest, &carried.signature),
             Ok(())
         );
+    }
+}
+
+#[cfg(test)]
+mod busy_refusal_status_tests {
+    use super::*;
+
+    #[test]
+    fn a_busy_refusal_is_sent_as_resource_exhausted() {
+        let status = executor_status_error(anyhow::Error::new(BusyRefusal(
+            "this Agent has as many image pulls in progress as it allows; retry later".to_string(),
+        )));
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+    }
+
+    #[test]
+    fn other_executor_errors_stay_internal() {
+        let status = executor_status_error(anyhow::anyhow!("boom"));
+        assert_eq!(status.code(), tonic::Code::Internal);
     }
 }

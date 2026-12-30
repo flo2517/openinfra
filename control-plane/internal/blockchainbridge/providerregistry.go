@@ -118,37 +118,58 @@ const maxPrefixKeys = 16 * maxProviderKeysPerPage
 // KeysWithPrefix returns every storage key under prefix at blockHash. It refuses
 // a node whose pages leave the prefix, do not move forward or do not end.
 func (c *RPCClient) KeysWithPrefix(ctx context.Context, prefix, blockHash string) ([][]byte, error) {
-	want, err := decodeHex(prefix)
-	if err != nil {
-		return nil, err
-	}
 	var keys [][]byte
-	var last []byte
 	startKey := ""
 	for {
-		page, err := c.stateGetKeysPaged(ctx, prefix, maxProviderKeysPerPage, startKey, blockHash)
+		page, next, err := c.keysPage(ctx, prefix, startKey, blockHash)
 		if err != nil {
 			return nil, err
 		}
-		for _, key := range page {
-			decoded, err := decodeHex(key)
-			if err != nil {
-				return nil, err
-			}
-			if !bytes.HasPrefix(decoded, want) || bytes.Compare(decoded, last) <= 0 {
-				return nil, errors.New("blockchainbridge: the node's storage keys leave the prefix or do not move forward")
-			}
-			last = decoded
-			keys = append(keys, decoded)
-		}
-		if len(page) < maxProviderKeysPerPage {
+		keys = append(keys, page...)
+		if next == "" {
 			return keys, nil
 		}
 		if len(keys) >= maxPrefixKeys {
 			return nil, fmt.Errorf("blockchainbridge: more than %d keys under one prefix", maxPrefixKeys)
 		}
-		startKey = page[len(page)-1]
+		startKey = next
 	}
+}
+
+// keysPage returns one page of the storage keys under prefix at blockHash,
+// after startKey if it is not empty. next is where the following page starts,
+// empty after the last one. It refuses a page that leaves the prefix or does
+// not move forward.
+func (c *RPCClient) keysPage(ctx context.Context, prefix, startKey, blockHash string) (keys [][]byte, next string, err error) {
+	want, err := decodeHex(prefix)
+	if err != nil {
+		return nil, "", err
+	}
+	var last []byte
+	if startKey != "" {
+		if last, err = decodeHex(startKey); err != nil {
+			return nil, "", err
+		}
+	}
+	page, err := c.stateGetKeysPaged(ctx, prefix, maxProviderKeysPerPage, startKey, blockHash)
+	if err != nil {
+		return nil, "", err
+	}
+	for _, key := range page {
+		decoded, err := decodeHex(key)
+		if err != nil {
+			return nil, "", err
+		}
+		if !bytes.HasPrefix(decoded, want) || bytes.Compare(decoded, last) <= 0 {
+			return nil, "", errors.New("blockchainbridge: the node's storage keys leave the prefix or do not move forward")
+		}
+		last = decoded
+		keys = append(keys, decoded)
+	}
+	if len(page) == maxProviderKeysPerPage {
+		next = page[len(page)-1]
+	}
+	return keys, next, nil
 }
 
 // stateGetKeysPaged calls state_getKeysPaged(prefix, count, startKey, at)

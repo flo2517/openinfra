@@ -48,9 +48,9 @@ set -euo pipefail
 # A fourth instance would need an entry here AND in those two files
 # (the coupling generate-dev-certs.sh already carries).
 state_rel_dirs=(
-  "deployments/local/agent"
-  "deployments/local/agent-2"
-  "deployments/local/agent-3"
+  "deployments/local/agent${OPENINFRA_AGENT_STATE_SUFFIX:-}"
+  "deployments/local/agent-2${OPENINFRA_AGENT_STATE_SUFFIX:-}"
+  "deployments/local/agent-3${OPENINFRA_AGENT_STATE_SUFFIX:-}"
 )
 
 # reset_state_dir <state-dir>: remove the generated config.yaml if

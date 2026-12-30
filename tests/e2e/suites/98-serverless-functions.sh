@@ -70,6 +70,8 @@ done
 export OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR=true
 export OPENINFRA_AGENT_IMAGE_LAYERS_SOURCE_DIR="$source_dir"
 export OPENINFRA_AGENT_IMAGE_LAYERS_DISK_LIMIT_BYTES=1073741824
+# The directory source is a dev switch (ADR-077): both it and the storage source refuse to start together.
+export OPENINFRA_AGENT_IMAGE_LAYERS_DEV_DIR_SOURCE=true
 export E2E_FUNCTION_IMAGE="e2e-function@sha256:$fixture_manifest"
 log "98-serverless-functions: function image $E2E_FUNCTION_IMAGE from the fixture, served by the image-layers mirror"
 ensure_shared_binaries
@@ -126,6 +128,7 @@ agent_pid_file="$test_dir/agent.pid"
 # take the lease, and step 1 checks the lease's provider is this Agent.
 run_zone="e2e98-$(date +%s)-$RANDOM"
 export E2E_AGENT_ZONE="$run_zone"
+export E2E_AGENT_ALLOW_LOOPBACK_LOCATORS=1
 provider_id="$(start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_pid_file" "pull" "http://127.0.0.1:${mailbox_port}" "$section")" \
   || { grep -hE "ERROR|WARN" "$agent_dir/start.log" 2>/dev/null | sed "s/\x1b\[[0-9;]*m//g" | grep -v "GPU discovery" | tail -20 >&2 || true; fail "the functions Agent did not join and report a heartbeat (last errors above; full log /start.log)"; }
 [[ "$provider_id" =~ ^[0-9a-f]{64}$ ]] || fail "the Agent reported no provider id"
@@ -154,8 +157,8 @@ genesis_hex="$(curl -s -H 'content-type: application/json' \
 # output on success; returns non-zero when the Agent refuses the call.
 invoke_as() {
   "$E2E_BIN_DIR/tenantctl" functions invoke \
-    --wallet "$1" --agent "127.0.0.1:${tenant_port}" --agent-key-hex "$provider_id" \
-    --genesis-hex "$genesis_hex" --provider-hex "$provider_id" \
+    --wallet "$1" --agent "127.0.0.1:${tenant_port}" --agent-key-hex "$agent_account" \
+    --genesis-hex "$genesis_hex" --provider-hex "$agent_account" \
     --lease-id "$2" --input "$3" 2>"$test_dir/invoke.err"
 }
 # The owner's call on a function whose input "hi" is hex 6869. The fixture decodes OI_INVOKE_BODY
@@ -163,9 +166,12 @@ invoke_as() {
 owner_call_ok() { [[ "$(invoke_as "$owner_seed" "$lease" hi 2>/dev/null || true)" == ok:hi\|* ]]; }
 # Once the lease has ended and the sweep has removed its function, the Agent answers
 # NotFound with this exact text. A refusal with any other text does not count.
+# A stopped lease is refused by the tenant gate before the function is looked up (the lease is no
+# longer active), with the gate's generic refusal. A lease whose function is removed while still
+# active gets NotFound. Either refusal means the function is not served; a success is a failure.
 owner_call_not_found() {
   ! invoke_as "$owner_seed" "$lease" hi >/dev/null 2>&1 \
-    && grep -q 'code = NotFound desc = no such function on this Agent' "$test_dir/invoke.err"
+    && grep -qE 'code = NotFound desc = no such function on this Agent|code = PermissionDenied desc = caller is not authorized for this RPC' "$test_dir/invoke.err"
 }
 
 # --- step 1: the owner deploys one function under its own lease and calls it --
@@ -179,12 +185,13 @@ dump_placement() {
   tail -n 40 "$agent_dir/start.log" 2>/dev/null || echo "(no Agent log)"
 }
 set +e
+# The lease covers PER_FUNCTION_CONCURRENCY (4) slots of the function memory (FC2): 4 x 128 MB of RAM.
 "$E2E_BIN_DIR/tenantctl" submit \
   --wallet "$owner_seed" --chain "$chain_rpc" \
   --mailboxes "http://127.0.0.1:${mailbox_port}" \
   --function-image "$E2E_FUNCTION_IMAGE" --function-memory-mb 128 --function-max-duration-ms 5000 \
   --workload-id "$(uuidgen)" --zone "$run_zone" \
-  --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --duration-blocks 20000 \
+  --cpu-millicores 500 --ram-mb 512 --storage-gb 1 --duration-blocks 20000 \
   --wait-secs 120 >"$submit_out" 2>&1
 submit_rc=$?
 set -e
@@ -192,11 +199,15 @@ set -e
 lease="$(sed -n 's/^lease: *//p' "$submit_out" | tr -d '[:space:]')"
 [[ "$lease" =~ ^[0-9]+$ ]] || { dump_placement; fail "step 1: tenantctl did not report a lease id (see $submit_out)"; }
 provider_out="$(sed -n 's/^provider: *//p' "$submit_out" | tr -d '[:space:]')"
-[[ "$provider_out" == "$provider_id" ]] \
-  || { dump_placement; fail "step 1: lease $lease went to provider '$provider_out', not this suite's Agent $provider_id (zone $run_zone)"; }
+# The lease names the Agent's chain account (the pull watcher serves leases for that account), which
+# is not the join id the Control Plane reports: suite 70 compares the same way.
+agent_account="$(cd "$agent_dir" && "$E2E_BIN_DIR/agent-cli" account 2>/dev/null | tr -d '[:space:]')"
+[[ "$agent_account" =~ ^[0-9a-f]{64}$ ]] || fail "step 1: the Agent reported no chain account"
+[[ "$provider_out" == "$agent_account" ]] \
+  || { dump_placement; fail "step 1: lease $lease went to provider '$provider_out', not this suite's Agent account $agent_account (join id $provider_id, zone $run_zone)"; }
 grep -q '^delivered:' "$submit_out" || { dump_placement; fail "step 1: the spec envelope was not delivered (see $submit_out)"; }
 wait_until 180 3 "step 1: the owner's call returns ok:hi|" owner_call_ok \
-  || { dump_placement; fail "step 1: the owner's call never returned ok:hi| (last error: $(cat "$test_dir/invoke.err" 2>/dev/null))"; }
+  || { dump_placement; cp "$agent_dir/start.log" "${E2E_AGENT_LOG_COPY:-/tmp/agent-98-start.log}" 2>/dev/null || true; fail "step 1: the owner's call never returned ok:hi| (last error: $(cat "$test_dir/invoke.err" 2>/dev/null); the Agent log is kept at ${E2E_AGENT_LOG_COPY:-/tmp/agent-98-start.log})"; }
 log "step 1 ok: lease $lease, owner call returned ok:hi|"
 
 # --- step 2: a second tenant calling the same function and lease is refused --
@@ -209,16 +220,24 @@ grep -q 'code = PermissionDenied desc = caller is not authorized for this RPC' "
 log "step 2 ok: the second tenant's call on lease $lease was refused"
 
 # count_starts <kind>: how many "function container started" lines the Agent logged with that start.
-count_starts() { grep -cE "function container started.*start=\"?$1\"?" "$agent_dir/start.log" 2>/dev/null || true; }
+# The Agent colours its log fields, so the codes are stripped before matching.
+count_starts() { sed "s/\x1b\[[0-9;]*m//g" "$agent_dir/start.log" 2>/dev/null | grep -cE "function container started.*start=\"?$1\"?" || true; }
 
 # --- step 3: each call starts its own container (cold); no warm start exists ---
+# The step 1 start may still be on its way to the file: wait for it before taking the baseline.
+step1_start_logged() { [[ "$(count_starts cold)" -ge 1 ]]; }
+wait_until 15 1 "the step 1 container start logged" step1_start_logged \
+  || { cp "$agent_dir/start.log" "${E2E_AGENT_LOG_COPY:-/tmp/agent-98-start.log}" 2>/dev/null || true; fail "step 3: the step 1 container start was never logged (log kept at ${E2E_AGENT_LOG_COPY:-/tmp/agent-98-start.log})"; }
 cold_before="$(count_starts cold)"
 first="$(invoke_as "$owner_seed" "$lease" hi 2>/dev/null || true)"
 second="$(invoke_as "$owner_seed" "$lease" hi 2>/dev/null || true)"
 [[ "$first" == ok:hi\|* && "$second" == ok:hi\|* ]] \
   || fail "step 3: repeated calls did not both return ok:hi| (got '$first' then '$second')"
-[[ "$(count_starts cold)" -eq $((cold_before + 2)) ]] \
-  || fail "step 3: the two calls did not each log a container start (see $agent_dir/start.log)"
+# The Agent logs asynchronously: a start can reach the file a moment after the call returns.
+# Wait for the lines, then fail with the log kept.
+two_cold_starts_logged() { [[ "$(count_starts cold)" -eq $((cold_before + 2)) ]]; }
+wait_until 15 1 "two cold container starts logged" two_cold_starts_logged \
+  || { cp "$agent_dir/start.log" "${E2E_AGENT_LOG_COPY:-/tmp/agent-98-start.log}" 2>/dev/null || true; fail "step 3: the two calls did not each log a container start (log kept at ${E2E_AGENT_LOG_COPY:-/tmp/agent-98-start.log})"; }
 [[ "$(count_starts warm)" -eq 0 ]] || fail "step 3: a warm start was logged, which this build does not produce"
 log "step 3 ok: each of the two calls logged its own cold container start; no warm start in this build"
 
@@ -246,8 +265,73 @@ log "step 4 ok: after SIGKILL and restart the owner's call returned ok:hi|, logg
 "$E2E_BIN_DIR/tenantctl" stop --wallet "$owner_seed" --chain "$chain_rpc" --lease-id "$lease" \
   || fail "step 5: tenantctl stop failed for lease $lease"
 wait_until 180 5 "step 5: the stopped lease's function is gone" owner_call_not_found \
-  || fail "step 5: the owner's call on stopped lease $lease did not end in NotFound: $(cat "$test_dir/invoke.err" 2>/dev/null)"
-log "step 5 ok: after stop, the owner's call on lease $lease ends in NotFound: no such function on this Agent"
+  || { cp "$agent_dir/start.log" "${E2E_AGENT_LOG_COPY:-/tmp/agent-98-start.log}" 2>/dev/null || true; fail "step 5: the owner's call on stopped lease $lease was not refused: $(cat "$test_dir/invoke.err" 2>/dev/null) (log kept at ${E2E_AGENT_LOG_COPY:-/tmp/agent-98-start.log})"; }
+log "step 5 ok: after stop, the owner's call on lease $lease is refused: it is not served"
+
+# --- FN13: layers a real builder writes pass the unpacked-size check ----------
+# Builds one tiny image with docker buildx and one with buildah, when they are installed, and runs
+# every layer of each through the Agent's count (agent-core's layer_fetch::layer_deploy_tests::layer_file_is_counted).
+# A builder that is not installed is logged as NOT VERIFIED and does not count as passed. A layer the
+# count refuses fails the suite.
+fn13_dir="$(mktemp -d)"
+register_cleanup "rm -rf \"$fn13_dir\""
+mkdir -p "$fn13_dir/ctx"
+printf 'hi\n' >"$fn13_dir/ctx/a.txt"
+printf 'FROM scratch\nCOPY a.txt /a.txt\n' >"$fn13_dir/ctx/Dockerfile"
+fn13_verified=""
+
+# check_builder_layers <label> <oci-archive>: writes each layer of the archive and runs the count on it.
+check_builder_layers() {
+  local label="$1" archive="$2" count
+  count="$(python3 - "$archive" "$fn13_dir/$label" <<'PY'
+import json, sys, tarfile
+archive, prefix = sys.argv[1], sys.argv[2]
+tar = tarfile.open(archive)
+def blob(digest):
+    return tar.extractfile("blobs/" + digest.replace(":", "/")).read()
+index = json.loads(tar.extractfile("index.json").read())
+manifest = json.loads(blob(index["manifests"][0]["digest"]))
+layers = manifest["layers"]
+if not layers:
+    sys.exit("the image has no layers")
+for number, layer in enumerate(layers):
+    with open(f"{prefix}-{number}.layer", "wb") as out:
+        out.write(blob(layer["digest"]))
+print(len(layers))
+PY
+)" || fail "FN13: could not read the layers of the $label image"
+  local number
+  for number in $(seq 0 $((count - 1))); do
+    FN13_LAYER_FILE="$fn13_dir/$label-$number.layer" \
+      cargo test --quiet --manifest-path "$repo_root/provider-agent/Cargo.toml" -p agent-core \
+        layer_fetch::layer_deploy_tests::layer_file_is_counted -- --ignored --exact --nocapture \
+        >"$fn13_dir/$label-$number.log" 2>&1 \
+      || fail "FN13: layer $number of the $label image is refused by the unpacked-size check (see $fn13_dir/$label-$number.log)"
+    # cargo exits 0 when the name matches no test, so the run must have counted exactly one.
+    grep -qE '^test result: ok\. 1 passed; 0 failed' "$fn13_dir/$label-$number.log" \
+      || fail "FN13: the named test did not run for layer $number of the $label image (no test matched; see $fn13_dir/$label-$number.log)"
+  done
+  fn13_verified="$fn13_verified $label"
+  log "FN13: the $count layer(s) of the $label image pass the unpacked-size check"
+}
+
+if command -v docker >/dev/null 2>&1 && docker buildx version >/dev/null 2>&1; then
+  docker buildx build --output "type=oci,dest=$fn13_dir/docker.tar" "$fn13_dir/ctx" >"$fn13_dir/buildx.log" 2>&1 \
+    || fail "FN13: docker buildx could not build the test image (see $fn13_dir/buildx.log)"
+  check_builder_layers docker "$fn13_dir/docker.tar"
+else
+  log "FN13: NOT VERIFIED: docker buildx is not installed, so its layers were not checked"
+fi
+if command -v buildah >/dev/null 2>&1; then
+  buildah build --format oci -t oi-fn13-layer-check "$fn13_dir/ctx" >"$fn13_dir/buildah.log" 2>&1 \
+    || fail "FN13: buildah could not build the test image (see $fn13_dir/buildah.log)"
+  buildah push --format oci oi-fn13-layer-check "oci-archive:$fn13_dir/buildah.tar" >>"$fn13_dir/buildah.log" 2>&1 \
+    || fail "FN13: buildah could not export the test image (see $fn13_dir/buildah.log)"
+  check_builder_layers buildah "$fn13_dir/buildah.tar"
+else
+  log "FN13: NOT VERIFIED: buildah is not installed, so its layers were not checked"
+fi
+log "FN13: builder layers verified:${fn13_verified:- none}"
 
 # --- FN13: layers a real builder writes pass the unpacked-size check ----------
 # Builds one tiny image with docker buildx and one with buildah, when they are installed, and runs

@@ -19,6 +19,7 @@ type authVector struct {
 	Block     uint64 `json:"block"`
 	BlockHash string `json:"block_hash"`
 	Address   string `json:"address"`
+	Expires   uint64 `json:"expires"`
 	Message   string `json:"message"`
 	Signature string `json:"signature"`
 }
@@ -64,12 +65,13 @@ func TestWriteGoAuthVector(t *testing.T) {
 		Block:     10,
 		BlockHash: hex.EncodeToString(bytesN(3)),
 		Address:   "8.8.8.8:443",
+		Expires:   1_800_000_000,
 	}
 	var acct [32]byte
 	copy(acct[:], bytesN(9))
 	c := fixedAuthChallenge(t, v)
-	v.Message = hex.EncodeToString(ChallengeAuthMessage(acct, c))
-	v.Signature = hex.EncodeToString(SignChallenge(priv, acct, c))
+	v.Message = hex.EncodeToString(ChallengeAuthMessage(acct, pub, v.Expires, c))
+	v.Signature = hex.EncodeToString(SignChallenge(priv, acct, v.Expires, c))
 	out, _ := json.MarshalIndent(v, "", "  ")
 	if err := os.WriteFile(filepath.Join("testdata", "gateway-auth-go.json"), append(out, '\n'), 0o644); err != nil {
 		t.Fatal(err)
@@ -97,16 +99,16 @@ func TestVerifiesTheGoAuthVector(t *testing.T) {
 	var acct [32]byte
 	copy(acct[:], mustHex(t, v.Account))
 	c := fixedAuthChallenge(t, v)
-	if err := VerifyChallengeAuth(mustHex(t, v.Public), acct, c, mustHex(t, v.Signature)); err != nil {
+	if err := VerifyChallengeAuth(mustHex(t, v.Public), acct, v.Expires, c, mustHex(t, v.Signature)); err != nil {
 		t.Fatalf("own vector refused: %v", err)
 	}
 	other := append([]byte(nil), mustHex(t, v.Signature)...)
 	other[0] ^= 1
-	if err := VerifyChallengeAuth(mustHex(t, v.Public), acct, c, other); err == nil {
+	if err := VerifyChallengeAuth(mustHex(t, v.Public), acct, v.Expires, c, other); err == nil {
 		t.Fatal("a flipped signature was accepted")
 	}
 	c.Nonce[0] ^= 1
-	if err := VerifyChallengeAuth(mustHex(t, v.Public), acct, c, mustHex(t, v.Signature)); err == nil {
+	if err := VerifyChallengeAuth(mustHex(t, v.Public), acct, v.Expires, c, mustHex(t, v.Signature)); err == nil {
 		t.Fatal("a signature was accepted for another nonce")
 	}
 }

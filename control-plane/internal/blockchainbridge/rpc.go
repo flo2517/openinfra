@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"sync/atomic"
+	"time"
 )
 
 const maxRPCResponseBytes = 1 << 20
@@ -102,6 +103,11 @@ func (h Header) BlockNumber() (uint64, error) {
 	}
 	return number, nil
 }
+
+// ChainRPCTimeout bounds one JSON-RPC call to the chain. A node that accepts the
+// connection and then stops answering must not hold the Control Plane's request
+// workers forever.
+const ChainRPCTimeout = 10 * time.Second
 
 type RPCClient struct {
 	endpoint string

@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"net"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,13 +46,13 @@ func startReplica(t *testing.T, consumer, genesis, provider [32]byte, producers 
 		t.Fatal(err)
 	}
 	t.Cleanup(store.Close)
-	node, err := queuenode.New(queuenode.Config{
+	node, err := queuenode.New(queuenode.Config{MaxQueueBytes: 1 << 30, MaxTotalBytes: 8 << 30,
 		Enabled: true, ListenAddr: "127.0.0.1:0", Store: store, Leases: queueLeases{consumer: consumer},
 		Genesis: genesis, Provider: provider, ReplayDir: filepath.Join(dir, "replay"),
 		Admissions: testAdmissions{admitted: &queueregistry.Admitted{
 			AdmittedAt: 1 << 62,
-			Policy: tenantclient.QueuePolicy{ReplicationFactor: 3, WriteQuorum: 2, RetentionDays: 14, MaxReceives: 3,
-				Owner: [32]byte{1}, Producers: producers, Consumers: [][32]byte{consumer}},
+			Policy: tenantclient.QueuePolicy{ReplicationFactor: 3, WriteQuorum: 2, RetentionDays: 14, MaxReceives: 3, MaxBytes: 2 << 20,
+				Owner: consumer, Producers: producers, Consumers: [][32]byte{consumer}},
 		}},
 		Registry: heightHead{h: h},
 	})
@@ -82,6 +83,8 @@ type recoverFixture struct {
 	genesis  [32]byte
 	reps     []replicaTest
 	statePth string
+	// chainURL is a chain with this genesis and no keys: the account signs as its wallet key, and a resend reads it.
+	chainURL string
 }
 
 func newRecoverFixture(t *testing.T) *recoverFixture {
@@ -103,6 +106,9 @@ func newRecoverFixture(t *testing.T) *recoverFixture {
 	}
 	f := &recoverFixture{wallet: wallet, queueID: []byte("orders-live"), genesis: [32]byte{1, 2, 3}}
 	f.statePth = wallet + ".queue-" + hex.EncodeToString(f.queueID) + ".state"
+	chain := httptest.NewServer(&chainFake{kv: map[string]string{}, gen: "0x" + hex.EncodeToString(f.genesis[:])})
+	t.Cleanup(chain.Close)
+	f.chainURL = chain.URL
 	for i := byte(1); i <= 3; i++ {
 		var provider [32]byte
 		provider[0] = 0xA0 + i
@@ -161,7 +167,7 @@ func pendingAt(t *testing.T, state string, wallet string, queueID []byte, transp
 func (f *recoverFixture) recoverArgs(addrs []replicaTest) []string {
 	args := []string{"--wallet", f.wallet, "--queue-id-hex", hex.EncodeToString(f.queueID),
 		"--genesis-hex", hex.EncodeToString(f.genesis[:]), "--lease-id", "7",
-		"--bundle", "unused.json", "--chain-rpc", "http://127.0.0.1:1"}
+		"--bundle", "unused.json", "--chain-rpc", f.chainURL}
 	for _, r := range addrs {
 		args = append(args, "--replica", r.providerHex+"@"+r.addr)
 	}

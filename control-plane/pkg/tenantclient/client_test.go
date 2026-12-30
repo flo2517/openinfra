@@ -22,6 +22,8 @@ import (
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/envelopesig"
 	"github.com/openinfra/network/internal/hybridkem"
+
+	"golang.org/x/crypto/blake2b"
 )
 
 // --- the signing construction, pinned to the SAME committed vectors the
@@ -343,17 +345,29 @@ type fakeChain struct {
 	submitted   []string
 	methods     []string
 	pool        uint64 // the pool's next index for the account
+	free        uint64 // the free balance of every account without a storage entry of its own
 	expectSS58  string // the only account system_accountNextIndex accepts
 	specVersion uint32
 	txVersion   uint32
 	genesis     [32]byte
 	// onSubmit, when set, applies a submitted extrinsic's effect to storage.
 	onSubmit func(*fakeChain)
+	// blockEvents, when set, is the System.Events of block 100, which then holds every submitted extrinsic.
+	blockEvents []byte
+	// onBlockRead, when set, applies what the chain finalized just before the block is read.
+	onBlockRead func(*fakeChain)
 }
+
+// systemEventsKey is System.Events' storage key.
+const systemEventsKey = "0x26aa394eea5630e07c48ae0c9558cef780d41e5e16056765bc8461851072c9d7"
+
+// accountPrefix starts the storage key of every System.Account entry.
+const accountPrefix = "0x26aa394eea5630e07c48ae0c9558cef7b99d880ec681799c0cf30e8886371da9"
 
 func newFakeChain() *fakeChain {
 	return &fakeChain{
 		storage:     map[string][]byte{},
+		free:        10_000,
 		specVersion: SupportedSpecVersion,
 		txVersion:   SupportedTransactionVersion,
 	}
@@ -420,6 +434,12 @@ func (f *fakeChain) handler() http.HandlerFunc {
 			_ = json.Unmarshal(request.Params[0], &key)
 			f.mu.Lock()
 			value, ok := f.storage[key]
+			if key == systemEventsKey && f.blockEvents != nil {
+				value, ok = f.blockEvents, true
+			}
+			if !ok && strings.HasPrefix(key, accountPrefix) {
+				value, ok = binary.LittleEndian.AppendUint64(make([]byte, 16), f.free), true
+			}
 			f.mu.Unlock()
 			if !ok {
 				result = nil
@@ -434,8 +454,28 @@ func (f *fakeChain) handler() http.HandlerFunc {
 			if f.onSubmit != nil {
 				f.onSubmit(f)
 			}
+			inBlock := f.blockEvents != nil
 			f.mu.Unlock()
 			result = "0x" + strings.Repeat("11", 32)
+			if inBlock {
+				raw, _ := hex.DecodeString(strings.TrimPrefix(extrinsic, "0x"))
+				hash := blake2b.Sum256(raw)
+				result = "0x" + hex.EncodeToString(hash[:])
+			}
+		case "chain_getBlock":
+			f.mu.Lock()
+			extrinsics := append([]string{}, f.submitted...)
+			inBlock := f.blockEvents != nil
+			if f.onBlockRead != nil {
+				f.onBlockRead(f)
+			}
+			f.mu.Unlock()
+			if !inBlock {
+				http.Error(w, "unsupported method "+request.Method, http.StatusBadRequest)
+				return
+			}
+			result = map[string]any{"block": map[string]any{
+				"header": map[string]any{"number": "0x64"}, "extrinsics": extrinsics}}
 		default:
 			http.Error(w, "unsupported method "+request.Method, http.StatusBadRequest)
 			return
@@ -516,7 +556,9 @@ func TestFlowEndToEndOverFakeChainAndFakeMailboxes(t *testing.T) {
 	decision := make([]byte, 40)
 	binary.LittleEndian.PutUint64(decision[:8], 4294967305)
 	copy(decision[8:], account[:])
-	chain.storage[blockchainbridge.MapStorageKey("Scheduling", "ScheduledWorkloads", specHash[:])] = decision
+	chain.onSubmit = func(f *fakeChain) {
+		f.storage[blockchainbridge.MapStorageKey("Scheduling", "ScheduledWorkloads", specHash[:])] = decision
+	}
 	lease := make([]byte, 105)
 	copy(lease[:32], provider[:])
 	copy(lease[32:64], account[:])

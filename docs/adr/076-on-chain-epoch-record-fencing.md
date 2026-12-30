@@ -52,7 +52,7 @@ Status: Accepted by the repository owner, 2026-12-22 (answer to the decision car
 
 ### Tenant-facing statement
 
-Creating a database or a volume locks a deposit of 10 base units. Removing the resource through the Agent returns the whole deposit. If the database is never removed, or the key that signs its removal is lost, the deposit stays locked on chain, and no one can recover it on the tenant's behalf.
+Creating a database or a volume locks a deposit of 10 base units. When the database or the volume is over, the customer removes its record with their own key, and the whole deposit comes back. If the database is never removed, or the key that signs its removal is lost, the deposit stays locked on chain, and no one can recover it on the tenant's behalf.
 
 ## Implementation notes: removal and record key (pallet-epoch)
 
@@ -71,3 +71,11 @@ These notes say how `pallet-epoch` applies Amendment 1. They are not part of the
    every removed id would be state that no deposit pays for.
 
 `advance` by an account with no record for that id is refused as `UnknownResource`.
+
+## Correction to Amendment 1: who removes the record
+
+Status: Accepted by the repository owner, 2026-12-26 (answer "Oui" to the decision card on the wording). The tenant-facing statement above uses this text. Refs #350, #58.
+
+The earlier sentence said the deposit comes back when the resource is removed "through the Agent". The Agent cannot sign the removal; only the customer's key can (implementation note 2). Accepted replacement for the customer-facing text:
+
+> When the database or the volume is over, the customer removes its record with their own key, and the whole deposit comes back.

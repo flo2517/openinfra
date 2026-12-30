@@ -286,6 +286,31 @@ impl Gate {
                 .clone(),
             Err(_) => return LiveRead::Unknown,
         };
+        let answer = self.read_in_turn(key, &turn, liveness).await;
+        self.forget_turn(key, &turn);
+        answer
+    }
+
+    /// BS9: a lease's turn is dropped once no request holds or waits for it. The map and the
+    /// request that is leaving hold the turn between them, so any other count is a waiting request.
+    fn forget_turn(&self, key: LeaseKey, turn: &Arc<tokio::sync::Mutex<()>>) {
+        if let Ok(mut turns) = self.turns.lock() {
+            if turns
+                .get(&key)
+                .is_some_and(|held| Arc::ptr_eq(held, turn) && Arc::strong_count(held) == 2)
+            {
+                turns.remove(&key);
+            }
+        }
+    }
+
+    /// The read itself, one at a time per lease (BS7).
+    async fn read_in_turn(
+        &self,
+        key: LeaseKey,
+        turn: &Arc<tokio::sync::Mutex<()>>,
+        liveness: LeaseLiveness,
+    ) -> LiveRead {
         let _turn = turn.lock().await;
         if self.seen_live(key) {
             return LiveRead::Live;
@@ -314,6 +339,24 @@ impl Gate {
             }
         }
         answer
+    }
+}
+
+#[cfg(test)]
+mod bs9_turn_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bs9_a_lease_read_without_a_cached_answer_leaves_no_turn_behind() {
+        let gate = Gate::new(Some(Arc::new(|_, _| LiveRead::Unknown)));
+        let key = LeaseKey {
+            tenant: crate::TenantAccount::from_committed_lease([3u8; 32]),
+            lease: 5,
+        };
+        for _ in 0..3 {
+            let _ = gate.live(key).await;
+        }
+        assert!(gate.turns.lock().unwrap().is_empty());
     }
 }
 
@@ -500,8 +543,14 @@ async fn handle(
         other => other,
     };
     match decision {
-        Decision::Status(code) => write_status(stream, code).await,
-        Decision::Lookup { .. } => write_status(stream, 404).await,
+        Decision::Status(code) => {
+            tracing::info!(method, code, "image layers mirror: request refused");
+            write_status(stream, code).await
+        }
+        Decision::Lookup { .. } => {
+            tracing::info!(method, code = 404, "image layers mirror: no such digest");
+            write_status(stream, 404).await
+        }
         Decision::Serve {
             blob,
             digest,
@@ -509,6 +558,13 @@ async fn handle(
         } => {
             // K3: the length comes from the opened handle, and exactly that many bytes are sent.
             let len = blob.size;
+            tracing::info!(
+                method,
+                %digest,
+                len,
+                media = manifest_media_type.as_deref().unwrap_or("-"),
+                "image layers mirror: served"
+            );
             let file = tokio::fs::File::from_std(blob.file);
             let mut head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nDocker-Content-Digest: {digest}\r\nConnection: close\r\n"

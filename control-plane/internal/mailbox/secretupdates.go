@@ -71,6 +71,8 @@ type pendingUpdate struct {
 	notAfterBlock uint64
 	tsiSignature  []byte
 	envelope      []byte
+	// signer is the key the update was put under (ADR-045 Amendment 12).
+	signer [32]byte
 }
 
 // size is what the update counts for against the store's byte bound.
@@ -133,6 +135,13 @@ func newSecretUpdateStore(maxLeases, maxBytes, maxPerConsumer int) *SecretUpdate
 // per-lease count, and anything that would take the lease, the consumer or the
 // store past its bound. A refused Put leaves the store as it was.
 func (s *SecretUpdateStore) Put(leaseID uint64, consumer [32]byte, secretID [32]byte, version, notAfterBlock uint64, tsiSignature, envelope []byte) error {
+	return s.PutFor(leaseID, consumer, [32]byte{}, secretID, version, notAfterBlock, tsiSignature, envelope)
+}
+
+// PutFor is Put for an update signed by signer (ADR-045 Amendment 12). An update held under another key, which the
+// account has since replaced, is replaced whatever its version, and the account's other updates under that key are dropped when the new one would
+// not fit beside them: the replaced key cannot block the new one, and what does not get in its way stays.
+func (s *SecretUpdateStore) PutFor(leaseID uint64, consumer, signer [32]byte, secretID [32]byte, version, notAfterBlock uint64, tsiSignature, envelope []byte) error {
 	if len(envelope) > MaxSecretUpdateBytes {
 		return ErrUpdateTooLarge
 	}
@@ -143,32 +152,102 @@ func (s *SecretUpdateStore) Put(leaseID uint64, consumer [32]byte, secretID [32]
 		lease = &heldSecrets{consumer: consumer, updates: map[[32]byte]pendingUpdate{}}
 	}
 	held, ok := lease.updates[secretID]
-	switch {
-	case ok && version <= held.version:
+	if ok && held.signer == signer && version <= held.version {
 		return ErrUpdateStale
-	case !ok && len(lease.updates) >= MaxSecretsPerLease:
-		return ErrTooManySecrets
-	case len(lease.updates) == 0 && len(s.leases) >= s.maxLeases:
-		return ErrSecretStoreFull
 	}
-	grown := len(envelope) + len(tsiSignature) - held.size()
-	if lease.bytes+grown > s.maxPerLease || s.perConsumer[lease.consumer]+grown > s.maxPerConsumer {
-		return ErrSecretShare
+	size := len(envelope) + len(tsiSignature)
+	if err := s.roomLocked(lease, held, ok, size, replacedShare{}); err != nil {
+		// The updates left by a replaced key give their places up, but only when the new update needs them.
+		replaced := s.replacedLocked(lease, signer, secretID)
+		if err := s.roomLocked(lease, held, ok, size, replaced); err != nil {
+			return err
+		}
+		s.dropReplacedLocked(lease.consumer, signer, leaseID, secretID)
 	}
-	if s.bytes+grown > s.maxBytes {
-		return ErrSecretStoreFull
-	}
+	grown := size - held.size()
 	lease.updates[secretID] = pendingUpdate{
 		version:       version,
 		notAfterBlock: notAfterBlock,
 		tsiSignature:  append([]byte(nil), tsiSignature...),
 		envelope:      append([]byte(nil), envelope...),
+		signer:        signer,
 	}
 	s.leases[leaseID] = lease
 	lease.bytes += grown
 	s.perConsumer[lease.consumer] += grown
 	s.bytes += grown
 	return nil
+}
+
+// replacedShare is what the updates of a consumer's replaced key hold, the one being replaced left out: those of the
+// lease that is written, and those of all the consumer's leases.
+type replacedShare struct {
+	leaseUpdates, leaseBytes int
+	leases, bytes            int
+}
+
+// roomLocked says whether an update of size bytes fits in lease in place of held (ok: one is held), once the
+// updates of freed are gone. Caller holds s.mu.
+func (s *SecretUpdateStore) roomLocked(lease *heldSecrets, held pendingUpdate, ok bool, size int, freed replacedShare) error {
+	grown := size - held.size()
+	switch {
+	case !ok && len(lease.updates)-freed.leaseUpdates >= MaxSecretsPerLease:
+		return ErrTooManySecrets
+	case len(lease.updates) == 0 && len(s.leases)-freed.leases >= s.maxLeases:
+		return ErrSecretStoreFull
+	case lease.bytes-freed.leaseBytes+grown > s.maxPerLease,
+		s.perConsumer[lease.consumer]-freed.bytes+grown > s.maxPerConsumer:
+		return ErrSecretShare
+	case s.bytes-freed.bytes+grown > s.maxBytes:
+		return ErrSecretStoreFull
+	}
+	return nil
+}
+
+// replacedLocked counts what dropReplacedLocked would free. Caller holds s.mu.
+func (s *SecretUpdateStore) replacedLocked(written *heldSecrets, signer, secretID [32]byte) replacedShare {
+	var freed replacedShare
+	for _, lease := range s.leases {
+		if lease.consumer != written.consumer {
+			continue
+		}
+		updates := 0
+		for id, held := range lease.updates {
+			if held.signer == signer || (lease == written && id == secretID) {
+				continue
+			}
+			updates++
+			freed.bytes += held.size()
+			if lease == written {
+				freed.leaseUpdates++
+				freed.leaseBytes += held.size()
+			}
+		}
+		if lease != written && updates == len(lease.updates) {
+			freed.leases++
+		}
+	}
+	return freed
+}
+
+// dropReplacedLocked drops every update of consumer held under another key than signer, except the one at
+// (leaseID, secretID), which the caller replaces. Caller holds s.mu.
+func (s *SecretUpdateStore) dropReplacedLocked(consumer, signer [32]byte, leaseID uint64, secretID [32]byte) {
+	for id, lease := range s.leases {
+		if lease.consumer != consumer {
+			continue
+		}
+		for sid, held := range lease.updates {
+			if held.signer == signer || (id == leaseID && sid == secretID) {
+				continue
+			}
+			s.releaseLocked(lease, held.size())
+			delete(lease.updates, sid)
+		}
+		if len(lease.updates) == 0 && id != leaseID {
+			delete(s.leases, id)
+		}
+	}
 }
 
 // Get returns a copy of the pending update for (leaseID, secretID), and whether

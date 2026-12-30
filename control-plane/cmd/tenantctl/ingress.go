@@ -41,14 +41,26 @@ func runIngress(args []string) error {
 		return errors.New("usage: tenantctl ingress declare|show|withdraw ...")
 	}
 	switch args[0] {
+	// The tenant's commands go through the lease's mailbox slots (ADR-069 Amendment 5, 3a).
 	case "declare":
-		return runIngressDeclare(args[1:], false)
+		return runIngressPublish(args[1:])
 	case "withdraw":
-		return runIngressDeclare(args[1:], true)
+		return runIngressUnpublish(args[1:])
 	case "show":
-		return runIngressShow(args[1:])
+		return runIngressShowCommand(args[1:])
+	case "publish":
+		return runIngressPublish(args[1:])
+	case "slots":
+		return runIngressSlots(args[1:])
+	case "unpublish":
+		return runIngressUnpublish(args[1:])
+	// The gateway intake path (ADR-069 Amendment 2), kept until the gateway stops reading it.
+	case "intake-declare":
+		return runIngressDeclare(args[1:], false)
+	case "intake-withdraw":
+		return runIngressDeclare(args[1:], true)
 	}
-	return fmt.Errorf("unknown ingress subcommand %q (declare, show or withdraw)", args[0])
+	return fmt.Errorf("unknown ingress subcommand %q (declare, show, withdraw; slots, publish and unpublish for debugging)", args[0])
 }
 
 // runIngressDeclare signs a declaration and posts it to the gateway's intake. A withdrawal
@@ -173,7 +185,7 @@ func meaningOf(status int, reply string) string {
 
 func postIngress(base string, body []byte) (int, string, error) {
 	base = strings.TrimRight(base, "/")
-	if !strings.HasPrefix(base, "https://") && !strings.HasPrefix(base, "http://127.0.0.1") && !strings.HasPrefix(base, "http://localhost") {
+	if err := checkHTTPSOrLoopback(base); err != nil {
 		return 0, "", errors.New("the intake must be https, or loopback http for tests")
 	}
 	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -196,7 +208,14 @@ func readIngressFile(path string) (gateway.IngressDeclaration, error) {
 	if err := json.Unmarshal(raw, &f); err != nil {
 		return zero, fmt.Errorf("declaration file: %w", err)
 	}
+	return declarationFromFile(f)
+}
+
+// declarationFromFile converts the file form of a declaration back to the signed record.
+func declarationFromFile(f ingressFile) (gateway.IngressDeclaration, error) {
+	var zero gateway.IngressDeclaration
 	var d gateway.IngressDeclaration
+	var err error
 	d.Label, d.Lease, d.Port, d.Revision, d.Expiry = f.Label, f.Lease, f.Port, f.Revision, f.Expiry
 	if d.Genesis, err = ingressHex32(f.Genesis); err != nil {
 		return zero, err
@@ -222,13 +241,17 @@ func readIngressFile(path string) (gateway.IngressDeclaration, error) {
 }
 
 func encodeIngressFile(d gateway.IngressDeclaration) ([]byte, error) {
-	f := ingressFile{
+	return json.MarshalIndent(ingressFileOf(d), "", "  ")
+}
+
+// ingressFileOf is the file form of a signed declaration.
+func ingressFileOf(d gateway.IngressDeclaration) ingressFile {
+	return ingressFile{
 		Label: d.Label, Suffix: hex.EncodeToString(d.Suffix[:]), Lease: d.Lease, Port: d.Port,
 		Genesis: hex.EncodeToString(d.Genesis[:]), Account: hex.EncodeToString(d.Account[:]),
 		Gateway: hex.EncodeToString(d.Gateway[:]), Revision: d.Revision, Expiry: d.Expiry,
 		CompositeKey: hex.EncodeToString(d.CompositeKey), Signature: hex.EncodeToString(d.Signature),
 	}
-	return json.MarshalIndent(f, "", "  ")
 }
 
 func ingressHex32(s string) ([32]byte, error) {

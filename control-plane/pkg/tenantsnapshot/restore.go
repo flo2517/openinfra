@@ -43,12 +43,8 @@ func RestoreStream(stream []byte, dst string, wantRoot [32]byte) error {
 	if err != nil {
 		return err
 	}
-	// Review E1: a restored setuid or setgid file would be a privilege on the
-	// host. Such a snapshot is refused, not stripped, because the mode is hashed.
-	for _, e := range entries {
-		if e.Mode&0o6000 != 0 {
-			return fmt.Errorf("%w: setuid or setgid at %q", ErrBadRecord, e.Path)
-		}
+	if err := checkRestorable(entries); err != nil {
+		return err
 	}
 	if ContentRootOf(stream) != wantRoot {
 		return ErrContentRoot
@@ -174,4 +170,16 @@ func specialBits(mode uint32) os.FileMode {
 		m |= os.ModeSticky
 	}
 	return m
+}
+
+// checkRestorable refuses what restore refuses, before anything is written. A setuid or setgid file
+// would be a privilege on the host. Such a snapshot is refused, not stripped, because the
+// mode is hashed. BuildManifest uses the same check, so a backup that cannot be restored is not signed.
+func checkRestorable(entries []Entry) error {
+	for _, e := range entries {
+		if e.Mode&0o6000 != 0 {
+			return fmt.Errorf("%w: setuid or setgid at %q", ErrBadRecord, e.Path)
+		}
+	}
+	return nil
 }

@@ -88,6 +88,46 @@
       <dt>Version</dt><dd id="queue-version"></dd>
       <dt>Retirée</dt><dd id="queue-retired"></dd>
     </dl>
+    <h2>Gouvernance (historique, spec 41)</h2>
+    <form id="governance-form">
+      <button type="submit" disabled>Lire la gouvernance</button>
+    </form>
+    <p id="governance-status" role="status"></p>
+    <h3>Propositions vivantes</h3>
+    <table>
+      <thead><tr><th>Identifiant</th><th>État</th><th>Votes</th><th>Proposeur</th><th>Appel</th><th>Créée au bloc</th><th>Exécutable au bloc</th><th>Expire au bloc</th></tr></thead>
+      <tbody id="governance-live"></tbody>
+    </table>
+    <h3>Propositions closes</h3>
+    <p id="governance-ended-total" role="status"></p>
+    <table>
+      <thead><tr><th>Identifiant</th><th>Issue</th><th>Erreur</th><th>Root</th><th>Approbations</th><th>Rejets</th><th>Fin au bloc</th></tr></thead>
+      <tbody id="governance-ended"></tbody>
+    </table>
+    <h2>Fournisseur : caution, réputation et points (lecture)</h2>
+    <form id="provider-form">
+      <label>Compte du fournisseur (hex, 32 octets) <input name="account" required autocomplete="off"></label>
+      <button type="submit" disabled>Lire le fournisseur</button>
+    </form>
+    <p id="provider-status" role="status"></p>
+    <dl id="provider-detail" hidden>
+      <dt>Caution (unités)</dt><dd id="provider-stake"></dd>
+      <dt>Statut de la caution</dt><dd id="provider-bond-status"></dd>
+      <dt>Caution disponible au bloc</dt><dd id="provider-bond-available"></dd>
+      <dt>Réputation : calcul</dt><dd id="provider-rep-compute"></dd>
+      <dt>Réputation : stockage</dt><dd id="provider-rep-storage"></dd>
+      <dt>Réputation : réseau</dt><dd id="provider-rep-network"></dd>
+      <dt>Réputation : disponibilité</dt><dd id="provider-rep-availability"></dd>
+      <dt>Réputation : fiabilité</dt><dd id="provider-rep-reliability"></dd>
+      <dt>Réputation : globale</dt><dd id="provider-rep-global"></dd>
+      <dt>Points de récompense</dt><dd id="provider-rewards"></dd>
+    </dl>
+    <h3>Baux hébergés</h3>
+    <p id="provider-leases-status" role="status"></p>
+    <table>
+      <thead><tr><th>Bail</th><th>Locataire</th><th>État</th><th>Début au bloc</th><th>Fin au bloc</th></tr></thead>
+      <tbody id="provider-leases"></tbody>
+    </table>
     <h2>Fournisseurs (offres finalisées)</h2>
     <p id="catalogue-status" role="status"></p>
     <table>

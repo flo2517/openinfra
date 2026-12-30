@@ -97,7 +97,7 @@ use std::time::Duration;
 
 use agent_core::local_state::{LocalState, WorkloadPhase};
 use async_trait::async_trait;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::abandon::AbandonSubmitter;
 use crate::codec::{self, LeaseState, SchedulingRecord};
@@ -177,6 +177,9 @@ impl ScanOutcome {
 /// from the chain.
 #[derive(Debug, Default)]
 struct WatcherState {
+    /// PQ13: the scheduled lease the last pass handled; the next pass starts after it, so the same
+    /// leases are not always first in line for a deploy task.
+    last_scheduled_served: Option<u64>,
     /// Lease id to the next restart of its kept container.
     restarts: HashMap<u64, RestartBackoff>,
     /// The finalized block number of the last completed scan.
@@ -201,6 +204,9 @@ struct WatcherState {
     /// On-chain leases logged once as delivery-refused (named refusal:
     /// hash mismatch, terminal lease, hook refusal).
     delivery_refused: HashSet<u64>,
+    /// The last refusal reason logged per lease. A new reason is logged when it changes, so a
+    /// lease that moves from one refusal to another is not hidden behind the first.
+    last_refusal: HashMap<u64, String>,
     /// On-chain leases logged once as delivery-attempt-failed (a chain read
     /// or decode error inside the delivery component: transient-looking,
     /// retried every cycle, logged once per lease per process lifetime).
@@ -223,9 +229,13 @@ struct WatcherState {
 const RESTART_FIRST_WAIT_BLOCKS: u64 = 5;
 /// The longest wait between two restart attempts.
 const RESTART_MAX_WAIT_BLOCKS: u64 = 1200;
+/// A workload seen running this long after a restart is well again (ten
+/// minutes): its next failure starts from the first wait.
+const RESTART_STEADY_BLOCKS: u64 = 200;
 
 #[derive(Debug)]
 struct RestartBackoff {
+    last_attempt: u64,
     next_block: u64,
     wait_blocks: u64,
 }
@@ -241,12 +251,23 @@ enum LocalRecordState {
 
 /// What the watcher does to a deployed workload. It stops one once its
 /// finalized lease has ended (ADR-043 K5: a tenant's signed stop reaches the
-/// Agent with no Control Plane running), and starts again the kept container of
+/// Agent with no Control Plane running), stops one whose lease is disputed and
+/// keeps its data, and starts again the kept container of
 /// a failed one while its lease runs (ADR-079 §4). agent-cli supplies the
 /// production implementation, the executor.
 #[async_trait]
 pub trait LeaseActions: Send + Sync {
     async fn stop_workload(&self, workload_id: &str) -> Result<(), String>;
+
+    /// Stops a workload whose lease expired: its term ended (ADR-039 Amendment 7).
+    /// Default: a stop like any other.
+    async fn stop_at_term(&self, workload_id: &str) -> Result<(), String> {
+        self.stop_workload(workload_id).await
+    }
+
+    /// Stops a workload whose lease is disputed. Its container and its volumes
+    /// stay until the lease's end or the tenant's stop (ADR-044 Amendment 6).
+    async fn stop_disputed(&self, workload_id: &str) -> Result<(), String>;
 
     /// Starts again the kept container of a failed workload of `consumer`.
     /// Returns whether it started one.
@@ -260,6 +281,13 @@ pub trait LeaseActions: Send + Sync {
     /// asked; a reader joins that with the tenant's finalized call. Default:
     /// nothing recorded.
     fn record_lease_completed(&self, _workload_id: &str, _lease_id: u64) {}
+}
+
+/// A workload that no longer runs and may have left data: not a database, whose
+/// volume has its own retention (ADR-075).
+fn keeps_data(record: &agent_core::local_state::WorkloadRecord) -> bool {
+    matches!(record.phase, WorkloadPhase::Failed | WorkloadPhase::Lost)
+        && !agent_core::local_state::is_database_record_id(&record.workload_id)
 }
 
 /// The pull watcher (ADR-044 §4). Constructed by agent-cli in
@@ -355,9 +383,15 @@ impl PullWatcher {
     }
 
     /// ADR-043 K5: stops every workload this Agent runs (phase Running) whose
-    /// finalized lease has ended, and marks its record Stopped. Per-workload
+    /// finalized lease has ended, and marks its record Stopped. One whose lease
+    /// is disputed is stopped and keeps its data. Per-workload
     /// failures are logged and retried on the next cycle, never silent.
     /// Returns how many containers were stopped this pass.
+    ///
+    /// What a failed or lost workload left goes as well once its tenant ended
+    /// the lease. Only a lease the tenant signed itself says so: a lease in
+    /// another account's name may have been ended for another reason, so its
+    /// data stays until a stop or the recorded term.
     async fn stop_finished_leases(&self) -> Result<usize, String> {
         let Some(stop) = self.actions.as_ref() else {
             return Ok(0);
@@ -370,7 +404,10 @@ impl PullWatcher {
         for record in records {
             // The lease of its number may be another chain's: only the end of its
             // own term, which the executor watches, stops a workload like that.
-            if record.phase != WorkloadPhase::Running || !self.local_state.is_named(&record) {
+            let kept = keeps_data(&record);
+            if (record.phase != WorkloadPhase::Running && !kept)
+                || !self.local_state.is_named(&record)
+            {
                 continue;
             }
             let Ok(lease_id) = record.lease_id.parse::<u64>() else {
@@ -384,8 +421,59 @@ impl PullWatcher {
                     continue;
                 }
             };
+            if kept {
+                if lease.state != LeaseState::Completed || record.tenant != Some(lease.consumer) {
+                    continue;
+                }
+                // The Agent itself closed the lease of a retired one, and the
+                // closer removes it.
+                match self.local_state.is_retired(&record.workload_id) {
+                    Ok(false) => {}
+                    Ok(true) => continue,
+                    Err(error) => {
+                        warn!(lease_id, %error, "pull watcher: the retired mark could not be read; retrying next cycle");
+                        continue;
+                    }
+                }
+                // The executor's record says what is left: it is asked again
+                // until nothing is.
+                match stop.stop_workload(&record.workload_id).await {
+                    Ok(()) => info!(
+                        lease_id,
+                        workload_id = %record.workload_id,
+                        "pull watcher: the tenant ended the lease of a failed workload; its kept data is removed"
+                    ),
+                    Err(error) => warn!(
+                        lease_id,
+                        workload_id = %record.workload_id,
+                        %error,
+                        "pull watcher: the kept data of a failed workload could not be removed; retrying next cycle"
+                    ),
+                }
+                continue;
+            }
             let ended = match lease.state {
-                LeaseState::Completed | LeaseState::Expired | LeaseState::Disputed => true,
+                LeaseState::Completed | LeaseState::Expired => true,
+                // A dispute never goes back to Active, but the term is not over.
+                LeaseState::Disputed => {
+                    match stop.stop_disputed(&record.workload_id).await {
+                        Ok(()) => {
+                            stopped += 1;
+                            info!(
+                                lease_id,
+                                workload_id = %record.workload_id,
+                                "pull watcher: lease disputed on chain; container stopped, its data is kept"
+                            );
+                        }
+                        Err(error) => warn!(
+                            lease_id,
+                            workload_id = %record.workload_id,
+                            %error,
+                            "pull watcher: lease disputed on chain but the stop failed; retrying next cycle"
+                        ),
+                    }
+                    continue;
+                }
                 LeaseState::Active => false,
                 // A lease that never started and whose term is over can no
                 // longer be activated. An abandoned lease is one: the runtime
@@ -401,7 +489,24 @@ impl PullWatcher {
             if !ended {
                 continue;
             }
-            match stop.stop_workload(&record.workload_id).await {
+            let stop_result = if lease.state == LeaseState::Expired {
+                // Without the note, no end of term is signed: the stop goes on.
+                if let Err(error) = self
+                    .local_state
+                    .note_term_over(&record.workload_id, lease_id)
+                {
+                    warn!(
+                        lease_id,
+                        workload_id = %record.workload_id,
+                        %error,
+                        "pull watcher: the end of the term could not be noted; the workload is stopped and no signed end of term is written"
+                    );
+                }
+                stop.stop_at_term(&record.workload_id).await
+            } else {
+                stop.stop_workload(&record.workload_id).await
+            };
+            match stop_result {
                 Ok(()) => {
                     // Recorded after the stop. The executor stores Stopped before
                     // this point and the watcher does not revisit Stopped records,
@@ -420,9 +525,16 @@ impl PullWatcher {
                     }
                     let mut stopped_record = record.clone();
                     stopped_record.phase = WorkloadPhase::Stopped;
-                    self.local_state
-                        .store_workload(&stopped_record)
-                        .map_err(|error| error.to_string())?;
+                    // The other leases that ended must not wait for this write.
+                    if let Err(error) = self.local_state.store_workload(&stopped_record) {
+                        warn!(
+                            lease_id,
+                            workload_id = %record.workload_id,
+                            %error,
+                            "pull watcher: container stopped but its record could not be written; retrying next cycle"
+                        );
+                        continue;
+                    }
                     stopped += 1;
                     info!(
                         lease_id,
@@ -524,9 +636,17 @@ impl PullWatcher {
         // a reorg can never make the watcher act on a lease that
         // disappears).
         let head = self.verifier.finalized_head().await?;
+        // Every cycle names the finalized head it read, so a frozen or late
+        // view shows in the log next to the refusals it causes.
+        debug!(
+            finalized_number = head.number,
+            finalized_hash = %format!("0x{}", hex::encode(head.hash)),
+            "pull watcher: scan at the finalized head"
+        );
         if head.number <= self.lock_state().last_scanned {
             return Ok(outcome);
         }
+        self.sweep_kept_layers().await;
 
         // -- Bounded enumeration of both maps (awaits; no state lock held).
         let (scheduled_keys, scheduled_truncated) =
@@ -544,7 +664,22 @@ impl PullWatcher {
         // processed here; double-processing would log/act twice for one
         // lease).
         let mut handled: HashSet<u64> = HashSet::new();
+        // PQ13: the pass starts after the last lease it served, so a lease that waits for a task
+        // slot is not passed over by the same leases every time.
+        let mut ordered: Vec<(u64, Vec<u8>)> = Vec::with_capacity(scheduled_keys.len());
         for key in &scheduled_keys {
+            match codec::lease_id_from_map_key(key) {
+                Ok(lease_id) => ordered.push((lease_id, key.clone())),
+                // A malformed key is refused in the loop below, with its own log line.
+                Err(_) => ordered.push((u64::MAX, key.clone())),
+            }
+        }
+        ordered.sort_by_key(|(lease_id, _)| *lease_id);
+        let last_served = self.lock_state().last_scheduled_served;
+        let start = last_served.map_or(0, |last| ordered.partition_point(|(id, _)| *id <= last));
+        ordered.rotate_left(start);
+        let rotated: Vec<Vec<u8>> = ordered.into_iter().map(|(_, key)| key).collect();
+        for key in &rotated {
             let lease_id = match codec::lease_id_from_map_key(key) {
                 Ok(lease_id) => lease_id,
                 Err(error) => {
@@ -635,6 +770,15 @@ impl PullWatcher {
         head_number: u64,
         outcome: &mut ScanOutcome,
     ) -> Result<(), ChainError> {
+        // PQ14: a lease whose deploy runs in a task is not judged here. Its deployment timeout and its
+        // kept layers belong to that deploy until the task ends.
+        if self
+            .delivery
+            .as_ref()
+            .is_some_and(|delivery| delivery.is_deploying(lease_id))
+        {
+            return Ok(());
+        }
         // -- Dual-mode dedupe (ADR-044 §4/§6): a lease this Agent already
         // deployed (any durable record for it) is never re-dispatched. This
         // is the watcher-side half of "pushed DeployRequest + pulled lease
@@ -758,12 +902,34 @@ impl PullWatcher {
         let takes_work = self.local_state.check_new_work().is_ok();
         if let Some(delivery) = self.delivery.as_ref().filter(|_| takes_work) {
             match delivery.try_deliver(lease_id).await {
-                Ok(DeliveryOutcome::Handled) => {
+                Ok(DeliveryOutcome::Handed) => {
+                    // PQ4: the deploy runs in its own task; the lease is settled when that task ends.
+                    // PQ19: only a hand-off moves the scan's start. A lease that waits for a slot
+                    // or a wait must not keep the scan where it is, or the free slot goes to the
+                    // same lease on every pass.
                     outcome.specs_delivered += 1;
+                    self.lock_state().last_scheduled_served = Some(lease_id);
+                    return Ok(());
+                }
+                Ok(DeliveryOutcome::InFlight) | Ok(DeliveryOutcome::Backoff) => {
+                    // A deploy of this lease is in its task, or every task slot is taken, or its
+                    // last deploy failed and the wait is not over (PQ15).
                     return Ok(());
                 }
                 Ok(DeliveryOutcome::Refused(reason)) => {
                     outcome.delivery_refused += 1;
+                    // Logged again only when the reason changes: the warning below
+                    // prints once per lease, so a later, different reason would
+                    // otherwise stay hidden.
+                    let changed = self
+                        .lock_state()
+                        .last_refusal
+                        .insert(lease_id, reason.to_string())
+                        .as_deref()
+                        != Some(reason.as_ref());
+                    if changed {
+                        info!(lease_id, %reason, "pull watcher: spec delivery refusal changed");
+                    }
                     if self.mark_once(&WatcherSetsRef::DeliveryRefused, lease_id) {
                         warn!(
                             lease_id,
@@ -848,9 +1014,22 @@ impl PullWatcher {
                 record.phase == WorkloadPhase::Failed
                     && record.container_id.is_some()
                     && record.verified_deploy.is_some()
+                    // DP40: a database restarts only through the write gate and its epoch, never here.
+                    && !agent_core::local_state::is_database_record_id(&record.workload_id)
             })
             .collect();
         if restartable.is_empty() {
+            if records
+                .iter()
+                .any(|record| record.phase == WorkloadPhase::Running)
+            {
+                let mut state = self.lock_state();
+                if state.restarts.get(&lease_id).is_some_and(|backoff| {
+                    head_number.saturating_sub(backoff.last_attempt) >= RESTART_STEADY_BLOCKS
+                }) {
+                    state.restarts.remove(&lease_id);
+                }
+            }
             return Ok(());
         }
         if self
@@ -882,9 +1061,11 @@ impl PullWatcher {
         {
             let mut state = self.lock_state();
             let backoff = state.restarts.entry(lease_id).or_insert(RestartBackoff {
+                last_attempt: head_number,
                 next_block: 0,
                 wait_blocks: RESTART_FIRST_WAIT_BLOCKS,
             });
+            backoff.last_attempt = head_number;
             backoff.next_block = head_number.saturating_add(backoff.wait_blocks);
             backoff.wait_blocks = backoff
                 .wait_blocks
@@ -980,6 +1161,27 @@ impl PullWatcher {
         }
     }
 
+    /// IL7b: a lease whose layers the delivery kept, and that ended without a ScheduledLeases
+    /// record this watcher saw (cancelled by its tenant, or abandoned by someone else), gives them
+    /// back. Only a lease that is gone or completed or expired counts: a disputed one stays reserved.
+    async fn sweep_kept_layers(&self) {
+        let Some(delivery) = self.delivery.clone() else {
+            return;
+        };
+        for lease_id in delivery.kept_leases().await {
+            let ended = match self.verifier.read_lease(lease_id).await {
+                Ok(None) => true,
+                Ok(Some(lease)) => {
+                    matches!(lease.state, LeaseState::Completed | LeaseState::Expired)
+                }
+                Err(_) => false,
+            };
+            if ended {
+                self.release_kept_layers(lease_id);
+            }
+        }
+    }
+
     /// IL7/IL7b: a lease that will not be deployed gives back what the delivery kept for it.
     fn release_kept_layers(&self, lease_id: u64) {
         if let Some(delivery) = self.delivery.clone() {
@@ -1043,6 +1245,17 @@ impl PullWatcher {
     fn local_record_state(&self, lease_id: u64) -> LocalRecordState {
         match self.local_state.workloads_for_lease(&lease_id.to_string()) {
             Ok(records) if records.is_empty() => LocalRecordState::Absent,
+            // PQ15: a record that failed before any container existed is not a deployment; the lease
+            // is tried again (after the delivery's wait), not left tracked forever.
+            Ok(records)
+                if records.iter().all(|record| {
+                    record.phase == WorkloadPhase::Failed
+                        && record.container_id.is_none()
+                        && record.vm_handle.is_none()
+                }) =>
+            {
+                LocalRecordState::Absent
+            }
             Ok(_) => LocalRecordState::Present,
             Err(error) => {
                 warn!(
@@ -1226,6 +1439,7 @@ mod tests {
                     egress_mbps: 0,
                     rate_limited: false,
                     lease_end: Some(17_000_003_600),
+                    first_lease_end: None,
                     volume_mounts: Vec::new(),
                     security_group_rules: None,
                     security_groups_applied: false,
@@ -1444,6 +1658,8 @@ mod tests {
     #[derive(Default)]
     struct RecordingStop {
         stopped: Mutex<Vec<String>>,
+        at_term: Mutex<Vec<String>>,
+        disputed: Mutex<Vec<String>>,
         restarted: Mutex<Vec<(String, [u8; 32])>>,
         ended: Mutex<Vec<(String, u64)>>,
     }
@@ -1452,6 +1668,16 @@ mod tests {
     impl LeaseActions for RecordingStop {
         async fn stop_workload(&self, workload_id: &str) -> Result<(), String> {
             self.stopped.lock().unwrap().push(workload_id.to_string());
+            Ok(())
+        }
+
+        async fn stop_at_term(&self, workload_id: &str) -> Result<(), String> {
+            self.at_term.lock().unwrap().push(workload_id.to_string());
+            self.stop_workload(workload_id).await
+        }
+
+        async fn stop_disputed(&self, workload_id: &str) -> Result<(), String> {
+            self.disputed.lock().unwrap().push(workload_id.to_string());
             Ok(())
         }
 
@@ -1482,7 +1708,20 @@ mod tests {
         tenant: [u8; 32],
         commitment: Option<[u8; 32]>,
     ) -> (Fixture, Arc<RecordingStop>) {
-        let workload_id = "00000000-0000-4000-8000-000000000007";
+        failed_workload_named(
+            fx,
+            "00000000-0000-4000-8000-000000000007",
+            tenant,
+            commitment,
+        )
+    }
+
+    fn failed_workload_named(
+        fx: Fixture,
+        workload_id: &str,
+        tenant: [u8; 32],
+        commitment: Option<[u8; 32]>,
+    ) -> (Fixture, Arc<RecordingStop>) {
         reserve_local(&fx.local_state, workload_id, 7);
         let mut record = fx.local_state.workload(workload_id).expect("record");
         record.phase = WorkloadPhase::Failed;
@@ -1525,6 +1764,65 @@ mod tests {
         }
         assert_eq!(actions.restarted.lock().unwrap()[0].1, lease.consumer);
         assert_eq!(fx.abandon.pending(), 0);
+    }
+
+    /// DP40: a failed database with the same recorded commitment is not restarted here, while the
+    /// same record as an ordinary workload is.
+    #[tokio::test]
+    async fn a_failed_database_is_not_restarted_by_the_pull_watcher() {
+        let fx = fixture(0x51);
+        let lease = active_lease(fx.account);
+        fx.chain.with_lease(7, &lease).with_confirmation(7, 95);
+        let (fx, actions) = failed_workload_named(
+            fx,
+            "pgdb-00000000-0000-4000-8000-000000000007",
+            lease.consumer,
+            Some(lease.resource_hash),
+        );
+        scan_at(&fx, 100).await;
+        assert!(actions.restarted.lock().unwrap().is_empty());
+
+        // The same record under an ordinary name is restarted at the same block: the refusal is the name.
+        let fx = fixture(0x51);
+        fx.chain.with_lease(7, &lease).with_confirmation(7, 95);
+        let (fx, actions) = failed_workload_named(
+            fx,
+            "00000000-0000-4000-8000-000000000007",
+            lease.consumer,
+            Some(lease.resource_hash),
+        );
+        scan_at(&fx, 100).await;
+        assert_eq!(actions.restarted.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_workload_that_ran_well_starts_again_from_the_first_wait() {
+        for (steady, next_wait) in [(RESTART_STEADY_BLOCKS - 1, 40), (RESTART_STEADY_BLOCKS, 5)] {
+            let fx = fixture(0x51);
+            let lease = active_lease(fx.account);
+            fx.chain.with_lease(7, &lease).with_confirmation(7, 95);
+            let (fx, actions) = failed_workload(fx, lease.consumer, Some(lease.resource_hash));
+            let attempts = || actions.restarted.lock().unwrap().len();
+            let set_phase = |phase| {
+                let mut record = fx.watcher.local_state.workloads().unwrap().remove(0);
+                record.phase = phase;
+                fx.watcher.local_state.store_workload(&record).unwrap();
+            };
+            for head in [100, 105, 115] {
+                scan_at(&fx, head).await;
+            }
+            assert_eq!(attempts(), 3);
+
+            set_phase(WorkloadPhase::Running);
+            scan_at(&fx, 115 + steady).await;
+            set_phase(WorkloadPhase::Failed);
+            scan_at(&fx, 400).await;
+            assert_eq!(attempts(), 4);
+            scan_at(&fx, 400 + next_wait - 1).await;
+            assert_eq!(attempts(), 4, "after {steady} blocks");
+            scan_at(&fx, 400 + next_wait).await;
+            assert_eq!(attempts(), 5, "after {steady} blocks");
+        }
     }
 
     #[tokio::test]
@@ -1601,6 +1899,7 @@ mod tests {
                         egress_mbps: 0,
                         rate_limited: false,
                         lease_end: Some(17_000_003_600),
+                        first_lease_end: None,
                         volume_mounts: Vec::new(),
                         security_group_rules: None,
                         security_groups_applied: false,
@@ -1656,14 +1955,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_running_workload_whose_finalized_lease_ended_is_stopped_once() {
-        // ADR-043 K5: Completed, Expired, Disputed (ADR-044 Amendment 6) and a
+        // ADR-043 K5: Completed, Expired and a
         // Created lease at or past its end (abandoned) stop the container; a lease still in its term keeps
         // it running. A stopped record is never stopped again. The mock's
         // finalized head is block 100.
         for (lease_id, state, end, expect_stop) in [
             (7u64, LeaseState::Completed, 5000, true),
             (8, LeaseState::Expired, 5000, true),
-            (4, LeaseState::Disputed, 5000, true),
             (9, LeaseState::Active, 5000, false),
             (6, LeaseState::Created, 100, true),
             (5, LeaseState::Created, 101, false),
@@ -1688,6 +1986,7 @@ mod tests {
                         egress_mbps: 0,
                         rate_limited: false,
                         lease_end: Some(17_000_003_600),
+                        first_lease_end: None,
                         volume_mounts: Vec::new(),
                         security_group_rules: None,
                         security_groups_applied: false,
@@ -1750,12 +2049,225 @@ mod tests {
                     WorkloadPhase::Stopped
                 );
                 assert_eq!(second, 0, "a stopped record is not stopped again");
+                assert_eq!(
+                    stop.at_term.lock().unwrap().len(),
+                    usize::from(state == LeaseState::Expired),
+                    "{state:?} lease: only an expired one stops because its term ended"
+                );
             } else {
                 assert_eq!(first, 0, "{state:?} lease keeps its container");
                 assert!(stopped.is_empty());
                 assert!(ended.is_empty());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_note_that_cannot_be_written_stops_no_other_stop() {
+        let fx = fixture(0x79);
+        fx.local_state.enable_term_end_marks();
+        for lease_id in [7u64, 8] {
+            let workload_id = format!("00000000-0000-4000-8000-00000000000{lease_id}");
+            reserve_local(&fx.local_state, &workload_id, lease_id);
+            let mut record = fx.local_state.workload(&workload_id).expect("record");
+            record.phase = WorkloadPhase::Running;
+            fx.local_state.store_workload(&record).expect("store");
+            fx.chain.with_lease(
+                lease_id,
+                &Lease {
+                    state: LeaseState::Expired,
+                    ..active_lease(fx.account)
+                },
+            );
+        }
+        fx.local_state.drop_tree_for_tests("terms-seen-over-v1");
+        assert!(fx.local_state.note_term_over("w", 1).is_err());
+        let stop = Arc::new(RecordingStop::default());
+        let mut watcher = fx.watcher;
+        watcher.actions = Some(Arc::clone(&stop) as Arc<dyn LeaseActions>);
+        assert_eq!(watcher.stop_finished_leases().await.expect("sweep"), 2);
+        assert_eq!(stop.at_term.lock().unwrap().len(), 2);
+    }
+
+    /// No record can be written any more once a container is stopped.
+    struct RecordsLostAtStop(Arc<LocalState>, Mutex<usize>);
+
+    #[async_trait]
+    impl LeaseActions for RecordsLostAtStop {
+        async fn stop_workload(&self, _workload_id: &str) -> Result<(), String> {
+            let mut stops = self.1.lock().unwrap();
+            if *stops == 0 {
+                self.0.drop_tree_for_tests("workloads-v1");
+            }
+            *stops += 1;
+            Ok(())
+        }
+
+        async fn stop_disputed(&self, _workload_id: &str) -> Result<(), String> {
+            unreachable!("no lease is disputed")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_record_that_cannot_be_written_stops_no_other_stop() {
+        let fx = fixture(0x7a);
+        for lease_id in [7u64, 8] {
+            let workload_id = format!("00000000-0000-4000-8000-00000000000{lease_id}");
+            reserve_local(&fx.local_state, &workload_id, lease_id);
+            let mut record = fx.local_state.workload(&workload_id).expect("record");
+            record.phase = WorkloadPhase::Running;
+            fx.local_state.store_workload(&record).expect("store");
+            fx.chain.with_lease(
+                lease_id,
+                &Lease {
+                    state: LeaseState::Expired,
+                    ..active_lease(fx.account)
+                },
+            );
+        }
+        let stop = Arc::new(RecordsLostAtStop(
+            Arc::clone(&fx.local_state),
+            Mutex::new(0),
+        ));
+        let mut watcher = fx.watcher;
+        watcher.actions = Some(Arc::clone(&stop) as Arc<dyn LeaseActions>);
+        assert_eq!(watcher.stop_finished_leases().await.expect("sweep"), 0);
+        assert_eq!(*stop.1.lock().unwrap(), 2, "both containers are stopped");
+    }
+
+    #[tokio::test]
+    async fn a_running_workload_whose_lease_is_disputed_is_stopped_and_keeps_its_data() {
+        let fx = fixture(0x79);
+        reserve_local(&fx.local_state, "w1", 42);
+        let mut record = fx.local_state.workload("w1").expect("record");
+        record.phase = WorkloadPhase::Running;
+        fx.local_state.store_workload(&record).expect("store");
+        let disputed = Lease {
+            state: LeaseState::Disputed,
+            ..active_lease(fx.account)
+        };
+        fx.chain.with_lease(42, &disputed);
+        let stop = Arc::new(RecordingStop::default());
+        let watcher = PullWatcher {
+            actions: Some(Arc::clone(&stop) as Arc<dyn LeaseActions>),
+            ..fx.watcher
+        };
+
+        assert_eq!(watcher.stop_finished_leases().await.expect("sweep"), 1);
+        assert_eq!(*stop.disputed.lock().unwrap(), ["w1"]);
+        assert!(
+            stop.stopped.lock().unwrap().is_empty(),
+            "nothing is removed"
+        );
+        assert!(stop.ended.lock().unwrap().is_empty());
+    }
+
+    /// The first look at the chain is after the lease ended, as for an Agent
+    /// that was away.
+    #[tokio::test]
+    async fn kept_data_goes_only_when_the_tenant_ended_its_own_lease() {
+        let tenant = [0x22; 32];
+        let other = [0x23; 32];
+        for (phase, state, signer, removed) in [
+            (
+                WorkloadPhase::Failed,
+                LeaseState::Completed,
+                Some(tenant),
+                true,
+            ),
+            (
+                WorkloadPhase::Lost,
+                LeaseState::Completed,
+                Some(tenant),
+                true,
+            ),
+            // Pushed by a Control Plane, whose account holds the lease.
+            (WorkloadPhase::Failed, LeaseState::Completed, None, false),
+            (
+                WorkloadPhase::Failed,
+                LeaseState::Completed,
+                Some(other),
+                false,
+            ),
+            (
+                WorkloadPhase::Failed,
+                LeaseState::Disputed,
+                Some(tenant),
+                false,
+            ),
+            (
+                WorkloadPhase::Failed,
+                LeaseState::Active,
+                Some(tenant),
+                false,
+            ),
+            // The recorded term removes it, with its own clock tolerance.
+            (
+                WorkloadPhase::Failed,
+                LeaseState::Expired,
+                Some(tenant),
+                false,
+            ),
+        ] {
+            let fx = fixture(0x7a);
+            for id in ["w1", "pgdb-00000000-0000-4000-8000-000000000001"] {
+                reserve_local(&fx.local_state, id, 42);
+                let mut record = fx.local_state.workload(id).expect("record");
+                record.phase = phase;
+                record.tenant = signer;
+                fx.local_state.store_workload(&record).expect("store");
+            }
+            fx.chain.with_lease(
+                42,
+                &Lease {
+                    state,
+                    ..active_lease(fx.account)
+                },
+            );
+            let stop = Arc::new(RecordingStop::default());
+            let watcher = PullWatcher {
+                actions: Some(Arc::clone(&stop) as Arc<dyn LeaseActions>),
+                ..fx.watcher
+            };
+
+            watcher.stop_finished_leases().await.expect("sweep");
+
+            let expected: &[&str] = if removed { &["w1"] } else { &[] };
+            assert_eq!(
+                *stop.stopped.lock().unwrap(),
+                expected,
+                "{phase:?} {state:?} {signer:?}"
+            );
+            assert!(stop.disputed.lock().unwrap().is_empty());
+        }
+    }
+
+    /// The closing of its escrow ended that lease, not the tenant.
+    #[tokio::test]
+    async fn a_retired_workload_is_left_to_the_closer() {
+        let fx = fixture(0x7b);
+        reserve_local(&fx.local_state, "w1", 42);
+        let mut record = fx.local_state.workload("w1").expect("record");
+        record.phase = WorkloadPhase::Failed;
+        record.tenant = Some([0x22; 32]);
+        fx.local_state.store_workload(&record).expect("store");
+        fx.local_state.retire_workload("w1").expect("retire");
+        fx.chain.with_lease(
+            42,
+            &Lease {
+                state: LeaseState::Completed,
+                ..active_lease(fx.account)
+            },
+        );
+        let stop = Arc::new(RecordingStop::default());
+        let watcher = PullWatcher {
+            actions: Some(Arc::clone(&stop) as Arc<dyn LeaseActions>),
+            ..fx.watcher
+        };
+
+        watcher.stop_finished_leases().await.expect("sweep");
+
+        assert!(stop.stopped.lock().unwrap().is_empty());
     }
 
     /// The other chain has a lease of the same number for this provider, and is
@@ -1976,6 +2488,8 @@ mod tests {
     struct RecordingHandler {
         specs: Mutex<Vec<crate::delivery::VerifiedSpec>>,
         fail: std::sync::atomic::AtomicBool,
+        /// PQ18: refuses with "come back soon" instead of a failure, while set.
+        later: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -1983,9 +2497,16 @@ mod tests {
         async fn on_verified_spec(
             &self,
             verified: crate::delivery::VerifiedSpec,
-        ) -> Result<(), String> {
+        ) -> Result<(), crate::delivery::DeployRefusal> {
             if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
-                return Err("hook refusal (test)".to_string());
+                return Err(crate::delivery::DeployRefusal::Failed(
+                    "hook refusal (test)".to_string(),
+                ));
+            }
+            if self.later.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(crate::delivery::DeployRefusal::Later(
+                    "come back soon (test)".to_string(),
+                ));
             }
             self.specs.lock().unwrap().push(verified);
             Ok(())
@@ -2014,6 +2535,20 @@ mod tests {
         DeliveryFixture,
         Vec<tokio::sync::watch::Sender<MailboxMode>>,
     ) {
+        let (fx, mut senders) = delivery_fixture_for_leases(seed_byte, vec![(7, modes)]).await;
+        (fx, senders.remove(0))
+    }
+
+    /// PQ19: the fixture with several scheduled leases of this provider. Each lease has its own
+    /// loopback mailboxes, one per mode, and its own on-chain locators. Returns one list of mode
+    /// setters per lease, in the order given.
+    async fn delivery_fixture_for_leases(
+        seed_byte: u8,
+        leases: Vec<(u64, Vec<MailboxMode>)>,
+    ) -> (
+        DeliveryFixture,
+        Vec<Vec<tokio::sync::watch::Sender<MailboxMode>>>,
+    ) {
         let (identity, account, identity_dir) = test_identity(seed_byte);
         let chain = Arc::new(TestChain::new());
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2035,66 +2570,7 @@ mod tests {
         let seed = [seed_byte; 32];
         let private = crate::hybridkem::PrivateKey::from_seed(&seed).expect("test seed parses");
 
-        // One loopback mailbox per mode: a minimal HTTP/1.1 responder (the
-        // request line's path decides nothing -- the mode does). Each mailbox
-        // has its own mode channel, so a test can steer them independently
-        // (the owner review's DoS tests: one mailbox mismatches or 410s while
-        // another holds the correct envelope).
-        assert!(
-            !modes.is_empty() && modes.len() <= 2,
-            "the on-chain DeliveryLocators bound is 2 (the codec refuses more)"
-        );
-        let mut mode_senders = Vec::with_capacity(modes.len());
-        let mut mailbox_urls = Vec::with_capacity(modes.len());
-        let mut mailbox_handles = Vec::with_capacity(modes.len());
-        for mode in modes {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("bind mailbox");
-            let addr = listener.local_addr().expect("mailbox addr");
-            mailbox_urls.push(format!("http://{addr}"));
-            let (mode_tx, mode_rx) = tokio::sync::watch::channel(mode);
-            mode_senders.push(mode_tx);
-            let handle = tokio::spawn(async move {
-                let mut mode_rx = mode_rx;
-                loop {
-                    let Ok((mut socket, _)) = listener.accept().await else {
-                        return;
-                    };
-                    let mode = mode_rx.borrow_and_update().clone();
-                    tokio::spawn(async move {
-                        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-                        let mut buf = vec![0u8; 4096];
-                        let read = socket.read(&mut buf).await.unwrap_or(0);
-                        let request = String::from_utf8_lossy(&buf[..read]).to_string();
-                        let (status, body): (&str, Vec<u8>) = match mode {
-                            MailboxMode::Envelope(envelope) => ("200 OK", envelope),
-                            MailboxMode::NotFound => ("404 Not Found", Vec::new()),
-                            MailboxMode::Gone => ("410 Gone", Vec::new()),
-                        };
-                        let mut response = format!(
-                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        )
-                        .into_bytes();
-                        response.extend_from_slice(&body);
-                        let _ = socket.write_all(&response).await;
-                        let _ = socket.shutdown().await;
-                        tracing::debug!(%request, "loopback mailbox answered");
-                    });
-                }
-            });
-            mailbox_handles.push(handle);
-        }
-        let mailbox = tokio::spawn(async move {
-            for handle in mailbox_handles {
-                let _ = handle.await;
-            }
-        });
-
-        // The lease + its scheduled record + the chain clock + the on-chain
-        // delivery locator pointing at the mailbox.
-        let lease_id = 7u64;
+        // The spec and the lease that commits to it. Every lease here commits to the same spec.
         let spec = {
             // The pinned serialization's payload must scan as proto3 (a valid
             // top-level field), and the lease commits to its v2 hash.
@@ -2104,29 +2580,91 @@ mod tests {
         };
         let mut lease = active_lease(account);
         lease.resource_hash = codec::spec_hash_v2(&spec);
-        chain.with_lease(lease_id, &lease);
-        chain.with_scheduled(lease_id, &scheduled_record(account, 90));
         chain.storage.lock().unwrap().insert(
             codec::timestamp_now_storage_key(),
             1_700_000_000_000u64.to_le_bytes().to_vec(),
         );
-        // Every mailbox is an on-chain delivery locator (the tenant named
-        // them in schedule_workload; the codec's bound is 2).
-        let mut locator_value = codec::compact_encode(mailbox_urls.len() as u64);
-        for url in &mailbox_urls {
-            let mut locator = [0u8; 128];
-            locator[..url.len()].copy_from_slice(url.as_bytes());
-            locator_value.extend_from_slice(&locator);
+
+        // One loopback mailbox per mode, per lease: a minimal HTTP/1.1 responder (the
+        // request line's path decides nothing -- the mode does). Each mailbox
+        // has its own mode channel, so a test can steer them independently
+        // (the owner review's DoS tests: one mailbox mismatches or 410s while
+        // another holds the correct envelope).
+        let mut all_senders = Vec::with_capacity(leases.len());
+        let mut mailbox_handles = Vec::new();
+        for (lease_id, modes) in leases {
+            assert!(
+                !modes.is_empty() && modes.len() <= 2,
+                "the on-chain DeliveryLocators bound is 2 (the codec refuses more)"
+            );
+            let mut mode_senders = Vec::with_capacity(modes.len());
+            let mut mailbox_urls = Vec::with_capacity(modes.len());
+            for mode in modes {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind mailbox");
+                let addr = listener.local_addr().expect("mailbox addr");
+                mailbox_urls.push(format!("http://{addr}"));
+                let (mode_tx, mode_rx) = tokio::sync::watch::channel(mode);
+                mode_senders.push(mode_tx);
+                mailbox_handles.push(tokio::spawn(async move {
+                    let mut mode_rx = mode_rx;
+                    loop {
+                        let Ok((mut socket, _)) = listener.accept().await else {
+                            return;
+                        };
+                        let mode = mode_rx.borrow_and_update().clone();
+                        tokio::spawn(async move {
+                            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                            let mut buf = vec![0u8; 4096];
+                            let read = socket.read(&mut buf).await.unwrap_or(0);
+                            let request = String::from_utf8_lossy(&buf[..read]).to_string();
+                            let (status, body): (&str, Vec<u8>) = match mode {
+                                MailboxMode::Envelope(envelope) => ("200 OK", envelope),
+                                MailboxMode::NotFound => ("404 Not Found", Vec::new()),
+                                MailboxMode::Gone => ("410 Gone", Vec::new()),
+                            };
+                            let mut response = format!(
+                                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            )
+                            .into_bytes();
+                            response.extend_from_slice(&body);
+                            let _ = socket.write_all(&response).await;
+                            let _ = socket.shutdown().await;
+                            tracing::debug!(%request, "loopback mailbox answered");
+                        });
+                    }
+                }));
+            }
+            all_senders.push(mode_senders);
+
+            // The lease + its scheduled record + the on-chain delivery locators pointing at its
+            // mailboxes (the tenant named them in schedule_workload; the codec's bound is 2).
+            chain.with_lease(lease_id, &lease);
+            chain.with_scheduled(lease_id, &scheduled_record(account, 90));
+            let mut locator_value = codec::compact_encode(mailbox_urls.len() as u64);
+            for url in &mailbox_urls {
+                let mut locator = [0u8; 128];
+                locator[..url.len()].copy_from_slice(url.as_bytes());
+                locator_value.extend_from_slice(&locator);
+            }
+            chain.storage.lock().unwrap().insert(
+                codec::delivery_locators_storage_key(lease_id),
+                locator_value,
+            );
         }
-        chain.storage.lock().unwrap().insert(
-            codec::delivery_locators_storage_key(lease_id),
-            locator_value,
-        );
+        let mailbox = tokio::spawn(async move {
+            for handle in mailbox_handles {
+                let _ = handle.await;
+            }
+        });
 
         // The delivery component + the watcher wired to it.
         let handler = Arc::new(RecordingHandler {
             specs: Mutex::new(Vec::new()),
             fail: std::sync::atomic::AtomicBool::new(false),
+            later: std::sync::atomic::AtomicBool::new(false),
         });
         let delivery = Arc::new(
             crate::delivery::SpecDelivery::with_options(
@@ -2164,7 +2702,7 @@ mod tests {
                 _mailbox: mailbox,
                 _dirs: (dir, identity_dir),
             },
-            mode_senders,
+            all_senders,
         )
     }
 
@@ -2182,6 +2720,21 @@ mod tests {
         let mut spec = vec![0xa5u8; 32];
         spec.extend_from_slice(&[0x0a, 0x04, b't', b'e', b's', b't']);
         spec
+    }
+
+    /// PQ4: waits until the deploy task of `lease_id` has ended, so the hook has run.
+    async fn until_settled(watcher: &PullWatcher, lease_id: u64) {
+        for _ in 0..500 {
+            let deploying = watcher
+                .delivery
+                .as_ref()
+                .is_some_and(|delivery| delivery.is_deploying(lease_id));
+            if !deploying {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the deploy task of lease {lease_id} did not end");
     }
 
     #[tokio::test]
@@ -2207,6 +2760,7 @@ mod tests {
             "a delivered lease is never abandoned"
         );
 
+        until_settled(&fx.watcher, 7).await;
         let specs = fx.handler.specs.lock().unwrap();
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].lease_id, 7);
@@ -2322,25 +2876,146 @@ mod tests {
             .fail
             .store(true, std::sync::atomic::Ordering::SeqCst);
 
+        // PQ4: the spec is handed to the deploy task; the refusal is the task's, logged there.
         let outcome = fx.watcher.scan_once().await.expect("scan");
-        assert_eq!(
-            outcome.specs_delivered, 0,
-            "a refused hook is not a delivery"
-        );
-        assert_eq!(outcome.delivery_refused, 1);
+        assert_eq!(outcome.specs_delivered, 1, "handed to the hook");
+        until_settled(&fx.watcher, 7).await;
         assert!(fx.handler.specs.lock().unwrap().is_empty());
 
         // The hook recovering makes the next cycle deliver (the refusal is
-        // per-attempt, not a latched state).
+        // per-attempt, not a latched state). PQ15: after a failed deploy the lease waits, so the
+        // next cycle is still a backoff, and the retry comes once the first wait is over.
         fx.handler
             .fail
             .store(false, std::sync::atomic::Ordering::SeqCst);
         fx.chain
             .finalized_number
             .store(101, std::sync::atomic::Ordering::SeqCst);
+        let early = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(
+            early.specs_delivered, 0,
+            "a failed lease waits before its next try"
+        );
+        tokio::time::sleep(crate::delivery::RETRY_FIRST + Duration::from_millis(200)).await;
+        fx.chain
+            .finalized_number
+            .store(102, std::sync::atomic::Ordering::SeqCst);
         let outcome = fx.watcher.scan_once().await.expect("scan");
         assert_eq!(outcome.specs_delivered, 1, "the next cycle delivers");
+        until_settled(&fx.watcher, 7).await;
         assert_eq!(fx.handler.specs.lock().unwrap().len(), 1);
+    }
+
+    /// PQ18: a "come back soon" refusal waits 5 s before its next try, and the refusal after
+    /// that waits longer (a failure doubles its wait; the test above covers that).
+    #[tokio::test]
+    async fn a_come_back_soon_refusal_waits_five_seconds_then_longer() {
+        let spec = delivery_spec_bytes();
+        let private = crate::hybridkem::PrivateKey::from_seed(&[0x88; 32]).expect("test seed");
+        let info = crate::hybridkem::envelope_info(&[0xaa; 32], 7);
+        let envelope = crate::hybridkem::seal(&private.public_key(), &info, &spec).expect("seal");
+        let (fx, _senders) = delivery_fixture(0x88, vec![MailboxMode::Envelope(envelope)]).await;
+        let short = crate::delivery::RETRY_FIRST + Duration::from_millis(200);
+
+        fx.handler
+            .later
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        fx.chain
+            .finalized_number
+            .store(101, std::sync::atomic::Ordering::SeqCst);
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(outcome.specs_delivered, 1, "handed to the hook");
+        until_settled(&fx.watcher, 7).await;
+
+        // The first "come back soon" waits 5 s.
+        fx.chain
+            .finalized_number
+            .store(102, std::sync::atomic::Ordering::SeqCst);
+        let early = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(
+            early.specs_delivered, 0,
+            "the lease waits 5 s before its next try"
+        );
+
+        tokio::time::sleep(short).await;
+        fx.chain
+            .finalized_number
+            .store(103, std::sync::atomic::Ordering::SeqCst);
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(outcome.specs_delivered, 1, "the second try comes after 5 s");
+        until_settled(&fx.watcher, 7).await;
+
+        // The second "come back soon" waits longer: 5 s later it is still waiting.
+        tokio::time::sleep(short).await;
+        fx.chain
+            .finalized_number
+            .store(104, std::sync::atomic::Ordering::SeqCst);
+        let waiting = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(
+            waiting.specs_delivered, 0,
+            "the second refusal waits longer than the first"
+        );
+        assert!(fx.handler.specs.lock().unwrap().is_empty());
+    }
+
+    /// PQ19: the scan's start follows the last lease handed off, across passes. Lease 7 has its
+    /// envelope; lease 8 has none yet. Pass 1 hands lease 7 off (the hook refuses "come back
+    /// soon", so 7 waits 5 s), and the start must then be 7, not 8: 8 was read but not handed off.
+    /// Pass 2 starts after 7, so 8 goes first and 7 is handed off last. With the old code the start
+    /// moved on every lease read, so pass 1 ended at 8 and the check below fails.
+    #[tokio::test]
+    async fn the_scan_start_follows_the_last_hand_off_across_passes() {
+        let spec = delivery_spec_bytes();
+        let private = crate::hybridkem::PrivateKey::from_seed(&[0x99; 32]).expect("test seed");
+        let seal_for = |lease_id: u64| {
+            let info = crate::hybridkem::envelope_info(&[0xaa; 32], lease_id);
+            crate::hybridkem::seal(&private.public_key(), &info, &spec).expect("seal")
+        };
+        let (fx, senders) = delivery_fixture_for_leases(
+            0x99,
+            vec![
+                (7, vec![MailboxMode::Envelope(seal_for(7))]),
+                (8, vec![MailboxMode::NotFound]),
+            ],
+        )
+        .await;
+
+        // Pass 1: lease 7 is handed off and refused "come back soon"; lease 8 has nothing yet.
+        fx.handler
+            .later
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        fx.chain
+            .finalized_number
+            .store(101, std::sync::atomic::Ordering::SeqCst);
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(outcome.specs_delivered, 1, "pass 1 hands off lease 7 only");
+        until_settled(&fx.watcher, 7).await;
+        assert_eq!(
+            fx.watcher.lock_state().last_scheduled_served,
+            Some(7),
+            "pass 1 ends at its last hand-off, not at the last lease it read"
+        );
+
+        // Pass 2, once lease 7's 5 s wait is over and lease 8's envelope has arrived.
+        tokio::time::sleep(crate::delivery::RETRY_FIRST + Duration::from_millis(200)).await;
+        fx.handler
+            .later
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        senders[1][0]
+            .send(MailboxMode::Envelope(seal_for(8)))
+            .expect("mailbox mode channel live");
+        fx.chain
+            .finalized_number
+            .store(102, std::sync::atomic::Ordering::SeqCst);
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(outcome.specs_delivered, 2, "pass 2 hands off both leases");
+        until_settled(&fx.watcher, 7).await;
+        until_settled(&fx.watcher, 8).await;
+        assert_eq!(
+            fx.watcher.lock_state().last_scheduled_served,
+            Some(7),
+            "pass 2 began after lease 7, so lease 8 went first and lease 7 was handed off last"
+        );
     }
 
     #[tokio::test]
@@ -2404,6 +3079,7 @@ mod tests {
             outcome.delivery_refused, 0,
             "a mismatch at one candidate is not a refusal"
         );
+        until_settled(&fx.watcher, 7).await;
         let specs = fx.handler.specs.lock().unwrap();
         assert_eq!(specs.len(), 1);
         assert_eq!(
@@ -2432,6 +3108,7 @@ mod tests {
             outcome.specs_delivered, 1,
             "the 410 at mailbox 1 must not suppress mailbox 2's correct envelope"
         );
+        until_settled(&fx.watcher, 7).await;
         let specs = fx.handler.specs.lock().unwrap();
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].spec_bytes, spec);
@@ -2486,5 +3163,61 @@ mod tests {
         );
         let outcome = fx.watcher.scan_once().await.expect("scan");
         assert_eq!(outcome.abandon_enqueued, 1, "the timeout still abandons");
+    }
+
+    /// IL7b: records what the sweep reports and what the delivery gives back.
+    struct KeptHandler {
+        kept: Mutex<Vec<u64>>,
+        abandoned: Mutex<Vec<u64>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::delivery::VerifiedSpecHandler for KeptHandler {
+        async fn on_verified_spec(
+            &self,
+            _verified: crate::delivery::VerifiedSpec,
+        ) -> Result<(), crate::delivery::DeployRefusal> {
+            Ok(())
+        }
+        async fn on_abandoned(&self, lease_id: u64) {
+            self.abandoned.lock().unwrap().push(lease_id);
+        }
+        async fn kept_leases(&self) -> Vec<u64> {
+            self.kept.lock().unwrap().clone()
+        }
+    }
+
+    /// IL7b: a lease whose layers the delivery kept and that is gone from the chain (cancelled
+    /// by its tenant: no ScheduledLeases record the watcher saw) gives them back, and a live
+    /// lease keeps them. Without the sweep nothing calls the delivery for lease 9.
+    #[tokio::test]
+    async fn il7b_a_kept_lease_that_ended_by_another_way_gives_its_layers_back() {
+        let mut fx = fixture(0x17);
+        fx.chain.with_lease(10, &active_lease(fx.account));
+        let handler = Arc::new(KeptHandler {
+            kept: Mutex::new(vec![9, 10]),
+            abandoned: Mutex::new(Vec::new()),
+        });
+        let private = crate::hybridkem::PrivateKey::from_seed(&[0x17; 32]).expect("test seed");
+        let delivery = Arc::new(
+            crate::delivery::SpecDelivery::with_options(
+                Arc::clone(&fx.chain) as Arc<dyn ChainVerifier>,
+                private,
+                Vec::new(),
+                Arc::clone(&handler) as Arc<dyn crate::delivery::VerifiedSpecHandler>,
+                crate::delivery::DeliveryOptions::default(),
+            )
+            .expect("delivery"),
+        );
+        fx.watcher.delivery = Some(delivery);
+        fx.watcher.sweep_kept_layers().await;
+        // The release is spawned; give it a moment to run.
+        for _ in 0..50 {
+            if !handler.abandoned.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(*handler.abandoned.lock().unwrap(), vec![9]);
     }
 }

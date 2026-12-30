@@ -268,12 +268,18 @@ func TestFunderSignerWiringMatchesTheDevStack(t *testing.T) {
 	}
 
 	// A new funder per chain is what gives each dev chain its own genesis hash.
+	// The default stack (port offset 0) removes it; an offset stack shares the
+	// default stack's certificates and keeps the funder (#1303), so the removal
+	// must stay behind that guard.
 	makefile, err := os.ReadFile(filepath.Join(repoRoot, "Makefile"))
 	if err != nil {
 		t.Fatalf("read Makefile: %v", err)
 	}
-	if !strings.Contains(string(makefile), "\trm -f deployments/local/certs/funder-key.pem deployments/local/certs/funder-public.hex\n") {
+	if !strings.Contains(string(makefile), "rm -f deployments/local/certs/funder-key.pem deployments/local/certs/funder-public.hex") {
 		t.Error("make dev-clean keeps the funder key: the next chain would have the same genesis hash as the one it wiped")
+	}
+	if !strings.Contains(string(makefile), `if [ "$(OPENINFRA_PORT_OFFSET)" = "0" ]; then \`) {
+		t.Error("make dev-clean removes the funder key on an offset stack too, but an offset stack shares the default stack's funder")
 	}
 
 	// Both funding scripts sign every fund-account submission with the

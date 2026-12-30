@@ -70,3 +70,51 @@ These answers were settled after acceptance. Each one is recorded with its sourc
 3. A signed stub-era period is not changed when the wiring lands.
 4. The epoch marker is present on every period before it.
 5. Overflow: the accumulator saturates, and billing refuses a period rather than wrapping.
+
+## Amendment 1: how the metering epoch is set (Proposed, 2026-12-25)
+
+Item 2 of the settled decisions says the owner sets the epoch. This says how.
+
+- The Control Plane reads `OPENINFRA_METERING_EPOCH`, an RFC 3339 date in whole seconds. Empty, the default, leaves the epoch unset.
+- The first date is accepted only if it is not in the past. It is then stored in PostgreSQL, so that a restart after the date works.
+- A stored date is final. A Control Plane given another date, or none, refuses to start.
+- Replicas share the stored date: of two that start with different dates, one is refused. The collector reads the stored date for each statement, so a replica that was started before the date was accepted prices from it too.
+- Anyone reads the accepted date at `GET /api/v1/metering/epoch`, and tenants also with their invoice lines (`metering_epoch`, `null` while unset). Usage before it is not priced and makes no invoice line. Marking such periods `metering_unavailable` (§4) is not built.
+
+Changing an accepted date changes what is billed. It needs a decision of the owner and a change of the stored row by hand.
+
+## Amendment 2: what a tenant sees when usage was not read (Proposed, 2026-12-25)
+
+§5 says both parties see any `metering_unavailable` period. Signed statements are never rewritten, so the Control Plane derives the mark when the tenant asks.
+
+`GET /api/v1/my/workloads/{workload_id}/usage` returns the workload's spans, oldest first:
+
+- `measured`: the counters billed for the span, and the invoice line if it was priced. A span with an invoice line is always `measured`. A counter that nothing measured is left out rather than shown as zero: storage and ingress, which no Agent measures yet, and memory when Docker gave no breakdown. A zero of CPU or egress is shown when memory was read;
+- `metering_unavailable`: no counter and no amount. It is the time before the first reading, a statement that added nothing, the time after the last reading of a stopped workload once the final statement window is over, and a running workload's time after two missed readings. Only time during which the workload ran counts, read from its event log as billing reads it.
+
+Limits: an egress of zero can also be a read that failed. An Agent that was restarted, or that could not read Docker for part of a span, can leave that part inside a `measured` span; the statement does not say so. Open point for the next statement version: a signed field saying that part of the span was not read. Providers have no account on the Control Plane, so they have no such view.
+
+## Amendment 3: VM memory and disk, billed at the configured size
+
+Status: the choice (configured size, not measured use) was accepted by the repository owner on 2026-12-25, as the coordinator recommended. It applies to VMs only. Containers keep the working set of settled decision 4, and their disk is still not billed.
+
+Context: a VM's CPU and egress are measured from the host (its VMM process and its tap). Its memory and disk were not billed at all, so a VM lease never paid for them.
+
+Decision:
+
+- **Memory** is billed as the configured memory of the VM (`memory_mb`), for the time the VM runs. The guest's own use does not change the amount.
+- **Disk** is billed as the size of the disk the VM has, for the time the VM runs. That is the virtual size its image declares, because the Agent does not enlarge the disk today. It is never more than the `storage_gb` that the customer ordered, which the Agent reads finalized from the lease's billing limits on chain. An image larger than a known order is refused at the deploy. While the order is not known, or is zero, no disk is billed and nothing is refused. The unit is `1024*1024*1024*1000` byte-ms per GB-second, with the cumulative floor of §2.
+- **The sizes are recorded at the deploy**, beside the VM: its memory, its real disk and, once read, the order. After an Agent restart they are read from that record, never from the guest or from the image. A record without a size bills nothing for it. An Agent that only stops its VMs (VMs turned off) has no chain reader: it bills the disk only if the order was already recorded.
+- **When a VM runs.** A reading counts as "running" only if all of these are true: the workload's phase is `Running`; the VM's key is held by this workload; exactly one VMM process fits; and the VMM answers that its VM is running. A VMM process alone is not enough: it stays after its VM was shut down.
+- **What a span bills.** The time between two consecutive readings counts only if both are "running" readings with the same VMM start time. Any other reading removes the baseline, so the next running reading starts a new one and bills nothing. CPU and egress are counters, so they still catch up after a reading that only failed; memory and disk do not.
+- **Clock.** The time between two readings comes from the host's monotonic clock, never from the guest or the wall clock. A change of the wall clock bills nothing. Each span is added once: the readings of one workload are taken one at a time, and a span ends where the next one starts.
+- **Restart.** When the Agent restarts, the first reading only sets the baseline. The gap before it is not billed. A VMM with a new start time is a new run, with a new baseline.
+- **Not running, nothing billed.** A VM that is stopped, failed, lost, not found, or ambiguous (more than one VMM process) bills no memory and no disk, also while its disk is kept after its end.
+- **Limits.** The statement carries the totals measured since the lease began; the Agent does not cut them to the escrow. On chain, each total is held to the escrow's limits over the time since it was funded, and the charge to what is left of `max_charge` (ADR-029). So a lease of any length pays at most what its escrow reserved. The chain does not know when a VM was stopped: only the rules above keep that time out. The Control Plane also holds its invoice lines to the reservation over the time the workload ran.
+- **When the escrow runs out.** A VM uses its full memory and disk limits for all the time it runs, so an escrow funded for less than the whole lease ends before it. The Agent then warns and stops the VM, as for a container.
+- **Epoch.** The metering epoch (settled decision 2) applies to these invoice lines too. Nothing is billed for the time before this amendment's code ran.
+- **Ingress** is still not billed for a VM, as for a container.
+
+For Amendment 2: a VM's `storage_gb_seconds` is now measured, so it is shown when it is above zero. For a container it is still left out.
+
+Tests required: a missed reading between two running ones; a VM shut down whose VMM is alive; Failed and Lost, then back; a new start time; an Agent restart; two readings at once; the wall clock moved forward by a day; an image larger than the ordered disk; a record without sizes.

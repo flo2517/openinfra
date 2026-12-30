@@ -42,16 +42,24 @@ type Lease struct {
 	// Remaining is what is left of the lease at the chain's block time, short
 	// of a margin. A slower chain makes the real lease longer, never shorter.
 	Remaining time.Duration
+	// End is the lease's recorded end, in blocks (the grant's expiry is counted from it).
+	End uint64
 }
 
 // Lease reads the lease and its provider at one finalized head. What is left of
 // it is counted from the best block, so that late finality does not lengthen it.
 func (r Registry) Lease(ctx context.Context, id uint64) (Lease, error) {
-	var lease Lease
 	head, err := r.RPC.FinalizedHead(ctx)
 	if err != nil {
-		return lease, fmt.Errorf("read the finalized head: %w", err)
+		return Lease{}, fmt.Errorf("read the finalized head: %w", err)
 	}
+	return r.LeaseAt(ctx, id, head)
+}
+
+// LeaseAt reads the lease at the finalized head the caller pinned, so that a key read at the same head describes the
+// same block.
+func (r Registry) LeaseAt(ctx context.Context, id uint64, head string) (Lease, error) {
+	var lease Lease
 	header, err := r.RPC.HeaderAt(ctx, head)
 	if err != nil {
 		return lease, fmt.Errorf("read the finalized header: %w", err)
@@ -86,6 +94,7 @@ func (r Registry) Lease(ctx context.Context, id uint64) (Lease, error) {
 	if end <= now+leaseMarginBlocks {
 		return lease, fmt.Errorf("%w: lease %d has ended or is about to", ErrNoLiveLease, id)
 	}
+	lease.End = end
 	lease.Remaining = time.Duration(end-now-leaseMarginBlocks) * time.Duration(blockchainbridge.BlockSeconds) * time.Second //nolint:gosec // end is a u32
 	copy(lease.Provider[:], record[:32])
 	copy(lease.Consumer[:], record[32:64])

@@ -823,40 +823,45 @@ pub struct ValidatorChallengeClearance;
 
 impl UncheckedOnRuntimeUpgrade for ValidatorChallengeClearance {
     fn on_runtime_upgrade() -> Weight {
-        let db_weight = <crate::Runtime as frame_system::Config>::DbWeight::get();
-        // The storage module name as registered in construct_runtime
-        // ("Availability") -- read through PalletInfoAccess rather than
-        // hardcoded so the migration can never drift from the runtime's
-        // own registration.
-        let module = <pallet_availability::Pallet<crate::Runtime> as PalletInfoAccess>::name();
-
-        // One bounded drain per map: every raw key under each map's
-        // prefix, killed without decoding its value (see the section
-        // header). `drain()` removes each key as the iterator yields it
-        // -- safe here because PrefixIterator tracks the last key itself
-        // (`next_key` walks forward from it), unlike the collect-then-
-        // write order the rewrite migrations above need.
-        let mut removed = 0u64;
-        let items: [&[u8]; 3] = [b"Challenges", b"PendingChallenges", b"NextChallengeId"];
-        for item in items {
-            let prefix = frame_support::storage::storage_prefix(module.as_bytes(), item).to_vec();
-            removed = removed.saturating_add(
-                frame_support::storage::PrefixIterator::<()>::new(
-                    prefix.clone(),
-                    prefix,
-                    |_key, _value| Ok(()),
-                )
-                .drain()
-                .count() as u64,
-            );
-        }
-
-        // Honest accounting: one scan read per iterated key (the drain
-        // pass), one kill write per removed key, plus one read/write for
-        // the upgrade bookkeeping around us -- the same shape as the
-        // resource-market migration above.
-        db_weight.reads_writes(removed.saturating_add(1), removed.saturating_add(1))
+        clear_availability_maps(&[b"Challenges", b"PendingChallenges", b"NextChallengeId"])
     }
+}
+
+/// Removes every key of the named pallet-availability maps, never decoding a
+/// value.
+fn clear_availability_maps(items: &[&[u8]]) -> Weight {
+    let db_weight = <crate::Runtime as frame_system::Config>::DbWeight::get();
+    // The storage module name as registered in construct_runtime
+    // ("Availability") -- read through PalletInfoAccess rather than
+    // hardcoded so the migration can never drift from the runtime's
+    // own registration.
+    let module = <pallet_availability::Pallet<crate::Runtime> as PalletInfoAccess>::name();
+
+    // One bounded drain per map: every raw key under each map's
+    // prefix, killed without decoding its value (see the section
+    // header). `drain()` removes each key as the iterator yields it
+    // -- safe here because PrefixIterator tracks the last key itself
+    // (`next_key` walks forward from it), unlike the collect-then-
+    // write order the rewrite migrations above need.
+    let mut removed = 0u64;
+    for item in items {
+        let prefix = frame_support::storage::storage_prefix(module.as_bytes(), item).to_vec();
+        removed = removed.saturating_add(
+            frame_support::storage::PrefixIterator::<()>::new(
+                prefix.clone(),
+                prefix,
+                |_key, _value| Ok(()),
+            )
+            .drain()
+            .count() as u64,
+        );
+    }
+
+    // Honest accounting: one scan read per iterated key (the drain
+    // pass), one kill write per removed key, plus one read/write for
+    // the upgrade bookkeeping around us -- the same shape as the
+    // resource-market migration above.
+    db_weight.reads_writes(removed.saturating_add(1), removed.saturating_add(1))
 }
 
 /// The registered migration: pallet-availability storage version 0 (never
@@ -872,6 +877,25 @@ pub type MigrateValidatorChallenges = frame_support::migrations::VersionedMigrat
     0,
     1,
     ValidatorChallengeClearance,
+    pallet_availability::Pallet<crate::Runtime>,
+    <crate::Runtime as frame_system::Config>::DbWeight,
+>;
+
+/// ADR-047 Amendment 6: clears the storage of the removed availability proofs,
+/// by raw key like the challenges above.
+pub struct AvailabilityProofClearance;
+
+impl UncheckedOnRuntimeUpgrade for AvailabilityProofClearance {
+    fn on_runtime_upgrade() -> Weight {
+        clear_availability_maps(&[b"LastProofSequence", b"LatestProof"])
+    }
+}
+
+/// pallet-availability storage version 1 -> 2, once per chain.
+pub type MigrateAvailabilityProofs = frame_support::migrations::VersionedMigration<
+    1,
+    2,
+    AvailabilityProofClearance,
     pallet_availability::Pallet<crate::Runtime>,
     <crate::Runtime as frame_system::Config>::DbWeight,
 >;
@@ -2019,8 +2043,7 @@ mod tests {
             // Pre-migration state: two providers with open challenges
             // (two ids each for `a`, one for `b`), pending lists, and id
             // counters -- plus the KEEPER state (last heartbeat, refund
-            // anchor, proof sequence, latest proof) the sweep must not
-            // touch.
+            // anchor) the sweep must not touch.
             plant_challenge_key(b"Challenges", &a, Some(0));
             plant_challenge_key(b"Challenges", &a, Some(1));
             plant_challenge_key(b"Challenges", &b, Some(0));
@@ -2030,21 +2053,7 @@ mod tests {
             plant_challenge_key(b"NextChallengeId", &b, None);
             pallet_availability::LastHeartbeat::<crate::Runtime>::insert(&a, 7u32);
             pallet_availability::LastRefundedHeartbeat::<crate::Runtime>::insert(&a, 5u32);
-            pallet_availability::LastProofSequence::<crate::Runtime>::insert(&a, 9u64);
             pallet_availability::LastHeartbeat::<crate::Runtime>::insert(&b, 3u32);
-            pallet_availability::LatestProof::<crate::Runtime>::insert(
-                &a,
-                pallet_availability::AvailabilitySummary::<u32> {
-                    sequence: 9,
-                    observed_at: 7,
-                    successful_samples: 95,
-                    total_samples: 100,
-                    availability_bps: 9_500,
-                    payload_hash: [0xAB; 32],
-                    signature: frame_support::BoundedVec::truncate_from(vec![0xCD; 64]),
-                },
-            );
-
             assert_eq!(count_availability_prefix(b"Challenges"), 3);
             assert_eq!(count_availability_prefix(b"PendingChallenges"), 2);
             assert_eq!(count_availability_prefix(b"NextChallengeId"), 2);
@@ -2069,16 +2078,44 @@ mod tests {
                 pallet_availability::LastRefundedHeartbeat::<crate::Runtime>::get(&a),
                 Some(5u32)
             );
-            assert_eq!(
-                pallet_availability::LastProofSequence::<crate::Runtime>::get(&a),
-                9u64
-            );
-            assert!(pallet_availability::LatestProof::<crate::Runtime>::get(&a).is_some());
             // The second provider's keeper state is untouched too.
             assert_eq!(
                 pallet_availability::LastHeartbeat::<crate::Runtime>::get(&b),
                 Some(3u32)
             );
+        });
+    }
+
+    /// A chain from before both removals goes through both steps in one
+    /// upgrade; heartbeats stay, and later state is never swept.
+    #[test]
+    fn the_availability_proofs_are_cleared_once() {
+        let mut ext = TestExternalities::default();
+        ext.execute_with(|| {
+            let (a, b) = (account(1), account(2));
+            let version = || {
+                <pallet_availability::Pallet<crate::Runtime> as frame_support::traits::GetStorageVersion>::on_chain_storage_version()
+            };
+            for provider in [&a, &b] {
+                plant_challenge_key(b"LastProofSequence", provider, None);
+                plant_challenge_key(b"LatestProof", provider, None);
+            }
+            pallet_availability::LastHeartbeat::<crate::Runtime>::insert(&a, 7u32);
+
+            type Steps = (MigrateValidatorChallenges, MigrateAvailabilityProofs);
+            Steps::on_runtime_upgrade();
+            assert_eq!(count_availability_prefix(b"LastProofSequence"), 0);
+            assert_eq!(count_availability_prefix(b"LatestProof"), 0);
+            assert_eq!(
+                pallet_availability::LastHeartbeat::<crate::Runtime>::get(&a),
+                Some(7u32)
+            );
+            assert_eq!(version(), 2);
+
+            plant_challenge_key(b"LatestProof", &a, None);
+            Steps::on_runtime_upgrade();
+            assert_eq!(count_availability_prefix(b"LatestProof"), 1);
+            assert_eq!(version(), 2);
         });
     }
 

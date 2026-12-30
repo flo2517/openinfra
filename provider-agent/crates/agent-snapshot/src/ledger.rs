@@ -261,9 +261,7 @@ fn write_durable(path: &Path, bytes: &[u8]) -> Result<(), LedgerError> {
     f.sync_all()?;
     drop(f);
     std::fs::rename(&tmp, path)?;
-    if let Some(dir) = path.parent() {
-        sync_dir(dir)?;
-    }
+    sync_dir(agent_core::keyfile::folder_of(path))?;
     Ok(())
 }
 
@@ -359,5 +357,25 @@ mod guard_tests {
         let l = open_guarded(&dir, Some(20)).expect("an existing ledger opens");
         assert_eq!(l.last_sequence(7), Some(2));
         assert!(dir.join(MARKER_FILE).exists());
+    }
+}
+
+/// A ledger file with a bare name has an empty parent. Its folder sync must use the current folder.
+#[cfg(test)]
+mod bare_name_tests {
+    use super::*;
+
+    #[test]
+    fn a_durable_write_to_a_bare_file_name_is_synced() {
+        struct Removed(std::path::PathBuf);
+        impl Drop for Removed {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let name = format!("ledger-bare-{}.json", std::process::id());
+        let _cleanup = Removed(name.clone().into());
+        write_durable(Path::new(&name), b"x").expect("the write is synced for a bare name");
+        assert_eq!(std::fs::read(&name).expect("read"), b"x");
     }
 }

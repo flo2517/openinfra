@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/hex"
 	"path/filepath"
 	"testing"
 )
@@ -35,5 +36,23 @@ func TestQueueSetupWithoutVersionNeedsChain(t *testing.T) {
 	}, &bytes.Buffer{})
 	if err == nil {
 		t.Fatal("want a refusal: no --version and no --chain")
+	}
+}
+
+func TestDecodeAccountBalancesReadsU64Fields(t *testing.T) {
+	// System.Account of a tenant on the local chain, with a scheduling deposit of 12 held
+	raw, err := hex.DecodeString("0100000001000000010000000000000050040000000000000c00000000000000000000000000000000000000000000000000000000000080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	free, reserved, err := decodeAccountBalances(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if free.Int64() != 1104 || reserved.Int64() != 12 {
+		t.Fatalf("free %v reserved %v; want 1104 and 12", free, reserved)
+	}
+	if _, _, err := decodeAccountBalances(raw[:20]); err == nil {
+		t.Fatal("a short record must be an error")
 	}
 }

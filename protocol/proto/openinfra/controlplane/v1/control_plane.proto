@@ -133,6 +133,12 @@ message BeginJoinRequest {
   // Empty means a legacy Ed25519-only Agent, which stays accepted until
   // ADR-050 stage 4.
   bytes composite_public_key = 6;
+  // A3 (ADR-045 Amendment 9): the chain account the Agent joins as (32 bytes). The provider id is sha256(account).
+  bytes account = 7;
+  // A3: the rotation counter the Agent holds for its key (the chain sets it; the Agent reads it at the finalized head).
+  uint64 rotations = 8;
+  // A3: the join message version. Version 2 is the only one accepted.
+  uint32 join_version = 9;
 }
 
 message BeginJoinResponse {
@@ -146,6 +152,9 @@ message BeginJoinResponse {
   // when this is true; a Control Plane that predates the field leaves it false,
   // so a newer Agent keeps sending the unbound form it understands.
   bool tls_channel_binding_supported = 4;
+  // The chain genesis hash (32 bytes) this Control Plane serves. An Agent that reads no chain (chain mode off) signs its
+  // join for this genesis; an Agent with a chain connection uses the genesis of its own chain.
+  bytes chain_genesis = 5;
 }
 
 message CompleteJoinRequest {

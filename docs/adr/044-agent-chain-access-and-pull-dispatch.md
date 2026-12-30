@@ -24,6 +24,12 @@ The obligations, stated so that implementations don't rediscover them:
 - Modifying smoldot itself, or adding another GPL dependency anywhere, needs a new owner decision.
   This acceptance does not extend to them.
 
+**Amendment 8 (Accepted, 2026-12-24)** says what `chain_mode: off` does: no offer and no new workload (see
+"Amendment 8" below).
+
+**Amendment 7 (Accepted, 2026-12-24)** adds `remove_offer` to the Agent's write set, signed only while the operator
+has paused the Agent (see "Amendment 7" below).
+
 **Amendment 6 (Accepted, 2026-12-22)** reads the "stopped" and "failed" acknowledgement criterion as what exists
 and names the failure-after-confirmation gap as open (see "Amendment 6" below).
 
@@ -399,6 +405,10 @@ the Agent back to `off`, which suite 90 did not check. Suite 90 now reads the mo
 Agent's log and fails when it is not the one asked for. The criterion for suite 90 stays open until a
 run with that check passes; that run is to be named here.
 
+Proof (2026-12-24): run 51469323352, on `main` at 208e2065, replaces it. Its log says that the running
+Compose Agent is in `pull` and that on-chain scheduling is on, and suite 90 passed with K1 to K9 all
+`pass`. The criterion for suite 90 is met.
+
 ### Not decided here
 
 Pull dispatch on a public network also depends on the multi-operator testnet (#340) and its boot-node
@@ -597,7 +607,18 @@ been read as a promise of two new calls. This amendment says what it requires.
 3. **Stopped** has no provider-signed call. An `Active` lease ends by the tenant's
    `request_completion`, by `expire_lease` (anyone, after the term) or by `dispute_lease`. The Agent
    reads the finalized lease and stops the container when it is terminal or disputed (the pull
-   watcher's sweep, #438). A signed "stopped" would decide nothing the lease state does not already
+   watcher's sweep, #438). A terminal lease also takes the container and its volumes away. A dispute
+   does not: the container is stopped for good, and its volumes stay until the tenant's stop, the
+   ruling or the lease's end, because a dispute is what a tenant opens when a workload went wrong.
+   What a failed or lost workload left goes in the same sweep only when the lease is `Completed` and
+   its consumer is the tenant whose signed spec was deployed. For a lease held by another account, such
+   as a Control Plane's, the Agent cannot tell why it ended: it keeps the data until a `Stop` or the
+   recorded term.
+   This is accepted by the coordinator under the owner's delegation, 2026-12-24. The provider is not
+   paid for the disk it holds in that time: storage is not measured today, for any workload.
+   **The tenant cannot read that data.** The container never starts again, and a snapshot needs an
+   `Active` lease. A tenant that needs its data copies it before it disputes. Every client that offers
+   `dispute_lease` says so before the tenant signs; none offers it today. A signed "stopped" would decide nothing the lease state does not already
    say.
 4. **No new extrinsic, no new storage read.** The Agent's write set stays that of §2 and
    Amendment 1.
@@ -625,3 +646,142 @@ are met.
 
 None new. The rows already cover the three cases: suite 60 (confirm, restart), suite 70 (K5, the
 Agent removes the container of a lease the tenant completed) and the `abandon` tests in `pull.rs`.
+
+## Amendment 7 — the operator can pause the provider (Accepted, 2026-12-24)
+
+Accepted by the coordinator under the repository owner's delegation for technical decisions.
+
+The Agent publishes its own offer (ADR-049 §2), and an offer has no expiry. No shipped tool could take it back, so a
+provider that wanted to leave, or to stop for maintenance, kept receiving leases it would not serve.
+
+### The rule
+
+1. **One more call.** The Agent may sign `pallet-resource-market::remove_offer`, with the provider key. It is the
+   opposite of `announce_offer`, which it signs already, and touches only the signer's own offer.
+2. **Only on the operator's word.** `agent-cli pause` saves the pause next to the Agent's state, then withdraws the
+   offer. A running Agent in `verify` or `pull` reads the pause and withdraws the offer too, so the pause holds even if
+   the command could not reach the chain. The Agent never decides a pause by itself.
+3. **A pause lasts.** It outlives a restart and a new join. Only `agent-cli resume` ends it. When the Agent
+   cannot tell whether it is paused, it signs nothing: it neither offers nor withdraws.
+4. **Nothing else stops.** A lease placed before the withdrawal is deployed, confirmed, metered and ended as usual,
+   and the pallet keeps its committed capacity. The Agent does not refuse a lease because it is paused.
+5. **The Control Plane's scheduler too.** While paused, the heartbeat reports no free CPU, memory or storage, and
+   unchanged totals, so a workload placed off chain does not go to this provider either.
+6. **Resuming** publishes the offer as at the first start: capacity, then zone and VM capability, then GPUs. The
+   Agent's own checks apply (not `Active`, or a change of chain to confirm: no offer).
+
+### What this does not solve
+
+A provider that dies without warning withdraws nothing. Its offer stays, and the chain can still choose it
+(a placement change in the runtime is proposed separately).
+
+### Tests required (additions)
+
+- A withdrawal submits `remove_offer` and nothing else, and submits nothing when there is no offer.
+- An Agent that starts paused withdraws its offer once, never announces it, and offers again once resumed.
+- A paused Agent reports nothing free and unchanged totals.
+- The call index matches the pallet source.
+
+## Amendment 8 — `chain_mode: off` takes no new work (Accepted, 2026-12-24)
+
+Accepted by the coordinator under the repository owner's delegation for technical decisions (2026-12-21).
+
+Since ADR-045 Amendment 2 only the provider's own Agent activates its lease. An Agent in `off` never does, so a
+workload placed on it could not reach `RUNNING`: it failed with `LEASE_NOT_ACTIVE` after minutes of tries. Yet such an
+Agent still published an offer at its join and accepted deployments. `off` is also what a config without a `chain`
+section means, so an upgraded install could be in it without its operator choosing it.
+
+### The rule
+
+1. **No offer.** In `off` neither the join nor `agent-cli resume` publishes one, and the heartbeat reports nothing
+   free, with unchanged totals, as during a pause (Amendment 7 rule 5).
+2. **A left offer goes.** An Agent that starts in `off` withdraws the offer that an earlier join or mode left, with the
+   `remove_offer` call of Amendment 7. This is the one thing the daemon uses the chain for in `off`: it reads its own
+   offer in finalized state, signs at most that call, and drops the connection. It tries again until the chain
+   answers. With no `chain_spec_path` it cannot, and logs what to set.
+3. **No new workload.** A deployment is refused with `chain_mode_off`, and the refusal says what to change:
+   `chain.chain_mode: pull` and `chain.chain_spec_path`, then a restart.
+4. **What runs goes on.** `off` stays the documented rollback of §8. Workloads that run when the mode changes keep
+   running until their lease ends or they are stopped. The Agent answers a repeated deployment of one of them as before.
+   Once the Agent has seen one stop, it does not start it again.
+5. **The rest stays.** Joining, storage and the one-shot commands (`register`, `bond`, `activate`, `account`, `pause`)
+   work in `off`. The Agent does not refuse to start.
+6. **Back to `verify` or `pull`.** The Agent's own loop publishes the offer once the provider is `Active`.
+
+This replaces "today's behaviour" as the meaning of `off` in §8, and required test 9 with the tests below.
+
+### Tests required (additions)
+
+- In `off` a new deployment is refused by name before the executor, and a workload that already runs is answered.
+- An Agent that starts in `off` withdraws a standing offer once the chain answers, submits nothing else, and submits
+  nothing when there is no offer.
+- An Agent in `off` reports nothing free and unchanged totals.
+- `make dev-up` moves its Agent from `off` to `pull`, and the offer is then published.
+
+## Amendment 9 — reading a customer's current key on chain (Accepted, 2026-12-25)
+
+Status: Accepted by the repository owner, 2026-12-25, after the security review. The repository owner said yes on 2026-12-25 to the question: may the Agent read a customer's current key on the chain, read-only, so that a customer who changed their key can still call their functions?
+
+**Why.** A customer may rotate the key that signs their requests. Today the Agent compares the signer of a function call with the lease's `consumer`, which is the customer's account and doesn't change. So a customer who rotated their key cannot call their functions, and the replaced key keeps working while the lease runs.
+
+**Change to §2 (reads).** Add one row:
+
+| Storage | Used for |
+|---|---|
+| `pallet-keys::CurrentKey[account]` | the key in force for the `consumer` of a lease this Agent runs, to check the signer of a function call (ADR-067 §1.2) |
+
+**Rule.**
+- **Use.** Only for a tenant-signed function call (`FunctionService/Invoke`). Another use needs its own amendment.
+- **Whose key.** The account is the `consumer` of the finalized lease the call names, never an account taken from the request. The key is read only after the signature verifies under the key the request gives, and only when the lease is `Active` and names this Agent. The call is accepted when the signing key equals the key in force. The function still belongs to the account: everything after this check uses the lease's `consumer`, not the signing key.
+- **No entry.** A read that succeeds and finds no entry means that the account never rotated: the key in force is the account itself. A read that fails, or an entry that does not decode, is not "no entry".
+- **Head.** Finalized state only, never best-block. The lease and the key are read at the same finalized head.
+- **Maximum age.** The call is refused when §5's bounds are passed: the finalized head has not advanced for `max_finality_stale_secs` (60 seconds by default), or is more than `max_finality_lag` blocks behind. This covers the lease read too.
+- **Cache.** At most one finalized block, as ADR-067 Q1 recommends: when the finalized head changes, the key is read again.
+- **The old key.** It is refused from the first finalized head that holds the rotation, for every call checked at that head or later, also a call signed before the rotation. If the Agent's head stops, the old key can pass until the maximum age above, and then every call is refused. A call already accepted runs to its end.
+- **When the chain cannot be read.** The call is refused (no connection, no finalized head, a head too old, an entry that does not decode). The Agent never falls back to a key it has seen before.
+
+**What does not change.** No new write. No new request field: the request already names the signing key. The accepted signature schemes stay those of ADR-067 (Ed25519 and Sr25519).
+
+**Limit.** As in Amendment 5, a head that is slowed down but still moves counts as fresh.
+
+**Tests required.**
+- The new key is accepted and the old key refused at the first finalized head that holds the rotation; before it, the reverse.
+- A customer who never rotated is accepted, and a failed or undecodable read is refused, not taken as "never rotated".
+- A key that is in force for another account is refused.
+- A head older than the bound refuses the call, with the old and with the new key.
+- After a rotation, the function handler receives the lease's `consumer` as the account.
+
+## Amendment 10 — reading a customer's current key for deliveries (Accepted, 2026-12-26)
+
+Status: Accepted by the repository owner on 2026-12-30. This text merges with the code that uses it (slice 2), not before.
+
+**Why.** ADR-045 Amendment 12 says that a customer's deliveries (an image layers part, a public address declaration, a log grant, and the customer's composite key in a new spec or declaration) are signed by the key in force for the customer's account, not by the account's first key. To check such a delivery, the Agent must read the key in force, as Amendment 9 already lets it do for function calls.
+
+**Change to §2 (reads).** Add one row, with Amendment 9's row:
+
+| Storage | Used for |
+|---|---|
+| `pallet-keys::CurrentKey[account]` | the key in force for the `consumer` of a lease this Agent runs, to check a customer's signed delivery (ADR-045 Amendment 12) |
+| `pallet-keys::CurrentKey[account]`, `IdentityOfKey[key]`, `RetiredKeys[key]`, `Rotations[account]` and `KeyHistory[account, n]`, in the storage node role | the key in force for a customer that the node lists, and until when a replaced key's grants are still taken (ADR-068 Amendment 5) |
+
+**Rule.**
+- **Use.** Only to check a signature on a delivery that the lease's customer makes for a lease this Agent runs: an image layers part, a public address declaration, a log grant, or the Ed25519 half of the customer's composite key in a new spec or declaration. The storage node role follows ADR-068 Amendment 5 instead of the next point and of the point on the cache. Any other use needs its own amendment.
+- **Whose key.** The account is the `consumer` of the finalized lease the delivery names, never an account taken from the delivery. The key is read only when the lease names this Agent and is `Created` or `Active`: the spec and the layers part are checked before the lease starts.
+- **No entry.** An entry that is absent means that the account never changed its key: the key in force is the account itself. A read that fails, or an entry that does not decode, is not "no entry".
+- **Head.** Finalized state only. The lease and the key are read at the same finalized head.
+- **Maximum age.** Refused when §5's bounds are passed, as in Amendment 9.
+- **Cache.** At most one finalized block: when the finalized head changes, the key is read again.
+- **When the chain cannot be read.** The delivery is refused. The Agent never falls back to a key it has seen before.
+- **What the Agent already applied.** A delivery the Agent applied before the key changed, and only those same bytes, stays in use after the Agent first reads the change for at most 24 hours or 28,800 finalized blocks, whichever ends first. A failed read does not end it sooner. The period survives a restart of the Agent and a second change, and a clock set back does not extend it.
+
+**What does not change.** No new write. No new request field. The accepted signature schemes stay those of ADR-067 and ADR-045.
+
+**Tests required.**
+- A delivery signed by the new key is accepted, and by the replaced key refused, from the first finalized head that holds the change; before it, the reverse.
+- A customer who never changed its key is accepted, and a failed or undecodable read is refused, never taken as "never changed".
+- A key in force for another account is refused.
+- A head older than the bound refuses the delivery.
+- An applied delivery is used for at most 24 hours after the first read of the change, also across a restart; a clock set back does not extend it.
+- A layers part and a spec are accepted while the lease is `Created`; no delivery is accepted for a lease that is over or names another Agent.
+
+**Effect on the rest of this ADR (on acceptance).** Amendment 9's rule for function calls is unchanged. This amendment adds the deliveries of ADR-045 Amendment 12 to §2.

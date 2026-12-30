@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"sync"
 )
 
@@ -20,6 +21,26 @@ import (
 type Declared struct {
 	mu     sync.Mutex
 	routes map[uint64]declaredRoute
+	noted  map[noteKey]bool // "no route" reasons already logged, once per lease and reason
+}
+
+type noteKey struct {
+	lease  uint64
+	reason string
+}
+
+// noteOnce logs a refusal of a route once per lease and reason, not at every refresh.
+// Callers hold d.mu.
+func (d *Declared) noteOnce(lease uint64, reason, format string, args ...any) {
+	if d.noted == nil {
+		d.noted = map[noteKey]bool{}
+	}
+	k := noteKey{lease, reason}
+	if d.noted[k] {
+		return
+	}
+	d.noted[k] = true
+	log.Printf(format, args...)
 }
 
 type declaredRoute struct {
@@ -27,6 +48,7 @@ type declaredRoute struct {
 	open     bool
 	port     uint16
 	expiry   uint64
+	digest   [32]byte // SHA-256 of the declaration's payload, named by the opening
 }
 
 // maxDeclaredLeases bounds the join's memory: one entry per lease that was ever
@@ -82,7 +104,13 @@ func (d *Declared) record(decl IngressDeclaration, dec Decision) error {
 		if !seen && len(d.routes) >= maxDeclaredLeases {
 			return errJoinFull
 		}
-		d.routes[decl.Lease] = declaredRoute{revision: decl.Revision, open: true, port: dec.Port, expiry: decl.Expiry}
+		digest, err := DeclarationDigest(decl)
+		if err != nil {
+			// Not encodable in the one payload encoding: no opening can name it, so it stays closed.
+			d.routes[decl.Lease] = declaredRoute{revision: decl.Revision}
+			return nil
+		}
+		d.routes[decl.Lease] = declaredRoute{revision: decl.Revision, open: true, port: dec.Port, expiry: decl.Expiry, digest: digest}
 	case dec.Recorded:
 		// GC18: a closed decision is stored for a new lease too, so a withdrawal reaches the
 		// join before an earlier opening can be applied (GJ1). Under the bound: a full join
@@ -129,11 +157,21 @@ func (j *Joined) FinalizedView(ctx context.Context, consumer, commitment [32]byt
 	kept := make(map[uint64]Target, len(view.Targets))
 	for lease, t := range view.Targets {
 		r, ok := j.declared.routes[lease]
-		// No record in the view (no verified, live record at this head) opens nothing; a
-		// record on another port than the declared one opens nothing (ADR-069 Amendment 3).
-		if !ok || !r.open || r.expiry <= view.Number || r.port != t.Port {
+		// No record in the view (no verified, live record at this head) opens nothing.
+		if !ok || !r.open || r.expiry <= view.Number {
 			continue
 		}
+		// A version 1 record names no container: it opens nothing. The declared port C
+		// must be the record's container_port (ADR-069 Amendment 5 §4).
+		if t.ContainerPort == 0 {
+			j.declared.noteOnce(lease, "version1", "gateway: lease %d has no route: its endpoint record names no container port (version 1)", lease)
+			continue
+		}
+		if r.port != t.ContainerPort {
+			j.declared.noteOnce(lease, "port", "gateway: lease %d has no route: its record's container port %d is not the declared port %d", lease, t.ContainerPort, r.port)
+			continue
+		}
+		t.Digest = r.digest
 		kept[lease] = t
 	}
 	view.Targets = kept

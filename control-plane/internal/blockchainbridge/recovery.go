@@ -182,7 +182,9 @@ func (r *Registrar) submitIncluded(ctx context.Context, call []byte, finalitySta
 // signed from, and can refuse to sign. The call is valid only on chains holding
 // that block, so what check saw there is so on every one of them.
 func (r *Registrar) submitChecked(ctx context.Context, call []byte, finalityStalled bool, check func(context.Context, EraAnchor) error) (Included, error) {
-	r.mu.Lock()
+	if err := r.lock(ctx); err != nil {
+		return Included{}, err
+	}
 	defer r.mu.Unlock()
 
 	version, genesis, err := r.signingChain(ctx)

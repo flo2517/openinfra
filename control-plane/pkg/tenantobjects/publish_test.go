@@ -178,7 +178,7 @@ func TestAStaleIndexDoesNotPublishOverAnotherDevice(t *testing.T) {
 	node := f.nodes[0]
 	before := node.count()
 	pruned, err := f.store.Prune(ctx)
-	if err != nil || pruned.Cleared != 1 || node.count() != before-1 {
+	if err != nil || pruned.Cleared != Replicas || node.count() != before-1 {
 		t.Fatalf("%+v, %v, %d then %d blobs", pruned, err, before, node.count())
 	}
 	if _, err := f.store.Publish(ctx, chain, "other-bucket", f.addresses()); !errors.Is(err, ErrOtherBucket) {

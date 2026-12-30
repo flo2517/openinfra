@@ -111,7 +111,7 @@ func (s *Server) putSecretUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusRequestEntityTooLarge, err.Error())
 		return
 	}
-	facts, exists, err := s.validator.Lease(r.Context(), leaseID)
+	facts, exists, signer, err := s.validator.LeaseSigner(r.Context(), leaseID)
 	if err != nil {
 		s.log.Warn("SecretUpdate PUT validation failed (chain unavailable); refusing", "lease_id", leaseID)
 		writeError(w, http.StatusServiceUnavailable, "mailbox: the finalized chain is unavailable; refusing")
@@ -125,13 +125,20 @@ func (s *Server) putSecretUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, ErrLeaseNotActive.Error())
 		return
 	}
+	if over, err := leaseOver(r.Context(), s.validator, facts); err != nil {
+		writeError(w, http.StatusServiceUnavailable, "mailbox: the finalized chain is unavailable; refusing")
+		return
+	} else if over {
+		writeError(w, http.StatusConflict, ErrLeaseNotActive.Error())
+		return
+	}
 	genesis, err := s.validator.Genesis(r.Context())
 	if err != nil {
 		s.log.Warn("SecretUpdate PUT validation failed (genesis unavailable); refusing", "lease_id", leaseID)
 		writeError(w, http.StatusServiceUnavailable, "mailbox: the chain genesis is unavailable; refusing")
 		return
 	}
-	if !secretupdate.VerifyConsumer(genesis, leaseID, sid, version, notAfter, body, tsiSig, facts.Consumer, raw) {
+	if !secretupdate.VerifyConsumer(genesis, leaseID, sid, version, notAfter, body, tsiSig, signer, raw) {
 		s.log.Warn("SecretUpdate PUT refused: the signature does not verify against the lease's consumer", "lease_id", leaseID)
 		writeError(w, http.StatusForbidden, "mailbox: the signature does not verify against the lease's consumer")
 		return
@@ -147,7 +154,7 @@ func (s *Server) putSecretUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	err = s.admit(len(body)+len(tsiSig), func() error {
-		return s.secrets.Put(leaseID, facts.Consumer, sid, version, notAfter, tsiSig, body)
+		return s.secrets.PutFor(leaseID, facts.Consumer, signer, sid, version, notAfter, tsiSig, body)
 	})
 	if err != nil {
 		switch err {
@@ -231,7 +238,17 @@ func (s *Server) sweepSecretUpdates(ctx context.Context, chain ChainValidator) i
 			s.log.Warn("sweep: secret update check failed; retrying on the next sweep", "lease_id", leaseID, "err", err)
 			continue
 		}
-		if !exists || facts.State == LeaseStateCompleted || facts.State == LeaseStateExpired {
+		if !exists {
+			s.secrets.DeleteLease(leaseID)
+			deleted++
+			continue
+		}
+		over, err := leaseOver(ctx, chain, facts)
+		if err != nil {
+			s.log.Warn("sweep: secret update end check failed; retrying on the next sweep", "lease_id", leaseID, "err", err)
+			continue
+		}
+		if over {
 			s.secrets.DeleteLease(leaseID)
 			deleted++
 		}

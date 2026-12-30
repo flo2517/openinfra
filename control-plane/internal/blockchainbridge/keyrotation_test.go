@@ -64,6 +64,8 @@ func storageNode(t *testing.T, storage map[string][]byte) *RPCClient {
 		switch c.Method {
 		case "chain_getFinalizedHead":
 			result = "0xhead"
+		case "system_accountNextIndex":
+			result = uint64(0)
 		case "state_getStorage":
 			key, _ := c.Params[0].(string)
 			if value, ok := storage[key]; ok {
@@ -145,5 +147,36 @@ func TestARotatedKeyIsRefusedApplyUpgrade(t *testing.T) {
 	_, err := registrar.ApplyUpgrade(context.Background(), []byte{1}, false)
 	if err == nil || !strings.Contains(err.Error(), "any other funded key") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// Keys::Rotations is a u32 little-endian; no value is 0, and any other length is refused.
+func TestDecodeRotationsReadsFourBytesLittleEndian(t *testing.T) {
+	if n, err := decodeRotations([]byte{3, 0, 0, 0}); err != nil || n != 3 {
+		t.Fatalf("want 3, got %d, %v", n, err)
+	}
+	if n, err := decodeRotations([]byte{0x01, 0x02, 0, 0}); err != nil || n != 0x0201 {
+		t.Fatalf("little-endian: want 0x0201, got %#x, %v", n, err)
+	}
+	if n, err := decodeRotations(nil); err != nil || n != 0 {
+		t.Fatalf("no value is counter 0, got %d, %v", n, err)
+	}
+	if _, err := decodeRotations([]byte{1, 2, 3}); err == nil {
+		t.Fatal("a value of the wrong length must be an error")
+	}
+}
+
+// A key rotated in acts for its identity once resolved, so the next rotation is signed for the account and not the key.
+func TestAKeyRotatedInResolvesToItsIdentityForTheNextRotation(t *testing.T) {
+	identity, first := [32]byte{1}, [32]byte{3}
+	client := storageNode(t, map[string][]byte{
+		MapStorageKey("Keys", "IdentityOfKey", first[:]): identity[:],
+	})
+	signer := &Registrar{rpc: client, account: first}
+	if err := signer.ResolveIdentity(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if signer.Account() != identity {
+		t.Fatalf("the rotated key acts for %x, want its identity %x", signer.Account(), identity)
 	}
 }

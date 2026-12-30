@@ -51,11 +51,16 @@ type fakeNode struct {
 	certificate tls.Certificate
 	// onGet runs once, as the next download starts.
 	onGet func()
+	onPut func()
 	// cutAfter ends a download as the node's time bound does, after that many
 	// leaves. Zero: never.
 	cutAfter int
 	// damage flips a byte of every blob served.
 	damage bool
+	// perWindow bounds the listings a window serves (the node's ten a minute, SG28b); zero: no bound.
+	// inWindow counts the listings of the current window; resetWindow starts a new one.
+	perWindow int
+	inWindow  int
 
 	// names is what a listing of named objects serves; disorder makes it
 	// ignore the cursor.
@@ -153,7 +158,11 @@ func (n *fakeNode) PutBlob(stream storagev1.StorageNodeService_PutBlobServer) er
 	}
 	n.mu.Lock()
 	n.blobs[Hash(header.BlobId)] = data
+	hook := n.onPut
 	n.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	return stream.SendAndClose(&storagev1.PutBlobResponse{BlobId: header.BlobId, SizeBytes: header.SizeBytes})
 }
 
@@ -630,7 +639,7 @@ func TestAnEntryTheRootDidNotWriteIsRefused(t *testing.T) {
 	for what, change := range map[string]func(*index){
 		"another object under the name": func(i *index) { i.Objects["a"] = i.Objects["b"] },
 		"another size":                  func(i *index) { e := i.Objects["a"]; e.Size++; i.Objects["a"] = e },
-		"another blob":                  func(i *index) { e := i.Objects["a"]; e.BlobID = i.Objects["b"].BlobID; i.Objects["a"] = e },
+		"another blob":                  func(i *index) { e := i.Objects["a"]; e.Copies = i.Objects["b"].Copies; i.Objects["a"] = e },
 		"no tag":                        func(i *index) { e := i.Objects["a"]; e.Tag = nil; i.Objects["a"] = e },
 	} {
 		// Even under a tag the root made for the whole index, the entry is
@@ -910,5 +919,40 @@ func TestPutOfASourceThatFailsAtItsEndChangesNothing(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestReadNamedBlobReturnsTheStoredBytesAsTheyAre(t *testing.T) {
+	f := newFixture(t, 3)
+	ctx := context.Background()
+	plain := pattern(2*LeafSize + 100)
+	if _, err := f.store.Put(ctx, "raw/object", bytes.NewReader(plain), f.addresses(), false); err != nil {
+		t.Fatal(err)
+	}
+	// Each node holds its own copy under its own blob id: read each one from that node.
+	for k, node := range f.nodes {
+		node.mu.Lock()
+		var id Hash
+		var stored []byte
+		for key, data := range node.blobs {
+			id, stored = key, data
+		}
+		node.mu.Unlock()
+		var got bytes.Buffer
+		if err := f.store.ReadNamedBlob(ctx, f.addresses()[k], id[:], uint64(len(stored)), uint64(len(stored)), &got); err != nil {
+			t.Fatalf("node %d: %v", k, err)
+		}
+		if !bytes.Equal(got.Bytes(), stored) {
+			t.Fatalf("node %d: the raw read is not the stored bytes (%d vs %d)", k, got.Len(), len(stored))
+		}
+	}
+}
+
+func TestReadNamedBlobRefusesAnObjectOverTheLimitBeforeAnyRead(t *testing.T) {
+	f := newFixture(t, 3)
+	var got bytes.Buffer
+	err := f.store.ReadNamedBlob(context.Background(), f.addresses()[0], make([]byte, 32), 11, 10, &got)
+	if !errors.Is(err, ErrNamedTooLarge) || got.Len() != 0 {
+		t.Fatalf("over the limit: %v, %d bytes written", err, got.Len())
 	}
 }

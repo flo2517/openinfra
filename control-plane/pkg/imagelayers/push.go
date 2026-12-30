@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 )
 
 // ObjectCapBytes is ADR-068's maximum object size (256 MiB). A larger layer is
@@ -39,8 +40,40 @@ type LayerEntry struct {
 }
 
 // Manifest lists every stored layer. It is what the tenant seals into the spec.
+//
+// CanonicalManifest is the image manifest's own bytes, stored on the same nodes as the layers
+// (ADR-077, section 1). The Agent reads it by its digest, so it must be published with the
+// layers; without it the Agent cannot open the image. Absent when no canonical manifest was
+// written.
 type Manifest struct {
-	Layers []LayerEntry `json:"layers"`
+	Layers            []LayerEntry `json:"layers"`
+	CanonicalManifest *LayerEntry  `json:"canonical_manifest,omitempty"`
+}
+
+// PushManifest stores the canonical manifest file at path as one object, under
+// manifests/<hex>, on the same nodes as the layers. digest is the digest of the file's bytes; a
+// file that does not hash to it is refused before any upload. A file above one object is refused
+// too: a manifest is small, and the Agent reads it as one object.
+func PushManifest(ctx context.Context, store ObjectStore, path, digest string, nodes []string) (LayerEntry, error) {
+	hexPart, err := digestHex(digest)
+	if err != nil {
+		return LayerEntry{}, err
+	}
+	if len(nodes) == 0 {
+		return LayerEntry{}, errors.New("imagelayers: at least one storage node is required")
+	}
+	size, err := verifyFileDigest(path, hexPart)
+	if err != nil {
+		return LayerEntry{}, fmt.Errorf("imagelayers: manifest %s: %w", digest, err)
+	}
+	if size > ObjectCapBytes {
+		return LayerEntry{}, fmt.Errorf("imagelayers: manifest %s is %d bytes, above one object", digest, size)
+	}
+	name := "manifests/" + hexPart
+	if err := putPart(ctx, store, path, name, 0, size, nodes); err != nil {
+		return LayerEntry{}, fmt.Errorf("imagelayers: store %s: %w", name, err)
+	}
+	return LayerEntry{Digest: digest, Size: size, Objects: []string{name}}, nil
 }
 
 // PushLayers stores each layer on `nodes` with the default object cap.
@@ -83,6 +116,14 @@ func PushLayersWithCap(ctx context.Context, store ObjectStore, layers []Layer, n
 	}
 	return manifest, nil
 }
+
+// layerObject is the name pushLayer gives an object.
+var layerObject = regexp.MustCompile(`^layers/[0-9a-f]{64}(\.part-[0-9]{3,})?$`)
+
+// IsLayerObject reports whether name is that of a pushed image layer, which
+// keeps one ciphertext on its holders: the layer part names one blob and one
+// key a layer (ADR-080 Amendment 1).
+func IsLayerObject(name string) bool { return layerObject.MatchString(name) }
 
 func pushLayer(ctx context.Context, store ObjectStore, layer Layer, nodes []string, objectCap int64) (LayerEntry, error) {
 	hexPart, err := digestHex(layer.Digest)

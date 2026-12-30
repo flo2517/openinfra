@@ -86,6 +86,16 @@ func run() error {
 	if err := migrations.Apply(pingCtx, pool); err != nil {
 		return fmt.Errorf("migrate PostgreSQL: %w", err)
 	}
+	// ADR-078: the date from which collected usage is priced, unset by default.
+	// Checked at every start, whether or not the collector runs, and before
+	// anything is started.
+	meteringEpoch, err := metering.ResolveEpoch(ctx, metering.NewPostgresRepository(pool), os.Getenv(metering.EpochSetting), time.Now())
+	if err != nil {
+		return err
+	}
+	if meteringEpoch.Set {
+		slog.Info("metering epoch set: usage from that date is priced", "epoch", meteringEpoch.Start.UTC().Format(time.RFC3339))
+	}
 	redisURL := os.Getenv("REDIS_URL")
 	if redisURL == "" {
 		return errors.New("REDIS_URL is required")
@@ -93,6 +103,9 @@ func run() error {
 	redisOptions, err := redis.ParseURL(redisURL)
 	if err != nil {
 		return fmt.Errorf("parse Redis URL: %w", err)
+	}
+	if err := checkRedisAuthentication(redisOptions); err != nil {
+		return err
 	}
 	redisClient := redis.NewClient(redisOptions)
 	defer redisClient.Close()
@@ -104,7 +117,7 @@ func run() error {
 	if substrateRPCURL == "" {
 		return errors.New("SUBSTRATE_RPC_URL is required")
 	}
-	chainClient, err := blockchainbridge.NewRPCClient(substrateRPCURL, &http.Client{})
+	chainClient, err := blockchainbridge.NewRPCClient(substrateRPCURL, &http.Client{Timeout: blockchainbridge.ChainRPCTimeout})
 	if err != nil {
 		return err
 	}
@@ -130,6 +143,10 @@ func run() error {
 	signerKeyFile := os.Getenv("SUBSTRATE_SIGNER_KEY_FILE")
 	if signerKeyFile == "" {
 		return errors.New("SUBSTRATE_SIGNER_KEY_FILE is required")
+	}
+	earlierSigners, err := parseEarlierSigners(os.Getenv(earlierSignersEnv))
+	if err != nil {
+		return err
 	}
 	registrar, err := blockchainbridge.NewRegistrarFromPKCS8File(chainClient, signerKeyFile)
 	if err != nil {
@@ -197,7 +214,7 @@ func run() error {
 		// ADR-027 §4: every RPC, not only the ones the TLS handshake
 		// already gated -- an already-open connection's very next call
 		// after revocation must be rejected too.
-		interceptors = append([]grpc.UnaryServerInterceptor{pki.UnaryServerInterceptor(ca, revocationChecker)}, interceptors...)
+		interceptors = append([]grpc.UnaryServerInterceptor{pki.UnaryServerInterceptor(ca, revocationChecker, providerjoin.NewPostgresRepository(pool))}, interceptors...)
 	}
 	// ADR-039 §10's SubscribeEvents is this server's first streaming RPC,
 	// and the unary chain above does not apply to streams: wire the same
@@ -209,7 +226,7 @@ func run() error {
 	// identity alone cannot read any subject's event history.
 	streamInterceptors := []grpc.StreamServerInterceptor{userauth.NewStreamInterceptor(userRepository, limiter)}
 	if ca != nil {
-		streamInterceptors = append([]grpc.StreamServerInterceptor{pki.StreamServerInterceptor(ca, revocationChecker)}, streamInterceptors...)
+		streamInterceptors = append([]grpc.StreamServerInterceptor{pki.StreamServerInterceptor(ca, revocationChecker, providerjoin.NewPostgresRepository(pool))}, streamInterceptors...)
 	}
 	options = append(options,
 		grpc.MaxRecvMsgSize(1<<20), // 1 MiB: bounds a WorkloadDefinition/image payload far above any legitimate size
@@ -269,6 +286,8 @@ func run() error {
 	// validation/hashing/persistence path a `workloadctl submit` gRPC
 	// call would.
 	workloadService := workloadapi.NewService(workloadRepository)
+	// A RUNNING report from the Agent is applied only once its lease is Active on chain.
+	workloadService = workloadService.WithLeaseActiveChecker(registrar)
 	// ADR-033 §7: the operator-configured, narrow guest-image allowlist a
 	// VM workload's image URL must match -- comma-separated host/path
 	// prefixes (e.g. "https://cloud-images.ubuntu.com/,https://cloud.debian.org/images/cloud/"),
@@ -294,6 +313,13 @@ func run() error {
 	}
 	providerRepository := providerjoin.NewPostgresRepository(pool)
 	service := providerjoin.NewService(providerRepository, providerjoin.NewRedisHeartbeatStore(redisClient), registrar)
+	service.SetChainGenesis(genesisHash)
+	service.SetJoinChain(chainClient)
+	// ADR-045 Amendment 9 §1: the key in force comes from the chain at one finalized block, kept current by a sync
+	// that also serves the one read a refused signature may cause.
+	if err := startKeyInForceSync(ctx, pool, chainClient, service); err != nil {
+		return err
+	}
 	service.SetWorkloadService(workloadService)
 	service.SetEventExporter(eventLogRepository)
 	// ADR-039 §3 / issue #339: accept Provider Agent-signed event entries.
@@ -330,6 +356,15 @@ func run() error {
 		// ADR-027 §2/§3: CompleteJoin issues an enrollment certificate when
 		// asked (tls_public_key set), and RenewCertificate becomes callable.
 		service.SetCertificateAuthority(ca)
+		// For a test stack that has to see a renewal: the lifetime can only be shortened.
+		leafTTL, err := pki.ParseLeafTTL(os.Getenv("OPENINFRA_LEAF_CERTIFICATE_TTL"))
+		if err != nil {
+			return fmt.Errorf("OPENINFRA_LEAF_CERTIFICATE_TTL: %w", err)
+		}
+		if leafTTL != pki.DefaultLeafTTL {
+			slog.Warn("certificates are issued with a shortened lifetime", "lifetime", leafTTL)
+		}
+		service.SetCertificateLifetime(leafTTL)
 		service.SetRenewalNonceStore(providerjoin.NewRedisRenewalNonceStore(redisClient))
 	}
 	// Independently drives provider_chain_registrations rows left in
@@ -342,6 +377,9 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("configure Provider Agent client: %w", err)
 	}
+	// The same development switch as the join: Agent endpoints may resolve to internal addresses
+	// only on the dev stack, never on a network with real providers.
+	agentClient.SetAllowInternal(strings.EqualFold(os.Getenv("OPENINFRA_DEV_ALLOW_INTERNAL_AGENT_ENDPOINTS"), "true"))
 	logPortalKey(os.Getenv("AGENT_CLIENT_TLS_CERT_FILE"))
 	// pallet-resource-market's on-chain Offers are published by each Agent with
 	// its own key (announce_offer, ADR-049 §2 / issue #337): the Control Plane
@@ -374,6 +412,9 @@ func run() error {
 	// into any container on any real deploy (see Worker.SetVolumeAttachments'
 	// and VolumeAttachments' own doc comments).
 	worker.SetVolumeAttachments(cinder.NewPostgresRepository(pool))
+	if err := refuseWireGuardInterface(os.Getenv("WIREGUARD_INTERFACE")); err != nil {
+		return err
+	}
 	if interfaceName := os.Getenv("WIREGUARD_INTERFACE"); interfaceName != "" {
 		firstPort := envIntOrDefault("WIREGUARD_FIRST_PORT", wireguard.DefaultFirstPort)
 		lastPort := envIntOrDefault("WIREGUARD_LAST_PORT", wireguard.DefaultLastPort)
@@ -389,6 +430,7 @@ func run() error {
 		// under-deliver once its traffic is encapsulated. SetOverlay flips
 		// both itself; there is no separate ranker call to make here.
 		worker.SetOverlay(overlay)
+		workloadService.RequireOverlay()
 		slog.Info("WireGuard workload overlay enabled", "interface", interfaceName, "first_port", firstPort, "last_port", lastPort)
 	}
 	// ADR-035 §3 / issue #170: without this, DEPLOYING dispatch never
@@ -401,16 +443,15 @@ func run() error {
 	worker.SetSecurityGroupResolver(neutron.NewPostgresPortSecurityResolver(neutron.NewPostgresPortRepository(pool), neutron.NewPostgresSecurityGroupRepository(pool)))
 	go worker.Run(ctx)
 	// ADR-038 §2 / issue #50: give back the on-chain capacity of workloads
-	// that ended FAILED. Runs whether or not the on-chain scheduling flag is
-	// on -- it only ever acts on FAILED rows holding a chain-allocated lease
-	// (none exist while the feature has never been used), and a lease
-	// scheduled before the flag was turned off must still be released.
+	// that no longer run. Runs whether or not the on-chain scheduling flag is
+	// on: a lease scheduled before the flag was turned off must still be
+	// released.
+	go orchestrator.NewKeepDataStopper(workloadRepository, directory, agentClient).Run(ctx)
 	go orchestrator.NewLeaseJanitor(workloadRepository, registrar, orchestrator.DefaultJanitorInterval).Run(ctx)
 	// Issue #147 / ADR-078: periodic usage collection. Off by default: when
 	// OPENINFRA_METERING_COLLECTOR_ENABLED is not true, nothing polls Agents
-	// for metering evidence. Even when on, the metering epoch stays unset
-	// unless the owner sets it, so the collected counters are recorded and
-	// priced at zero.
+	// for metering evidence. Even when on, without a metering epoch the
+	// collected counters are recorded and priced at zero.
 	if raw := os.Getenv("OPENINFRA_METERING_COLLECTOR_ENABLED"); raw != "" {
 		enabled, parseErr := strconv.ParseBool(raw)
 		if parseErr != nil {
@@ -418,7 +459,8 @@ func run() error {
 		} else if enabled {
 			collectorInterval := time.Duration(envIntOrDefault("OPENINFRA_METERING_COLLECTOR_INTERVAL_SECONDS", int(metering.DefaultCollectorInterval/time.Second))) * time.Second
 			providerLookup := agentmanager.NewPostgresRegistry(pool)
-			meteringRepository := metering.NewPostgresRepository(pool)
+			// When a workload ran is read from entries signed with the present key or an earlier one.
+			meteringRepository := metering.NewPostgresRepository(pool).WithLifecycleSigners(append(earlierSigners, registrar.PublicKey())...)
 			fetchUsage := func(ctx context.Context, providerID, workloadID string) (*agentv1.GetUsageSummaryResponse, error) {
 				provider, err := providerLookup.GetProvider(ctx, providerID)
 				if err != nil {
@@ -427,9 +469,9 @@ func run() error {
 				return agentClient.FetchUsageSummary(ctx, provider, workloadID)
 			}
 			// An Agent's statement names the chain its lease is on (ADR-029 Amendment 3).
-			meteringService := metering.NewService(meteringRepository).WithGenesis(genesisHash)
+			meteringService := metering.NewService(meteringRepository).WithGenesis(genesisHash).WithEpoch(meteringEpoch).WithEpochStore(meteringRepository)
 			go metering.NewCollector(meteringRepository, fetchUsage, meteringService, collectorInterval).Run(ctx)
-			slog.Info("metering usage collector enabled (evidence is recorded; the metering epoch decides pricing)", "interval", collectorInterval)
+			slog.Info("metering usage collector enabled (evidence is recorded; the metering epoch decides pricing)", "interval", collectorInterval, "earlier_event_log_keys", len(earlierSigners))
 		}
 	}
 	controlplanev1.RegisterControlPlaneServiceServer(server, service)
@@ -494,6 +536,14 @@ func run() error {
 		slog.Error("OPENINFRA_TRUSTED_PROXIES is invalid", "error", err)
 		os.Exit(1)
 	}
+	// Per-source limits on provider joins read the caller address through the same trusted proxies.
+	// Private agent endpoints are refused unless the dev stack explicitly allows them.
+	service.SetTrustedProxies(trustedProxies)
+	allowInternalAgentEndpoints := strings.EqualFold(os.Getenv("OPENINFRA_DEV_ALLOW_INTERNAL_AGENT_ENDPOINTS"), "true")
+	service.SetAllowInternalAgentEndpoints(allowInternalAgentEndpoints)
+	if allowInternalAgentEndpoints {
+		slog.Warn("OPENINFRA_DEV_ALLOW_INTERNAL_AGENT_ENDPOINTS is true: providers may join with private or loopback agent endpoints. Development only; never set this on a network with real providers.")
+	}
 	// The public overview has its own budget, sized so that a console that
 	// refreshes every few seconds, and a few such consoles behind one address,
 	// stay within it. Cached pages cost nothing against it.
@@ -503,7 +553,7 @@ func run() error {
 		WithUserLimiter(limiter).
 		WithOverviewLimiter(overviewLimiter).
 		WithTrustedProxies(trustedProxies).
-		WithMetering(metering.NewPostgresRepository(pool)).
+		WithMetering(metering.NewPostgresRepository(pool).WithLifecycleSigners(append(earlierSigners, registrar.PublicKey())...)).
 		WithAllowedOrigins(allowedOrigins).
 		WithFrontendReleases(releaseRepository).
 		WithFrontendReleaseTrustKey(frontendReleaseTrustedKey).
@@ -583,6 +633,24 @@ func run() error {
 func safeHTTPListener(address string) (net.Listener, error) {
 	return loopbackHTTPListener(address, "OPENINFRA_DEV_DASHBOARD_INSECURE",
 		"dashboard without authentication must bind to loopback; local Compose may explicitly set OPENINFRA_DEV_DASHBOARD_INSECURE=true")
+}
+
+// checkRedisAuthentication refuses a Redis reached over a network without a
+// password. Loopback and Unix sockets stay on this machine, and local Compose
+// sets its own flag, as it does for the listeners below.
+func checkRedisAuthentication(options *redis.Options) error {
+	if options.Password != "" || options.Network == "unix" ||
+		strings.EqualFold(os.Getenv("OPENINFRA_DEV_REDIS_INSECURE"), "true") {
+		return nil
+	}
+	host, _, err := net.SplitHostPort(options.Addr)
+	if err != nil {
+		return fmt.Errorf("parse Redis address: %w", err)
+	}
+	if ip := net.ParseIP(host); strings.EqualFold(host, "localhost") || (ip != nil && ip.IsLoopback()) {
+		return nil
+	}
+	return errors.New("REDIS_URL must carry a password unless Redis is on loopback; local Compose may explicitly set OPENINFRA_DEV_REDIS_INSECURE=true")
 }
 
 // loopbackHTTPListener is safeHTTPListener's general form, reused by
@@ -859,4 +927,15 @@ func parseEventLogEnabled(raw string) (bool, error) {
 		return true, err
 	}
 	return parsed, nil
+}
+
+// refuseWireGuardInterface refuses WIREGUARD_INTERFACE at startup. The overlay cannot add a peer
+// today (the peer key is not in the form wg accepts), and it puts one interface key on the Control
+// Plane's host. The P2P mesh (ADR-065) replaces it. Nothing that works today is lost, since no peer
+// can be added.
+func refuseWireGuardInterface(value string) error {
+	if value == "" {
+		return nil
+	}
+	return errors.New("WIREGUARD_INTERFACE is refused: the WireGuard overlay cannot add a peer today; the P2P mesh (ADR-065) replaces it. Unset WIREGUARD_INTERFACE")
 }

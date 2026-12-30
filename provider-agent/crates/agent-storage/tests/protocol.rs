@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use agent_core::composite::{CompositeKeyPair, ParamSet};
 use agent_core::identity::{Ed25519IdentityManager, IdentityManager};
 use agent_storage::grant;
-use agent_storage::lease::{Leases, Seen};
+use agent_storage::lease::{Leases, Replaced, Seen, Signer, REPLACED_KEY_BLOCKS};
 use agent_storage::merkle::{self, Hash, LEAF_BYTES};
 use agent_storage::server::{serve, tls_config, MAX_CONNECTIONS_PER_TENANT};
 use agent_storage::service::{Service, Timeouts, LISTS_PER_WINDOW};
@@ -169,6 +169,38 @@ struct Chain {
     finalized: AtomicU64,
     /// The present key of an account that has rotated.
     rotated: Mutex<HashMap<[u8; 32], [u8; 32]>>,
+    /// The keys such an account rotated away from, and when.
+    replaced: Mutex<HashMap<[u8; 32], Vec<Replaced>>>,
+    /// The consumer of every lease.
+    consumer: Mutex<[u8; 32]>,
+}
+
+impl Chain {
+    fn signer(&self, account: &[u8; 32]) -> Signer {
+        Signer {
+            key: *self.rotated.lock().unwrap().get(account).unwrap_or(account),
+            retired: false,
+            replaced: self
+                .replaced
+                .lock()
+                .unwrap()
+                .get(account)
+                .cloned()
+                .unwrap_or_default(),
+        }
+    }
+
+    /// `account` rotates to `to` at the block `at`.
+    fn rotate(&self, account: [u8; 32], to: [u8; 32], at: u64) {
+        let outgoing = self.signer(&account).key;
+        self.replaced
+            .lock()
+            .unwrap()
+            .entry(account)
+            .or_default()
+            .insert(0, Replaced { key: outgoing, at });
+        self.rotated.lock().unwrap().insert(account, to);
+    }
 }
 
 #[tonic::async_trait]
@@ -197,10 +229,12 @@ impl Leases for Chain {
         }
         let end = self.end.load(Ordering::Relaxed);
         let provider = self.running.lock().unwrap().get(&id).copied();
-        let provider_key = provider.map(|p| *self.rotated.lock().unwrap().get(&p).unwrap_or(&p));
+        let provider_key = provider.map(|p| self.signer(&p).key);
+        let consumer = *self.consumer.lock().unwrap();
         Ok(Some(Seen {
             lease: provider.map(|p| (p, end)),
             provider_key,
+            consumer: provider.map(|_| (consumer, self.signer(&consumer))),
             finalized: self.finalized.load(Ordering::Relaxed),
         }))
     }
@@ -208,6 +242,33 @@ impl Leases for Chain {
     async fn finalized_height(&self) -> Result<u64, String> {
         Ok(self.finalized.load(Ordering::Relaxed))
     }
+
+    async fn identity_of(&self, key: &[u8; 32]) -> Result<Option<[u8; 32]>, String> {
+        if self.down.load(Ordering::Relaxed) {
+            return Err("down".to_string());
+        }
+        let rotated = self.rotated.lock().unwrap();
+        Ok(rotated
+            .iter()
+            .find(|(_, present)| *present == key)
+            .map(|(account, _)| *account))
+    }
+
+    async fn signs_for_itself(&self, key: &[u8; 32]) -> Result<bool, String> {
+        if self.down.load(Ordering::Relaxed) {
+            return Err("down".to_string());
+        }
+        let replaced = self.replaced.lock().unwrap();
+        Ok(!self.rotated.lock().unwrap().contains_key(key)
+            && !replaced.values().flatten().any(|past| past.key == *key))
+    }
+}
+
+/// Lets what the node knows of the chain grow old.
+async fn forget() {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(7)).await;
+    tokio::time::resume();
 }
 
 /// Every connection of a test comes from one address: no bound on how often.
@@ -248,7 +309,9 @@ async fn node_with_grant_keys(
             .collect::<HashMap<_, _>>(),
         grant_keys,
     };
-    let readers = !limits.grant_keys.is_empty();
+    // A node that reads no chain serves no grant, but the handshake of one
+    // that lists a grant key is left open here, to see what it then answers.
+    let readers = chain.is_some() || !limits.grant_keys.is_empty();
     let store = Store::open(dir.path(), limits).unwrap();
     let keys: HashSet<_> = tenants.iter().map(|t| t.public_key()).collect();
     let config = tls_config(Arc::new(identity), public_key, keys, readers).unwrap();
@@ -951,8 +1014,6 @@ async fn a_grant_holds_only_while_its_lease_runs_on_the_chain() {
     let (tenant, key) = granting_tenant(6);
     let reader = Tenant::new();
     let elsewhere = Tenant::new();
-    let down = running(&reader);
-    down.down.store(true, Ordering::Relaxed);
     let cases = [
         ("the lease runs", Some(running(&reader)), None),
         (
@@ -964,11 +1025,6 @@ async fn a_grant_holds_only_while_its_lease_runs_on_the_chain() {
             "the lease is another provider's",
             Some(running(&elsewhere)),
             Some(Code::PermissionDenied),
-        ),
-        (
-            "the chain cannot be read",
-            Some(down),
-            Some(Code::Unavailable),
         ),
         (
             "the node reads no chain",
@@ -996,13 +1052,264 @@ async fn a_grant_holds_only_while_its_lease_runs_on_the_chain() {
         ] {
             assert_eq!(outcome.err().map(|status| status.code()), refused, "{what}");
         }
-        // The tenant's own reads do not depend on the chain.
         get(&mut owner, id).await.unwrap();
     }
 }
 
 #[tokio::test]
-async fn a_node_with_no_grant_key_lets_no_unlisted_key_connect() {
+async fn a_chain_that_cannot_be_read_refuses_grants_and_the_tenants_own_calls() {
+    let (tenant, key) = granting_tenant(6);
+    let reader = Tenant::new();
+    let chain = running(&reader);
+    let node = node_with_grant_keys(
+        &[&tenant],
+        HashMap::from([(tenant.public_key(), key.short_id())]),
+        8,
+        reader_timeouts(),
+        Some(Arc::clone(&chain)),
+    )
+    .await;
+    let mut owner = connect(&node, Some(identity(&tenant.key))).await.unwrap();
+    let (bytes, id, _) = blob(100, 0);
+    put(&mut owner, &bytes, id).await.unwrap();
+
+    chain.down.store(true, Ordering::Relaxed);
+    forget().await;
+    let grant = sign_grant(&key, &reader, unix_now() + 600, &[(id, 100)]);
+    let mut client = connect(&node, Some(identity(&reader.key))).await.unwrap();
+    let status = read_under(&mut client, id, &grant).await.unwrap_err();
+    assert_eq!(status.code(), Code::Unavailable, "{status}");
+    let status = get(&mut owner, id).await.unwrap_err();
+    assert_eq!(status.code(), Code::Unavailable, "{status}");
+}
+
+/// The key `byte` as a customer's: an Ed25519 key to connect with, and the
+/// composite that signs grants with it and the ML-DSA key of `grants`.
+fn rotated_tenant(byte: u8, grants: u8) -> (Tenant, CompositeKeyPair) {
+    let (tenant, _) = granting_tenant(byte);
+    let mut seed = [grants; 64];
+    seed[..32].copy_from_slice(&[byte; 32]);
+    let composite = CompositeKeyPair::from_seed(ParamSet::Composite65, &seed).unwrap();
+    assert_eq!(tenant.public_key(), composite.public_key()[..32]);
+    let (_, listed) = granting_tenant(grants);
+    assert_eq!(composite.public_key()[32..], listed.public_key()[32..]);
+    (tenant, composite)
+}
+
+async fn code_of<T>(call: impl Future<Output = Result<T, Status>>) -> Option<Code> {
+    call.await.err().map(|status| status.code())
+}
+
+// ADR-068 Amendment 5, point 2.
+#[tokio::test]
+async fn a_tenants_own_calls_are_taken_from_the_key_in_force_only() {
+    let (tenant, key) = granting_tenant(50);
+    let (new, _) = rotated_tenant(51, 50);
+    let chain = running(&Tenant::new());
+    let node = node_with_grant_keys(
+        &[&tenant],
+        HashMap::from([(tenant.public_key(), key.short_id())]),
+        8,
+        reader_timeouts(),
+        Some(Arc::clone(&chain)),
+    )
+    .await;
+    let mut before = connect(&node, Some(identity(&tenant.key))).await.unwrap();
+    let (bytes, id, _) = blob(20 * LEAF_BYTES, 0);
+    put(&mut before, &bytes, id).await.unwrap();
+    let mut early = connect(&node, Some(identity(&new.key))).await.unwrap();
+    assert_eq!(
+        code_of(get(&mut early, id)).await,
+        Some(Code::PermissionDenied)
+    );
+
+    chain.rotate(tenant.public_key(), new.public_key(), 100);
+    forget().await;
+    let challenge = |id: Hash| ChallengeBlobRequest {
+        blob_id: id.to_vec(),
+        leaf_index: 0,
+        grant: None,
+    };
+    let delete = |id: Hash| DeleteBlobRequest {
+        blob_id: id.to_vec(),
+    };
+    let list = || ListNamedBlobsRequest {
+        prefix: "observation/1/".into(),
+        ..ListNamedBlobsRequest::default()
+    };
+    // The replaced key, also the listed one: nothing.
+    let denied = Some(Code::PermissionDenied);
+    assert_eq!(code_of(get(&mut before, id)).await, denied);
+    assert_eq!(code_of(put(&mut before, &bytes, id)).await, denied);
+    assert_eq!(code_of(before.challenge_blob(challenge(id))).await, denied);
+    assert_eq!(code_of(before.list_named_blobs(list())).await, denied);
+    assert_eq!(code_of(before.delete_blob(delete(id))).await, denied);
+
+    // The key in force is the same customer: what was stored is there, and
+    // counts against the same quota.
+    let mut after = connect(&node, Some(identity(&new.key))).await.unwrap();
+    assert_eq!(get(&mut after, id).await.unwrap().1, bytes);
+    let (more, more_id, _) = blob(20 * LEAF_BYTES, 1);
+    assert_eq!(
+        code_of(put(&mut after, &more, more_id)).await,
+        Some(Code::ResourceExhausted)
+    );
+    after.challenge_blob(challenge(id)).await.unwrap();
+    after.list_named_blobs(list()).await.unwrap();
+    after.delete_blob(delete(id)).await.unwrap();
+    put(&mut after, &more, more_id).await.unwrap();
+}
+
+// ADR-068 Amendment 5, points 3 and 4.
+#[tokio::test]
+async fn read_grants_follow_the_key_in_force() {
+    let (tenant, key) = granting_tenant(52);
+    let (_, key_new) = rotated_tenant(53, 52);
+    let (_, key_other_half) = rotated_tenant(53, 54);
+    let new = key_new.public_key()[..32].try_into().unwrap();
+    let reader = Tenant::new();
+    let chain = running(&reader);
+    *chain.consumer.lock().unwrap() = tenant.public_key();
+    chain.finalized.store(100, Ordering::Relaxed);
+    let node = node_with_grant_keys(
+        &[&tenant],
+        HashMap::from([(tenant.public_key(), key.short_id())]),
+        8,
+        reader_timeouts(),
+        Some(Arc::clone(&chain)),
+    )
+    .await;
+    let mut owner = connect(&node, Some(identity(&tenant.key))).await.unwrap();
+    let (bytes, id, _) = blob(100, 0);
+    put(&mut owner, &bytes, id).await.unwrap();
+    let grant_of =
+        |key: &CompositeKeyPair| sign_grant(key, &reader, unix_now() + 600, &[(id, 100)]);
+    let read = |grant: ReadGrant| {
+        let (node, reader) = (&node, &reader);
+        async move {
+            forget().await;
+            let mut client = connect(node, Some(identity(&reader.key))).await.unwrap();
+            code_of(read_under(&mut client, id, &grant)).await
+        }
+    };
+    let denied = Some(Code::PermissionDenied);
+    assert_eq!(read(grant_of(&key_new)).await, denied);
+
+    chain.rotate(tenant.public_key(), new, 100);
+    assert_eq!(read(grant_of(&key_new)).await, None);
+    assert_eq!(read(grant_of(&key_other_half)).await, denied);
+    assert_eq!(read(grant_of(&key)).await, None);
+    // The replaced key's grant holds for its owner's leases only.
+    *chain.consumer.lock().unwrap() = [1; 32];
+    assert_eq!(read(grant_of(&key)).await, denied);
+    assert_eq!(read(grant_of(&key_new)).await, None);
+    *chain.consumer.lock().unwrap() = tenant.public_key();
+
+    chain
+        .finalized
+        .store(100 + REPLACED_KEY_BLOCKS - 1, Ordering::Relaxed);
+    assert_eq!(read(grant_of(&key)).await, None);
+    chain
+        .finalized
+        .store(100 + REPLACED_KEY_BLOCKS, Ordering::Relaxed);
+    assert_eq!(read(grant_of(&key)).await, denied);
+    assert_eq!(read(grant_of(&key_new)).await, None);
+}
+
+// ADR-068 Amendment 5, points 1, 4 and 5.
+#[tokio::test]
+async fn write_grants_follow_the_key_in_force() {
+    let (tenant, composite) = granting_tenant(55);
+    let (_, composite_new) = rotated_tenant(56, 55);
+    let (_, composite_newer) = rotated_tenant(57, 55);
+    let (_, composite_other_half) = rotated_tenant(56, 58);
+    let agent = Tenant::new();
+    let chain = writable(&agent);
+    let node = writing_node(&tenant, &composite, Arc::clone(&chain)).await;
+    let public_key = node.public_key;
+    let grant_of = |key: &CompositeKeyPair| {
+        write_grant(
+            key,
+            public_key,
+            agent.public_key(),
+            (100 * C, 100 * C, 200_000),
+        )
+    };
+    chain.end.store(100_000, Ordering::Relaxed);
+    let mut sequence = 0;
+    let mut write = |grant: WriteGrant| {
+        sequence += 1;
+        let (node, agent) = (&node, &agent);
+        async move {
+            forget().await;
+            let mut client = connect(node, Some(identity(&agent.key))).await.unwrap();
+            code_of(put_granted(&mut client, &grant, &batch(sequence), b"x")).await
+        }
+    };
+    let denied = Some(Code::PermissionDenied);
+    assert_eq!(write(grant_of(&composite)).await, None);
+    assert_eq!(write(grant_of(&composite_new)).await, denied);
+
+    let first = composite_new.public_key()[..32].try_into().unwrap();
+    chain.rotate(tenant.public_key(), first, 100);
+    assert_eq!(write(grant_of(&composite_new)).await, None);
+    assert_eq!(write(grant_of(&composite_other_half)).await, denied);
+    assert_eq!(write(grant_of(&composite)).await, None);
+    // Another customer's lease: neither key's grant is taken.
+    *chain.consumer.lock().unwrap() = [1; 32];
+    assert_eq!(write(grant_of(&composite)).await, denied);
+    assert_eq!(write(grant_of(&composite_new)).await, denied);
+    *chain.consumer.lock().unwrap() = tenant.public_key();
+
+    // A second change does not move the first key's end.
+    let second = composite_newer.public_key()[..32].try_into().unwrap();
+    chain.rotate(tenant.public_key(), second, 1_000);
+    chain
+        .finalized
+        .store(100 + REPLACED_KEY_BLOCKS - 1, Ordering::Relaxed);
+    assert_eq!(write(grant_of(&composite)).await, None);
+    assert_eq!(write(grant_of(&composite_new)).await, None);
+    assert_eq!(write(grant_of(&composite_newer)).await, None);
+    chain
+        .finalized
+        .store(100 + REPLACED_KEY_BLOCKS, Ordering::Relaxed);
+    assert_eq!(write(grant_of(&composite)).await, denied);
+    assert_eq!(write(grant_of(&composite_new)).await, None);
+    // A node that starts now reads the same from the chain.
+    let restarted = writing_node(&tenant, &composite, Arc::clone(&chain)).await;
+    let mut client = connect(&restarted, Some(identity(&agent.key)))
+        .await
+        .unwrap();
+    for (key, expected) in [(&composite, denied), (&composite_new, None)] {
+        let grant = write_grant(
+            key,
+            restarted.public_key,
+            agent.public_key(),
+            (100 * C, 100 * C, 200_000),
+        );
+        assert_eq!(
+            code_of(put_granted(&mut client, &grant, &batch(100), b"x")).await,
+            expected
+        );
+    }
+
+    // The new key lists what the old one's grant wrote.
+    let (owner_key, _) = rotated_tenant(57, 55);
+    let mut owner = connect(&node, Some(identity(&owner_key.key)))
+        .await
+        .unwrap();
+    forget().await;
+    owner
+        .list_named_blobs(ListNamedBlobsRequest {
+            prefix: "observation/1/".into(),
+            ..ListNamedBlobsRequest::default()
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_node_that_reads_no_chain_lets_no_unlisted_key_connect() {
     let tenant = Tenant::new();
     let stranger = Tenant::new();
     let node = node(&[&tenant], 4, Timeouts::default()).await;
@@ -1190,8 +1497,8 @@ fn write_grant(
     }
 }
 
-/// The disk a write of up to 4 KiB takes: its bytes and its leaf cache.
-const C: u64 = 8192;
+/// The disk a write of up to 4 KiB takes: its bytes and its two leaf caches.
+const C: u64 = 12288;
 
 fn batch(sequence: u64) -> String {
     format!(
@@ -1223,6 +1530,7 @@ async fn put_granted(
 
 async fn writing_node(tenant: &Tenant, composite: &CompositeKeyPair, chain: Arc<Chain>) -> Node {
     let keys = HashMap::from([(tenant.public_key(), composite.short_id())]);
+    *chain.consumer.lock().unwrap() = tenant.public_key();
     node_with_grant_keys(&[tenant], keys, 8, reader_timeouts(), Some(chain)).await
 }
 
@@ -1327,6 +1635,54 @@ async fn an_agent_writes_under_a_grant_and_the_tenant_lists_and_reads_it() {
     }
     let status = owner.list_named_blobs(request("", 0)).await.unwrap_err();
     assert_eq!(status.code(), Code::ResourceExhausted, "{status}");
+}
+
+#[tokio::test]
+async fn a_granted_write_is_read_back_by_its_tenant_and_by_no_other_tenant() {
+    // The granted bytes are stored under the tenant the write grant names: that tenant reads the same
+    // bytes with no read grant, and another tenant of the same node reads nothing.
+    let (tenant, composite) = granting_tenant(43);
+    let other = Tenant::new();
+    let agent = Tenant::new();
+    let chain = writable(&agent);
+    *chain.consumer.lock().unwrap() = tenant.public_key();
+    let keys = HashMap::from([(tenant.public_key(), composite.short_id())]);
+    let node = node_with_grant_keys(
+        &[&tenant, &other],
+        keys,
+        8,
+        reader_timeouts(),
+        Some(chain.clone()),
+    )
+    .await;
+    let grant = write_grant(
+        &composite,
+        node.public_key,
+        agent.public_key(),
+        (100 * C, 100 * C, 9_000),
+    );
+    let mut writer = connect(&node, Some(identity(&agent.key))).await.unwrap();
+    assert_eq!(
+        put_granted(&mut writer, &grant, &batch(1), b"sealed bytes")
+            .await
+            .unwrap(),
+        100
+    );
+    chain.finalized.store(101, Ordering::Relaxed);
+
+    let id = merkle::root(&[merkle::leaf_hash(b"sealed bytes")]).unwrap();
+    let mut owner = connect(&node, Some(identity(&tenant.key))).await.unwrap();
+    assert_eq!(get(&mut owner, id).await.unwrap().1, b"sealed bytes");
+
+    let mut stranger = connect(&node, Some(identity(&other.key))).await.unwrap();
+    match get(&mut stranger, id).await {
+        Err(_) => {}
+        Ok((_, bytes)) => assert!(
+            bytes.is_empty(),
+            "another tenant read {} bytes",
+            bytes.len()
+        ),
+    }
 }
 
 #[tokio::test]

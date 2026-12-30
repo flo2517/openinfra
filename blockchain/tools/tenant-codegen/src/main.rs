@@ -21,7 +21,19 @@ use std::collections::BTreeSet;
 
 /// The pallets the tenant tools encode calls for. A missing pallet is a
 /// hard error: a renamed pallet must not silently drop out of the output.
-const PALLETS: &[&str] = &["Scheduling", "Lease"];
+const PALLETS: &[&str] = &["Scheduling", "Lease", "Epoch"];
+
+/// The calls the tenant tools encode, for a pallet whose tenant calls are a subset. Any other call of that pallet is
+/// left out of the manifest. Epoch: the database's record is created and removed by its tenant (ADR-076 Amendment 1);
+/// `advance` (promotion) is not in the tenant vocabulary yet.
+const CALL_FILTER: &[(&str, &[&str])] = &[("Epoch", &["create", "remove"])];
+
+fn call_allowed(pallet: &str, call: &str) -> bool {
+    match CALL_FILTER.iter().find(|(p, _)| *p == pallet) {
+        Some((_, calls)) => calls.contains(&call),
+        None => true,
+    }
+}
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -82,7 +94,12 @@ fn manifest(metadata: &frame_metadata::v14::RuntimeMetadataV14) -> String {
             "    {{\n      \"name\": \"{}\",\n      \"index\": {},\n      \"calls\": [\n",
             pallet.name, pallet.index
         ));
-        for (call_position, variant) in variants.variants.iter().enumerate() {
+        let kept: Vec<&_> = variants
+            .variants
+            .iter()
+            .filter(|v| call_allowed(&pallet.name, &v.name))
+            .collect();
+        for (call_position, variant) in kept.iter().enumerate() {
             out.push_str(&format!(
                 "        {{\"name\": \"{}\", \"index\": {}, \"args\": [",
                 variant.name, variant.index
@@ -102,7 +119,7 @@ fn manifest(metadata: &frame_metadata::v14::RuntimeMetadataV14) -> String {
             }
             out.push_str(&format!(
                 "]}}{}\n",
-                if call_position + 1 < variants.variants.len() {
+                if call_position + 1 < kept.len() {
                     ","
                 } else {
                     ""
@@ -171,7 +188,11 @@ fn type_graph(metadata: &frame_metadata::v14::RuntimeMetadataV14) -> String {
         else {
             panic!("call type of {wanted} is not an enum");
         };
-        for variant in &variants.variants {
+        for variant in variants
+            .variants
+            .iter()
+            .filter(|v| call_allowed(&pallet.name, &v.name))
+        {
             let args: Vec<(String, u32)> = variant
                 .fields
                 .iter()

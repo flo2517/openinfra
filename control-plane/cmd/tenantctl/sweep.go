@@ -12,6 +12,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/openinfra/network/pkg/imagelayers"
 	"github.com/openinfra/network/pkg/tenantobjects"
 )
 
@@ -27,6 +28,17 @@ const (
 func checkRepairFlags(flags *flag.FlagSet, f objectFlags) error {
 	given := map[string]bool{}
 	flags.Visit(func(set *flag.Flag) { given[set.Name] = true })
+	if f.reencrypt {
+		for _, name := range []string{"every", "grace", "bucket", "wallet"} {
+			if given[name] {
+				return fmt.Errorf("--%s does not go with `repair --reencrypt`", name)
+			}
+		}
+		if f.all == (f.name != "") {
+			return errors.New("`repair --reencrypt` takes --name or --all")
+		}
+		return nil
+	}
 	if !f.all {
 		for _, name := range []string{"every", "grace", "bucket", "wallet"} {
 			if given[name] {
@@ -47,6 +59,63 @@ func checkRepairFlags(flags *flag.FlagSet, f objectFlags) error {
 		return errors.New("--grace is a duration that goes with --every")
 	case (f.bucket == "") != (f.wallet == ""):
 		return errors.New("--bucket and --wallet go together: a repaired bucket is published again")
+	}
+	return nil
+}
+
+// reencrypt gives each holder of an older object, or of every one with --all, a
+// ciphertext of its own.
+func reencrypt(ctx context.Context, store *tenantobjects.Store, nodes []tenantobjects.NodeAddress,
+	f objectFlags, stdout, stderr io.Writer) error {
+	names := []string{f.name}
+	if !f.all && imagelayers.IsLayerObject(f.name) {
+		return errors.New("an image layer keeps one ciphertext: its layer part can name one blob and one key only")
+	}
+	if f.all {
+		objects, err := store.List()
+		if err != nil {
+			return err
+		}
+		names = names[:0]
+		for _, object := range objects {
+			switch {
+			case object.BlobID == nil:
+			case imagelayers.IsLayerObject(object.Name):
+				fmt.Fprintf(stdout, "%q: an image layer, which keeps one ciphertext\n", object.Name)
+			default:
+				names = append(names, object.Name)
+			}
+		}
+	}
+	done, failed := 0, 0
+	for _, name := range names {
+		result, err := store.Reencrypt(ctx, name, nodes)
+		for _, failure := range result.Failures {
+			fmt.Fprintf(stderr, "tenantctl: node: %v\n", failure)
+		}
+		for _, failure := range result.Stale {
+			fmt.Fprintf(stderr, "tenantctl: the old copy was not deleted: %v\n", failure)
+		}
+		switch {
+		case errors.Is(err, tenantobjects.ErrHasCopies):
+			fmt.Fprintf(stdout, "%q: each holder already has its own ciphertext\n", name)
+		case err != nil:
+			if !f.all || ctx.Err() != nil {
+				return err
+			}
+			failed++
+			fmt.Fprintf(stderr, "tenantctl: %q: %v\n", name, err)
+		default:
+			done++
+			fmt.Fprintf(stdout, "%q: %d/%d copies of its own\n", name, len(result.Holders), tenantobjects.Replicas)
+		}
+	}
+	remindToPublish(store, stderr)
+	if f.all {
+		fmt.Fprintf(stdout, "%d object(s) re-encrypted, %d not\n", done, failed)
+	}
+	if failed > 0 {
+		return fmt.Errorf("%d object(s) were not re-encrypted", failed)
 	}
 	return nil
 }

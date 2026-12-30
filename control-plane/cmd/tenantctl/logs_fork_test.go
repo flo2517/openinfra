@@ -96,7 +96,7 @@ func TestUnsignedBatchesAreRefusedNotForked(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	_, forks, err := readSealedBatchesConsent(dir, 42, observationbatch.StreamStdout, pub, nil)
+	_, forks, err := readSealedBatchesConsent(dir, 42, observationbatch.StreamStdout, []keyedSigner{{composite: pub}}, nil)
 	if err == nil || !strings.Contains(err.Error(), "before any fork check") {
 		t.Fatalf("unsigned batches were not refused before the fork check: forks %d, err %v", len(forks), err)
 	}

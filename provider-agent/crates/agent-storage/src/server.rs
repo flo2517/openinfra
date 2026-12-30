@@ -192,22 +192,35 @@ impl Signer for NodeKey {
     }
 }
 
-/// The node's TLS configuration: a certificate over the Agent's `identity`
-/// key, whose public half is `public_key`, and `tenants` as the only client
-/// keys. With `readers`, any Ed25519 key gets through, to read under a grant.
-pub fn tls_config(
+/// The node's self-signed certificate over the Agent's `identity` key, whose
+/// public half is `public_key`, with the signer that keeps the key in place.
+pub(crate) fn node_certificate(
     identity: Arc<Ed25519IdentityManager>,
     public_key: [u8; 32],
-    tenants: HashSet<TenantKey>,
-    readers: bool,
-) -> anyhow::Result<ServerConfig> {
+) -> anyhow::Result<Arc<CertifiedKey>> {
     let key = NodeKey {
         identity,
         public: public_key,
     };
     let certificate = rcgen::CertificateParams::new(vec!["openinfra-storage-node".to_string()])?
         .self_signed(&rcgen::KeyPair::from_remote(Box::new(key.clone()))?)?;
-    let certified = CertifiedKey::new(vec![certificate.der().clone()], Arc::new(key));
+    Ok(Arc::new(CertifiedKey::new(
+        vec![certificate.der().clone()],
+        Arc::new(key),
+    )))
+}
+
+/// The node's TLS configuration: a certificate over the Agent's `identity`
+/// key, whose public half is `public_key`, and `tenants` as the only client
+/// keys. With `readers`, any Ed25519 key gets through: to read under a grant,
+/// or to act for a listed account that rotated to it.
+pub fn tls_config(
+    identity: Arc<Ed25519IdentityManager>,
+    public_key: [u8; 32],
+    tenants: HashSet<TenantKey>,
+    readers: bool,
+) -> anyhow::Result<ServerConfig> {
+    let certified = node_certificate(identity, public_key)?;
 
     let provider = Arc::new(agent_tls::openinfra_crypto_provider());
     let verifier = Arc::new(ListedTenants {
@@ -427,6 +440,14 @@ pub async fn serve(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_largest_commitment_list_fits_in_a_message() {
+        let request = crate::storagev1::RecordCommitmentRequest {
+            blob_ids: vec![vec![0; 32]; crate::commitments::MAX_COMMITTED_BLOBS],
+        };
+        assert!(prost::Message::encoded_len(&request) <= super::LEAF_BYTES + 1024);
+    }
+
     use super::*;
 
     #[test]
