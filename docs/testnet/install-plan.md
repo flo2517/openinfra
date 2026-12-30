@@ -192,10 +192,17 @@ and the data services in Docker. Findings, in the order a new operator meets the
 3. **The mailbox list is required.** `deployments/testnet/scripts/export-spec.sh` refuses
    to write a spec without `mailboxes.json` (two or more entries, two operators, two hosts)
    and without `BOOTNODES`.
-4. **Boot nodes are required for an Agent to sync.** The spec's `bootNodes` must hold the
-   boot node's multiaddr. Without it the Agent's light client finds no peer. With it, the
-   light client starts but got no finalized head in 10 seconds in this rehearsal: **open**
-   (the boot node's transport for the light client, TCP or WebSocket, is not yet confirmed).
+4. **Boot nodes must be WebSocket addresses.** The Agent's light client dials WebSocket only.
+   The boot node must listen on it (`--listen-addr=/ip4/<host>/tcp/<port>/ws`) and the spec's
+   `bootNodes` must hold `/ip4/<host>/tcp/<port>/ws/p2p/<peer id>`. Without this the light
+   client starts but never gets a finalized head. Found and fixed in the rehearsal.
+   `export-spec.sh` refuses a list that is not WebSocket.
+4b. **The provider's account must be funded** before its registration: the bridge account
+   can transfer funds with `controlplane-admin fund-account <account-hex> <amount>`. The
+   Agent's account is the Ed25519 key of its `identity.key` (32-byte seed).
+4c. **A provider is verified by the validators** before its join completes (a governance
+   proposal, two thirds of the active validators, then a delay). The governance members must
+   be registered as network validators first. Not yet rehearsed.
 5. **Turning on on-chain scheduling is a governance act.** The chain flag
    (`OnChainSchedulingEnabled`) can only be changed by governance (`EnsureGovernance`), not
    by sudo. The Control Plane's own flag does nothing without it. Commissioning command:

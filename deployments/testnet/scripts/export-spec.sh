@@ -32,6 +32,7 @@ done
 [[ -s "$material/mailboxes.json" ]] || die "$material/mailboxes.json is missing: the published mailbox list is required. Write two or more entries, from two operators, as the header of this script says. Without it the spec is refused, not written."
 [[ -n "${BOOTNODES:-}" ]] || die "BOOTNODES is required: the boot node's multiaddr(s), comma-separated, e.g. /ip4/<host>/tcp/30333/p2p/<peer id>. Without them no Agent can sync the chain (its light client finds no peer)."
 [[ "$BOOTNODES" != *quic* && "$BOOTNODES" != *webrtc* ]] || die "BOOTNODES may use TCP or WebSocket only (ADR-048): no quic, no webrtc"
+[[ "$BOOTNODES" == */ws/* || "$BOOTNODES" == */ws ]] || die "BOOTNODES must be WebSocket addresses (/ip4/<host>/tcp/<port>/ws/p2p/<peer id>): the Agent's light client dials WebSocket only, and the boot node must listen on it (--listen-addr=/ip4/<host>/tcp/<port>/ws)"
 [[ -n "${TREASURY:-}" ]] || die "TREASURY is required: the 32-byte hex account that receives the protocol fees"
 [[ -x "$node_bin" ]] || die "node binary not found at $node_bin: build it with cargo build --release -p openinfra-node in blockchain/"
 
