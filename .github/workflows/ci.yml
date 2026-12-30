@@ -451,6 +451,19 @@ jobs:
             cargo test --locked -p agent-executor --lib \
             docker_integration_the_relay_serves -- --nocapture | tee served.log
           grep -q '^served: ' served.log
+      - name: Measure the egress limit of a workload in a network namespace (ADR-025)
+        if: steps.guard.outputs.run == 'true'
+        working-directory: provider-agent
+        env:
+          # The test skips without root, tc or the police action: a skip fails here.
+          OPENINFRA_REQUIRE_NETNS_TESTS: "1"
+        # Built as this user, run as root.
+        run: |
+          set -euo pipefail
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' \
+            cargo test --locked -p agent-executor --lib \
+            a_workload_cannot_send_faster_than_its_egress_limit -- --nocapture | tee egress.log
+          grep -q 'measured with a 50 Mbit/s limit: ' egress.log
       - name: Test the snapshot pause against the Docker daemon (ADR-057)
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent
