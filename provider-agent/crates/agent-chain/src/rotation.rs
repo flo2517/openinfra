@@ -267,6 +267,94 @@ pub async fn present_key<V: ChainVerifier + ?Sized>(
     }
 }
 
+/// The account that `key` was rotated in for and is in force for, if it is one.
+pub async fn identity_of<V: ChainVerifier + ?Sized>(
+    verifier: &V,
+    key: &[u8; 32],
+) -> Result<Option<[u8; 32]>, ChainError> {
+    verifier
+        .read_storage_finalized(&map_storage_key("Keys", "IdentityOfKey", key))
+        .await?
+        .map(|bytes| {
+            bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| ChainError::Source("Keys.IdentityOfKey is not an account".to_owned()))
+        })
+        .transpose()
+}
+
+/// Whether `key` signed for an account and was replaced. An account's own
+/// first key is not listed here: [`present_key`] says that it was.
+pub async fn is_retired<V: ChainVerifier + ?Sized>(
+    verifier: &V,
+    key: &[u8; 32],
+) -> Result<bool, ChainError> {
+    Ok(verifier
+        .read_storage_finalized(&map_storage_key("Keys", "RetiredKeys", key))
+        .await?
+        .is_some())
+}
+
+/// A key an account rotated away from, and the block at which it did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PastKey {
+    pub key: [u8; 32],
+    pub replaced_at: u64,
+}
+
+/// The keys `account` rotated away from less than `window` blocks before
+/// `finalized`, the latest first and at most `limit`, from `Keys::KeyHistory`.
+/// An entry that is missing or does not decode is an error, never a key that
+/// was not replaced.
+pub async fn replaced_keys<V: ChainVerifier + ?Sized>(
+    verifier: &V,
+    account: &[u8; 32],
+    finalized: u64,
+    window: u64,
+    limit: usize,
+) -> Result<Vec<PastKey>, ChainError> {
+    let rotations = u32::try_from(rotations_of(verifier, account).await?)
+        .map_err(|_| ChainError::Source("Keys.Rotations is not a u32".to_owned()))?;
+    let mut replaced = Vec::new();
+    for rotation in (0..rotations).rev() {
+        if replaced.len() == limit {
+            break;
+        }
+        let bytes = verifier
+            .read_storage_finalized(&key_history_storage_key(account, rotation))
+            .await?
+            .ok_or_else(|| ChainError::Source("Keys.KeyHistory has no entry".to_owned()))?;
+        // `key`, `from`, `to`.
+        if bytes.len() != 40 {
+            return Err(ChainError::Source(
+                "Keys.KeyHistory is not a past key".to_owned(),
+            ));
+        }
+        let mut key = [0; 32];
+        key.copy_from_slice(&bytes[..32]);
+        let mut to = [0; 4];
+        to.copy_from_slice(&bytes[36..]);
+        let replaced_at = u64::from(u32::from_le_bytes(to));
+        // The earlier ones were replaced earlier still.
+        if finalized >= replaced_at.saturating_add(window) {
+            break;
+        }
+        replaced.push(PastKey { key, replaced_at });
+    }
+    Ok(replaced)
+}
+
+/// `Keys::KeyHistory[account][rotation]` (`Blake2_128Concat`, then
+/// `Twox64Concat`), as Go's `keyHistoryStorageKey` builds it.
+pub fn key_history_storage_key(account: &[u8; 32], rotation: u32) -> Vec<u8> {
+    let index = rotation.to_le_bytes();
+    let mut key = map_storage_key("Keys", "KeyHistory", account);
+    key.extend_from_slice(&twox_hash::XxHash64::oneshot(0, &index).to_le_bytes());
+    key.extend_from_slice(&index);
+    key
+}
+
 /// `Keys::Rotations[account]` at the finalized head: how many times the account has rotated, 0 before the first.
 /// The key in force for `account` and its rotation counter, read at one finalized head: the head is read before
 /// and after the two reads, and the reads are kept only when the head did not move. Three tries.
@@ -366,6 +454,71 @@ mod tests {
     /// The default key path is `identity.key`, with no directory part, so the marker's parent is empty. The
     /// directory sync must then use the current directory. It opened "" and failed with "No such file or
     /// directory" after the rotation had landed, which left the Agent between two keys.
+    /// The same bytes as Go's `keyHistoryStorageKey` for that account and
+    /// rotation.
+    #[test]
+    fn the_history_key_is_the_one_go_builds() {
+        assert_eq!(
+            hex::encode(key_history_storage_key(&[7; 32], 3)),
+            "9f99a2ce711f3a31b2fc05604c93f17984e48c126dfa2f70b2e8f24fdc7ee797\
+             ddd6249d8a7334cf5ea37d21811e66710707070707070707070707070707070707070707070707070707070707070707\
+             bfb27f1eaef06bb903000000"
+        );
+    }
+
+    #[tokio::test]
+    async fn replaced_keys_are_the_ones_of_the_window_the_latest_first() {
+        let chain = TestChain::new();
+        let account = [1; 32];
+        let entry = |key: u8, to: u32| {
+            let mut bytes = vec![key; 32];
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&to.to_le_bytes());
+            bytes
+        };
+        let set = |key: Vec<u8>, value: Vec<u8>| {
+            chain.storage.lock().unwrap().insert(key, value);
+        };
+        assert!(replaced_keys(&chain, &account, 100, 50, 4)
+            .await
+            .unwrap()
+            .is_empty());
+        set(
+            map_storage_key("Keys", "Rotations", &account),
+            3u32.to_le_bytes().to_vec(),
+        );
+        set(key_history_storage_key(&account, 0), entry(1, 10));
+        set(key_history_storage_key(&account, 1), entry(2, 60));
+        set(key_history_storage_key(&account, 2), entry(3, 90));
+        let past = |key: u8, replaced_at| PastKey {
+            key: [key; 32],
+            replaced_at,
+        };
+        assert_eq!(
+            replaced_keys(&chain, &account, 100, 50, 4).await.unwrap(),
+            vec![past(3, 90), past(2, 60)]
+        );
+        // The window of the key replaced at 60 ends at 110.
+        assert_eq!(
+            replaced_keys(&chain, &account, 110, 50, 4).await.unwrap(),
+            vec![past(3, 90)]
+        );
+        assert_eq!(
+            replaced_keys(&chain, &account, 100, 1_000, 2)
+                .await
+                .unwrap(),
+            vec![past(3, 90), past(2, 60)]
+        );
+        set(key_history_storage_key(&account, 2), vec![3; 36]);
+        assert!(replaced_keys(&chain, &account, 100, 50, 4).await.is_err());
+        chain
+            .storage
+            .lock()
+            .unwrap()
+            .remove(&key_history_storage_key(&account, 2));
+        assert!(replaced_keys(&chain, &account, 100, 50, 4).await.is_err());
+    }
+
     #[test]
     fn a_marker_for_a_key_path_with_no_directory_part_is_written_and_cleared() {
         struct Removed(std::path::PathBuf);

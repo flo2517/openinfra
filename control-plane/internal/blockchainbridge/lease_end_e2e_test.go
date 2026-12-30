@@ -3,7 +3,7 @@
 package blockchainbridge
 
 // Ends a lease early for tests/e2e/suites/95-object-storage.sh: the provider
-// activates it and its custodial consumer completes it. It is a test because no
+// activates it and its consumer completes it. It is a test because no
 // command signs for a chosen provider.
 
 import (
@@ -24,7 +24,8 @@ import (
 const activateLeaseCall = 3
 
 // TestE2EEndLease ends lease E2E_LEASE: the provider of the 32-byte seed file
-// E2E_PROVIDER_SEED activates it, then the bridge of E2E_BRIDGE_KEY completes it.
+// E2E_PROVIDER_SEED activates it, then its consumer, whose PKCS#8 key is
+// E2E_BRIDGE_KEY, completes it.
 func TestE2EEndLease(t *testing.T) {
 	need := func(name string) string {
 		value := os.Getenv(name)
