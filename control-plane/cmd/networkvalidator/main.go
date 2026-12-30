@@ -79,7 +79,7 @@ func run(args []string) error {
 	if keyFile == "" {
 		return errors.New("VALIDATOR_SIGNER_KEY_FILE is required (a PKCS#8 PEM Ed25519 key, distinct from any Control Plane bridge or provider key)")
 	}
-	chain, err := blockchainbridge.NewRPCClient(rpcURL, &http.Client{})
+	chain, err := blockchainbridge.NewRPCClient(rpcURL, chainRPCHTTPClient())
 	if err != nil {
 		return fmt.Errorf("configure Substrate RPC client: %w", err)
 	}
@@ -476,3 +476,12 @@ func runLoop(chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Regi
 func usageError() error {
 	return errors.New("usage: networkvalidator <register <stake> | status | mailboxes <chain-spec.json> | request-exit | withdraw | run | dispute <provider-hex> <round> <dimension> | expire-dispute <provider-hex> <round> <dimension> | rotate-key <new-key.pem> | governance <propose-scheduling|propose-verify|vote|execute|show> | propose-upgrade | approve-upgrade | reject-proposal | execute-upgrade | apply-upgrade>")
 }
+
+// chainRPCHTTPClient is the validator's client for the Substrate RPC. The
+// timeout matters: without one, a connection that never answers blocks the
+// validator's chain call for as long as the connection stays open.
+func chainRPCHTTPClient() *http.Client {
+	return &http.Client{Timeout: chainRPCTimeout}
+}
+
+const chainRPCTimeout = 10 * time.Second
