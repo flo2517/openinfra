@@ -7,6 +7,7 @@ import { blake2AsHex } from '@polkadot/util-crypto';
 import { connect, PORT, K, W, send, state, log, until, find } from './lib.mjs';
 import { dump, readable, money, burned, itemNames, nameKey, report } from './check.mjs';
 import { spec } from './actions.mjs';
+import { before } from './life.mjs';
 const [wasm, tools] = process.argv.slice(2);
 let api = await connect();
 const from = spec(api);
@@ -49,6 +50,7 @@ const retry = async (what, fn, s = 200) =>
   });
 try {
   await refuseUnreadableProposals();
+  await before[Number(path.basename(wasm, '.wasm'))]?.(api);
   // A proposal nobody finishes: the upgrade makes it outdated.
   const left = find(
     await send(api, K.g4, api.tx.governance.propose(api.tx.escrow.setPaused(false))),

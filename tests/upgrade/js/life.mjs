@@ -25,6 +25,24 @@ import {
   round,
 } from './actions.mjs';
 
+// The first of the bad rounds of p3 becomes a breach once nobody can dispute the last one any more.
+async function breach(api, dimension) {
+  const r = state.get().badRounds;
+  const closed = (await api.query.networkValidator.rounds(K.p3.address, r[2], dimension)).unwrap().closedAt.toNumber();
+  await until('the dispute window', async () => (await height(api)) > closed + 301, 3000);
+  await send(api, K.any, api.tx.providerSlashing.recordBreach(K.p3.address, dimension, r[0]));
+}
+
+// What must be on the chain just before a version, beyond what fill.mjs leaves.
+export const before = {
+  async 48(api) {
+    await step('before 48: an appeal without a deposit is open', async () => {
+      await breach(api, DIM);
+      await act(api, 'p3', api.tx.providerSlashing.appealSlash(K.p3.address, DIM));
+    });
+  },
+};
+
 // What people do on the chain at each version. Old records are used, never only read.
 export const life = {
   async 39(api) {
@@ -396,6 +414,56 @@ export const life = {
       const lease = find(res, 'scheduling', 'WorkloadScheduled').data.leaseId;
       const cancelled = await send(api, K.t1, api.tx.scheduling.cancelUnstartedLease(lease));
       equal('its cancel', paid(cancelled), 6);
+    });
+  },
+  async 48(api) {
+    const slashing = api.tx.providerSlashing;
+    const reserved = async (name) => (await api.query.system.account(K[name].address)).data.reserved.toNumber();
+    const reject = async (dimension) =>
+      execute(api, await govern(api, 'the appeal fails', slashing.resolveSlashAppeal(K.p3.address, dimension, false)));
+    await step('48: the proposal of the version before goes', () =>
+      send(api, K.any, api.tx.governance.expire(state.get().left[47] ?? state.get().left[38])),
+    );
+    await step('48: an appeal opened before is ruled, with no deposit to lose', async () => {
+      const [stake, free0] = [await bond(api, 'p3'), await free(api, 'p3')];
+      await send(api, K.any, slashing.executeSlash(K.p3.address, DIM), {
+        expect: 'providerSlashing.UnexpectedSlashState',
+      });
+      await reject(DIM);
+      equal('penalty', stake - (await bond(api, 'p3')), 150);
+      equal('its free balance', await free(api, 'p3'), free0);
+    });
+    await step('48: an appeal holds 100, burned when it fails', async () => {
+      await breach(api, 'Reliability');
+      const was = await reserved('p3');
+      await act(api, 'p3', slashing.appealSlash(K.p3.address, 'Reliability'));
+      equal('held', (await reserved('p3')) - was, 100);
+      const stake = await bond(api, 'p3');
+      await reject('Reliability');
+      equal('penalty', stake - (await bond(api, 'p3')), 150);
+      equal('reserved less', was - (await reserved('p3')), 150);
+      equal('deposits left', (await api.query.providerSlashing.appealDeposits.entries()).length, 0);
+    });
+    await step('48: an offer below what is reserved keeps its provider in the list', async () => {
+      const who = providerName('long2');
+      const address = K[who].address;
+      const listed = async () => (await api.query.scheduling.schedulableProviders()).map(String).includes(address);
+      const offer = (await api.query.resourceMarket.offers(address)).unwrap();
+      equal('listed', await listed(), true);
+      await act(api, who, api.tx.resourceMarket.announceOffer(1, 1, 1, 'docker'));
+      equal('listed with a small offer', await listed(), true);
+      await act(api, who, api.tx.resourceMarket.announceOffer(offer.cpu, offer.ram, offer.storage, 'docker'));
+    });
+    await step('48: a new bond counts from now on, a lease has a price', async () => {
+      const last = async () => (await api.query.providerSlashing.lastSlashedRound.entries()).length;
+      const marks = await last();
+      await send(api, K.any, api.tx.providerRegistry.registerProvider(K.any.publicKey));
+      await send(api, K.any, api.tx.providerRegistry.bondStake(1000));
+      equal('dimensions marked', (await last()) - marks, 5);
+      const res = await send(api, K.t1, api.tx.lease.createLease(79, K.p1.address, h('small3'), 200000));
+      const fee = find(res, 'transactionPayment', 'TransactionFeePaid').data.actualFee.toNumber();
+      log(`  a lease costs ${fee}`);
+      await act(api, 't1', api.tx.lease.closeUnstartedLease(79));
     });
   },
 };
