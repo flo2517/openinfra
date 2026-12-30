@@ -145,8 +145,8 @@ Status: Proposed. No code lands before it is accepted. It answers the question t
 the rule of ADR-046 §3: state that stays in storage needs a refundable deposit.
 
 1. **The deposit.** `register` holds 10 units from the owner's free balance, under a hold reason of the pallet's own. It is the
-   amount the other deposits of ADR-046 §3 start from (an order, an encryption key, a member of a private network). Without the balance the call is refused
-   (`InsufficientFreeBalance`). `update_commitment` and `retire` hold nothing more.
+   amount the other deposits of ADR-046 §3 start from (an order, an encryption key, a member of a private network). Without the
+   balance the call is refused (`InsufficientFreeBalance`). `update_commitment` and `retire` hold nothing more.
 2. **Getting it back.** A new call, `remove` (index 3), is for the owner of a retired queue. It deletes the record, gives the deposit back
    and frees one of the owner's 64 places. An active queue is refused (`NotRetired`): it has to be retired first.
 3. **What stays readable.** R-Q2 kept a retired record for good. It now stays until its owner removes it, and the events
@@ -156,12 +156,13 @@ the rule of ADR-046 §3: state that stays in storage needs a refundable deposit.
 5. **Queues registered before.** They hold no deposit, and removing one gives nothing back. Nobody is charged by the upgrade.
 6. **Cost of filling the registry.** One owner can lock 640 units at most, and each further record needs another account and 10 more units
    for as long as the record is there. Today it costs the transaction fee once.
-7. **The version.** One runtime version of its own, with a new `transaction_version` for the new call. `tenantctl queue create` says that
-   the 10 units are held and come back, and `tenantctl queue remove` sends the new call.
+7. **A key change.** The deposit is held on the owner's account, which a key change does not move (ADR-049 Amendment 6). The new key
+   signs `remove` for that account, and the deposit comes back to it.
+8. **The version.** One runtime version of its own, with a new `transaction_version` for the new call. `tenantctl queue create` shows,
+   before it signs, that 10 units are held and when they come back, and `tenantctl queue remove` sends the new call.
 
 Tests required: the deposit is held, and refused without the balance; `remove` gives back exactly what was held, frees the place, and is
 refused to anyone but the owner and on an active queue; the same id can be registered again after it, at version 1; a record without a
-deposit is removed and gives nothing; the node ends an admission when the record is gone.
+deposit is removed and gives nothing; an owner that changed its key gets the deposit back; the node ends an admission when the record is gone.
 
-**Decision asked for:** the rule, and its amount. 10 units is recommended. A lower one makes a record nearly free for good, a higher one
-weighs on a customer with many small queues.
+The amount is a runtime constant: a later version can change it, and `remove` then still gives back what was held.
