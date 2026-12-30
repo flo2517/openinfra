@@ -43,14 +43,14 @@ func TestQueueConsumerKeyWritesPrivateAndPrintsPublic(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !tenantkeystore.IsEncrypted(priv) {
-		t.Fatal("the private key is not sealed under a passphrase (CR30-32)")
+		t.Fatal("the private key is not sealed under a passphrase")
 	}
 	if strings.Contains(stdout.String(), hex.EncodeToString(priv)) {
 		t.Fatal("the private key was printed")
 	}
 }
 
-// CR30-32: the consumer's private key is sealed like the wallet, and opens with its passphrase.
+// the consumer's private key is sealed like the wallet, and opens with its passphrase.
 func TestConsumerKeyIsSealedAndOpensWithItsPassphrase(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "consumer.priv")
 	usePassphrase(t, "a passphrase\na passphrase\n")

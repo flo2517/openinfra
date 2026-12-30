@@ -10,7 +10,7 @@ import (
 )
 
 // The tenant secrets root (TSR) is a long-lived secret, like the wallet seed,
-// so its file is sealed under a passphrase (CR30-32). A file written before
+// so its file is sealed under a passphrase. A file written before
 // that is a plain 32-byte seed: it keeps working, and it is sealed in place at
 // its next use on a terminal. Without a terminal it stays as it is, with a
 // warning, because no prompt may read a script's stdin.

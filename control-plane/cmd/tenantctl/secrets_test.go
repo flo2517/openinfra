@@ -121,7 +121,7 @@ func TestReadSecretFlags(t *testing.T) {
 	}
 }
 
-// CR30-32: a secrets root written before the change is a plain seed. It still
+// a secrets root written before the change is a plain seed. It still
 // opens, and without a terminal it is not sealed here.
 func TestLegacySecretsRootStillOpens(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "tsr.key")

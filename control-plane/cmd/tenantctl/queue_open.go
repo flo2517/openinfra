@@ -88,7 +88,7 @@ func readPinnedProducerKey(path string) ([]byte, error) {
 
 // readConsumerPrivateKey reads the consumer's hybrid private key. The file is
 // normally sealed under a passphrase (queue consumer-key). A plain-hex key from
-// before CR30-32 still opens; on a terminal it is sealed in place at this use,
+// before this change still opens; on a terminal it is sealed in place at this use,
 // and otherwise it stays as it is, with a warning.
 func readConsumerPrivateKey(path string) (*hybridkem.PrivateKey, error) {
 	info, err := os.Stat(path)
