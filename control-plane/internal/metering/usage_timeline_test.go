@@ -39,30 +39,31 @@ func TestPeriodsOfNeverShowsAZeroOrAnInventedFigure(t *testing.T) {
 	before := span{0, 5, StatusUnavailable}
 	measured := span{5, 55, StatusMeasured}
 
-	check("read lately", periodsOf(running, rows, nil, true, at(100)), before, measured)
-	check("two readings missed", periodsOf(running, rows, nil, true, at(156)),
+	check("read lately", periodsOf(running, rows, nil, true, false, at(100)), before, measured)
+	check("two readings missed", periodsOf(running, rows, nil, true, false, at(156)),
 		before, measured, span{55, 156, StatusUnavailable})
-	check("never read", periodsOf(running, nil, nil, true, at(101)), span{0, 101, StatusUnavailable})
-	check("stopped, final statement awaited", periodsOf(stopped, rows, nil, true, at(100)), before, measured)
-	check("stopped, no final statement came", periodsOf(stopped, rows, nil, true, at(131)),
+	check("never read", periodsOf(running, nil, nil, true, false, at(101)), span{0, 101, StatusUnavailable})
+	check("stopped, final statement awaited", periodsOf(stopped, rows, nil, true, false, at(100)), before, measured)
+	check("stopped, final statement still asked for", periodsOf(stopped, rows, nil, true, true, at(500)), before, measured)
+	check("stopped, no final statement came", periodsOf(stopped, rows, nil, true, false, at(131)),
 		before, measured, span{55, 70, StatusUnavailable})
 	// The final statement of a container that is gone adds nothing: the time since the last reading was not read.
 	closing := append(rows[:2:2], statementRow{sequence: 3, previous: pointer(at(55)), at: at(72)})
-	check("final statement with nothing read", periodsOf(stopped, closing, nil, true, at(500)),
+	check("final statement with nothing read", periodsOf(stopped, closing, nil, true, false, at(500)),
 		before, measured, span{55, 70, StatusUnavailable})
-	check("a page that is not the last", periodsOf(running, rows, nil, false, at(900)), before, measured)
-	check("never ran", periodsOf(nil, nil, nil, true, at(900)))
+	check("a page that is not the last", periodsOf(running, rows, nil, false, false, at(900)), before, measured)
+	check("never ran", periodsOf(nil, nil, nil, true, false, at(900)))
 
 	// An Agent with a late clock: the statement is dated before the one it follows.
 	late := append(rows[:2:2], statementRow{sequence: 3, previous: pointer(at(55)), at: at(52), cpu: 1, invoiceLineID: "line"})
-	check("dated before the previous one", periodsOf(running, late, nil, false, at(100)),
+	check("dated before the previous one", periodsOf(running, late, nil, false, false, at(100)),
 		before, measured, span{55, 55, StatusMeasured})
 
 	// Read after it was marked failed: the measured span keeps its end.
-	check("read after the failure", periodsOf([]Run{{From: at(0), To: at(20)}}, rows, nil, true, at(900)), before, measured)
+	check("read after the failure", periodsOf([]Run{{From: at(0), To: at(20)}}, rows, nil, true, false, at(900)), before, measured)
 	// Waiting before it ran, and the time between two runs, are not usage that was not read.
 	twice := []Run{{From: at(30), To: at(70)}, {From: at(200)}}
-	check("two runs", periodsOf(twice, []statementRow{{sequence: 1, at: at(40)}}, nil, true, at(400)),
+	check("two runs", periodsOf(twice, []statementRow{{sequence: 1, at: at(40)}}, nil, true, false, at(400)),
 		span{30, 40, StatusUnavailable}, span{40, 70, StatusUnavailable}, span{200, 400, StatusUnavailable})
 }
 
