@@ -341,7 +341,7 @@ for n in 1 2 3; do
   sleep 40
 done
 tenantctl_open queue receive "${recv[@]}" >/dev/null 2>&1 || true
-dead="$("$tenantctl" queue dead-letters "${recv[@]}" 2>/dev/null)" || fail "dead-letters read failed"
+dead="$(tenantctl_open queue dead-letters "${recv[@]}" 2>/dev/null)" || fail "dead-letters read failed"
 grep -q "$(b64 'order #3')" <<<"$dead" || fail "message 3 is not dead-lettered: $dead"
 log "dead-letter: ok"
 # 5a. the consumer settles the dead letter explicitly (ADR-060 Amendment 7): a

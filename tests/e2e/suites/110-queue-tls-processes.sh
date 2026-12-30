@@ -434,7 +434,7 @@ drain_as() { # label wallet private-file expected-text: read until the expected 
     seq="$(sed -n 's/.*--skip-unopened --sequence \([0-9]*\) --entry-hash \([0-9a-f]*\).*/\1/p' "$work/$label.err" | tail -1)"
     hash="$(sed -n 's/.*--skip-unopened --sequence \([0-9]*\) --entry-hash \([0-9a-f]*\).*/\2/p' "$work/$label.err" | tail -1)"
     [[ -n "$seq" && -n "$hash" ]] || fail "$label: receive neither opened nor named an unopened entry: $(cat "$work/$label.err")"
-    "$tenantctl" queue ack --wallet "$wallet" --genesis-hex "$genesis_hex" --producer-hex "$producer_short" \
+    tenantctl_open queue ack --wallet "$wallet" --genesis-hex "$genesis_hex" --producer-hex "$producer_short" \
       --bundle "$BUNDLE_CUR" --chain-rpc "$chain" --replicas-file "$work/replicas.json" \
       --queue-id-hex "$queue_id" --sequence "$seq" --entry-hash "$hash" --skip-unopened \
       --consumer-private-file "$priv" --producer-pub-file "$producer_pub" >"$work/$label-skip.out" 2>&1 \

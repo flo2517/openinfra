@@ -27,7 +27,7 @@ the chain moves to the next version, and each provider must restart its node wit
 - A removed reader keeps the private key it read with. For the messages sent from now on, the owner makes a new key
   (`tenantctl queue consumer-key`) and gives it to the readers that stay and to the writers. `consumer-key` writes the
   private key sealed under a passphrase, the same as the wallet: you are prompted for it twice, or on a piped stdin
-  it takes two lines. Every `queue open --consumer-private-file` asks for the passphrase again, and a key cannot be
+  it takes two lines. Every command with `--consumer-private-file` asks for the passphrase again, and a key cannot be
   recovered without it: there is no recovery phrase for a consumer key.
 - After a list change, each writer's first send at the new version must add `--first-send`. Without it the send is refused
   by name, and nothing is sent. Only that first send needs it; later sends need nothing. A writer whose pin file was lost is
