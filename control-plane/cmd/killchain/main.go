@@ -15,6 +15,8 @@
 //	release-payout K7: submit release_payout(lease) once the dispute window is over
 //	payout         K7: print a lease's finalized payout: block, amount, protocol fee in
 //	               it, and what the provider's balance gained in that block
+//	provider-state print a provider's finalized status and bond, and its account's next nonce
+//	provider-unbond submit request_unbond as the provider whose raw 32-byte identity key is -identity
 //	fetch-usage    K7: fetch the provider-signed summary from its Agent over mTLS
 //	               (no Control Plane in the path) and write it as settle-escrow JSON
 //
@@ -54,7 +56,7 @@ func main() {
 
 func run(ctx context.Context, args []string, out *os.File) (int, error) {
 	if len(args) == 0 {
-		return 1, errors.New("usage: killchain {round|reputation|reward|processed-lease|settle-reward|escrow-state|escrow-charged|settle-escrow|release-payout|payout} [flags]")
+		return 1, errors.New("usage: killchain {round|reputation|reward|processed-lease|settle-reward|escrow-state|escrow-charged|settle-escrow|release-payout|payout|provider-state|provider-unbond|fetch-usage} [flags]")
 	}
 	cmd, rest := args[0], args[1:]
 	flags := flag.NewFlagSet(cmd, flag.ContinueOnError)
@@ -65,6 +67,7 @@ func run(ctx context.Context, args []string, out *os.File) (int, error) {
 	lease := flags.Uint64("lease", 0, "lease id")
 	fromBlock := flags.Uint64("from-block", 0, "payout: first block to look in")
 	keyFile := flags.String("key", "", "PKCS#8 PEM of the account that signs the submitted extrinsic")
+	identityFile := flags.String("identity", "", "provider-unbond: the provider's identity.key file")
 	summaryFile := flags.String("summary", "", "JSON file with the provider-signed metering summary")
 	agentEndpoint := flags.String("agent", "", "fetch-usage: Agent gRPC endpoint, host:port")
 	workload := flags.String("workload", "", "fetch-usage: workload id")
@@ -85,6 +88,45 @@ func run(ctx context.Context, args []string, out *os.File) (int, error) {
 	}
 
 	switch cmd {
+	case "provider-state":
+		// Suite 118 compares two of these lines: the same line means that the provider sent nothing in between.
+		id, err := parseAccount(*provider)
+		if err != nil {
+			return 1, err
+		}
+		state, found, err := blockchainbridge.ReadProviderState(ctx, rpc, id)
+		if err != nil {
+			return 1, err
+		}
+		if !found {
+			fmt.Fprintln(out, "not registered")
+			return exitNotYet, nil
+		}
+		fmt.Fprintln(out, state)
+		return 0, nil
+
+	case "provider-unbond":
+		seed, err := os.ReadFile(*identityFile)
+		if err != nil {
+			return 1, err
+		}
+		registrar, err := blockchainbridge.NewRegistrarFromSeed(rpc, seed)
+		if err != nil {
+			return 1, err
+		}
+		ctx, cancel := context.WithTimeout(ctx, submitWaitTimeout)
+		defer cancel()
+		// A key put in force by a rotation signs for the provider's account.
+		if err := registrar.ResolveIdentity(ctx); err != nil {
+			return 1, err
+		}
+		included, err := registrar.SubmitCallAndWait(ctx, blockchainbridge.EncodeRequestUnbondCall())
+		if err != nil {
+			return 1, err
+		}
+		fmt.Fprintf(out, "request_unbond included in block %d\n", included.Block)
+		return 0, nil
+
 	case "round":
 		id, err := parseAccount(*provider)
 		if err != nil {

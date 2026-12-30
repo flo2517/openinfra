@@ -25,9 +25,8 @@
 #      new lease is charged, and the Agent's signed usage for the new workload is worth
 #      a charge (the same reading as suite 70's row 1).
 #
-# Not yet in this suite: the logs of a lease read back, and an Agent off longer than
-# its certificate's life coming back (that needs a short certificate life for this
-# test only, which the Control Plane does not have yet).
+# Elsewhere: the logs of a lease read back under both keys (suite 107, row 5), and a rotated Agent
+# that comes back after its certificate has run out (suite 118).
 #
 # Precondition: the full Compose stack is up (`make dev-up`). About 25 minutes.
 set -euo pipefail
