@@ -12,7 +12,7 @@ in-browser light client. It signs nothing and holds no key material.
 Not yet done (later slices or release steps):
 
 - The offer catalogue and provider views need SCALE decoding of `pallet-resource-market` storage. They are not in this slice.
-- Not wired into CI. `npm test` runs the pure tests and the sink guard.
+- CI runs `npm test` in the `console` job of `.github/workflows/ci.yml` (the pure tests and the sink guard).
 
 Run tests: `npm ci && npm test`.
 
