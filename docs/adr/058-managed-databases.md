@@ -583,3 +583,31 @@ Corrections, in one place:
 6. Attach rules for the Agent (required before the attach is enabled): only the database's server container is attached, and only after its first start is complete; never the init, backup or probe container of the same lease. The attach is repeated after each restart. The attach is refused if the tenant network's subnet overlaps the mesh's address range (10.254.0.0/27).
 
 Not decided here: point 2's reach is the owner's to accept. Before the attach is enabled, the access rules name the tenant network's own subnet instead of samenet, so the backup role is not open on every interface.
+
+## Amendment 7: a database is confirmed when it first starts (Proposed)
+
+Refs the managed-database lease rules of ADR-045 Amendments 7 and 11 and ADR-029 (escrow).
+
+### Rule
+
+1. A managed database's lease is confirmed on chain (`Created` to `Active`) only after the database has started successfully for the first time. Until then the lease stays `Created`.
+2. Placing the database's container, its volume and its secrets does not confirm the lease. A placement that never starts therefore never makes the lease `Active`.
+3. The escrow starts its clock at confirmation, as it does for any lease (ADR-029). A database whose first start never succeeds is closed as an unstarted lease, and the escrow owes the provider nothing for it.
+4. The Agent retries a setup that fails for a reason on its own side. It does not retry a setup that fails for a reason the customer caused (a wrong image, a refused name, a refused spec); that order ends with a clear reason.
+5. Each attempt is charged the order fee as before. The number of attempts is limited by that fee. The order ends by itself at its end time, as every lease does.
+6. This version adds no setup fee. A setup fee may be added later by its own amendment, with its own price.
+
+### Why
+
+A customer should pay only for a database that runs. Confirmation is the point where the escrow begins, so it belongs at the first successful start, not at placement.
+
+### Compatibility
+
+Workloads without a database block are unchanged. A database that was confirmed before this amendment is not affected.
+
+### Tests required
+
+- A placement that fails before its first start leaves the lease `Created` and the escrow unstarted.
+- A first start that succeeds confirms the lease exactly once.
+- A setup that fails for the customer's reason is not retried and the order ends with the reason.
+- The order ends at its end time without a further attempt.
