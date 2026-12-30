@@ -167,7 +167,7 @@ Accepted by the repository owner on 2026-12-26 (the owner's yes to this correcti
   veth lookup went through the container's `/proc`, which an Agent that is not root may not read. The
   bytes are the same: both ends of a veth pair count the same traffic. An answer without `eth0` is no
   reading, never zero. A VM's counters still come from its tap device.
-- **§3, direction of the limit.** The egress limit is **not enforced** until this is fixed. `tbf` on
+- **§3, direction of the limit.** As first built, with `tbf` alone, the egress limit is **not enforced** (a policer now does it): `tbf` on
   the root of the host-side interface shapes what the host transmits, which is what the workload
   receives. What the workload sends is not limited.
 
