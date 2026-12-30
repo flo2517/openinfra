@@ -207,13 +207,15 @@ func NewSNIListener(cfg SNIConfig) (*SNIListener, error) {
 }
 
 // checkOpenFiles refuses a process whose open-file limit cannot hold every live connection
-// (client and backend) of all its listeners and every hello in flight, with a margin.
+// (client and backend) of all its listeners, every hello in flight and every connection of its
+// intakes, with a margin.
 func checkOpenFiles(limit uint64, cfg SNIConfig) error {
 	conns := cfg.MaxConns + cfg.OtherConns
-	need := uint64(2*conns + cfg.MaxHellos + openFilesMargin)
+	intakes := intakeListeners * intakeMaxConns
+	need := uint64(2*conns + cfg.MaxHellos + intakes + openFilesMargin)
 	if limit < need {
-		return fmt.Errorf("%w: the limit is %d, the gateway needs %d (2 x %d connections + %d hellos + %d)",
-			ErrOpenFileLimit, limit, need, conns, cfg.MaxHellos, openFilesMargin)
+		return fmt.Errorf("%w: the limit is %d, the gateway needs %d (2 x %d connections + %d hellos + %d on the intakes + %d)",
+			ErrOpenFileLimit, limit, need, conns, cfg.MaxHellos, intakes, openFilesMargin)
 	}
 	return nil
 }
