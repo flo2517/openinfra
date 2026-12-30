@@ -1463,7 +1463,7 @@ mod caller_tests {
         }
     }
 
-    /// CR30-17 / DR5: a signed pin that does not hash the certificate is refused before anything is created.
+    /// DR5: a signed pin that does not hash the certificate is refused before anything is created.
     #[tokio::test]
     async fn a_pin_that_does_not_match_the_certificate_creates_nothing() {
         let engine = FakeEngine::default();

@@ -228,7 +228,7 @@ pub async fn place_with_material(
     gate(path, Some(block))?;
     let key = database_key(&tenant, lease_id);
     let mut spec = spec_from_block(block, key, path.container_bytes)?;
-    // DR5 (CR30-17): the signed pin, the certificate and the key are checked on every placement,
+    // DR5: the signed pin, the certificate and the key are checked on every placement,
     // before anything is created. A missing secret is a refusal, never a skipped check.
     let server_cert = material
         .iter()
