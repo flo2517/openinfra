@@ -130,24 +130,55 @@ pub async fn plan(
     // Gateways whose slot withdrew: their line is removed whether it is on record or not.
     let mut gone = std::collections::BTreeSet::new();
     let mut sets: Vec<Box<RelayLine>> = Vec::new();
+    // A line ends with the period of the key that opened it (ADR-044 Amendment 10), whatever the
+    // mailboxes serve. A line with no record was opened under the account's own key. Without a
+    // readable key-change record, no line ends on it.
+    if let Some(open) = &fetch.open_keys {
+        for slot in before.keys() {
+            let opener = floors.opener(lease, *slot).unwrap_or(fetch.consumer);
+            if opener != fetch.signer && !open.contains(&opener) {
+                after.remove(slot);
+                if let Err(e) = floors.clear_opener(lease, *slot) {
+                    out.refused.push(format!("slot {slot}: {e}"));
+                }
+                out.refused.push(format!(
+                    "slot {slot}: the key that opened its line has no period now; the line ends"
+                ));
+            }
+        }
+    }
+    // The key in force first, then the replaced keys whose period is open.
+    let mut signers = vec![fetch.signer];
+    signers.extend(fetch.open_keys.iter().flatten().copied());
     for (i, frame) in fetch.frames.iter().enumerate() {
         let Some(frame) = frame else { continue };
         let slot = i as u8;
-        let ds = match read_slot_with_keys(
-            frame,
-            crate::ingress_slots::Signing {
-                account: fetch.consumer,
-                signer: fetch.signer,
-            },
-            &fetch.genesis,
-            lease,
-            slot,
-            now,
-            head_block,
-            private_key,
-            previous,
-            floors,
-        ) {
+        let mut read = Err(crate::ingress_slots::SlotError::BadSignature);
+        let mut used = fetch.signer;
+        for key in &signers {
+            let attempt = read_slot_with_keys(
+                frame,
+                crate::ingress_slots::Signing {
+                    account: fetch.consumer,
+                    signer: *key,
+                },
+                &fetch.genesis,
+                lease,
+                slot,
+                now,
+                head_block,
+                private_key,
+                previous,
+                floors,
+            );
+            if matches!(attempt, Err(crate::ingress_slots::SlotError::BadSignature)) {
+                continue;
+            }
+            read = attempt;
+            used = *key;
+            break;
+        }
+        let ds = match read {
             Err(e) => {
                 out.refused.push(format!("slot {slot}: {e}"));
                 continue;
@@ -244,6 +275,13 @@ pub async fn plan(
             Some(&container),
         ) {
             Ok(line) => {
+                // The key that opened the line is recorded with it, so the line ends with that key's period.
+                if let Err(e) = floors.set_opener(lease, slot, used) {
+                    forget(&mut after, &gw);
+                    sets.retain(|line| line.gateway != gw);
+                    out.refused.push(format!("slot {slot}: {e}"));
+                    continue;
+                }
                 // A gateway in two slots: the later revision is the one the floors let through.
                 forget(&mut after, &gw);
                 after.insert(slot, gw);
@@ -516,6 +554,7 @@ mod tests {
             genesis: d.genesis,
             consumer: d.account,
             signer: d.account,
+            open_keys: Some(Vec::new()),
             frames: [Some(frame), None, None, None],
         };
         // Pass one: the registry is down. Nothing is sent, and the frame's floor has moved.
@@ -569,6 +608,7 @@ mod tests {
                 genesis: d.genesis,
                 consumer: d.account,
                 signer: d.account,
+                open_keys: Some(Vec::new()),
                 frames,
             };
             let input = PassInput {
@@ -622,8 +662,87 @@ mod tests {
             genesis: [0; 32],
             consumer: [0; 32],
             signer: [0; 32],
+            open_keys: Some(Vec::new()),
             frames: [Some(frame), None, None, None],
         }
+    }
+
+    /// Plans one pass for a lease whose line was opened under the account's own key, with the given
+    /// key in force and open periods, and no frame served.
+    async fn pass_after_a_change(
+        open_keys: Option<Vec<[u8; 32]>>,
+        signer: [u8; 32],
+        frame: Option<Vec<u8>>,
+        d: &agent_core::gateway_ingress::IngressDeclaration,
+        private: &PrivateKey,
+    ) -> (SlotPlan, SlotFloors) {
+        let fetch = IngressSlotFetch {
+            genesis: d.genesis,
+            consumer: d.account,
+            signer,
+            open_keys,
+            frames: [frame, None, None, None],
+        };
+        let mut floors = aw3_floors();
+        let mut ports = fresh_ports();
+        ports
+            .record_lines(d.lease, SlotLines::from([(0, d.gateway)]))
+            .unwrap();
+        let got = plan(
+            &fetch,
+            d.lease,
+            [3; 32],
+            1_000,
+            100,
+            private,
+            &[],
+            &mut floors,
+            "203.0.113.7",
+            &mut ports,
+            &Registry(Ok(Some(entry()))),
+            &Fixed(Some(container())),
+        )
+        .await;
+        (got, floors)
+    }
+
+    #[tokio::test]
+    async fn a_line_under_a_key_with_no_period_ends_with_that_period() {
+        let (d, _frame, private) = crate::ingress_slots::tests::sealed_frame(4_000_000_000);
+        let (got, _) = pass_after_a_change(Some(Vec::new()), [0x77; 32], None, &d, &private).await;
+        assert_eq!(
+            got.actions,
+            vec![RelayAction::Remove {
+                lease: d.lease,
+                gateway: d.gateway
+            }],
+            "{:?}",
+            got.refused
+        );
+    }
+
+    #[tokio::test]
+    async fn a_line_under_an_open_period_is_kept() {
+        let (d, _frame, private) = crate::ingress_slots::tests::sealed_frame(4_000_000_000);
+        let (got, _) =
+            pass_after_a_change(Some(vec![d.account]), [0x77; 32], None, &d, &private).await;
+        assert!(got.actions.is_empty(), "{:?}", got.actions);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_key_change_record_ends_no_line() {
+        let (d, _frame, private) = crate::ingress_slots::tests::sealed_frame(4_000_000_000);
+        let (got, _) = pass_after_a_change(None, [0x77; 32], None, &d, &private).await;
+        assert!(got.actions.is_empty(), "{:?}", got.actions);
+    }
+
+    #[tokio::test]
+    async fn a_frame_under_an_open_replaced_key_declares_and_records_that_key() {
+        let (d, frame, private) = crate::ingress_slots::tests::sealed_frame(4_000_000_000);
+        let (got, floors) =
+            pass_after_a_change(Some(vec![d.account]), [0x77; 32], Some(frame), &d, &private).await;
+        assert_eq!(got.lines.get(&0), Some(&d.gateway), "{:?}", got.refused);
+        assert_eq!(floors.opener(d.lease, 0), Some(d.account));
     }
 
     #[tokio::test]
@@ -871,6 +990,7 @@ mod tests {
             genesis: d.genesis,
             consumer: d.account,
             signer: d.account,
+            open_keys: Some(Vec::new()),
             frames: [Some(frame), None, None, None],
         };
         let got = plan(
@@ -910,6 +1030,7 @@ mod tests {
             genesis: tenant.genesis,
             consumer: tenant.account(),
             signer: tenant.account(),
+            open_keys: Some(Vec::new()),
             frames: [
                 Some(tenant.frame(0, 1, a, 80)),
                 Some(tenant.frame(1, 1, b, 80)),
@@ -1028,6 +1149,7 @@ mod tests {
             genesis: [1; 32],
             consumer: [2; 32],
             signer: [2; 32],
+            open_keys: Some(Vec::new()),
             frames: [Some(vec![0u8; 100]), None, None, None],
         };
         let mut ports = fresh_ports();
@@ -1062,6 +1184,7 @@ mod tests {
             genesis: [1; 32],
             consumer: [2; 32],
             signer: [2; 32],
+            open_keys: Some(Vec::new()),
             frames: [None, None, None, None],
         };
         let mut ports = fresh_ports();

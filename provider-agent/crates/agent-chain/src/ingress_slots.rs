@@ -295,6 +295,16 @@ pub struct SlotFloors {
     gateways: BTreeMap<(u64, [u8; 32], [u8; 32]), u64>,
     legacy_slots: BTreeMap<(u64, u8), (u64, [u8; 32])>,
     legacy_gateways: BTreeMap<(u64, [u8; 32]), u64>,
+    /// The key whose frame opened each slot's line (ADR-044 Amendment 10): the line ends when that key's
+    /// period is closed. A line with no record was opened under the account's own key.
+    openers: BTreeMap<(u64, u8), [u8; 32]>,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+struct OpenerRow {
+    lease: u64,
+    slot: u8,
+    signer: String,
 }
 
 #[derive(Deserialize, serde::Serialize)]
@@ -321,6 +331,8 @@ struct GatewayRow {
 struct FloorFile {
     slots: Vec<SlotRow>,
     gateways: Vec<GatewayRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    openers: Vec<OpenerRow>,
 }
 
 /// How a slot's revision compares with its floor.
@@ -373,10 +385,17 @@ impl SlotFloors {
                 }
             }
         }
+        let mut openers = BTreeMap::new();
+        for r in file.openers {
+            let signer = fixed_hex::<32>(&r.signer)
+                .ok_or_else(|| SlotError::Floor("an opener is not 32 bytes".into()))?;
+            openers.insert((r.lease, r.slot), signer);
+        }
         Ok(Self {
             path: path.to_path_buf(),
             slots,
             gateways,
+            openers,
             legacy_slots,
             legacy_gateways,
         })
@@ -481,17 +500,20 @@ impl SlotFloors {
             self.gateways.len(),
             self.legacy_slots.len(),
             self.legacy_gateways.len(),
+            self.openers.len(),
         );
         self.slots.retain(|(lease, _, _), _| *lease != lease_id);
         self.gateways.retain(|(lease, _, _), _| *lease != lease_id);
         self.legacy_slots.retain(|(lease, _), _| *lease != lease_id);
         self.legacy_gateways
             .retain(|(lease, _), _| *lease != lease_id);
+        self.openers.retain(|(lease, _), _| *lease != lease_id);
         let after = (
             self.slots.len(),
             self.gateways.len(),
             self.legacy_slots.len(),
             self.legacy_gateways.len(),
+            self.openers.len(),
         );
         if before == after {
             return Ok(());
@@ -499,8 +521,43 @@ impl SlotFloors {
         self.save()
     }
 
+    /// The key whose frame opened the slot's line; None for a line with no record (the account's key).
+    pub fn opener(&self, lease_id: u64, slot: u8) -> Option<[u8; 32]> {
+        self.openers.get(&(lease_id, slot)).copied()
+    }
+
+    /// Records the key whose frame opened the slot's line, and saves it.
+    pub fn set_opener(
+        &mut self,
+        lease_id: u64,
+        slot: u8,
+        signer: [u8; 32],
+    ) -> Result<(), SlotError> {
+        if self.openers.insert((lease_id, slot), signer) == Some(signer) {
+            return Ok(());
+        }
+        self.save()
+    }
+
+    /// Forgets the slot's opener once its line is gone, and saves it.
+    pub fn clear_opener(&mut self, lease_id: u64, slot: u8) -> Result<(), SlotError> {
+        if self.openers.remove(&(lease_id, slot)).is_none() {
+            return Ok(());
+        }
+        self.save()
+    }
+
     fn save(&self) -> Result<(), SlotError> {
         let file = FloorFile {
+            openers: self
+                .openers
+                .iter()
+                .map(|((lease, slot), signer)| OpenerRow {
+                    lease: *lease,
+                    slot: *slot,
+                    signer: hex::encode(signer),
+                })
+                .collect(),
             slots: self
                 .slots
                 .iter()

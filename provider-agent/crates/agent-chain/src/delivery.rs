@@ -307,6 +307,9 @@ pub struct IngressSlotFetch {
     pub consumer: [u8; 32],
     /// The key in force for the consumer at the lease's head: the key that signs the frames (ADR-044 Amendment 10).
     pub signer: [u8; 32],
+    /// The replaced keys whose period is open now, or None when the key-change record could not be read
+    /// (then no line is ended on the record). A frame may be signed by the key in force or by one of these.
+    pub open_keys: Option<Vec<[u8; 32]>>,
     pub frames: [Option<Vec<u8>>; 4],
 }
 
@@ -929,6 +932,26 @@ impl SpecDelivery {
         {
             return Ok(None);
         }
+        // The replaced keys whose period is open at the finalized head (ADR-044 Amendment 10).
+        let open_keys: Option<Vec<[u8; 32]>> = match &self.key_changes {
+            None => Some(Vec::new()),
+            Some(store) => {
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let head = self.verifier.finalized_head().await?.number;
+                match store.observe(&view.consumer, &signer, head, now_secs) {
+                    Ok(open) => Some(open.iter().map(|c| c.old_key).collect()),
+                    Err(reason) => {
+                        warn!(lease_id, %reason, "key change record not read; no line is ended on it");
+                        None
+                    }
+                }
+            }
+        };
+        let mut signers = vec![signer];
+        signers.extend(open_keys.iter().flatten().copied());
         let candidates = self.channel.named_for(lease_id).await?;
         let mut newest: Vec<Option<(u64, Vec<u8>)>> =
             vec![None; crate::ingress_slots::SLOTS as usize];
@@ -964,12 +987,17 @@ impl SpecDelivery {
                     Fetch::Envelope(frame) => {
                         // RW6: a frame counts only once its signature checks out for this lease
                         // and slot; then the newest of the checked frames is kept.
-                        let revision = match crate::ingress_slots::verify_frame(
-                            &frame, &signer, &genesis, lease_id, slot,
-                        ) {
-                            Ok(f) => f.revision,
-                            Err(reason) => {
-                                warn!(lease_id, slot, locator = %base, %reason, "ingress slot frame refused; skipped");
+                        // Under the key in force, or under a replaced key whose period is open.
+                        let revision = match signers.iter().find_map(|key| {
+                            crate::ingress_slots::verify_frame(
+                                &frame, key, &genesis, lease_id, slot,
+                            )
+                            .ok()
+                            .map(|f| f.revision)
+                        }) {
+                            Some(revision) => revision,
+                            None => {
+                                warn!(lease_id, slot, locator = %base, "ingress slot frame refused; skipped");
                                 continue;
                             }
                         };
@@ -993,6 +1021,7 @@ impl SpecDelivery {
             genesis,
             consumer: view.consumer,
             signer,
+            open_keys,
             frames,
         }))
     }
