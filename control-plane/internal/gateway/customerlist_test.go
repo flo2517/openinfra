@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -88,6 +89,19 @@ func TestApplyingACustomerListMovesAndRemovesNames(t *testing.T) {
 	}
 }
 
+// replaceList writes the file the way an operator should: a new file renamed over the old one, so the
+// watcher never reads a half-written file (a truncated file is an empty, valid list).
+func replaceList(t *testing.T, path, text string) {
+	t.Helper()
+	tmp := path + ".new"
+	if err := os.WriteFile(tmp, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // The watcher applies a changed list without a restart, and keeps the list in force when the file is
 // bad or gone.
 func TestTheCustomerListIsReadAgainWithoutARestart(t *testing.T) {
@@ -113,7 +127,7 @@ func TestTheCustomerListIsReadAgainWithoutARestart(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	writeList(t, path, "shop.example.test "+filled(0x0c)+"\n")
+	replaceList(t, path, "shop.example.test "+filled(0x0c)+"\n")
 	time.Sleep(50 * time.Millisecond)
 	if _, ok := l.ownedNames()["shop.example.test"]; !ok {
 		t.Fatal("a bad list took the name down")
