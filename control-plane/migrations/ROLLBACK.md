@@ -560,3 +560,14 @@ BEGIN;
 DROP TABLE IF EXISTS metering_epoch;
 COMMIT;
 ```
+
+## 000048_final_statement_windows.sql
+
+Rolling back forgets how long the Control Plane has asked for each final statement. Roll the Control Plane back to a
+version from before this table in the same step: the later one cannot collect usage without it.
+
+```sql
+BEGIN;
+DROP TABLE IF EXISTS final_statement_windows;
+COMMIT;
+```

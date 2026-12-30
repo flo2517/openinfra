@@ -1418,6 +1418,11 @@ mod caller_tests {
                     .find(|f| f.name == crate::SERVER_CERT_NAME)
                     .unwrap()
                     .value = cert.pem().into_bytes();
+                files
+                    .iter_mut()
+                    .find(|f| f.name == crate::SERVER_KEY_NAME)
+                    .unwrap()
+                    .value = crate::ca::pkcs8_v1_pem(&key).expect("key pem").into_bytes();
                 let engine = FakeEngine::default();
                 let state = agent_core::local_state::LocalState::open(
                     std::env::temp_dir().join(format!("pgdb-name-{}", Uuid::new_v4())),
@@ -1428,7 +1433,10 @@ mod caller_tests {
                     &engine,
                     &store("name"),
                     &path_on(&state, &epochs, &policy),
-                    Some(&block()),
+                    Some(&DatabaseBlock {
+                        server_key: pin_of(&cert.pem().into_bytes()),
+                        ..block()
+                    }),
                     "lease-name",
                     Some(id),
                     LEASE_END,
@@ -1453,6 +1461,38 @@ mod caller_tests {
                 }
             }
         }
+    }
+
+    /// DR5: a signed pin that does not hash the certificate is refused before anything is created.
+    #[tokio::test]
+    async fn a_pin_that_does_not_match_the_certificate_creates_nothing() {
+        let engine = FakeEngine::default();
+        let state = agent_core::local_state::LocalState::open(
+            std::env::temp_dir().join(format!("pgdb-pin-{}", Uuid::new_v4())),
+        )
+        .unwrap();
+        let (epochs, policy) = (live_epoch(), policy_on());
+        let files = tenant_files();
+        let placed = crate::caller::place_with_material(
+            &engine,
+            &store("pin"),
+            &path_on(&state, &epochs, &policy),
+            Some(&DatabaseBlock {
+                server_key: vec![1u8; 32],
+                ..block()
+            }),
+            "lease-pin",
+            Some(Uuid::new_v4().to_string().as_str()),
+            LEASE_END,
+            true,
+            [5u8; 32],
+            TenantAccount::from_committed_lease([61u8; 32]),
+            1,
+            &files,
+        )
+        .await;
+        assert!(matches!(placed, Err(PgError::Refused(_))), "{placed:?}");
+        assert!(engine.created.lock().unwrap().is_empty());
     }
 
     /// Restart on the daemon: the server comes back as the image's postgres user, with no capability.
@@ -1622,7 +1662,7 @@ mod caller_tests {
             pids_limit: 256,
             username: "tenant".into(),
             database: "app".into(),
-            server_key: vec![9u8; 32],
+            server_key: server_identity().2.clone(),
             reuse_lease_id: String::new(),
             group_id: vec![7u8; 32],
         }
@@ -5908,14 +5948,43 @@ fn real_tenant_files(password: &str) -> Vec<SecretFile> {
     ]
 }
 
+/// One real server identity for the caller tests: a self-signed Ed25519 certificate, its key (PKCS#8 v1)
+/// and the pin the signed block carries (SHA-256 of the certificate's public key, DR5).
+fn server_identity() -> &'static (Vec<u8>, Vec<u8>, Vec<u8>) {
+    static IDENTITY: std::sync::OnceLock<(Vec<u8>, Vec<u8>, Vec<u8>)> = std::sync::OnceLock::new();
+    IDENTITY.get_or_init(|| {
+        use sha2::{Digest, Sha256};
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("key");
+        let mut params =
+            rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("params");
+        params.is_ca = rcgen::IsCa::NoCa;
+        let cert = params.self_signed(&key).expect("cert");
+        let (_, parsed) = x509_parser::parse_x509_certificate(cert.der()).expect("parse");
+        let pin = Sha256::digest(parsed.public_key().raw).to_vec();
+        (
+            cert.pem().into_bytes(),
+            crate::ca::pkcs8_v1_pem(&key).expect("key pem").into_bytes(),
+            pin,
+        )
+    })
+}
+
+/// The pin a signed block carries for this certificate (SHA-256 of its public key).
+fn pin_of(cert_pem: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let (_, pem) = x509_parser::pem::parse_x509_pem(cert_pem).expect("pem");
+    let (_, cert) = x509_parser::parse_x509_certificate(&pem.contents).expect("cert");
+    Sha256::digest(cert.public_key().raw).to_vec()
+}
+
 /// The tenant's three files, as the sealed spec carries them.
 const TEST_GENESIS: [u8; 32] = [7u8; 32];
 const TENANT_VERIFIER: &str = "SCRAM-SHA-256$4096:c2FsdHNhbHRzYWx0c2FsdA==$c3RvcmVkLWtleS1ieXRlcy1oZXJlLXh4eHh4eHh4eHg=:c2VydmVyLWtleS1ieXRlcy1oZXJlLXh4eHh4eHh4eHg=";
 
 fn tenant_files() -> Vec<SecretFile> {
     [
-        (crate::SERVER_CERT_NAME, b"CERT".to_vec()),
-        (crate::SERVER_KEY_NAME, b"KEY-BYTES".to_vec()),
+        (crate::SERVER_CERT_NAME, server_identity().0.clone()),
+        (crate::SERVER_KEY_NAME, server_identity().1.clone()),
         (
             crate::SCRAM_VERIFIER_NAME,
             TENANT_VERIFIER.as_bytes().to_vec(),
@@ -5948,7 +6017,7 @@ async fn the_tenant_files_reach_the_mount_and_the_server_key_is_0400_owned_by_th
     let dir = st.dir_for(&database_secret_key(s.workload_id));
     assert_eq!(
         std::fs::read(dir.join(crate::SERVER_CERT_NAME)).unwrap(),
-        b"CERT"
+        server_identity().0
     );
     assert_eq!(
         std::fs::read(dir.join(crate::SCRAM_VERIFIER_NAME)).unwrap(),
@@ -6224,7 +6293,7 @@ mod start_pass_tests {
             pids_limit: 256,
             username: "tenant".into(),
             database: "app".into(),
-            server_key: vec![9u8; 32],
+            server_key: server_identity().2.clone(),
             reuse_lease_id: String::new(),
             group_id: vec![7u8; 32],
         };
@@ -8149,7 +8218,7 @@ mod stop_matrix_tests {
             pids_limit: 256,
             username: "tenant".into(),
             database: "app".into(),
-            server_key: vec![9; 32],
+            server_key: server_identity().2.clone(),
             reuse_lease_id: String::new(),
             group_id: vec![7; 32],
         };
