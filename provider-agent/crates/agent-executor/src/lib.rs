@@ -5682,6 +5682,8 @@ impl DockerExecutor {
             || settings.max_memory_mb <= 0
             || settings.pids_limit <= 0
             || settings.max_egress_mbps <= 0
+            || settings.default_egress_mbps <= 0
+            || settings.default_egress_mbps > settings.max_egress_mbps
             || settings.max_container_disk_mb <= 0
             || settings.max_volume_disk_mb <= 0
         {
@@ -5936,6 +5938,13 @@ impl DockerExecutor {
                 "egress_mbps must not be negative and must be within policy".to_string(),
             ));
         }
+        // SG196: an order that declares no outgoing limit is held to the provider's default, never to
+        // no limit at all. The record and the container both carry the limit it is given.
+        let egress_mbps = if limits.egress_mbps == 0 {
+            self.settings.default_egress_mbps
+        } else {
+            limits.egress_mbps
+        };
         // ADR-028 §3: required, not optional -- without a known lease_end
         // the Agent has no local basis to bound how long it stays
         // authorized to run this workload if it becomes disconnected from
@@ -6055,7 +6064,7 @@ impl DockerExecutor {
                 vm_handle: None,
                 runtime: agent_core::local_state::WorkloadRuntime::Container,
                 phase: WorkloadPhase::Provisioning,
-                egress_mbps: limits.egress_mbps,
+                egress_mbps,
                 rate_limited: false,
                 lease_end: Some(lease_end_unix),
                 first_lease_end: None,
@@ -6074,7 +6083,7 @@ impl DockerExecutor {
                 memory_bytes,
                 nano_cpus,
                 pids_limit: self.settings.pids_limit,
-                egress_mbps: limits.egress_mbps,
+                egress_mbps,
                 volume_mounts,
                 security_group_rules,
                 secrets_dir: None,
@@ -8602,6 +8611,10 @@ impl DockerExecutor {
             let _ = self.save_workload(&record);
             return Err(error.to_string());
         }
+        // SG196: a managed database's container gets its outgoing limit at every start too, as a
+        // workload's does; before, only its security groups were applied.
+        self.apply_rate_limit_if_needed(&mut record, container_id)
+            .await;
         record.phase = WorkloadPhase::Running;
         self.save_workload(&record)
             .map_err(|error| error.to_string())
@@ -9387,6 +9400,18 @@ fn passwd_ids(archive: &[u8], user: &str) -> Result<Option<(u32, u32)>, String> 
 
 #[cfg(test)]
 mod tests {
+    /// SG196: the provider's default outgoing limit must be set and within its own policy, or the
+    /// Agent refuses to start with it.
+    #[test]
+    fn a_default_outgoing_limit_must_be_set_and_within_policy() {
+        let mut settings = ExecutorSettings::default();
+        assert!(DockerExecutor::validate_settings(&settings).is_ok());
+        settings.default_egress_mbps = 0;
+        assert!(DockerExecutor::validate_settings(&settings).is_err());
+        settings.default_egress_mbps = settings.max_egress_mbps + 1;
+        assert!(DockerExecutor::validate_settings(&settings).is_err());
+    }
+
     #[test]
     fn every_customer_container_has_forwarding_off() {
         let sysctls = super::forwarding_sysctls();
@@ -18589,22 +18614,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deploy_skips_rate_limit_when_no_bandwidth_is_reserved() {
+    async fn deploy_holds_an_order_with_no_declared_limit_to_the_providers_default() {
+        // SG196: request()'s default egress_mbps is 0, "no bandwidth requirement declared". It is not
+        // "no limit": the provider's default applies, so the order gets a ceiling of that size.
         let directory = tempfile::tempdir().expect("directory");
         let engine = Arc::new(FakeEngine::default());
         let executor = executor(engine.clone(), directory.path(), 1);
-        // request()'s default egress_mbps is 0 -- "no bandwidth
-        // requirement declared" must mean "no tc rule applied", not "a
-        // zero-rate ceiling".
+        let default = executor.settings.default_egress_mbps;
         let request = request(Uuid::new_v4(), Uuid::new_v4());
 
         executor.deploy(request).await.expect("deploy");
 
-        assert!(engine
+        let calls = engine
             .rate_limit_calls
             .lock()
-            .expect("rate limit calls lock")
-            .is_empty());
+            .expect("rate limit calls lock");
+        assert_eq!(calls.len(), 1, "one ceiling, from the default: {calls:?}");
+        assert_eq!(calls[0].1, default);
     }
 
     #[tokio::test]
