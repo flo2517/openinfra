@@ -21391,6 +21391,27 @@ mod tests {
 
         // The first workload is removed. Its address goes to the next one.
         must("docker", &["rm", "-f", &first]);
+        // Docker clears the connection records of an address when its container leaves the network. The
+        // record the removal cleared is put back with the same five values, so the Agent's clearing is
+        // proved on a record that is there, whoever left it. The guard below still stops the row if it is absent.
+        must(
+            "conntrack",
+            &[
+                "-I",
+                "-p",
+                "udp",
+                "-s",
+                &peer_ip,
+                "-d",
+                &first_ip,
+                "--sport",
+                "5353",
+                "--dport",
+                "7777",
+                "--timeout",
+                "120",
+            ],
+        );
         let second = start(
             &mut cleanup,
             "while true; do nc -u -l -p 5353 >> /tmp/got; done",
