@@ -50,6 +50,9 @@ type SNIConfig struct {
 	// set for it, and its own-domain names. Zero means a quarter of MaxConns. It must stay below
 	// MaxConns, so one customer cannot fill the listener.
 	MaxConnsPerCustomer int
+	// MaxNewPerSecondPerCustomer bounds the new connections of one customer a second, over all its
+	// names. Zero means a quarter of MaxNewPerSecond; at or above it is refused at start.
+	MaxNewPerSecondPerCustomer int
 	// MaxNewPerSecond bounds connections admitted per second in total, for every name of the
 	// listener; MaxNewPerSecondPerSource per source (an IPv4 address or an IPv6 /64), and
 	// MaxNewPerSecondPerWidePrefix per IPv6 /48. Zero means 500, 10 and 40. The total is far
@@ -137,9 +140,12 @@ type SNIListener struct {
 	liveBySrc map[string]int
 	// liveByCustomer counts live connections per customer over all its names.
 	liveByCustomer map[[32]byte]int
-	hellos         int
-	hellosBySrc    map[string]int
-	liveByWide     map[string]int
+	// customerNew counts new connections per customer a second; nowFn is the clock (tests set it).
+	customerNew map[string]*sniWindow
+	nowFn       func() time.Time
+	hellos      int
+	hellosBySrc map[string]int
+	liveByWide  map[string]int
 	// srcNew, wideNew and totalNew count new connections per second.
 	srcNew   map[string]*sniWindow
 	wideNew  map[string]*sniWindow
@@ -192,6 +198,11 @@ func NewSNIListener(cfg SNIConfig) (*SNIListener, error) {
 	if cfg.MaxNewPerSecondPerSource == 0 {
 		cfg.MaxNewPerSecondPerSource = 10
 	}
+	if cfg.MaxNewPerSecondPerCustomer == 0 {
+		cfg.MaxNewPerSecondPerCustomer = max(1, cfg.MaxNewPerSecond/4)
+	} else if cfg.MaxNewPerSecondPerCustomer >= cfg.MaxNewPerSecond {
+		return nil, ErrCustomerFillsListener
+	}
 	if cfg.MaxNewPerSecondPerWidePrefix == 0 {
 		cfg.MaxNewPerSecondPerWidePrefix = 40
 	}
@@ -219,6 +230,8 @@ func NewSNIListener(cfg SNIConfig) (*SNIListener, error) {
 		liveBySrc:      map[string]int{},
 		hellosBySrc:    map[string]int{},
 		liveByCustomer: map[[32]byte]int{},
+		customerNew:    map[string]*sniWindow{},
+		nowFn:          time.Now,
 		liveByWide:     map[string]int{},
 		srcNew:         map[string]*sniWindow{},
 		wideNew:        map[string]*sniWindow{},
@@ -574,6 +587,9 @@ func (l *SNIListener) admitRoute(name, src string, client net.Conn) (*sniConn, *
 			return nil, nil, false
 		}
 		sc.counted, sc.customer = sc.known, sc.account
+	}
+	if sc.counted && countIn(l.customerNew, string(sc.customer[:]), l.nowFn()) > l.cfg.MaxNewPerSecondPerCustomer {
+		return nil, nil, false
 	}
 	if sc.counted && l.liveByCustomer[sc.customer] >= l.cfg.MaxConnsPerCustomer {
 		return nil, nil, false
