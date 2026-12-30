@@ -61,10 +61,19 @@ type ownV1Rec struct {
 	Revision   uint64 `json:"revision"`
 	Digest     string `json:"digest"` // hex: the payload digest the opening names
 	Expiry     uint64 `json:"expiry"`
-	Account    string `json:"account"`
+	Account    string `json:"account"` // hex: the declaration's account, the key that signed it
 	Port       uint16 `json:"port"`
 	Prev       string `json:"prev,omitempty"`
 	PrevExpiry uint64 `json:"prev_expiry,omitempty"`
+}
+
+// floorFor is the revision floor of the record for one signing key: a record another key left sets none.
+// Only the key in force reaches the floor, so the other key is one that was replaced.
+func (r ownV1Rec) floorFor(d IngressDeclaration) (uint64, string) {
+	if r.Account != hex.EncodeToString(d.Account[:]) {
+		return 0, ""
+	}
+	return r.Revision, r.Digest
 }
 
 // codeWriter records the status and the words a handler writes, so a pair can act on the status and
@@ -186,8 +195,17 @@ func (in *OwnIntake) checkV1(ctx context.Context, d1 IngressDeclaration, d2 ownn
 	if !found {
 		return http.StatusConflict, "the lease does not exist at the finalized head", false
 	}
-	if facts.Consumer != d1.Account || len(facts.CompositeKey) == 0 || !bytes.Equal(d1.CompositeKey, facts.CompositeKey) {
-		return http.StatusBadRequest, "the declaration is not the lease's account", false
+	// The declaration's account is the Ed25519 half of its key, which VerifyDeclaration checked: it must
+	// be the key in force for the lease's consumer, at the same head.
+	if in.cfg.PresentKey == nil {
+		return http.StatusServiceUnavailable, "the key in force cannot be read", false
+	}
+	present, err := in.cfg.PresentKey(ctx, facts.Consumer)
+	if err != nil {
+		return http.StatusServiceUnavailable, "the key in force could not be read", false
+	}
+	if d1.Account != present {
+		return http.StatusBadRequest, "the declaration is not signed by the key in force for the lease's account", false
 	}
 	if in.cfg.GroupConsumer != ([32]byte{}) && facts.Consumer == in.cfg.GroupConsumer {
 		return http.StatusConflict, "a lease of the group is not served by the pair", false
@@ -212,12 +230,13 @@ func (in *OwnIntake) checkV1(ctx context.Context, d1 IngressDeclaration, d2 ownn
 		if !held {
 			return http.StatusAccepted, "withdrawal of a lease with no version 1 declaration: nothing written", false
 		}
-		if d1.Revision == cur.Revision && hex.EncodeToString(digest1[:]) == cur.Digest {
+		floor, floorDigest := cur.floorFor(d1)
+		if d1.Revision == floor && hex.EncodeToString(digest1[:]) == floorDigest {
 			// The same withdrawal again (a rerun of the tool) is settled, not refused: the
 			// withdrawal is handled by withdrawV1, which answers it as withdrawn.
 			return 0, "", true
 		}
-		if d1.Revision <= cur.Revision {
+		if d1.Revision <= floor {
 			return http.StatusConflict, "withdrawal is not above the revision floor", false
 		}
 		return 0, "", true
@@ -226,10 +245,11 @@ func (in *OwnIntake) checkV1(ctx context.Context, d1 IngressDeclaration, d2 ownn
 		return http.StatusBadRequest, "the version 1 expiry is further ahead than one day", false
 	}
 	if held {
-		if d1.Revision < cur.Revision {
+		floor, floorDigest := cur.floorFor(d1)
+		if d1.Revision < floor {
 			return http.StatusConflict, "version 1 revision is below the floor", false
 		}
-		if d1.Revision == cur.Revision && hex.EncodeToString(digest1[:]) != cur.Digest {
+		if d1.Revision == floor && hex.EncodeToString(digest1[:]) != floorDigest {
 			return http.StatusConflict, "version 1 revision is equal to the floor with another digest", false
 		}
 	} else {
@@ -257,10 +277,11 @@ func (in *OwnIntake) v1Fits(d IngressDeclaration, digest [32]byte) (int, string)
 	defer in.mu.Unlock()
 	h := hex.EncodeToString(digest[:])
 	if cur, held := in.v1[d.Lease]; held {
-		if d.Revision < cur.Revision {
+		floor, floorDigest := cur.floorFor(d)
+		if d.Revision < floor {
 			return http.StatusConflict, "version 1 revision is below the floor"
 		}
-		if d.Revision == cur.Revision && h != cur.Digest {
+		if d.Revision == floor && h != floorDigest {
 			return http.StatusConflict, "version 1 revision is equal to the floor with another digest"
 		}
 		return 0, ""
@@ -322,10 +343,11 @@ func (in *OwnIntake) withdrawV1(d IngressDeclaration, digest [32]byte) (int, boo
 	if !held {
 		return http.StatusAccepted, false // nothing to withdraw: the lease holds no version 1
 	}
-	if d.Revision == cur.Revision && hex.EncodeToString(digest[:]) == cur.Digest {
+	floor, floorDigest := cur.floorFor(d)
+	if d.Revision == floor && hex.EncodeToString(digest[:]) == floorDigest {
 		return http.StatusAccepted, true // the same withdrawal again is settled: withdrawn
 	}
-	if d.Revision <= cur.Revision {
+	if d.Revision <= floor {
 		return http.StatusConflict, false
 	}
 	in.closeLeaseNamesLocked(d.Lease)

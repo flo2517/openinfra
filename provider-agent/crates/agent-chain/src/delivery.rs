@@ -934,17 +934,18 @@ impl SpecDelivery {
         {
             return Ok(None);
         }
-        // The replaced keys whose period is open at the finalized head (ADR-044 Amendment 10).
-        let open_keys: Option<Vec<[u8; 32]>> = match &self.key_changes {
+        // The replaced keys whose period is open at the finalized head, each with its end, from one read
+        // of the record (ADR-044 Amendment 10).
+        let open: Option<Vec<KeyChange>> = match &self.key_changes {
             None => Some(Vec::new()),
             Some(store) => {
+                let head = self.verifier.finalized_head().await?.number;
                 let now_secs = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-                let head = self.verifier.finalized_head().await?.number;
                 match store.observe(&view.consumer, &signer, head, now_secs) {
-                    Ok(open) => Some(open.iter().map(|c| c.old_key).collect()),
+                    Ok(open) => Some(open),
                     Err(reason) => {
                         warn!(lease_id, %reason, "key change record not read; no line is ended on it");
                         None
@@ -952,35 +953,34 @@ impl SpecDelivery {
                 }
             }
         };
+        let open_keys: Option<Vec<[u8; 32]>> = open
+            .as_ref()
+            .map(|open| open.iter().map(|change| change.old_key).collect());
+        let open_period_ends: Vec<([u8; 32], i64)> = open
+            .iter()
+            .flatten()
+            .map(|change| {
+                let end = change
+                    .first_seen_unix
+                    .saturating_add(key_period::PERIOD_SECONDS);
+                (change.old_key, i64::try_from(end).unwrap_or(i64::MAX))
+            })
+            .collect();
         let mut signers = vec![signer];
         signers.extend(open_keys.iter().flatten().copied());
-        let open_period_ends: Vec<([u8; 32], i64)> = match &self.key_changes {
-            Some(store) => {
-                let head = self.verifier.finalized_head().await?.number;
-                let now_secs = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                match store.observe(&view.consumer, &signer, head, now_secs) {
-                    Ok(open) => open
-                        .iter()
-                        .map(|c| {
-                            (
-                                c.old_key,
-                                c.first_seen_unix
-                                    .saturating_add(key_period::PERIOD_SECONDS)
-                                    .min(i64::MAX as u64) as i64,
-                            )
-                        })
-                        .collect(),
-                    Err(_) => Vec::new(),
-                }
+        // From here nothing fails the lease: a replaced key's lines end on this answer, whatever the
+        // mailboxes do. With no mailbox to ask, the answer has no frame.
+        let candidates = match self.channel.named_for(lease_id).await {
+            Ok(candidates) => candidates,
+            Err(reason) => {
+                warn!(lease_id, %reason, "no mailbox could be named for the ingress slots");
+                Vec::new()
             }
-            None => Vec::new(),
         };
-        let candidates = self.channel.named_for(lease_id).await?;
-        let mut newest: Vec<Option<(u64, Vec<u8>)>> =
-            vec![None; crate::ingress_slots::SLOTS as usize];
+        let asked_until = tokio::time::Instant::now() + INGRESS_FRAMES_LIMIT;
+        // The newest frame of each slot. One of the key in force comes before one of a replaced key,
+        // whatever their revisions.
+        let mut newest: Vec<Option<RankedFrame>> = vec![None; crate::ingress_slots::SLOTS as usize];
         for slot in 0..crate::ingress_slots::SLOTS {
             let path = format!("/envelopes/{lease_id}/ingress/{slot}");
             for candidate in &candidates {
@@ -997,13 +997,18 @@ impl SpecDelivery {
                     }
                 };
                 // AW8: a mailbox that never answers costs this slot one bounded wait, not the lease.
-                let fetched = match tokio::time::timeout(
-                    INGRESS_MAILBOX_LIMIT,
+                let until = asked_until.min(tokio::time::Instant::now() + INGRESS_MAILBOX_LIMIT);
+                let fetched = match tokio::time::timeout_at(
+                    until,
                     self.fetch_envelope(base, &path, request),
                 )
                 .await
                 {
-                    Ok(result) => result?,
+                    Ok(Ok(fetched)) => fetched,
+                    Ok(Err(reason)) => {
+                        warn!(lease_id, slot, locator = %base, %reason, "ingress slot not read; skipped");
+                        continue;
+                    }
                     Err(_) => {
                         warn!(lease_id, slot, locator = %base, "ingress slot mailbox did not answer in time; skipped");
                         continue;
@@ -1014,22 +1019,22 @@ impl SpecDelivery {
                         // RW6: a frame counts only once its signature checks out for this lease
                         // and slot; then the newest of the checked frames is kept.
                         // Under the key in force, or under a replaced key whose period is open.
-                        let revision = match signers.iter().find_map(|key| {
+                        let rank = match signers.iter().find_map(|key| {
                             crate::ingress_slots::verify_frame(
                                 &frame, key, &genesis, lease_id, slot,
                             )
                             .ok()
-                            .map(|f| f.revision)
+                            .map(|f| (*key == signer, f.revision))
                         }) {
-                            Some(revision) => revision,
+                            Some(rank) => rank,
                             None => {
                                 warn!(lease_id, slot, locator = %base, "ingress slot frame refused; skipped");
                                 continue;
                             }
                         };
                         let held = &mut newest[slot as usize];
-                        if held.as_ref().is_none_or(|(r, _)| revision > *r) {
-                            *held = Some((revision, frame));
+                        if held.as_ref().is_none_or(|(r, _)| rank > *r) {
+                            *held = Some((rank, frame));
                         }
                     }
                     Fetch::None | Fetch::Gone => {}
@@ -1924,9 +1929,15 @@ fn trim_nul_terminator(bytes: &[u8]) -> &[u8] {
     &bytes[..end]
 }
 
+/// A slot's frame with its rank: whether the key in force signed it, then its revision.
+type RankedFrame = ((bool, u64), Vec<u8>);
+
 /// AW8 limits: one mailbox, one lease, and how many leases are fetched at once.
 pub const INGRESS_MAILBOX_LIMIT: Duration = Duration::from_secs(5);
 pub const INGRESS_LEASE_LIMIT: Duration = Duration::from_secs(30);
+/// How long one lease's mailboxes are asked in all. It is below `INGRESS_LEASE_LIMIT`, so silent mailboxes
+/// leave the lease an answer without frames, never an error.
+pub const INGRESS_FRAMES_LIMIT: Duration = Duration::from_secs(20);
 pub const INGRESS_LEASE_CONCURRENCY: usize = 4;
 
 /// ADR-044 Amendment 10: opens a part under a replaced key, when its digest was recorded under that key before
@@ -2699,6 +2710,79 @@ mod tests {
             .expect("still this provider's lease");
         assert!(fetch.frames.iter().all(|f| f.is_none()));
         drop(listener);
+    }
+
+    /// The frame of the key in force is taken before one of a replaced key with a higher revision, and
+    /// silent mailboxes beside it take no lease's answer away.
+    #[tokio::test]
+    async fn the_key_in_forces_frame_comes_before_a_higher_one_of_a_replaced_key() {
+        let mut old = crate::ingress_slots::tests::Tenant::new();
+        let mut new = crate::ingress_slots::tests::Tenant::new();
+        let (chain, private, _envelope) = scheduled_lease(7, &[0xa5; 64]);
+        let genesis = chain.signing_genesis_hash().await.unwrap();
+        (old.genesis, new.genesis) = (genesis, genesis);
+        chain.with_lease(
+            7,
+            &Lease {
+                provider: [0x11; 32],
+                consumer: old.account(),
+                resource_hash: [0; 32],
+                start: 90,
+                end: 5000,
+                state: LeaseState::Active,
+            },
+        );
+        chain.storage.lock().unwrap().insert(
+            codec::map_storage_key("Keys", "CurrentKey", &old.account()),
+            new.account().to_vec(),
+        );
+        let folder = tempfile::tempdir().unwrap();
+        let store = KeyChangeStore::new(folder.path());
+        store
+            .observe(&old.account(), &old.account(), 1, 1_000)
+            .unwrap();
+        let high = spawn_mailbox("200 OK", old.frame(0, u64::MAX, [1; 32], 80)).await;
+        let expected = new.frame(0, 1, [2; 32], 80);
+        let low = spawn_mailbox("200 OK", expected.clone()).await;
+        let silent: Vec<std::net::TcpListener> = (0..3)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
+            .collect();
+        let mut urls = vec![high, low];
+        urls.extend(silent.iter().map(|l| l.local_addr().unwrap().port()));
+        let handler = Arc::new(RecordingHandler {
+            specs: Mutex::new(Vec::new()),
+        });
+        let build = |ports: &[u16]| {
+            Arc::new(
+                SpecDelivery::new(
+                    Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+                    private.clone(),
+                    ports
+                        .iter()
+                        .map(|port| format!("http://127.0.0.1:{port}"))
+                        .collect(),
+                    Arc::clone(&handler) as Arc<dyn VerifiedSpecHandler>,
+                )
+                .expect("delivery builds")
+                .with_key_changes(store.clone()),
+            )
+        };
+        let fetch = build(&urls[..2])
+            .fetch_ingress_slots(7, [0x11; 32])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fetch.signer, new.account());
+        assert_eq!(fetch.open_keys, Some(vec![old.account()]));
+        assert_eq!(fetch.open_period_ends.len(), 1);
+        assert_eq!(fetch.frames[0], Some(expected));
+
+        tokio::time::pause();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        build(&urls[2..]).fetch_ingress_slots_each(&[7], [0x11; 32], tx);
+        let (_, outcome) = rx.recv().await.unwrap();
+        let fetch = outcome.expect("an answer without frames").unwrap();
+        assert_eq!(fetch.open_period_ends.len(), 1);
     }
 
     #[tokio::test]

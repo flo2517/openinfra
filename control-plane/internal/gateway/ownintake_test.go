@@ -59,7 +59,7 @@ func newOwnFixture(t *testing.T) *ownFixture {
 	f.genesis = [32]byte{0x55}
 	consumer := [32]byte{}
 	copy(consumer[:], priv.PublicKey()[:32])
-	f.leases = &ownFakeLeases{facts: LeaseFacts{Active: true, Consumer: consumer, CompositeKey: priv.PublicKey()[:]}, found: true}
+	f.leases = &ownFakeLeases{facts: LeaseFacts{Active: true, Consumer: consumer}, found: true}
 	copy(f.presentKey[:], priv.PublicKey()[:32])
 	f.cname = func(string) (bool, bool) { return false, true }
 	f.recordOK = true

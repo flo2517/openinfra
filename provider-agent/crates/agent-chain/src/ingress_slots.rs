@@ -286,7 +286,7 @@ type SlotKey = (u64, u8, [u8; 32]);
 
 /// The floors of this Agent, kept on disk. Per (lease, slot, signer) the highest revision with the digest of its
 /// sealed bytes (LH27), and per (lease, gateway, signer) the highest revision (LH22, section 3a). A replaced key
-/// starts its own floors (KR43). The rows written before the key was kept carry no signer: they belong to the
+/// starts its own floors. The rows written before the key was kept carry no signer: they belong to the
 /// account's own key, so they apply to a frame signed by the account and to no other.
 #[derive(Debug)]
 pub struct SlotFloors {
@@ -433,6 +433,19 @@ impl SlotFloors {
             .map_or(0, |(rev, _)| rev)
     }
 
+    /// Whether this signer's frame is the one the slot's floor was moved to: the declaration this Agent
+    /// already applied, and no other.
+    pub fn already_applied(
+        &self,
+        lease_id: u64,
+        slot: u8,
+        who: Signing,
+        frame: &SlotFrame,
+    ) -> bool {
+        let digest: [u8; 32] = Sha256::digest(&frame.sealed).into();
+        self.slot_entry(lease_id, slot, who) == Some((frame.revision, digest))
+    }
+
     /// Compares a revision and digest with the slot floor of this signer: above it is New; equal with the same
     /// digest is Same; anything else is Stale.
     fn standing(
@@ -463,14 +476,22 @@ impl SlotFloors {
         digest: [u8; 32],
     ) -> Result<(), SlotError> {
         let key = (lease_id, *gateway, who.signer);
-        if !self.gateways.contains_key(&key)
-            && self
-                .gateways
-                .keys()
-                .filter(|(l, _, _)| *l == lease_id)
-                .count()
-                >= MAX_GATEWAYS_PER_LEASE
-        {
+        // Counted per signing key: what a replaced key left does not take the new key's places.
+        let mut named: std::collections::BTreeSet<[u8; 32]> = self
+            .gateways
+            .keys()
+            .filter(|(l, _, signer)| *l == lease_id && *signer == who.signer)
+            .map(|(_, gw, _)| *gw)
+            .collect();
+        if who.signer == who.account {
+            named.extend(
+                self.legacy_gateways
+                    .keys()
+                    .filter(|(l, _)| *l == lease_id)
+                    .map(|(_, gw)| *gw),
+            );
+        }
+        if !named.contains(gateway) && named.len() >= MAX_GATEWAYS_PER_LEASE {
             return Err(SlotError::TooManyGateways);
         }
         // LH36: the gateway floor only moves up, whichever slot the revision came from.
@@ -655,7 +676,7 @@ fn fixed_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
 }
 
 /// Reads one slot end to end (LH22, LH27, LH28). The order: the frame, the slot's standing, the unseal,
-/// the declaration's lease, revision and consumer account, its composite check, then the floors. An
+/// the declaration's lease, revision and signing key, its composite check, then the floors. An
 /// expired frame or an expiry block that has passed is a withdrawal: it moves the floors and comes back
 /// as Withdrawn, not as a declaration.
 #[allow(clippy::too_many_arguments)]
@@ -681,7 +702,8 @@ pub fn read_slot(
     if d.lease != lease_id
         || d.revision != f.revision
         || d.genesis != *genesis
-        || d.account != who.account
+        // The declaration's account is the Ed25519 half of its composite key: the key that signed the frame.
+        || d.account != who.signer
     {
         return Err(SlotError::Mismatch);
     }

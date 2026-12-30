@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"math"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -34,6 +35,9 @@ func (f *fakeLeases) lastHead() string {
 
 var callerGateway = [32]byte{9}
 
+// signsForItself is the key reader of a chain on which no account changed its key.
+func signsForItself(_ context.Context, account [32]byte) ([32]byte, error) { return account, nil }
+
 // callerFixture: a tenant key whose account is the lease's consumer, a declaration
 // for callerGateway at revision 3, and a store in a temp directory.
 func callerFixture(t *testing.T, facts LeaseFacts) (*IngressCaller, *fakeLeases, IngressDeclaration, *RevisionStore, *compositesig.PrivateKey) {
@@ -46,10 +50,6 @@ func callerFixture(t *testing.T, facts LeaseFacts) (*IngressCaller, *fakeLeases,
 	if facts.Consumer == ([32]byte{}) {
 		facts.Consumer = d.Account
 	}
-	if len(facts.CompositeKey) == 0 {
-		// The key in force for the consumer is the declaration's own key unless a test says otherwise.
-		facts.CompositeKey = d.CompositeKey
-	}
 	reader := &fakeLeases{facts: facts, found: true}
 	clk := &storeClock{t: time.Unix(1, 0)}
 	store, err := OpenRevisionStore(filepath.Join(t.TempDir(), "rev.log"), clk.now)
@@ -58,7 +58,7 @@ func callerFixture(t *testing.T, facts LeaseFacts) (*IngressCaller, *fakeLeases,
 	}
 	t.Cleanup(func() { store.Close() })
 	store.minInterval = 0
-	c, err := NewIngressCaller(callerGateway, ingressDraft().Genesis, reader, store)
+	c, err := NewIngressCaller(callerGateway, ingressDraft().Genesis, reader, store, signsForItself)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,9 +83,7 @@ func TestAnAuthenticDeclarationOpensTheRoute(t *testing.T) {
 
 // A key that is not the lease's consumer is refused before anything is recorded.
 func TestAKeyThatIsNotTheConsumerChangesNothing(t *testing.T) {
-	c, reader, d, store, _ := callerFixture(t, LeaseFacts{Active: true, Consumer: [32]byte{0xAA}})
-	// The key in force is another key: its first byte differs from the declared key.
-	reader.facts.CompositeKey = append([]byte{d.CompositeKey[0] ^ 0xFF}, d.CompositeKey[1:]...)
+	c, _, d, store, _ := callerFixture(t, LeaseFacts{Active: true, Consumer: [32]byte{0xAA}})
 	if _, err := c.Decide(context.Background(), d, 100); !errors.Is(err, ErrIngressRefused) {
 		t.Fatalf("want refusal, got %v", err)
 	}
@@ -231,5 +229,51 @@ func TestARecordedRevisionClosesTheOldRouteEvenWhenRefused(t *testing.T) {
 	dec, err := c.Decide(ctx, signed, 100)
 	if err == nil || dec.Open || !dec.Recorded {
 		t.Fatalf("refused newer revision: %+v, %v; want closed and Recorded", dec, err)
+	}
+}
+
+// After the consumer changed its key, the new key declares from its own first revision, whatever the
+// replaced key left, and the replaced key is refused without a record. A failed read decides nothing.
+func TestTheKeyInForceDeclaresAndTheReplacedOneIsRefused(t *testing.T) {
+	c, _, _, store, key := callerFixture(t, activeFacts())
+	highest := ingressDraft()
+	highest.Revision = math.MaxUint64
+	old, err := Sign(key, highest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dec, err := c.Decide(context.Background(), old, 100); err != nil || !dec.Open {
+		t.Fatalf("before the change: %+v, %v", dec, err)
+	}
+
+	next, err := compositesig.GenerateKey(compositesig.Composite65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	account := old.Account
+	c.present = func(_ context.Context, asked [32]byte) ([32]byte, error) {
+		if asked != account {
+			t.Errorf("the key of %x was read, want the lease's consumer", asked[:4])
+		}
+		return [32]byte(next.PublicKey()[:32]), nil
+	}
+	if _, err := c.Decide(context.Background(), old, 100); !errors.Is(err, ErrIngressRefused) {
+		t.Fatalf("the replaced key: %v, want a refusal", err)
+	}
+	draft := ingressDraft()
+	draft.Revision = 1
+	declared, err := Sign(next, draft)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dec, err := c.Decide(context.Background(), declared, 100); err != nil || !dec.Open || !dec.Recorded {
+		t.Fatalf("the key in force: %+v, %v; want open and recorded", dec, err)
+	}
+	if rev, _ := store.Last(old.Lease, callerGateway); rev != math.MaxUint64 {
+		t.Fatalf("the floor of the account's own key moved to %d", rev)
+	}
+	c.present = func(context.Context, [32]byte) ([32]byte, error) { return [32]byte{}, errors.New("node down") }
+	if _, err := c.Decide(context.Background(), declared, 100); !errors.Is(err, ErrIngressDecision) {
+		t.Fatalf("a failed key read: %v, want no decision", err)
 	}
 }

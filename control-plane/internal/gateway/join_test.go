@@ -192,7 +192,6 @@ func TestASlowCallerDoesNotBlockTheRouteSource(t *testing.T) {
 	c, _, d, _, _ := callerFixture(t, activeFacts())
 	slow := &blockingLeases{release: make(chan struct{}), facts: activeFacts()}
 	slow.facts.Consumer = d.Account
-	slow.facts.CompositeKey = d.CompositeKey
 	c.reader = slow
 	joined := NewDeclared()
 
@@ -281,7 +280,6 @@ func TestRestartWithTheRealCallerAndStore(t *testing.T) {
 	}
 	facts := activeFacts()
 	facts.Consumer = d.Account
-	facts.CompositeKey = d.CompositeKey
 	path := filepath.Join(t.TempDir(), "rev.log")
 	clk := &storeClock{t: time.Unix(1, 0)}
 	open := func() (*RevisionStore, *IngressCaller) {
@@ -290,7 +288,7 @@ func TestRestartWithTheRealCallerAndStore(t *testing.T) {
 			t.Fatal(err)
 		}
 		store.minInterval = 0
-		c, err := NewIngressCaller(callerGateway, ingressDraft().Genesis, &fakeLeases{facts: facts, found: true}, store)
+		c, err := NewIngressCaller(callerGateway, ingressDraft().Genesis, &fakeLeases{facts: facts, found: true}, store, signsForItself)
 		if err != nil {
 			t.Fatal(err)
 		}
