@@ -416,7 +416,7 @@ Refs #170. Refs #25.
 
 Status: **Accepted** by the repository owner on 2026-12-30 (explicit yes, relayed in-session through the
 coordinator). Code for this amendment may merge now. The Status section at the top is
-about the original text and is unchanged.  If accepted, it replaces §3's "Concrete mechanics" points 1 and 3. The fail-closed default, the
+about the original text and is unchanged. Accepted, it replaces §3's "Concrete mechanics" points 1 and 3. The fail-closed default, the
 rule vocabulary and the enforcement on the workload's own interface stay.
 
 ### The problem
