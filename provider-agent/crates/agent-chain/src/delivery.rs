@@ -1093,18 +1093,12 @@ impl SpecDelivery {
                     // A part applied under a replaced key is accepted only inside its period, and only when
                     // its digest was recorded before the change (ADR-044 Amendment 10).
                     let opened = opened.or_else(|| {
-                        let digest = key_period::digest(&envelope);
-                        old_changes
-                            .iter()
-                            .filter(|change| change.applied.contains(&digest))
-                            .find_map(|change| {
-                                std::iter::once(&*self.private_key)
-                                    .chain(previous.iter())
-                                    .find_map(|key| {
-                                        open(key, &genesis, lease_id, &change.old_key, &envelope)
-                                    })
-                            })
-                            .map(|opened| (opened, false))
+                        open_under_replaced(&old_changes, &envelope, |old_key| {
+                            std::iter::once(&*self.private_key)
+                                .chain(previous.iter())
+                                .find_map(|key| open(key, &genesis, lease_id, old_key, &envelope))
+                        })
+                        .map(|opened| (opened, false))
                     });
                     match opened {
                         Some(((not_after, part), current)) if not_after > now => {
@@ -1877,6 +1871,20 @@ fn trim_nul_terminator(bytes: &[u8]) -> &[u8] {
 pub const INGRESS_MAILBOX_LIMIT: Duration = Duration::from_secs(5);
 pub const INGRESS_LEASE_LIMIT: Duration = Duration::from_secs(30);
 pub const INGRESS_LEASE_CONCURRENCY: usize = 4;
+
+/// ADR-044 Amendment 10: opens a part under a replaced key, when its digest was recorded under that key before
+/// the change and the key's period is open. Only those digests are tried.
+fn open_under_replaced<T>(
+    changes: &[KeyChange],
+    envelope: &[u8],
+    mut open_under: impl FnMut(&[u8; 32]) -> Option<T>,
+) -> Option<T> {
+    let digest = key_period::digest(envelope);
+    changes
+        .iter()
+        .filter(|change| change.applied.contains(&digest))
+        .find_map(|change| open_under(&change.old_key))
+}
 
 #[cfg(test)]
 mod tests {
@@ -2692,5 +2700,48 @@ mod tests {
         let (second, _) = rx.recv().await.expect("lease 7 answers too");
         assert_eq!(second, 7);
         drop(listener);
+    }
+}
+
+#[cfg(test)]
+mod replaced_key_part_tests {
+    use super::*;
+
+    const OLD: [u8; 32] = [0x11; 32];
+    const NEW: [u8; 32] = [0x99; 32];
+
+    fn change_with(old: [u8; 32], frame: &[u8]) -> KeyChange {
+        let mut change = KeyChange::first_seen([0x22; 32], old, 500, 1_000);
+        change.record_applied(key_period::digest(frame));
+        change
+    }
+
+    #[test]
+    fn a_part_recorded_under_the_replaced_key_opens_with_that_key() {
+        let frame = b"layers part";
+        let changes = vec![change_with(OLD, frame)];
+        let opened = open_under_replaced(&changes, frame, |key| (*key == OLD).then_some(7));
+        assert_eq!(opened, Some(7));
+    }
+
+    #[test]
+    fn a_part_that_was_not_recorded_under_the_replaced_key_is_not_tried() {
+        let changes = vec![change_with(OLD, b"the recorded part")];
+        let opened = open_under_replaced(&changes, b"another part", |_| Some(7));
+        assert_eq!(opened, None);
+    }
+
+    #[test]
+    fn a_record_is_tried_under_its_own_old_key() {
+        let frame = b"layers part";
+        let changes = vec![change_with(NEW, frame)];
+        let opened = open_under_replaced(&changes, frame, |key| (*key == NEW).then_some(7));
+        assert_eq!(
+            opened,
+            Some(7),
+            "the old key of this record is NEW, so it is tried with NEW"
+        );
+        let none = open_under_replaced(&[], frame, |_| Some(7));
+        assert_eq!(none, None);
     }
 }
