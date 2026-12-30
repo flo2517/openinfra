@@ -171,10 +171,10 @@ Accepted by the repository owner on 2026-12-26 (the owner's yes to this correcti
   the root of the host-side interface shapes what the host transmits, which is what the workload
   receives. What the workload sends is not limited.
 
-## Amendment (2026-12-26): the egress limit is enforced by ingress policing
+## Amendment (2026-12-26, accepted 2026-12-30): the egress limit is enforced by ingress policing
 
-**Proposed.** Not accepted yet: the repository owner decides. The code that implements it is not
-merged before that. The Status section above is unchanged.
+**Accepted** by the repository owner on 2026-12-30 (explicit yes, relayed in-session through the
+coordinator). The code that implements it may merge now. The Status section above is unchanged.
 
 This amends §3.
 
