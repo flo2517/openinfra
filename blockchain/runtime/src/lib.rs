@@ -826,8 +826,9 @@ parameter_types! {
     /// ADR-049 Amendment 6: burned at each rotation. Provisional until the
     /// owner confirms the amount.
     pub const RotationFee: u64 = 10;
-    /// Moved to a new key for the fees of the calls it will sign.
-    pub const RotationFloat: u64 = 100;
+    /// Moved to a new key for the fees of the calls it will sign: an order
+    /// withdraws up to 211 units at signing (ADR-046 Amendment 3).
+    pub const RotationFloat: u64 = 250;
     /// How far ahead a signed rotation's deadline may be: one hour.
     pub const MaxRotationDeadline: u32 = 60 * MINUTES;
 }

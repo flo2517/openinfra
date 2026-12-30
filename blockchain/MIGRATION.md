@@ -112,3 +112,5 @@ No migration runs. Fees rise by 1 to 7 units for most calls (ADR-046 Amendment 3
 - Each tenant needs the `tenantctl` of this version, and 225 units free to place an order, 245 for a managed database's.
   Most of it comes back in the same block.
 - Each Provider Agent and Network Validator keeps its fee float. Its duties stay free when they succeed.
+- A key change moves up to 250 units to the new key. A key that took over before this version keeps what it holds: its
+  customer tops it up before the next order.

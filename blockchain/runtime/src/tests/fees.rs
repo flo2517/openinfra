@@ -222,6 +222,21 @@ fn an_order_pays_for_the_candidates_it_scanned() {
     });
 }
 
+/// What a rotation gives a new key is enough for the account's next order.
+#[test]
+fn a_new_key_can_order_with_what_the_rotation_gave_it() {
+    let (provider, tenant) = (id(1), key_pair(9));
+    let (new, new_key) = key_pair(10);
+    chain(&[provider.clone(), tenant.1.clone()]).execute_with(|| {
+        provider_with_leases(&provider, &tenant.1, 0);
+        assert_ok!(rotate_call(&tenant.1, &new, &new_key).dispatch(signed(&tenant.1)));
+        assert_eq!(Balances::free_balance(&new_key), 250);
+        let (placed, fee) = pay(&(new, new_key.clone()), act_as_call(&tenant.1, order(1)));
+        assert_ok!(placed);
+        assert_eq!(Balances::free_balance(&new_key), 250 - fee);
+    });
+}
+
 /// The same for a replica group: each replica scans the candidates.
 #[test]
 fn a_replica_group_pays_for_the_candidates_it_scanned() {

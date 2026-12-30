@@ -269,7 +269,7 @@ signer's balance lost: nothing the first time, the fee for each refusal and repe
 
 ## Amendment 3 (2026-12-26): the price of an order
 
-**Status:** Proposed. The price is the owner's to choose.
+**Status:** Accepted by the project owner, 2026-12-30.
 
 A fee is what §1 says: 1 unit for the base, 1 unit per 100 bytes, and 1 unit plus 1 unit per millisecond of the
 declared execution time. The multiplier is one in every block. The heaviest call of a tenant is `schedule_workload`,
@@ -306,6 +306,10 @@ itself. `sdk/vectors/order-fees.json` holds these figures. The runtime's tests c
 `tenantctl` checks the account's balance against them before it signs. It also stops signing again for an order that is
 already placed, so a rerun needs no free balance.
 
+**A new key gets 250 units** from its account when it takes over (`RotationFloat`), or what is there. It covers the 211
+of an order, so a customer can place one right after a key change. A group needs more, and each call uses some of it:
+the customer tops the key up from the account, with a transfer through `act_as`.
+
 **Refused:** charging the bound. Every order would cost 210 units, more than many leases, for work the chain did not do.
 
 `MaxSchedulableProviders` stays as it is. Lowering it would lower the amount needed at signing, but it also limits how many
@@ -318,4 +322,5 @@ No call encoding changes and no migration runs. Rollback is a runtime upgrade th
 
 **Tests** (`blockchain/runtime/src/tests/fees.rs`): the multiplier after each block and the fee of a weight; each price
 of the table, read from the fee event of a call the executive applied; an order and a group at several candidate counts,
-refused, replayed, and through a rotated key; the balance needed at signing, to the unit.
+refused, replayed, and through a rotated key; an order by a new key that holds only what the rotation gave it; the
+balance needed at signing, to the unit.
