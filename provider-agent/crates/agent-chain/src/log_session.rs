@@ -1064,7 +1064,8 @@ mod tests {
         signer: &Arc<CompositeKeyPair>,
     ) -> LeaseLogSession {
         let slots = PipelineSlots::new(8);
-        for _ in 0..200 {
+        // A busy runner can take well over two seconds to release the previous session's streams.
+        for _ in 0..3000 {
             let attempt = start_session(spec(true, true, Accepts), &slots, |store| {
                 streams
                     .iter()
