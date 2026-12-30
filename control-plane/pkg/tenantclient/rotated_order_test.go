@@ -198,3 +198,32 @@ func TestAChangedKeyOrderNeedsBothBalancesBeforeSigning(t *testing.T) {
 		}
 	}
 }
+
+// The account a key acts for is read at the head the caller pins: the new key acts for the customer's account, and
+// the replaced key acts for nothing, so a command that compares a lease's consumer with it refuses.
+func TestAccountAtReadsTheKeyInForceAtThePinnedHead(t *testing.T) {
+	oldSeed := bytes.Repeat([]byte{0x55}, 32)
+	newSeed := bytes.Repeat([]byte{0x66}, 32)
+	oldAccount, _ := AccountFromSeed(oldSeed)
+	newAccount, _ := AccountFromSeed(newSeed)
+	chain := rotatedChain(oldAccount, newAccount, 1, 1)
+	server := httptest.NewServer(chain.handler())
+	defer server.Close()
+	ctx := context.Background()
+	const head = "0x" + "07"
+
+	newClient, err := NewClient(server.URL, newSeed, &http.Client{Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if account, err := newClient.AccountAt(ctx, head); err != nil || account != oldAccount {
+		t.Fatalf("the new key acts for %x (%v), want the customer's account %x", account, err, oldAccount)
+	}
+	oldClient, err := NewClient(server.URL, oldSeed, &http.Client{Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := oldClient.AccountAt(ctx, head); err == nil {
+		t.Fatal("the replaced key must not act for the account")
+	}
+}

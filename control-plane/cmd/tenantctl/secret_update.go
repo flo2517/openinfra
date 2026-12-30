@@ -223,14 +223,19 @@ func runSecretUpdate(args []string) error {
 		return fmt.Errorf("lease %d does not exist at the finalized head: no update is sent", *leaseID)
 	}
 	consumerKey := ed25519.NewKeyFromSeed(seed)
-	consumer := consumerKey.Public().(ed25519.PublicKey)
 	if lease.State != leaseStateActive {
 		return fmt.Errorf("lease %d is not active (state %d): no update is sent", *leaseID, lease.State)
 	}
 	if head >= uint64(lease.End) {
 		return fmt.Errorf("lease %d ended at block %d, the finalized head is %d: no update is sent", *leaseID, lease.End, head)
 	}
-	if !bytes.Equal(lease.Consumer[:], consumer) {
+	// After a key change the wallet acts for the lease's account at the same head (ADR-045 Amendment 12); the PUT is
+	// signed by the key in force.
+	account, err := client.AccountAt(ctx, headHash)
+	if err != nil {
+		return err
+	}
+	if lease.Consumer != account {
 		return errors.New("the wallet is not this lease's consumer: no update is sent")
 	}
 	if providerCheck != nil && !bytes.Equal(providerCheck, lease.Provider[:]) {

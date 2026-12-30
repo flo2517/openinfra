@@ -231,6 +231,16 @@ func (c *Client) actingAccount(ctx context.Context) ([32]byte, error) {
 	return account, nil
 }
 
+// AccountAt is the account this key acts for at the finalized head the caller pinned. A command that reads a lease at
+// that head compares the lease's consumer with it, so the key and the lease describe one block (ADR-045 Amendment 12).
+func (c *Client) AccountAt(ctx context.Context, head string) ([32]byte, error) {
+	account, err := blockchainbridge.ActingAccountAt(ctx, c.rpc, c.signer, head)
+	if err != nil {
+		return account, fmt.Errorf("tenantclient: which account this key acts for: %w; nothing was signed", err)
+	}
+	return account, nil
+}
+
 // Account is the account the calls are for: the seed's public key, or the account it acts for (ActForItsAccount).
 func (c *Client) Account() [32]byte {
 	return c.account

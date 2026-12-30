@@ -49,11 +49,17 @@ type Lease struct {
 // Lease reads the lease and its provider at one finalized head. What is left of
 // it is counted from the best block, so that late finality does not lengthen it.
 func (r Registry) Lease(ctx context.Context, id uint64) (Lease, error) {
-	var lease Lease
 	head, err := r.RPC.FinalizedHead(ctx)
 	if err != nil {
-		return lease, fmt.Errorf("read the finalized head: %w", err)
+		return Lease{}, fmt.Errorf("read the finalized head: %w", err)
 	}
+	return r.LeaseAt(ctx, id, head)
+}
+
+// LeaseAt reads the lease at the finalized head the caller pinned, so that a key read at the same head describes the
+// same block.
+func (r Registry) LeaseAt(ctx context.Context, id uint64, head string) (Lease, error) {
+	var lease Lease
 	header, err := r.RPC.HeaderAt(ctx, head)
 	if err != nil {
 		return lease, fmt.Errorf("read the finalized header: %w", err)
