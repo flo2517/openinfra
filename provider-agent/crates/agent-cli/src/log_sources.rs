@@ -30,6 +30,8 @@ pub struct ChainLogSources {
     /// The operator's storage mailboxes and the delivery options the directory reads with.
     operator: Vec<String>,
     options: DeliveryOptions,
+    /// ADR-044 Amendment 10: the keys in force and their periods.
+    key_changes: agent_chain::key_change_store::KeyChangeStore,
 }
 
 impl ChainLogSources {
@@ -40,6 +42,7 @@ impl ChainLogSources {
         runtime: tokio::runtime::Handle,
         operator: Vec<String>,
         options: DeliveryOptions,
+        key_changes: agent_chain::key_change_store::KeyChangeStore,
     ) -> Self {
         let head =
             FinalizedHeadCache::start(Arc::clone(&verifier), &runtime, HEAD_REFRESH, HEAD_MAX_AGE);
@@ -51,6 +54,7 @@ impl ChainLogSources {
             runtime,
             operator,
             options,
+            key_changes,
         }
     }
 }
@@ -76,7 +80,7 @@ fn nodes_to_dial(listing: &Listing, options: &DeliveryOptions) -> Vec<StorageNod
 }
 
 impl LogSources for ChainLogSources {
-    fn grant_part(&self, lease_id: u64) -> Result<Option<LogGrantPart>, String> {
+    fn grant_part(&self, lease_id: u64) -> Result<Option<(LogGrantPart, [u8; 32])>, String> {
         self.runtime
             .block_on(self.delivery.fetch_log_grant_part(lease_id, self.provider))
             .map_err(|error| error.to_string())
@@ -99,18 +103,33 @@ impl LogSources for ChainLogSources {
         self.head.get().map(|head| (head.number, head.hash))
     }
 
+    fn standing(
+        &self,
+        lease_id: u64,
+        signer: [u8; 32],
+    ) -> Result<agent_chain::key_change_store::Standing, String> {
+        // The lease and the key in force at one head, as the grant was read (ADR-044 Amendment 10).
+        let (view, in_force) = self
+            .runtime
+            .block_on(agent_chain::callerauth_leases::read_lease_and_signer(
+                self.verifier.as_ref(),
+                lease_id,
+            ))
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "the lease has no record on the finalized chain".to_string())?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0);
+        let head = self.finalized().map(|(number, _)| number);
+        self.key_changes
+            .standing(&view.consumer, &in_force, &signer, head, now)
+    }
+
     fn genesis(&self) -> Result<[u8; 32], String> {
         self.runtime
             .block_on(self.verifier.signing_genesis_hash())
             .map_err(|error| error.to_string())
-    }
-
-    fn consumer(&self, lease_id: u64) -> Result<[u8; 32], String> {
-        self.runtime
-            .block_on(self.verifier.read_lease(lease_id))
-            .map_err(|error| error.to_string())?
-            .map(|lease| lease.consumer)
-            .ok_or_else(|| "the lease has no record on the finalized chain".to_string())
     }
 
     fn now_unix(&self) -> u64 {

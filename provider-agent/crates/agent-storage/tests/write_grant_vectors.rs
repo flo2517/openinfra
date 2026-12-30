@@ -61,13 +61,16 @@ fn the_node_agrees_with_the_shared_vectors() {
         // The node reads who `writer` acts for on the chain: here it is the
         // writer's own account.
         let writer = hash(case, "writer");
-        let verdict = write::check(&grant, &hash(case, "node"), &listed).and_then(|accepted| {
-            if accepted.agent == writer {
-                Ok(accepted)
-            } else {
-                Err(WriteError::OtherWriter)
-            }
-        });
+        // The lease of the vectors is the signer's own.
+        let verdict = write::check(&grant, &hash(case, "node"), &listed)
+            .and_then(|presented| presented.terms_of(&tenant).ok_or(WriteError::UnknownKey))
+            .and_then(|accepted| {
+                if accepted.agent == writer {
+                    Ok(accepted)
+                } else {
+                    Err(WriteError::OtherWriter)
+                }
+            });
         let expected = match text(case, "expect") {
             "ok" => {
                 accepted = Some(verdict.unwrap_or_else(|error| panic!("{name}: {error}")));
