@@ -271,21 +271,26 @@ impl SecurityGroupEnforcer {
         Ok(())
     }
 
-    /// Whether both of the workload's chains are in the host kernel, and none of
-    /// an earlier Agent's, which would cut its network. A flush of the host
-    /// firewall removes them. A failed `nft` counts as absent: applying the rules
-    /// again is idempotent, and it reports the real error.
+    /// Whether both of the workload's chains are in the host kernel with their
+    /// final drop, and none of an earlier Agent's, which would cut its network. A
+    /// flush of the host firewall removes the chains, and a flush of the table
+    /// leaves them empty, which lets everything through. A failed `nft` counts as
+    /// absent: applying the rules again is idempotent, and it reports the real
+    /// error.
     pub fn is_in_place(&self, sys_root: &Path, container_pid: i64) -> Result<bool, ExecutorError> {
         let veth = resolve_veth_name(sys_root, container_pid)?;
         let listed = |family: &str, prefix: &str| {
             let chain = format!("{prefix}{veth}");
             self.run(&["list", "chain", family, TABLE_NAME, &chain])
-                .is_ok()
         };
-        Ok(Side::BOTH
-            .iter()
-            .all(|side| listed("bridge", side.prefix()))
-            && !OLD_CHAINS.iter().any(|prefix| listed("netdev", prefix)))
+        let closed = |side: &Side| {
+            listed("bridge", side.prefix())
+                .is_ok_and(|text| text.lines().any(|line| line.trim() == "drop"))
+        };
+        Ok(Side::BOTH.iter().all(closed)
+            && !OLD_CHAINS
+                .iter()
+                .any(|prefix| listed("netdev", prefix).is_ok()))
     }
 
     /// The chains of the table in `family`; none when nft cannot list it, which
@@ -337,6 +342,8 @@ mod tests {
         calls: StdMutex<Vec<String>>,
         /// "family chain" of each chain there is.
         chains: StdMutex<Vec<String>>,
+        /// The chains have no rules left.
+        flushed: bool,
         /// A call that contains the first text fails with the second.
         refuses: Option<(&'static str, &'static str)>,
     }
@@ -386,7 +393,8 @@ mod tests {
                 let mut text = format!("table {} {TABLE_NAME} {{\n", args[2]);
                 for chain in chains.iter().filter(of_family) {
                     let name = chain.split(' ').nth(1).expect("a name");
-                    text += &format!("\tchain {name} {{\n\t\taccept\n\t}}\n");
+                    let rules = if self.flushed { "" } else { "\t\tdrop\n" };
+                    text += &format!("\tchain {name} {{\n{rules}\t}}\n");
                 }
                 return answer(0, text + "}\n", "");
             }
@@ -641,6 +649,17 @@ mod tests {
             let found = enforcer.is_in_place(host.path(), 42).expect("an answer");
             assert_eq!(found, expected, "{chains:?}");
         }
+    }
+
+    #[test]
+    fn chains_that_were_flushed_are_not_in_place() {
+        let nft = FakeNft {
+            flushed: true,
+            ..FakeNft::with(&["bridge from_vethab12", "bridge to_vethab12"])
+        };
+        let enforcer = SecurityGroupEnforcer::new(Arc::new(nft));
+
+        assert!(!enforcer.is_in_place(host().path(), 42).expect("an answer"));
     }
 
     #[test]

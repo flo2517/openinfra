@@ -21190,6 +21190,12 @@ mod tests {
         restarted.restore_missing_rules().await.expect("check");
         check("after a flush");
 
+        // Only the rules are flushed: the chains stay, and let everything in.
+        must("nft", &["flush", "table", "bridge", "openinfra_sg"]);
+        assert!(answers(&peer, &workload_ip, 5600), "flushed chains");
+        restarted.restore_missing_rules().await.expect("check");
+        check("after a flush of the chains");
+
         // The chains go with the next application, once the interface is gone.
         must("docker", &["rm", "-f", &workload]);
         let next = start([5500, 5600]);
