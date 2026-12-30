@@ -487,6 +487,27 @@ async fn handle_doctor() -> Result<()> {
 }
 
 /// Only the mesh is reported so far (ADR-065 §6).
+/// Why the Agent refuses to start without `chain.payment`, if it does. `development` is the chain
+/// spec's own flag (`chainType` Development or Local); `None` means no spec was read. Only a
+/// development chain may run without a payment setting.
+fn missing_payment_refusal(development: Option<bool>) -> Option<String> {
+    match development {
+        Some(true) => None,
+        Some(false) => Some(
+            "chain.payment is not set on a real network: without it the Agent starts leases \
+             without checking that they are paid for. Set chain.payment in config.yaml to the \
+             minimum terms this provider accepts, then start again."
+                .to_string(),
+        ),
+        None => Some(
+            "chain.payment is not set and no chain spec was read, so the Agent cannot tell a \
+             development chain from a real one. Set chain.payment in config.yaml, or set \
+             chain.chain_spec_path to the chain spec, then start again."
+                .to_string(),
+        ),
+    }
+}
+
 fn handle_status() -> Result<()> {
     print!("{}", mesh::status(&load_config()?));
     println!("other status is not implemented");
@@ -1866,6 +1887,15 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // be refused, so say so at start instead.
     if config.chain.payment.is_some() && chain_verifier.is_none() {
         anyhow::bail!("chain.payment needs a chain source: set chain_mode to verify or pull");
+    }
+    // Without a payment setting the Agent starts any lease, funded or not. On a real network that
+    // is refused at start: a provider must say what it asks before it runs a tenant's workload.
+    if chain_verifier.is_some() && config.chain.payment.is_none() {
+        let development =
+            agent_chain::configured_chain_spec(&config.chain)?.map(|spec| spec.development);
+        if let Some(message) = missing_payment_refusal(development) {
+            anyhow::bail!(message);
+        }
     }
     // ADR-077: the loopback OCI mirror starts only when the owner turns it on.
     let image_layers_dir = config
@@ -8662,5 +8692,28 @@ mod database_hold_tests {
             .end_database_retention(id, Some([7; 32]), true, 1_000_000)
             .expect("the retention is recorded");
         assert!(database_records_held(&state));
+    }
+}
+
+#[cfg(test)]
+mod missing_payment_tests {
+    use super::missing_payment_refusal;
+
+    #[test]
+    fn a_development_chain_may_run_without_a_payment_setting() {
+        assert_eq!(missing_payment_refusal(Some(true)), None);
+    }
+
+    #[test]
+    fn a_real_network_refuses_to_start_without_a_payment_setting() {
+        let message = missing_payment_refusal(Some(false)).expect("refused");
+        assert!(message.contains("chain.payment is not set on a real network"));
+        assert!(message.contains("config.yaml"));
+    }
+
+    #[test]
+    fn no_chain_spec_read_is_refused_too() {
+        let message = missing_payment_refusal(None).expect("refused");
+        assert!(message.contains("no chain spec was read"));
     }
 }
