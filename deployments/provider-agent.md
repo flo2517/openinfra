@@ -45,6 +45,8 @@ The Agent takes commands only from the Portal keys its operator configured, and 
 
 ADR-025 §3 gives the Agent process `CAP_NET_ADMIN` (`cap_add: [NET_ADMIN]` in `docker-compose.yml`, added back after `cap_drop: ALL`) so it can run `tc qdisc replace ... tbf` against the host side of a workload's veth pair. **The egress limit (`--egress-mbps`) is not enforced until this is fixed:** a rule at that place slows what the container receives, not what it sends. In this Compose stack the Agent is not root and cannot put the rule at all; it logs that and the workload runs without a limit. This is a standing capability increase for the Agent's own process, explicitly signed off (see the ADR's Status line) rather than self-accepted, because it is new privilege over host networking, not just the Docker socket access the Agent already had via the proxy. It does **not** extend to the workload containers the Agent creates: their own `HostConfig` keeps `cap_drop: ALL` / `no-new-privileges` independently, applied by `agent-executor` per container, unaffected by this Compose-level grant to the Agent's own process.
 
+Security groups (ADR-035) use the same capability, for `nft` rules on the host side of the veth pair. They need the kernel module `nf_conntrack_bridge` (`CONFIG_NF_CONNTRACK_BRIDGE`) and an Agent that manages the host's own network. Where either is missing, as in this Compose stack, the Agent logs it at start and refuses workloads with security groups; other workloads run.
+
 ## Workload network isolation
 
 Workloads reach the internet, not the provider: by default the host, private and link-local ranges

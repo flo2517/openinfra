@@ -433,6 +433,11 @@ pub trait ContainerEngine: Send + Sync {
             "this engine does not support Neutron security groups".to_string(),
         ))
     }
+    /// Succeeds only if this host can enforce security groups. Called before a
+    /// container that needs them is created.
+    async fn check_security_groups(&self) -> Result<(), ExecutorError> {
+        Ok(())
+    }
     /// Whether the rules [`Self::apply_security_groups`] installed are still on
     /// the host. The default says no, so that they are applied again.
     async fn security_groups_in_place(&self, _container_id: &str) -> Result<bool, ExecutorError> {
@@ -1124,8 +1129,8 @@ fn parse_security_group_rule(
     // already claims this crate re-validates it independently -- before
     // this check, that claim was false, and the length/emptiness check
     // above let a malformed value straight through to
-    // security_group.rs's add_rule_args, which places it as a single,
-    // unvalidated argv token in an `nft add rule ...` invocation. nft's
+    // security_group.rs's rule_text, which places it unvalidated in an
+    // `add rule ...` line of an nft script. nft's
     // own CLI parser concatenates argv tokens into one grammar buffer
     // (confirmed against a real nft 1.0.9 binary), so a value containing
     // an nft statement separator (e.g. "10.0.0.0/24; add rule ... accept
@@ -1229,6 +1234,14 @@ impl BollardEngine {
                 }
             }
             Err(error) => warn!(%error, "the Docker Engine version could not be read"),
+        }
+    }
+
+    /// Says at start, not only at the first deploy, that this host refuses
+    /// security groups.
+    fn report_security_groups(&self) {
+        if let Err(error) = self.security_group_enforcer.check_host() {
+            warn!(%error, "workloads with security groups will be refused");
         }
     }
 
@@ -1584,6 +1597,33 @@ impl BollardEngine {
             .pid
             .filter(|pid| *pid > 0)
             .ok_or_else(|| ExecutorError::Engine("container has no pid".to_string()))
+    }
+
+    /// The addresses Docker gave the container. Refused unless it is on exactly
+    /// one network: its rules are on one interface.
+    async fn container_address(
+        &self,
+        container_id: &str,
+    ) -> Result<security_group::WorkloadAddress, ExecutorError> {
+        let networks: Vec<_> = self
+            .docker
+            .inspect_container(container_id, None)
+            .await
+            .map_err(|error| ExecutorError::Engine(error.to_string()))?
+            .network_settings
+            .and_then(|settings| settings.networks)
+            .unwrap_or_default()
+            .into_values()
+            .collect();
+        let [endpoint] = networks.as_slice() else {
+            return Err(ExecutorError::Engine(
+                "a workload with security groups must be on exactly one network".to_string(),
+            ));
+        };
+        security_group::WorkloadAddress::parse(
+            endpoint.mac_address.as_deref().unwrap_or_default(),
+            endpoint.ip_address.as_deref().unwrap_or_default(),
+        )
     }
 
     /// Issue #174: idempotently ensures `WORKLOAD_NETWORK_NAME` exists,
@@ -3077,8 +3117,13 @@ impl ContainerEngine for BollardEngine {
         rules: &[SecurityGroupRule],
     ) -> Result<(), ExecutorError> {
         let pid = self.container_pid(container_id).await?;
+        let address = self.container_address(container_id).await?;
         self.security_group_enforcer
-            .apply(Path::new("/"), pid, rules)
+            .apply(Path::new("/"), pid, &address, rules)
+    }
+
+    async fn check_security_groups(&self) -> Result<(), ExecutorError> {
+        self.security_group_enforcer.check_host()
     }
 
     async fn security_groups_in_place(&self, container_id: &str) -> Result<bool, ExecutorError> {
@@ -4224,6 +4269,7 @@ impl DockerExecutor {
             .with_mirror(mirror);
         engine.report_version().await;
         engine.report_volume_access().await;
+        engine.report_security_groups();
         let executor = Self {
             engine: Arc::new(engine),
             state,
@@ -5767,7 +5813,7 @@ impl DockerExecutor {
     /// re-verified against the actual kernel/nftables state -- trusting
     /// it here would skip reapplication for exactly the case this
     /// method exists to handle (drift between persisted state and
-    /// live kernel state after a restart). `apply_to_interface`'s own
+    /// live kernel state after a restart). `SecurityGroupEnforcer::apply`'s own
     /// doc comment establishes it is idempotent (flush-then-readd, safe
     /// to call twice, no meaningful cost), so there is no real reason to
     /// ever skip it here -- every call to `recover()` for a workload
@@ -7157,6 +7203,16 @@ impl DockerExecutor {
                 if record.phase == WorkloadPhase::Stopped {
                     return Err(ExecutorError::StateConfirmation(container_id).into());
                 }
+            }
+        }
+
+        // ADR-035 §3: a host that cannot enforce the rules refuses the workload
+        // before it creates anything.
+        if record.security_group_rules.is_some() {
+            if let Err(error) = self.engine.check_security_groups().await {
+                record.phase = WorkloadPhase::Failed;
+                self.save_workload(&record)?;
+                return Err(error.into());
             }
         }
 
@@ -9316,6 +9372,8 @@ mod tests {
         // Per-container_id configured failure for apply_security_groups();
         // absent means succeed.
         security_group_failures: StdMutex<HashMap<String, String>>,
+        // Set to make check_security_groups() refuse this host.
+        fail_security_group_check: std::sync::atomic::AtomicBool,
         // ADR-034: every Docker volume this engine believes exists,
         // standing in for `bollard`'s real volume store.
         volumes: StdMutex<std::collections::HashSet<String>>,
@@ -9799,6 +9857,15 @@ mod tests {
                 .lock()
                 .expect("ruled lock")
                 .insert(container_id.to_string());
+            Ok(())
+        }
+
+        async fn check_security_groups(&self) -> Result<(), ExecutorError> {
+            if is_set(&self.fail_security_group_check) {
+                return Err(ExecutorError::Engine(
+                    "security groups are refused on this host".to_string(),
+                ));
+            }
             Ok(())
         }
 
@@ -16431,14 +16498,11 @@ mod tests {
                     .expect("interface");
                 let (_, qdiscs) = run("tc", &["qdisc", "show", "dev", &veth]);
                 assert!(qdiscs.contains("tbf"), "no ceiling on {veth}: {qdiscs}");
-                for chain in ["sg_in", "sg_out"] {
+                for chain in ["from", "to"] {
                     let chain = format!("{chain}_{veth}");
                     let (found, rules) =
-                        run("nft", &["list", "chain", "netdev", "openinfra_sg", &chain]);
-                    assert!(
-                        found && rules.contains("policy drop"),
-                        "no {chain}: {rules}"
-                    );
+                        run("nft", &["list", "chain", "bridge", "openinfra_sg", &chain]);
+                    assert!(found && rules.contains("\t\tdrop\n"), "no {chain}: {rules}");
                 }
                 veth
             }
@@ -18466,6 +18530,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_host_that_cannot_enforce_security_groups_refuses_only_workloads_that_need_them() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        set(&engine.fail_security_group_check, true);
+        let executor = executor(engine.clone(), directory.path(), 2);
+
+        let error = executor.deploy(ruled_request()).await.expect_err("refused");
+
+        assert!(error.to_string().contains("security groups are refused"));
+        assert!(engine.created.lock().expect("created").is_empty());
+        executor
+            .deploy(new_request())
+            .await
+            .expect("a workload without security groups is not concerned");
+    }
+
+    #[tokio::test]
     async fn deploy_fails_and_stops_the_container_when_security_group_enforcement_fails() {
         // The deliberate divergence from rate-limit failure handling
         // (apply_security_groups_or_fail's own doc comment): unlike a
@@ -19266,9 +19347,8 @@ mod tests {
         // check, parse_security_group_rule only validated
         // remote_ip_prefix's emptiness and length, never that it is
         // actually a CIDR -- letting a malformed value straight through
-        // to security_group.rs's add_rule_args, which places it as a
-        // single, unvalidated argv token in an `nft add rule ...`
-        // invocation. nft's own CLI parser concatenates argv tokens into
+        // to security_group.rs's rule_text, which places it unvalidated
+        // in an `add rule ...` line of an nft script. nft's own CLI parser concatenates argv tokens into
         // one grammar buffer (confirmed against a real nft 1.0.9
         // binary), so a few plausible-looking-but-wrong strings are
         // exercised here, not just the review's own reproduction.
@@ -20850,6 +20930,280 @@ mod tests {
         set_phase(&executor, &workload_id, WorkloadPhase::Stopped);
         sample().await;
         assert_eq!(failures(), None);
+    }
+
+    /// Security groups on the host's real Docker and kernel, with both ends of
+    /// each connection. Needs root, nft, `nf_conntrack_bridge` and
+    /// `OPENINFRA_TEST_DOCKER_IMAGE`. Without them it says why and returns;
+    /// `OPENINFRA_REQUIRE_NETNS_TESTS=1` turns that skip into a failure.
+    #[tokio::test]
+    async fn docker_integration_security_groups_pass_replies_and_nothing_else() {
+        use std::io::{Read, Write};
+        let skip = |reason: &str| {
+            assert!(
+                std::env::var_os("OPENINFRA_REQUIRE_NETNS_TESTS").is_none(),
+                "this test must run here, but: {reason}"
+            );
+            eprintln!("skipped: security groups were not tried: {reason}");
+        };
+        let Ok(image) = std::env::var("OPENINFRA_TEST_DOCKER_IMAGE") else {
+            return skip("OPENINFRA_TEST_DOCKER_IMAGE is not set");
+        };
+        // SAFETY: no arguments, cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            return skip("not root");
+        }
+        if let Err(error) = SecurityGroupEnforcer::new(Arc::new(SystemCommandRunner)).check_host() {
+            return skip(&error.to_string());
+        }
+
+        fn run(program: &str, args: &[&str]) -> (bool, String) {
+            let output = std::process::Command::new(program)
+                .args(args)
+                .output()
+                .expect("run");
+            let text = [output.stdout, output.stderr].concat();
+            (
+                output.status.success(),
+                String::from_utf8_lossy(&text).trim().to_string(),
+            )
+        }
+        fn must(program: &str, args: &[&str]) -> String {
+            let (done, text) = run(program, args);
+            assert!(done, "{program} {args:?}: {text}");
+            text
+        }
+        struct Cleanup(String, Vec<String>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for container in &self.1 {
+                    run("docker", &["rm", "-f", container]);
+                }
+                run("docker", &["network", "rm", &self.0]);
+            }
+        }
+
+        // Like a tenant's network: a bridge whose containers reach each other.
+        let network = format!("openinfra-test-{}", Uuid::new_v4());
+        let mut cleanup = Cleanup(network.clone(), Vec::new());
+        must("docker", &["network", "create", &network]);
+        let mut start = |ports: [u16; 2]| {
+            let [first, second] = ports.map(|port| format!("nc -lk -p {port} -e echo pong & "));
+            let script = format!("{first}{second}wait");
+            let id = must(
+                "docker",
+                &[
+                    "run",
+                    "-d",
+                    "--init",
+                    "--network",
+                    &network,
+                    &image,
+                    "sh",
+                    "-c",
+                    &script,
+                ],
+            );
+            cleanup.1.push(id.clone());
+            id
+        };
+        let workload = start([5500, 5600]);
+        let peer = start([5500, 7000]);
+        let read = |container: &str, field: &str| {
+            let format =
+                format!("{{{{range .NetworkSettings.Networks}}}}{{{{.{field}}}}}{{{{end}}}}");
+            must("docker", &["inspect", "-f", &format, container])
+        };
+        let (workload_ip, peer_ip) = (read(&workload, "IPAddress"), read(&peer, "IPAddress"));
+        let host_ip = read(&workload, "Gateway");
+        for port in [5500, 7000] {
+            let listener = std::net::TcpListener::bind(format!("{host_ip}:{port}")).expect("bind");
+            std::thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let _ = stream.write_all(b"pong\n");
+                }
+            });
+        }
+
+        // Each one is a whole exchange: the connection, then an answer.
+        let answers = |from: &str, to: &str, port: u16| {
+            if from == "host" {
+                let address = format!("{to}:{port}").parse().expect("address");
+                let wait = Duration::from_secs(3);
+                let Ok(mut stream) = std::net::TcpStream::connect_timeout(&address, wait) else {
+                    return false;
+                };
+                stream.set_read_timeout(Some(wait)).expect("timeout");
+                let mut text = String::new();
+                return stream.read_to_string(&mut text).is_ok() && text.contains("pong");
+            }
+            let command = format!("nc -w 3 {to} {port} </dev/null");
+            run("docker", &["exec", from, "sh", "-c", &command])
+                .1
+                .contains("pong")
+        };
+        let rows = [
+            ("allowed inbound", peer.as_str(), &workload_ip, 5500, true),
+            ("refused inbound", peer.as_str(), &workload_ip, 5600, false),
+            ("allowed outbound", workload.as_str(), &peer_ip, 5500, true),
+            ("refused outbound", workload.as_str(), &peer_ip, 7000, false),
+            ("allowed inbound, host", "host", &workload_ip, 5500, true),
+            ("refused inbound, host", "host", &workload_ip, 5600, false),
+            (
+                "allowed outbound, host",
+                workload.as_str(),
+                &host_ip,
+                5500,
+                true,
+            ),
+            (
+                "refused outbound, host",
+                workload.as_str(),
+                &host_ip,
+                7000,
+                false,
+            ),
+        ];
+        let check = |when: &str| {
+            for (row, from, to, port, expected) in rows {
+                assert_eq!(answers(from, to, port), expected, "{when}: {row}");
+                println!("{when}: {row}: as expected");
+            }
+        };
+        // The peer asks who has the address; only its owner may answer.
+        let arp = |ip: &str| {
+            run(
+                "docker",
+                &[
+                    "exec",
+                    "--privileged",
+                    &peer,
+                    "arping",
+                    "-c",
+                    "2",
+                    "-w",
+                    "3",
+                    "-I",
+                    "eth0",
+                    ip,
+                ],
+            )
+            .1
+            .contains("reply from")
+        };
+
+        // Without rules everything answers, a second address of the workload too.
+        let claimed = format!("{}.250", workload_ip.rsplit_once('.').expect("IPv4").0);
+        must(
+            "docker",
+            &[
+                "exec",
+                "--privileged",
+                &workload,
+                "ip",
+                "addr",
+                "add",
+                &format!("{claimed}/32"),
+                "dev",
+                "eth0",
+            ],
+        );
+        for (row, from, to, port, _) in rows {
+            let answered = (0..20).any(|_| {
+                let answered = answers(from, to, port);
+                if !answered {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                answered
+            });
+            assert!(answered, "no rules yet: {row}");
+        }
+        assert!(arp(&workload_ip) && arp(&claimed), "no rules yet");
+
+        // The chains of an earlier Agent: closed, even for what a rule allows.
+        let engine = BollardEngine::connect().expect("connect Docker");
+        let pid = engine.container_pid(&workload).await.expect("running");
+        let veth = bandwidth::resolve_veth_name(Path::new("/"), pid).expect("interface");
+        let old = [("sg_in", "ingress"), ("sg_out", "egress")]
+            .map(|(chain, hook)| {
+                format!(
+                    "add chain netdev openinfra_sg {chain}_{veth} {{ type filter hook {hook} \
+                     device \"{veth}\" priority 0 ; policy drop ; }}\n"
+                )
+            })
+            .concat();
+        let old = format!(
+            "add table netdev openinfra_sg\n{old}add rule netdev openinfra_sg sg_in_{veth} \
+             tcp dport 5000-6000 ip daddr 0.0.0.0/0 accept\n"
+        );
+        must("nft", &[&old]);
+        assert!(!answers(&workload, &peer_ip, 5500), "the old chains");
+
+        // The record comes from a fake deployment, so that the test does not
+        // need the host's network policy.
+        let directory = tempfile::tempdir().expect("directory");
+        let request = ruled_request();
+        let workload_id = request.workload_id.clone();
+        let fake = executor(Arc::new(FakeEngine::default()), directory.path(), 1);
+        fake.deploy(request).await.expect("record");
+        let mut record = fake.state.workload(&workload_id).expect("record");
+        record.container_id = Some(workload.clone());
+        let tcp = |direction, min, max| SecurityGroupRule {
+            direction,
+            protocol: SecurityGroupProtocol::Tcp,
+            port_range_min: Some(min),
+            port_range_max: Some(max),
+            remote_ip_prefix: "0.0.0.0/0".to_string(),
+        };
+        record.security_group_rules = Some(vec![
+            tcp(SecurityGroupDirection::Ingress, 5500, 5500),
+            tcp(SecurityGroupDirection::Egress, 5000, 6000),
+        ]);
+        fake.state.store_workload(&record).expect("store");
+        let agent = DockerExecutor {
+            engine: Arc::new(engine),
+            ..fake
+        };
+
+        agent.recover().await.expect("recover");
+        check("after the upgrade");
+        let (_, left) = run("nft", &["list", "table", "netdev", "openinfra_sg"]);
+        assert!(!left.contains(&veth), "old chains are left: {left}");
+        assert!(arp(&workload_ip), "the workload answers for its address");
+        assert!(!arp(&claimed), "the workload answers for another address");
+        println!("a claimed address: refused");
+
+        // The Agent stops: the kernel keeps the rules. Another one starts.
+        let restarted = DockerExecutor {
+            engine: Arc::new(BollardEngine::connect().expect("connect Docker")),
+            ..agent
+        };
+        let in_place = restarted.engine.security_groups_in_place(&workload).await;
+        assert!(in_place.expect("an answer"), "the rules survive");
+        check("while no Agent runs");
+        restarted.recover().await.expect("recover");
+        check("after an Agent restart");
+
+        // The host's firewall is flushed: the next check puts the rules back.
+        must("nft", &["delete", "table", "bridge", "openinfra_sg"]);
+        assert!(answers(&peer, &workload_ip, 5600), "flushed");
+        restarted.restore_missing_rules().await.expect("check");
+        check("after a flush");
+
+        // The chains go with the next application, once the interface is gone.
+        must("docker", &["rm", "-f", &workload]);
+        let next = start([5500, 5600]);
+        restarted
+            .engine
+            .apply_security_groups(&next, &[])
+            .await
+            .expect("apply");
+        let chains = must("nft", &["list", "table", "bridge", "openinfra_sg"]);
+        assert!(
+            !chains.contains(&veth),
+            "chains of a gone interface: {chains}"
+        );
+        println!("enforced: every row");
     }
 
     /// From a container on the host's real Docker, whatever its version, to the
