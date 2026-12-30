@@ -1359,7 +1359,7 @@ fn default_vmm_kvm_group() -> String {
 
 /// SG196: the default outgoing limit of a workload that declares none, in megabits per second.
 fn default_egress_mbps() -> i32 {
-    1_000
+    100
 }
 
 impl Default for ExecutorSettings {
