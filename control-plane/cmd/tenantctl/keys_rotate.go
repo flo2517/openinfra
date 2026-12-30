@@ -334,6 +334,8 @@ func rotateWith(ctx context.Context, chain rotationChain, opts keysRotateOptions
 	// The public address name is computed from the key, so the rotation changes it. Addresses published
 	// before the rotation carry the old name.
 	fmt.Fprintln(out, "the public address name is computed from your key: the rotation changes it. Addresses you published before the rotation carry the old name.")
+	fmt.Fprintln(out, "for 24 hours after the rotation, or 28,800 finalized blocks if that comes first, what the old key signed keeps working: its addresses, its storage layers and its log grants. Then it stops. Sign them again with the new key before then: the addresses (own domain names: tenantctl own-domain resign), the layers of each lease (tenantctl images publish-part), and the log grant of each lease (tenantctl logs-grant).")
+	fmt.Fprintln(out, "an order not yet deployed that carries a composite tenant key is refused after the rotation, with its own reason. Cancel it to get the money back.")
 	fmt.Fprint(out, rotationCostText(balance))
 	if !opts.yes && !confirm(in, out) {
 		fmt.Fprintln(out, "not rotated.")
