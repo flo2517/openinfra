@@ -451,6 +451,21 @@ jobs:
             cargo test --locked -p agent-executor --lib \
             docker_integration_the_relay_serves -- --nocapture | tee served.log
           grep -q '^served: ' served.log
+      - name: Security groups between real containers (ADR-035)
+        if: steps.guard.outputs.run == 'true'
+        working-directory: provider-agent
+        env:
+          # The test skips without root, nft or nf_conntrack_bridge: a skip fails here.
+          OPENINFRA_REQUIRE_NETNS_TESTS: "1"
+          OPENINFRA_TEST_DOCKER_IMAGE: alpine:3.20
+        # Built as this user, run as root.
+        run: |
+          set -euo pipefail
+          docker pull -q alpine:3.20
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' \
+            cargo test --locked -p agent-executor --lib \
+            docker_integration_security_groups -- --nocapture | tee groups.log
+          grep -q '^enforced: ' groups.log
       - name: Measure the egress limit of a workload in a network namespace (ADR-025)
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent

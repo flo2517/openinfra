@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -29,6 +30,7 @@ type settings struct {
 	mailboxes                               []string
 	dev                                     bool
 	intakeAddr, routeAddr, sniAddr, sniName string
+	takeDownFile                            string
 	revisionsFile                           string
 	// Own-domain intake (ADR-082 Amendment 1). Off by default: nothing listens for it and no
 	// name opens. ownRecordCheck and ownCNAMECheck are the DNS lookups; nil opens nothing.
@@ -54,15 +56,18 @@ type settings struct {
 
 // app is one running gateway: the intake, the route, the builder and the optional SNI listener.
 type app struct {
-	intake    *gateway.Intake
-	intakeLn  net.Listener
-	gw        *gateway.Gateway
-	builder   *gateway.RouteBuilder
-	sni       *gateway.SNIListener
-	revisions *gateway.RevisionStore
-	own       *gateway.OwnIntake
-	ownLn     net.Listener
-	ownTable  *ownname.Table
+	intake   *gateway.Intake
+	intakeLn net.Listener
+	gw       *gateway.Gateway
+	builder  *gateway.RouteBuilder
+	sni      *gateway.SNIListener
+	// takeDown is the operator's list file, and takeDownList what it held at the start.
+	takeDown     string
+	takeDownList gateway.TakeDown
+	revisions    *gateway.RevisionStore
+	own          *gateway.OwnIntake
+	ownLn        net.Listener
+	ownTable     *ownname.Table
 	// ownStart runs the resolvers' start check before the own-domain intake serves; a failure stops it.
 	ownStart func(ctx context.Context) error
 	// ownRoute is the own-domain gateway, its builder and its source; zero when the switch is off.
@@ -92,6 +97,18 @@ type proberFor func(gw *gateway.Gateway) (gateway.EndpointProber, error)
 // wire builds every part of the gateway, with one declared set and one head source shared
 // by the intake and the route builder (GC10c, GC12). It starts nothing: run starts it.
 func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) (*app, error) {
+	// The take-down list is read before anything listens: a name taken down is not served while the
+	// gateway starts, and a gateway that cannot read its list does not start.
+	var takeDown gateway.TakeDown
+	if s.takeDownFile != "" {
+		if s.sniAddr == "" {
+			return nil, errors.New("--take-down-file needs --sni-listen")
+		}
+		var err error
+		if takeDown, err = gateway.ReadTakeDown(s.takeDownFile); err != nil {
+			return nil, fmt.Errorf("--take-down-file: %w (an empty file takes nothing down)", err)
+		}
+	}
 	for _, addr := range []string{s.intakeAddr, s.routeAddr, s.sniAddr, s.ownAddr} {
 		if err := loopbackOnly(addr); err != nil {
 			return nil, err
@@ -308,8 +325,11 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 				return nil, err
 			}
 		}
+		sni.SetGroupAccount(s.consumer)
+		sni.SetTakeDown(takeDown)
 		sniCut = sni
 		a.sni = sni
+		a.takeDown, a.takeDownList = s.takeDownFile, takeDown
 	} else if s.ownDomain {
 		_ = revisions.Close()
 		_ = ln.Close()
@@ -364,6 +384,12 @@ func (a *app) serve(ctx context.Context, logger *slog.Logger) error {
 	}
 	if a.sni != nil {
 		go func() { errs <- a.sni.Serve(ctx) }()
+		if a.takeDown != "" {
+			logger.Info("gateway: the take-down list is in force", "names", len(a.takeDownList.Names), "accounts", len(a.takeDownList.Accounts))
+			go gateway.WatchTakeDown(ctx, a.sni, a.takeDown, a.takeDownList, 30*time.Second, func(format string, args ...any) {
+				logger.Info(fmt.Sprintf(format, args...))
+			})
+		}
 	}
 	if a.ownRoute.builder != nil {
 		go func() { errs <- a.ownRoute.builder.Run(ctx, gateway.DefaultRefreshInterval, randFloat) }()
@@ -395,6 +421,10 @@ func (o ownSNISource) OwnDeclaration(name string, lease uint64) ([32]byte, uint1
 }
 
 func (o ownSNISource) HeadNumber() uint64 { return o.src.LastNumber() }
+
+func (o ownSNISource) OwnAccount(name string, lease uint64) ([32]byte, bool) {
+	return o.intake.OwnAccount(name, lease)
+}
 
 func (o ownSNISource) PreviousDigest(name string, lease uint64) ([32]byte, uint64, bool) {
 	return o.intake.PreviousDigest(name, lease)

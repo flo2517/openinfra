@@ -46,6 +46,13 @@ type SNIConfig struct {
 	OtherConns int
 	// MaxConnsPerName bounds live connections to one name. Zero means 64.
 	MaxConnsPerName int
+	// MaxNewPerSecond bounds connections admitted per second in total, for every name of the
+	// listener; MaxNewPerSecondPerSource per source (an IPv4 address or an IPv6 /64), and
+	// MaxNewPerSecondPerWidePrefix per IPv6 /48. Zero means 500, 10 and 40. The total is far
+	// above one source's share, so a few sources cannot use it up and shut the others out.
+	MaxNewPerSecond, MaxNewPerSecondPerSource, MaxNewPerSecondPerWidePrefix int
+	// MaxConnsPerWidePrefix bounds live connections per IPv6 /48. Zero means 64.
+	MaxConnsPerWidePrefix int
 }
 
 // Lifetime, idle and dial policy come from each route's Gateway configuration, so
@@ -84,6 +91,10 @@ type sniConn struct {
 	closed  bool
 	lease   uint64
 	leased  bool
+	// account is the customer the connection is served for; known says whether it was read. Set
+	// with the route on a plain name, with the lease on an own name. Guarded by SNIListener.mu.
+	account [32]byte
+	known   bool
 }
 
 // OwnRoutes gives the live own-domain leases of a name, proven and not revoked,
@@ -98,6 +109,8 @@ type OwnRoutes interface {
 	// PreviousDigest is the digest a renewal replaced on a lease, with its expiry block, while it
 	// is still valid. The listener dials once more with it when the Agent refuses the present one.
 	PreviousDigest(name string, lease uint64) ([32]byte, uint64, bool)
+	// OwnAccount is the customer whose declaration put a name on a lease.
+	OwnAccount(name string, lease uint64) ([32]byte, bool)
 }
 
 // SNIListener routes connections by exact server name.
@@ -113,10 +126,19 @@ type SNIListener struct {
 	liveBySrc   map[string]int
 	hellos      int
 	hellosBySrc map[string]int
-	helloQ      []*helloSlot // unfinished hellos, oldest first
-	serving     bool
-	own         OwnRoutes // nil: no own-domain names
-	ownGW       *Gateway  // the group gateway that holds the own targets
+	liveByWide  map[string]int
+	// srcNew, wideNew and totalNew count new connections per second.
+	srcNew   map[string]*sniWindow
+	wideNew  map[string]*sniWindow
+	totalNew sniWindow
+	helloQ   []*helloSlot // unfinished hellos, oldest first
+	serving  bool
+	own      OwnRoutes // nil: no own-domain names
+	ownGW    *Gateway  // the group gateway that holds the own targets
+	// denied is what the operator has taken down: no connection is admitted for it.
+	denied TakeDown
+	// group is the customer of the plain routes; zero means not said.
+	group [32]byte
 }
 
 // helloSlot is one connection that has not finished its hello.
@@ -146,6 +168,18 @@ func NewSNIListener(cfg SNIConfig) (*SNIListener, error) {
 	if cfg.MaxConnsPerName == 0 {
 		cfg.MaxConnsPerName = 64
 	}
+	if cfg.MaxNewPerSecond == 0 {
+		cfg.MaxNewPerSecond = 500
+	}
+	if cfg.MaxNewPerSecondPerSource == 0 {
+		cfg.MaxNewPerSecondPerSource = 10
+	}
+	if cfg.MaxNewPerSecondPerWidePrefix == 0 {
+		cfg.MaxNewPerSecondPerWidePrefix = 40
+	}
+	if cfg.MaxConnsPerWidePrefix == 0 {
+		cfg.MaxConnsPerWidePrefix = 64
+	}
 	host, _, err := net.SplitHostPort(cfg.ListenAddr)
 	if err != nil {
 		return nil, err
@@ -166,17 +200,22 @@ func NewSNIListener(cfg SNIConfig) (*SNIListener, error) {
 		routes:      map[string]*sniRoute{},
 		liveBySrc:   map[string]int{},
 		hellosBySrc: map[string]int{},
+		liveByWide:  map[string]int{},
+		srcNew:      map[string]*sniWindow{},
+		wideNew:     map[string]*sniWindow{},
 	}, nil
 }
 
 // checkOpenFiles refuses a process whose open-file limit cannot hold every live connection
-// (client and backend) of all its listeners and every hello in flight, with a margin.
+// (client and backend) of all its listeners, every hello in flight and every connection of its
+// intakes, with a margin.
 func checkOpenFiles(limit uint64, cfg SNIConfig) error {
 	conns := cfg.MaxConns + cfg.OtherConns
-	need := uint64(2*conns + cfg.MaxHellos + openFilesMargin)
+	intakes := intakeListeners * intakeMaxConns
+	need := uint64(2*conns + cfg.MaxHellos + intakes + openFilesMargin)
 	if limit < need {
-		return fmt.Errorf("%w: the limit is %d, the gateway needs %d (2 x %d connections + %d hellos + %d)",
-			ErrOpenFileLimit, limit, need, conns, cfg.MaxHellos, openFilesMargin)
+		return fmt.Errorf("%w: the limit is %d, the gateway needs %d (2 x %d connections + %d hellos + %d on the intakes + %d)",
+			ErrOpenFileLimit, limit, need, conns, cfg.MaxHellos, intakes, openFilesMargin)
 	}
 	return nil
 }
@@ -329,6 +368,10 @@ func (l *SNIListener) Serve(ctx context.Context) error {
 			continue
 		}
 		backoff = 5 * time.Millisecond
+		if !l.admitNew(sourceKey(conn.RemoteAddr().String()), time.Now()) {
+			_ = conn.Close() // refused before a byte is read
+			continue
+		}
 		go l.handleSafely(conn)
 	}
 }
@@ -434,6 +477,9 @@ func (l *SNIListener) admitRoute(name, src string, client net.Conn) (*sniConn, *
 	if l.stopped {
 		return nil, nil, false
 	}
+	if l.denied.name(name) {
+		return nil, nil, false
+	}
 	rt := l.routes[name]
 	if rt == nil {
 		if own == nil || ownGW == nil || plain {
@@ -442,16 +488,24 @@ func (l *SNIListener) admitRoute(name, src string, client net.Conn) (*sniConn, *
 		rt = &sniRoute{gw: ownGW, conns: map[*sniConn]struct{}{}, own: true}
 		l.routes[name] = rt
 	}
-	if l.live >= l.cfg.MaxConns || l.liveBySrc[src] >= l.cfg.MaxConnsPerSource {
+	sc := &sniConn{src: src, rt: rt, client: client}
+	if !rt.own {
+		sc.account, sc.known = l.group, l.group != [32]byte{}
+		if l.denied.account(sc.account, sc.known) {
+			return nil, nil, false
+		}
+	}
+	if l.live >= l.cfg.MaxConns || l.liveBySrc[src] >= l.cfg.MaxConnsPerSource ||
+		l.liveByWide[wideKey(src)] >= l.cfg.MaxConnsPerWidePrefix {
 		return nil, nil, false
 	}
 	// One name cannot take every connection of the listener: its live connections are capped too.
 	if len(rt.conns) >= l.cfg.MaxConnsPerName {
 		return nil, nil, false
 	}
-	sc := &sniConn{src: src, rt: rt, client: client}
 	l.live++
 	l.liveBySrc[src]++
+	l.liveByWide[wideKey(src)]++
 	rt.conns[sc] = struct{}{}
 	return sc, rt.gw, true
 }
@@ -470,6 +524,10 @@ func (l *SNIListener) release(sc *sniConn) {
 	l.live--
 	if l.liveBySrc[sc.src]--; l.liveBySrc[sc.src] == 0 {
 		delete(l.liveBySrc, sc.src)
+	}
+	wide := wideKey(sc.src)
+	if l.liveByWide[wide]--; l.liveByWide[wide] == 0 {
+		delete(l.liveByWide, wide)
 	}
 }
 
@@ -726,16 +784,28 @@ func (l *SNIListener) ownCandidates(name string) []uint64 {
 
 // setLease records the lease a connection uses before its dial. An own-domain
 // connection then checks the name's live leases again: a revocation that ran before
-// the record is caught there, one that ran after it closes the connection.
+// the record is caught there, one that ran after it closes the connection. The same
+// holds for a customer taken down: the account is recorded and checked under one lock.
 func (l *SNIListener) setLease(sc *sniConn, name string, lease uint64) bool {
 	l.mu.Lock()
-	if sc.closed {
+	src := l.own
+	own := sc.rt.own
+	l.mu.Unlock()
+	var account [32]byte
+	var known bool
+	if own && src != nil {
+		account, known = src.OwnAccount(name, lease) // read outside the listener's lock, like the table
+	}
+	l.mu.Lock()
+	if sc.closed || own && l.denied.account(account, known) {
 		l.mu.Unlock()
 		return false
 	}
 	sc.lease = lease
 	sc.leased = true
-	own := sc.rt.own
+	if own {
+		sc.account, sc.known = account, known
+	}
 	l.mu.Unlock()
 	if !own {
 		return true

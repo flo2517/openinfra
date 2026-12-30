@@ -188,6 +188,10 @@ func TestOwnDomainNameOpensFromDeclarationAndClosesWhenTheLeaseEnds(t *testing.T
 	if _, _, ok := f.app.ownTable.Holder("shop.example.com"); !ok {
 		t.Fatal("the declared name is not open")
 	}
+	src := ownSNISource{table: f.app.ownTable, intake: f.app.own, src: f.app.ownRoute.src}
+	if got, ok := src.OwnAccount("shop.example.com", 7); !ok || !bytes.Equal(got[:], f.tenant.PublicKey()[:32]) {
+		t.Fatalf("the name's customer reads %x, %v; want the lease's customer", got, ok)
+	}
 	f.chain.ended = true
 	f.app.own.Sweep(context.Background())
 	if _, _, ok := f.app.ownTable.Holder("shop.example.com"); ok {

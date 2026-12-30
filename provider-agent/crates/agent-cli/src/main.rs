@@ -2570,6 +2570,8 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     }
     let watched_executor = Arc::clone(&docker_executor);
     tokio::spawn(async move { watched_executor.watch_containers().await });
+    let read_executor = Arc::clone(&docker_executor);
+    tokio::spawn(async move { read_executor.read_usage().await });
 
     // Managed databases share the executor's operation lock with the gate.
     let managed_operations = docker_executor.operation_lock();
@@ -7821,7 +7823,7 @@ struct TenantGroupsHook(Arc<DockerExecutor>);
 #[async_trait::async_trait]
 impl agent_pgdb::started::StartedHook for TenantGroupsHook {
     async fn starting(&self, container_id: &str) -> Result<(), String> {
-        self.0.owe_managed_groups(container_id).map(|_| ())
+        self.0.owe_managed_groups(container_id).await.map(|_| ())
     }
     async fn started(&self, container_id: &str) -> Result<(), String> {
         self.0.managed_started(container_id).await
