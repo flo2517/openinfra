@@ -220,8 +220,16 @@ there.
 **Privilege: unchanged.** The policer needs `CAP_NET_ADMIN`, which §3 already gives the Agent. It also
 needs the ingress qdisc, the `u32` filter and the `police` action in the host's kernel. As for `tbf`,
 if a rule cannot be put the Agent logs it, tries again at the next deploy or restart, and the workload
-runs without the limit. That is the case in the local Compose stack, whose Agent is not root and whose
-image does not install `tc`.
+runs without that limit; the two limits are put independently. Neither can be put in the local Compose
+stack, whose Agent is not root and whose image does not install `tc`.
+
+**Usage and billing: unchanged.** The network usage counts what the workload sent, including what the
+policer then drops. A workload that keeps sending over its limit is charged for the dropped traffic too.
+
+**No limit declared.** Today `egress_mbps: 0` means no rule at all, even above the provider's
+`max_egress_mbps`. A workload that declares none is to be held to the provider's `max_egress_mbps`. This
+needs its own change, before a provider takes orders from customers it does not know. A managed
+database's container gets neither rule yet; the same change covers it.
 
 **Teardown: unchanged.** Both rules belong to the interface and go away with it.
 
