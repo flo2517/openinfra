@@ -826,7 +826,7 @@ impl SpecDelivery {
         &self,
         lease_id: u64,
         this_provider: [u8; 32],
-    ) -> Result<Option<crate::log_grant_part::LogGrantPart>, ChainError> {
+    ) -> Result<Option<(crate::log_grant_part::LogGrantPart, [u8; 32])>, ChainError> {
         let lookup = self
             .fetch_part(
                 lease_id,
@@ -849,12 +849,15 @@ impl SpecDelivery {
                         this_provider,
                     )
                     .ok()?;
-                    (part.not_after_unix == frame_not_after).then_some((frame_not_after, part))
+                    // The key the frame was checked under (the key in force, or a replaced key in its
+                    // period) comes back with the part: the log session needs it to end at the period's end.
+                    (part.not_after_unix == frame_not_after)
+                        .then_some((frame_not_after, (part, *consumer)))
                 },
             )
             .await?;
         Ok(match lookup {
-            PartLookup::Found(part) => Some(part),
+            PartLookup::Found(found) => Some(found),
             PartLookup::Absent | PartLookup::Invalid(_) => None,
         })
     }

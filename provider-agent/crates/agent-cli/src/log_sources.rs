@@ -76,7 +76,7 @@ fn nodes_to_dial(listing: &Listing, options: &DeliveryOptions) -> Vec<StorageNod
 }
 
 impl LogSources for ChainLogSources {
-    fn grant_part(&self, lease_id: u64) -> Result<Option<LogGrantPart>, String> {
+    fn grant_part(&self, lease_id: u64) -> Result<Option<(LogGrantPart, [u8; 32])>, String> {
         self.runtime
             .block_on(self.delivery.fetch_log_grant_part(lease_id, self.provider))
             .map_err(|error| error.to_string())
@@ -103,19 +103,6 @@ impl LogSources for ChainLogSources {
         self.runtime
             .block_on(self.verifier.signing_genesis_hash())
             .map_err(|error| error.to_string())
-    }
-
-    /// The key in force for the lease's consumer, read at the lease's finalized head (ADR-044 Amendment 10):
-    /// a log grant is signed by it, not by the account's first key.
-    fn consumer(&self, lease_id: u64) -> Result<[u8; 32], String> {
-        self.runtime
-            .block_on(agent_chain::callerauth_leases::read_lease_and_signer(
-                self.verifier.as_ref(),
-                lease_id,
-            ))
-            .map_err(|error| error.to_string())?
-            .map(|(_, signer)| signer)
-            .ok_or_else(|| "the lease has no record on the finalized chain".to_string())
     }
 
     fn now_unix(&self) -> u64 {

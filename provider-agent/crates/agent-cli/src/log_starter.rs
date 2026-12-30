@@ -64,7 +64,8 @@ pub struct StorageNode {
 /// The real implementations come with the switch; tests use fakes.
 pub trait LogSources: Send + Sync {
     /// This lease's log-grant part, `Ok(None)` when none has been delivered yet.
-    fn grant_part(&self, lease_id: u64) -> Result<Option<LogGrantPart>, String>;
+    /// The grant and the key it was checked under: the key in force, or a replaced key within its period.
+    fn grant_part(&self, lease_id: u64) -> Result<Option<(LogGrantPart, [u8; 32])>, String>;
     /// The storage nodes listed at the finalized head, with their current keys.
     fn storage_nodes(&self) -> Result<Vec<StorageNode>, String>;
     /// The finalized height and its block hash, `None` when the chain cannot be read.
@@ -72,7 +73,6 @@ pub trait LogSources: Send + Sync {
     /// The genesis the grant is checked against (the signing genesis, as delivery uses it).
     fn genesis(&self) -> Result<[u8; 32], String>;
     /// The lease's consumer: the account whose key signs the grant (SG53).
-    fn consumer(&self, lease_id: u64) -> Result<[u8; 32], String>;
     /// The clock, in seconds since the Unix epoch (a grant's `not_after_unix` may only shorten).
     fn now_unix(&self) -> u64;
 }
@@ -135,15 +135,11 @@ impl SessionStarter for LogStarter {
         lease_id: u64,
         container_id: &str,
     ) -> Result<Option<Box<dyn LogSink>>, StartError> {
-        let part = match self.sources.grant_part(lease_id) {
-            Ok(Some(part)) => part,
+        let (part, consumer) = match self.sources.grant_part(lease_id) {
+            Ok(Some(found)) => found,
             Ok(None) => return Ok(None),
             Err(reason) => return Err(StartError::Refused(reason)),
         };
-        let consumer = self
-            .sources
-            .consumer(lease_id)
-            .map_err(StartError::Refused)?;
         let genesis = self.sources.genesis().map_err(StartError::Refused)?;
         let finalized = self.sources.finalized();
         let now = self.sources.now_unix();
@@ -922,8 +918,13 @@ mod tests {
     }
 
     impl LogSources for FakeSources {
-        fn grant_part(&self, _lease_id: u64) -> Result<Option<LogGrantPart>, String> {
-            Ok(self.part.lock().unwrap_or_else(|p| p.into_inner()).clone())
+        fn grant_part(&self, _lease_id: u64) -> Result<Option<(LogGrantPart, [u8; 32])>, String> {
+            Ok(self
+                .part
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+                .map(|part| (part, crate::log_grant::tests::consumer())))
         }
         fn storage_nodes(&self) -> Result<Vec<StorageNode>, String> {
             Ok(self.nodes.clone())
@@ -933,9 +934,6 @@ mod tests {
         }
         fn genesis(&self) -> Result<[u8; 32], String> {
             Ok([9; 32])
-        }
-        fn consumer(&self, _lease_id: u64) -> Result<[u8; 32], String> {
-            Ok(crate::log_grant::tests::consumer())
         }
         fn now_unix(&self) -> u64 {
             self.now
@@ -1124,8 +1122,8 @@ mod tests {
     fn a_grant_from_another_tenant_is_refused_so_it_is_tried_again() {
         struct OtherConsumer;
         impl LogSources for OtherConsumer {
-            fn grant_part(&self, _: u64) -> Result<Option<LogGrantPart>, String> {
-                Ok(Some(accepted_part()))
+            fn grant_part(&self, _: u64) -> Result<Option<(LogGrantPart, [u8; 32])>, String> {
+                Ok(Some((accepted_part(), [0xEE; 32])))
             }
             fn storage_nodes(&self) -> Result<Vec<StorageNode>, String> {
                 Ok(Vec::new())
@@ -1135,9 +1133,6 @@ mod tests {
             }
             fn genesis(&self) -> Result<[u8; 32], String> {
                 Ok([9; 32])
-            }
-            fn consumer(&self, _: u64) -> Result<[u8; 32], String> {
-                Ok([0xEE; 32])
             }
             fn now_unix(&self) -> u64 {
                 NOW
