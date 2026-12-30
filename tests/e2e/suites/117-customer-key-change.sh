@@ -92,8 +92,18 @@ account="$("$tenantctl" account --wallet "$old_seed")" || fail "tenantctl accoun
 [[ "$account" =~ ^[0-9a-f]{64}$ ]] || fail "no tenant account"
 SUBSTRATE_RPC_URL="$chain_rpc" "$repo_root/deployments/scripts/fund-dev-providers.sh" "$account:suite117-tenant" >/dev/null 2>&1 \
   || fail "fund-dev-providers.sh failed for the tenant"
-reserved_of() { "$tenantctl" account balance --wallet "$old_seed" --chain "$chain_rpc" | sed -n 's/^reserved: //p'; }
-free_of() { "$tenantctl" account balance --wallet "$old_seed" --chain "$chain_rpc" | sed -n 's/^free: //p'; }
+# balances <wallet>: the account's balance as that wallet reads it (after a change the new key pays the fees too).
+balance_of() { "$tenantctl" account balance --wallet "$1" --chain "$chain_rpc"; }
+reserved_of() { balance_of "${1:-$old_seed}" | sed -n 's/^reserved: //p'; }
+free_of() { balance_of "${1:-$old_seed}" | sed -n 's/^free: //p'; }
+# the same numbers read by both wallets: both must hold still across a rerun.
+balances_of_both() { echo "old: free=$(free_of "$old_seed") reserved=$(reserved_of "$old_seed") new: free=$(free_of "$new_seed") reserved=$(reserved_of "$new_seed")"; }
+# pause_state: the running pause containers (the orders' workloads), by id and start time.
+pause_state() {
+  docker ps --no-trunc --format '{{.ID}} {{.Image}}' | awk '/pause/{print $1}' | sort | while read -r id; do
+    docker inspect --format '{{.Id}} {{.State.StartedAt}}' "$id"
+  done
+}
 reserved_before="$(reserved_of)"
 [[ "$reserved_before" =~ ^[0-9]+$ ]] || fail "no reserved balance for the tenant"
 
@@ -103,6 +113,13 @@ register_cleanup "rm -rf \"$agent_dir\""
 agent_port=50317
 zone_117="e2e-117-$(date +%s)-$RANDOM"
 export OPENINFRA_KEY_CHANGE_TEST_PERIOD_SECONDS="$TEST_PERIOD_SECONDS"
+# The Agent reads a key change only in a pass that looks at a lease's delivery: the ingress pass visits every lease
+# the Agent holds, so it is switched on here (ADR-069 Amendment 5; off unless the port range is set). Nothing is
+# published: no port is declared, so the pass only reads the leases.
+export OPENINFRA_AGENT_INGRESS_PORT_RANGE="50400-50410"
+export OPENINFRA_AGENT_INGRESS_PUBLIC_IP="127.0.0.1"
+export OPENINFRA_AGENT_INGRESS_RELAY_SOCKET="$test_dir/relay.sock"
+export OPENINFRA_AGENT_INGRESS_RELAY_UID="65534"
 export OPENINFRA_AGENT_IMAGE_LAYERS_MIRROR=false
 provider_id="$(E2E_AGENT_PAYMENT=1 E2E_AGENT_MIN_FUNDED_SECS=1 E2E_AGENT_ZONE="$zone_117" E2E_AGENT_ALLOW_NON_PUBLIC_LOCATORS=1 \
   start_chain_mode_agent "$agent_dir" "$agent_port" "$chain_spec_path" "$agent_dir/agent.pid" "pull" "$mailbox_url")" \
@@ -190,25 +207,26 @@ else
   lease_b=""
 fi
 
-# --- row 4: a rerun with the same workload id pays nothing twice ---------------------------------
-if [[ -n "$lease_b" ]]; then
-  free_before="$(free_of)"; reserved_before_rerun="$(reserved_of)"
-  rerun_out="$test_dir/rerun.out"
-  if "$tenantctl" submit --wallet "$new_seed" --workload-id "$workload_b" "${order_args[@]}" >"$rerun_out" 2>&1 \
-     && grep -q "^lease: *$lease_b\$" "$rerun_out"; then
+# --- row 4: a rerun of the OLD key's order, through the new key, answers the same lease and pays nothing ----
+# That is the rerun that would have paid twice: row 1's order (workload_a), with the new key and the same id.
+if [[ -n "$lease_a" ]]; then
+  before4="$(balances_of_both)"
+  rerun_out="$test_dir/rerun-a.out"
+  if "$tenantctl" submit --wallet "$new_seed" --workload-id "$workload_a" "${order_args[@]}" >"$rerun_out" 2>&1 \
+     && grep -q "^lease: *$lease_a\$" "$rerun_out"; then
     sleep 6
-    free_after="$(free_of)"; reserved_after="$(reserved_of)"
-    if [[ "$free_after" == "$free_before" && "$reserved_after" == "$reserved_before_rerun" ]]; then
-      log "row 4 PASS: the rerun with the new key found lease $lease_b and paid nothing"
+    after4="$(balances_of_both)"
+    if [[ "$before4" == "$after4" ]]; then
+      log "row 4 PASS: the old order's rerun through the new key answered lease $lease_a and paid nothing ($after4)"
     else
-      row_fail "row 4: the rerun moved the balances: free $free_before -> $free_after, reserved $reserved_before_rerun -> $reserved_after"
+      row_fail "row 4: the rerun moved the balances: $before4 -> $after4"
     fi
   else
     cat "$rerun_out" >&2 || true
-    row_fail "row 4: the rerun with the new key did not find lease $lease_b"
+    row_fail "row 4: the rerun of the old order through the new key did not answer lease $lease_a"
   fi
 else
-  log "row 4 SKIPPED: row 3 has no lease"
+  log "row 4 SKIPPED: row 1 has no lease"
 fi
 
 # --- row 5: the replaced key orders nothing more ---------------------------------------------------
@@ -217,11 +235,13 @@ if [[ -n "$lease_b" ]]; then
   refusal_out="$test_dir/refusal.out"
   if "$tenantctl" submit --wallet "$old_seed" --workload-id "$(uuidgen)" "${order_args[@]}" >"$refusal_out" 2>&1; then
     row_fail "row 5: the replaced key placed an order"
+  elif ! grep -q "the chain's present key for this identity is not the signer's" "$refusal_out"; then
+    row_fail "row 5: the refusal does not give the chain's reason: $(cat "$refusal_out")"
   else
     sleep 4
     reserved_after_refusal="$(reserved_of)"
     if [[ "$reserved_after_refusal" == "$reserved_before_refusal" ]]; then
-      log "row 5 PASS: the replaced key was refused before anything was paid"
+      log "row 5 PASS: the replaced key was refused (the chain's present key is not the signer's) before anything was paid"
     else
       row_fail "row 5: the refused order moved the reserved balance: $reserved_before_refusal -> $reserved_after_refusal"
     fi
@@ -238,10 +258,12 @@ if "$tenantctl" submit --wallet "$new_seed" --workload-id "$(uuidgen)" \
      --image "$workload_image" \
      --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --zone "$zone_117" --duration-blocks 20000 >"$read_out" 2>&1; then
   row_fail "row 6: an order went through with no chain to read"
+elif ! grep -qiE "connection refused|connect|dial|127\.0\.0\.1:1" "$read_out"; then
+  row_fail "row 6: the refusal does not show the failed read: $(cat "$read_out")"
 else
   reserved_after_read="$(reserved_of)"
   if [[ "$reserved_after_read" == "$reserved_before_read" ]]; then
-    log "row 6 PASS: the failed chain read refused the order and paid nothing"
+    log "row 6 PASS: the failed chain read refused the order and paid nothing ($(grep -iE "connection refused|connect|dial" "$read_out" | head -1 | cut -c1-160))"
   else
     row_fail "row 6: the reserved balance moved with no chain: $reserved_before_read -> $reserved_after_read"
   fi
@@ -258,12 +280,23 @@ fi
 # The period began when the Agent first saw the change: the "started" line of the first run. The restarted
 # Agent must not begin a new period, and the end must stay TEST_PERIOD_SECONDS after that first sighting.
 log_epoch() { date -u -d "$(awk '{print $1}' <<<"$1" | sed 's/\.[0-9]*Z$/Z/')" +%s; }
+# The Agent's ingress pass reads the change on its own interval, so the start line is waited for, not read at once.
+wait_until 150 5 "the Agent to read the key change" grep -q 'key change period started' "$agent_dir/start.log" || true
 started_line="$(grep -m1 'key change period started' "$agent_dir/start.log" || true)"
 if [[ -z "$started_line" ]]; then
+  # Diagnostics: the store the Agent keeps per account. A record that still names the old key means the Agent
+  # read no key since; no record means it never read the old key before the change.
+  echo "key-changes folder:" >&2
+  ls -la "$agent_dir/key-changes" >&2 2>&1 || echo "  (no folder)" >&2
+  for f in "$agent_dir"/key-changes/*.json; do
+    [[ -f "$f" ]] && { echo "  $(basename "$f"): $(head -c 400 "$f")" >&2; }
+  done
+  echo "  old key: ${old_pub:-unknown}; new key: ${new_pub:-unknown}" >&2
   row_fail "rows 8-9: the Agent never logged the start of the key change period"
 else
   started_epoch="$(log_epoch "$started_line")"
   cp "$agent_dir/start.log" "$test_dir/start-before-restart.log"
+  containers_before="$(pause_state)"
   # The restart is in the middle of the period: at least 150 s in, and well before the end.
   while (( $(date +%s) - started_epoch < 150 )); do sleep 5; done
   if (( $(date +%s) - started_epoch >= TEST_PERIOD_SECONDS - 120 )); then
@@ -279,6 +312,12 @@ else
       [[ -n "$lease" ]] || continue
       wait_deployed "$lease" || { row_fail "row 9: lease $lease is not Active after the restart"; restart_ok=0; }
     done
+    # Active is the chain's state; a container that died would still read Active. So the containers are compared.
+    containers_after="$(pause_state)"
+    if [[ -z "$containers_before" || "$containers_before" != "$containers_after" ]]; then
+      row_fail "row 9: the containers changed across the restart: before [$containers_before] after [$containers_after]"
+      restart_ok=0
+    fi
     if grep -q 'key change period started' "$agent_dir/start.log"; then
       row_fail "row 9: the restarted Agent began a new key change period"
       restart_ok=0
