@@ -151,6 +151,8 @@ func run(args []string) error {
 			return err
 		}
 		return runUpgradeCommand(ctx, registrar, command)
+	case "governance":
+		return runGovernance(ctx, chain, registrar, args[1:])
 	case "expire-dispute":
 		if len(args) != 4 {
 			return errors.New("usage: networkvalidator expire-dispute <provider-hex> <round> <dimension>")
@@ -472,5 +474,5 @@ func runLoop(chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Regi
 }
 
 func usageError() error {
-	return errors.New("usage: networkvalidator <register <stake> | status | mailboxes <chain-spec.json> | request-exit | withdraw | run | dispute <provider-hex> <round> <dimension> | expire-dispute <provider-hex> <round> <dimension> | rotate-key <new-key.pem> | propose-upgrade | approve-upgrade | reject-proposal | execute-upgrade | apply-upgrade>")
+	return errors.New("usage: networkvalidator <register <stake> | status | mailboxes <chain-spec.json> | request-exit | withdraw | run | dispute <provider-hex> <round> <dimension> | expire-dispute <provider-hex> <round> <dimension> | rotate-key <new-key.pem> | governance <propose-scheduling|propose-verify|vote|execute|show> | propose-upgrade | approve-upgrade | reject-proposal | execute-upgrade | apply-upgrade>")
 }
