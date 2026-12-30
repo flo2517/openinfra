@@ -123,7 +123,7 @@ func TestLeaseLookupsAreBounded(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Only the bound is tested here, not the clock.
-		validator.lookups.refilled = time.Now().Add(time.Hour)
+		validator.lookups.open.refilled = time.Now().Add(time.Hour)
 	}
 	before := node.reads
 	if _, _, _, err := validator.LeaseSigner(context.Background(), 99); !errors.Is(err, ErrTooManyLookups) || !errors.Is(err, ErrChainUnavailable) {
@@ -135,7 +135,7 @@ func TestLeaseLookupsAreBounded(t *testing.T) {
 	if _, _, _, err := validator.LeaseSigner(context.Background(), 1); err != nil {
 		t.Fatalf("a lease read at this head: %v", err)
 	}
-	validator.lookups.refilled = time.Now().Add(-2 * time.Second)
+	validator.lookups.open.refilled = time.Now().Add(-2 * time.Second)
 	if _, _, _, err := validator.LeaseSigner(context.Background(), 99); err != nil {
 		t.Fatalf("after two seconds: %v", err)
 	}
@@ -198,7 +198,7 @@ func TestPutsWithoutAValidSignatureAreLimitedPerSource(t *testing.T) {
 	secret := secretTestSID()
 	req := httptest.NewRequest(http.MethodPut, "/secret-updates/5/"+hex.EncodeToString(secret[:]), nil)
 	req.RemoteAddr = "192.0.2.1:3"
-	if _, ok := server.provePut(httptest.NewRecorder(), req); ok {
+	if _, _, ok := server.provePut(httptest.NewRecorder(), req, 5); ok {
 		t.Fatal("the limit is not shared by the routes")
 	}
 	if validator.stateReads != reads {
@@ -263,12 +263,96 @@ func TestOneIPv6NetworkHasFewUnprovenPuts(t *testing.T) {
 		for lan := 0; lan < 100; lan++ {
 			req := httptest.NewRequest(http.MethodPut, "/envelopes/5", nil)
 			req.RemoteAddr = fmt.Sprintf("[2001:db8:%x:%x::1]:1", site, lan)
-			if _, ok := server.provePut(httptest.NewRecorder(), req); ok {
+			if _, _, ok := server.provePut(httptest.NewRecorder(), req, 5); ok {
 				allowed++
 			}
 		}
 	}
 	if most := DefaultLeaseLookupsPerSecond * 60 / 2; allowed > most {
 		t.Fatalf("one /32 got %d PUTs in a minute, want at most half of the shared %d", allowed, 2*most)
+	}
+}
+
+// A part of the lookups is kept for the sources that sent a PUT with a valid signature.
+func TestKnownSourcesKeepAPartOfTheLookups(t *testing.T) {
+	validator := validatorOver(t, &countingNode{head: 1})
+	server := NewServer(NewStore(4), validator, &recordingLogger{})
+	from := func(source string) (context.Context, func()) {
+		req := httptest.NewRequest(http.MethodPut, "/envelopes/5", nil)
+		req.RemoteAddr = source + ":1"
+		ctx, proven, ok := server.provePut(httptest.NewRecorder(), req, 5)
+		if !ok {
+			t.Fatal("refused by the source's own limit")
+		}
+		return ctx, proven
+	}
+	_, proven := from("192.0.2.1")
+	proven()
+	// Everything open to all sources is used up.
+	validator.lookups.open = lookupBucket{perSecond: 1, refilled: time.Now().Add(time.Hour)}
+	stranger, _ := from("192.0.2.2")
+	if _, _, _, err := validator.LeaseSigner(stranger, 1); !errors.Is(err, ErrTooManyLookups) {
+		t.Fatalf("an unknown source: %v, want ErrTooManyLookups", err)
+	}
+	known, _ := from("192.0.2.1")
+	if _, _, _, err := validator.LeaseSigner(known, 1); err != nil {
+		t.Fatalf("a known source: %v", err)
+	}
+	if total := validator.lookups.reserved.perSecond; total != 20 {
+		t.Fatalf("reserved = %d a second, want 20 of the default 50", total)
+	}
+}
+
+// One lease makes few sources known at a time, whoever sends its signed PUT again; and a source is
+// forgotten a day after its last one.
+func TestALeaseMakesFewSourcesKnown(t *testing.T) {
+	var known knownSources
+	start := time.Now()
+	for i := range 100 {
+		known.add(fmt.Sprintf("192.0.2.%d", i), 7, start.Add(time.Duration(i)*time.Second))
+	}
+	known.add("198.51.100.1", 8, start)
+	count := 0
+	for i := range 100 {
+		if known.has(fmt.Sprintf("192.0.2.%d", i), start.Add(2*time.Minute)) {
+			count++
+		}
+	}
+	if count != sourcesPerLease || !known.has("192.0.2.99", start) || !known.has("198.51.100.1", start) {
+		t.Fatalf("lease 7 made %d sources known, want its last %d, and lease 8's own", count, sourcesPerLease)
+	}
+	// A PUT under another lease keeps a source known, and it still counts for the first.
+	known.add("192.0.2.96", 8, start.Add(time.Hour))
+	known.add("192.0.2.200", 7, start.Add(2*time.Hour))
+	if !known.has("192.0.2.96", start.Add(2*time.Hour)) || known.has("192.0.2.97", start.Add(2*time.Hour)) {
+		t.Fatal("the source longest without a PUT did not make room")
+	}
+	if known.has("192.0.2.96", start.Add(time.Hour+knownFor)) {
+		t.Fatal("a source is known for more than a day")
+	}
+	for i := range maxKnownSources + 10 {
+		known.add(fmt.Sprintf("source-%d", i), uint64(100+i), start)
+	}
+	if len(known.sources) != maxKnownSources {
+		t.Fatalf("%d sources held, want %d", len(known.sources), maxKnownSources)
+	}
+	known.add("later", 1, start.Add(3*knownFor))
+	if len(known.sources) != 1 || len(known.perLease) != 1 {
+		t.Fatalf("%d sources and %d leases held after three days, want 1 and 1", len(known.sources), len(known.perLease))
+	}
+}
+
+// The confirmation is read only for a PUT with a valid signature.
+func TestAFalseSignatureDoesNotReadTheConfirmation(t *testing.T) {
+	server, validator, _, _ := testServer(t)
+	validator.withLease(5, LeaseStateActive, true)
+	body := validEnvelope()
+	signature := consumerSignature(testKey(), testGenesis, 5, body)
+	if rec := putWithSignature(server, 5, body, signature); rec.Code != http.StatusConflict {
+		t.Fatalf("a confirmed lease: status = %d, want 409", rec.Code)
+	}
+	signature[len(signature)-1] ^= 1
+	if rec := putWithSignature(server, 5, body, signature); rec.Code != http.StatusForbidden {
+		t.Fatalf("a false signature: status = %d, want 403", rec.Code)
 	}
 }
