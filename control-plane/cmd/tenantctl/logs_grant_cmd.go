@@ -19,6 +19,7 @@ import (
 
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/compositesig"
+	"github.com/openinfra/network/internal/envelopesig"
 	"github.com/openinfra/network/internal/hybridkem"
 	"github.com/openinfra/network/internal/queueregistry"
 	"github.com/openinfra/network/pkg/tenantclient"
@@ -147,6 +148,17 @@ func runLogsGrant(args []string, stdout, stderr io.Writer) error {
 	return issueLeaseLogGrant(ctx, o, *genesis, stdout, stderr)
 }
 
+// sentUnder reports whether key signed the frame a copy holds. A frame of a replaced key is refused by the
+// mailbox and the Agent, so it is never sent again.
+func sentUnder(c logGrantCopy, genesis [32]byte, lease uint64, key [32]byte) bool {
+	frame, err := hex.DecodeString(c.Frame)
+	if err != nil {
+		return false
+	}
+	signature, err := hex.DecodeString(c.FrameSignature)
+	return err == nil && envelopesig.LogGrant.VerifyPut(genesis, lease, frame, key, signature)
+}
+
 // issueLeaseLogGrant reads the lease and the directory, refuses an ended lease, another account's lease, or
 // a copy that holds a valid grant, then issues the grant. It is the one function both commands call.
 func issueLeaseLogGrant(ctx context.Context, o logsGrantOptions, pin genesisOptions, stdout, stderr io.Writer) error {
@@ -242,6 +254,10 @@ func issueLeaseLogGrant(ctx context.Context, o logsGrantOptions, pin genesisOpti
 	if err != nil {
 		return err
 	}
+	if resend != nil && !sentUnder(*resend, genesis, o.lease, consumer) {
+		fmt.Fprintf(stderr, "note: the grant in %s was signed with a key that is no longer in force: a new one is signed\n", o.copyPath)
+		resend = nil
+	}
 	if err := checkCopyStreams(o.copyPath, resend != nil, grantStreams(o.streams), stderr); err != nil {
 		return err
 	}
@@ -292,6 +308,7 @@ func issueLeaseLogGrant(ctx context.Context, o logsGrantOptions, pin genesisOpti
 		Streams:      o.streams,
 		Key:          grantKey,
 		Consumer:     consumerKey,
+		Account:      lease.Consumer,
 		Recipient:    recipient,
 		Observation:  observation,
 		Mailboxes:    splitLocators(o.mailboxes),

@@ -79,8 +79,10 @@ type logGrantPlan struct {
 	TotalBytes uint64
 	Streams    uint8
 	Key        *tenantobjects.GrantKey
-	Consumer   ed25519.PrivateKey
-	Recipient  *hybridkem.PublicKey
+	// Consumer signs the frame: the key in force of Account, the lease's account.
+	Consumer  ed25519.PrivateKey
+	Account   [32]byte
+	Recipient *hybridkem.PublicKey
 	// Observation is the tenant's observation public key: the Agent seals the logs to it.
 	Observation *hybridkem.PublicKey
 	Mailboxes   []string
@@ -229,7 +231,7 @@ func writeLeaseRecord(p logGrantPlan, nodes []storagerecord.Record) error {
 		LeaseID:    p.Lease,
 		Provider:   hex.EncodeToString(p.Provider[:]),
 		GrantKeyID: p.Key.ID(),
-		Consumer:   hex.EncodeToString(p.Consumer.Public().(ed25519.PublicKey)),
+		Consumer:   hex.EncodeToString(p.Account[:]),
 		Genesis:    hex.EncodeToString(p.Genesis[:]),
 	}
 	items := make([]tenantlogs.NodeItem, 0, len(nodes))
@@ -250,6 +252,10 @@ func writeLeaseRecord(p logGrantPlan, nodes []storagerecord.Record) error {
 	have, err := rec.Lease()
 	if err != nil {
 		return err
+	}
+	// After the account changed its key, the record still names the grant key it was made with.
+	if [32]byte(p.Consumer.Public().(ed25519.PublicKey)) != p.Account {
+		have.GrantKeyID = lease.GrantKeyID
 	}
 	if have != lease {
 		return fmt.Errorf("the lease record %s is for another lease, provider, key or genesis: no grant made", p.RecordPath)

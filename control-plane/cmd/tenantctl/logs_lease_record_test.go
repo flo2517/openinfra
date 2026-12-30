@@ -11,10 +11,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/storagerecord"
 	"github.com/openinfra/network/pkg/tenantclient"
 	"github.com/openinfra/network/pkg/tenantlogs"
@@ -311,5 +313,57 @@ func TestAFailedGrantIsSentAgainAsTheSameFrame(t *testing.T) {
 	}
 	if !bytes.Equal(secondFrame, firstFrame) {
 		t.Fatal("the sent-again grant is not the frame that was sent first")
+	}
+}
+
+// After the account changed its key, the new key's grant goes into the record the first key made, the record stays
+// one the reader accepts, and the copy of the first key's grant is not sent again.
+func TestAGrantAfterAKeyChangeContinuesTheRecord(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer srv.Close()
+	before := testPlan(t, []string{srv.URL})
+	account := before.Account
+	if err := issueLogGrant(context.Background(), before); err != nil {
+		t.Fatal(err)
+	}
+
+	next := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x44}, ed25519.SeedSize))
+	nextPublic := [32]byte(next.Public().(ed25519.PublicKey))
+	grantKey, err := tenantobjects.NewGrantKey(next, bytes.Repeat([]byte{0x45}, compositesig.MLDSASeedSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, notAfter, err := copyToResend(before.CopyPath, 1_000, false)
+	if err != nil || held == nil {
+		t.Fatalf("the first grant's copy: %v %v", held, err)
+	}
+	if !sentUnder(*held, before.Genesis, before.Lease, account) || sentUnder(*held, before.Genesis, before.Lease, nextPublic) {
+		t.Fatal("the copy is not told apart by the key that signed it")
+	}
+
+	for name, recordPath := range map[string]string{
+		"the first key's record": before.RecordPath,
+		"no record yet":          filepath.Join(t.TempDir(), "logs-record-7.json"),
+	} {
+		after := before
+		after.Consumer, after.Key, after.PrevNotAfter, after.RecordPath = next, grantKey, notAfter, recordPath
+		if err := issueLogGrant(context.Background(), after); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		lookup := func(context.Context, uint64) (tenantclient.FinalizedLease, bool, error) {
+			return tenantclient.FinalizedLease{Provider: before.Provider, Consumer: account}, true, nil
+		}
+		if _, err := checkRecordAgainstChain(context.Background(), lookup, before.Genesis, mustLoad(t, recordPath), before.Lease); err != nil {
+			t.Fatalf("%s: the reader refuses it: %v", name, err)
+		}
+	}
+
+	// A key that is not another key of the account keeps the check on the grant key.
+	other := before
+	other.Key = grantKey
+	if err := issueLogGrant(context.Background(), other); err == nil {
+		t.Fatal("another grant key was taken with no key change")
 	}
 }
