@@ -273,13 +273,38 @@ pub struct DeclaredSlot {
     pub not_after: u64,
 }
 
-/// The floors of this Agent, kept on disk: per (lease, slot) the highest revision with the digest of
-/// its sealed bytes (LH27), and per (lease, gateway) the highest revision (LH22, section 3a).
+/// Who signed a frame, and whose account it is: a frame is signed by the key in force for the account, which
+/// is the account itself until its first change (ADR-044 Amendment 10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Signing {
+    pub account: [u8; 32],
+    pub signer: [u8; 32],
+}
+
+/// A slot's floor key: lease, slot, and the key that signed the frame.
+type SlotKey = (u64, u8, [u8; 32]);
+
+/// The floors of this Agent, kept on disk. Per (lease, slot, signer) the highest revision with the digest of its
+/// sealed bytes (LH27), and per (lease, gateway, signer) the highest revision (LH22, section 3a). A replaced key
+/// starts its own floors. The rows written before the key was kept carry no signer: they belong to the
+/// account's own key, so they apply to a frame signed by the account and to no other.
 #[derive(Debug)]
 pub struct SlotFloors {
     path: PathBuf,
-    slots: BTreeMap<(u64, u8), (u64, [u8; 32])>,
-    gateways: BTreeMap<(u64, [u8; 32]), u64>,
+    slots: BTreeMap<SlotKey, (u64, [u8; 32])>,
+    gateways: BTreeMap<(u64, [u8; 32], [u8; 32]), u64>,
+    legacy_slots: BTreeMap<(u64, u8), (u64, [u8; 32])>,
+    legacy_gateways: BTreeMap<(u64, [u8; 32]), u64>,
+    /// The key whose frame opened each slot's line (ADR-044 Amendment 10): the line ends when that key's
+    /// period is closed. A line with no record was opened under the account's own key.
+    openers: BTreeMap<(u64, u8), [u8; 32]>,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+struct OpenerRow {
+    lease: u64,
+    slot: u8,
+    signer: String,
 }
 
 #[derive(Deserialize, serde::Serialize)]
@@ -288,6 +313,9 @@ struct SlotRow {
     slot: u8,
     revision: u64,
     digest: String,
+    /// The signing key of the row; absent in rows written before the key was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signer: Option<String>,
 }
 
 #[derive(Deserialize, serde::Serialize)]
@@ -295,12 +323,16 @@ struct GatewayRow {
     lease: u64,
     gateway: String,
     revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signer: Option<String>,
 }
 
 #[derive(Deserialize, serde::Serialize, Default)]
 struct FloorFile {
     slots: Vec<SlotRow>,
     gateways: Vec<GatewayRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    openers: Vec<OpenerRow>,
 }
 
 /// How a slot's revision compares with its floor.
@@ -322,83 +354,160 @@ impl SlotFloors {
             Err(e) => return Err(SlotError::Floor(e.to_string())),
         };
         let mut slots = BTreeMap::new();
+        let mut legacy_slots = BTreeMap::new();
         for r in file.slots {
             let digest = fixed_hex::<32>(&r.digest)
                 .ok_or_else(|| SlotError::Floor("a digest is not 32 bytes".into()))?;
-            slots.insert((r.lease, r.slot), (r.revision, digest));
+            match r.signer {
+                Some(signer) => {
+                    let signer = fixed_hex::<32>(&signer)
+                        .ok_or_else(|| SlotError::Floor("a signer is not 32 bytes".into()))?;
+                    slots.insert((r.lease, r.slot, signer), (r.revision, digest));
+                }
+                None => {
+                    legacy_slots.insert((r.lease, r.slot), (r.revision, digest));
+                }
+            }
         }
         let mut gateways = BTreeMap::new();
+        let mut legacy_gateways = BTreeMap::new();
         for r in file.gateways {
             let gw = fixed_hex::<32>(&r.gateway)
                 .ok_or_else(|| SlotError::Floor("a gateway is not 32 bytes".into()))?;
-            gateways.insert((r.lease, gw), r.revision);
+            match r.signer {
+                Some(signer) => {
+                    let signer = fixed_hex::<32>(&signer)
+                        .ok_or_else(|| SlotError::Floor("a signer is not 32 bytes".into()))?;
+                    gateways.insert((r.lease, gw, signer), r.revision);
+                }
+                None => {
+                    legacy_gateways.insert((r.lease, gw), r.revision);
+                }
+            }
+        }
+        let mut openers = BTreeMap::new();
+        for r in file.openers {
+            let signer = fixed_hex::<32>(&r.signer)
+                .ok_or_else(|| SlotError::Floor("an opener is not 32 bytes".into()))?;
+            openers.insert((r.lease, r.slot), signer);
         }
         Ok(Self {
             path: path.to_path_buf(),
             slots,
             gateways,
+            openers,
+            legacy_slots,
+            legacy_gateways,
         })
     }
 
-    /// The slot floor's revision, 0 when none is recorded.
-    pub fn slot_floor(&self, lease_id: u64, slot: u8) -> u64 {
-        self.slots.get(&(lease_id, slot)).map_or(0, |(rev, _)| *rev)
+    /// The slot floor's entry for this signer, 0 when none is recorded. The account's own key also sees the
+    /// rows written before the key was kept.
+    fn slot_entry(&self, lease_id: u64, slot: u8, who: Signing) -> Option<(u64, [u8; 32])> {
+        self.slots
+            .get(&(lease_id, slot, who.signer))
+            .copied()
+            .or_else(|| {
+                (who.signer == who.account)
+                    .then(|| self.legacy_slots.get(&(lease_id, slot)).copied())
+                    .flatten()
+            })
     }
 
-    /// The gateway floor's revision, 0 when none is recorded.
-    pub fn gateway_floor(&self, lease_id: u64, gateway: &[u8; 32]) -> u64 {
+    /// The gateway floor's revision for this signer, 0 when none is recorded.
+    pub fn gateway_floor(&self, lease_id: u64, gateway: &[u8; 32], who: Signing) -> u64 {
         self.gateways
-            .get(&(lease_id, *gateway))
+            .get(&(lease_id, *gateway, who.signer))
             .copied()
+            .or_else(|| {
+                (who.signer == who.account)
+                    .then(|| self.legacy_gateways.get(&(lease_id, *gateway)).copied())
+                    .flatten()
+            })
             .unwrap_or(0)
     }
 
-    /// Compares a revision and digest with the slot floor: above it is New; equal with the same
+    /// The slot floor's revision for this signer, 0 when none is recorded.
+    pub fn slot_floor(&self, lease_id: u64, slot: u8, who: Signing) -> u64 {
+        self.slot_entry(lease_id, slot, who)
+            .map_or(0, |(rev, _)| rev)
+    }
+
+    /// Whether this signer's frame is the one the slot's floor was moved to: the declaration this Agent
+    /// already applied, and no other.
+    pub fn already_applied(
+        &self,
+        lease_id: u64,
+        slot: u8,
+        who: Signing,
+        frame: &SlotFrame,
+    ) -> bool {
+        let digest: [u8; 32] = Sha256::digest(&frame.sealed).into();
+        self.slot_entry(lease_id, slot, who) == Some((frame.revision, digest))
+    }
+
+    /// Compares a revision and digest with the slot floor of this signer: above it is New; equal with the same
     /// digest is Same; anything else is Stale.
     fn standing(
         &self,
         lease_id: u64,
         slot: u8,
+        who: Signing,
         revision: u64,
         digest: &[u8; 32],
     ) -> Result<Standing, SlotError> {
-        match self.slots.get(&(lease_id, slot)) {
+        match self.slot_entry(lease_id, slot, who) {
             None => Ok(Standing::New),
-            Some((floor, _)) if revision > *floor => Ok(Standing::New),
-            Some((floor, d)) if revision == *floor && d == digest => Ok(Standing::Same),
+            Some((floor, _)) if revision > floor => Ok(Standing::New),
+            Some((floor, d)) if revision == floor && &d == digest => Ok(Standing::Same),
             Some(_) => Err(SlotError::Stale),
         }
     }
 
-    /// Moves the slot and gateway floors up and saves them before returning. A failed save restores
-    /// the old floors.
+    /// Moves the slot and gateway floors of this signer up and saves them before returning. A failed save
+    /// restores the old floors.
     fn accept(
         &mut self,
         lease_id: u64,
         slot: u8,
         gateway: &[u8; 32],
+        who: Signing,
         revision: u64,
         digest: [u8; 32],
     ) -> Result<(), SlotError> {
-        let key = (lease_id, *gateway);
-        if !self.gateways.contains_key(&key)
-            && self.gateways.keys().filter(|(l, _)| *l == lease_id).count()
-                >= MAX_GATEWAYS_PER_LEASE
-        {
+        let key = (lease_id, *gateway, who.signer);
+        // Counted per signing key: what a replaced key left does not take the new key's places.
+        let mut named: std::collections::BTreeSet<[u8; 32]> = self
+            .gateways
+            .keys()
+            .filter(|(l, _, signer)| *l == lease_id && *signer == who.signer)
+            .map(|(_, gw, _)| *gw)
+            .collect();
+        if who.signer == who.account {
+            named.extend(
+                self.legacy_gateways
+                    .keys()
+                    .filter(|(l, _)| *l == lease_id)
+                    .map(|(_, gw)| *gw),
+            );
+        }
+        if !named.contains(gateway) && named.len() >= MAX_GATEWAYS_PER_LEASE {
             return Err(SlotError::TooManyGateways);
         }
         // LH36: the gateway floor only moves up, whichever slot the revision came from.
-        let gateway_revision = self.gateway_floor(lease_id, gateway).max(revision);
-        let old_slot = self.slots.insert((lease_id, slot), (revision, digest));
+        let gateway_revision = self.gateway_floor(lease_id, gateway, who).max(revision);
+        let old_slot = self
+            .slots
+            .insert((lease_id, slot, who.signer), (revision, digest));
         let old_gw = self.gateways.insert(key, gateway_revision);
         if let Err(e) = self.save() {
             match old_slot {
-                Some(v) => self.slots.insert((lease_id, slot), v),
-                None => self.slots.remove(&(lease_id, slot)),
+                Some(v) => self.slots.insert((lease_id, slot, who.signer), v),
+                None => self.slots.remove(&(lease_id, slot, who.signer)),
             };
             match old_gw {
-                Some(v) => self.gateways.insert((lease_id, *gateway), v),
-                None => self.gateways.remove(&(lease_id, *gateway)),
+                Some(v) => self.gateways.insert(key, v),
+                None => self.gateways.remove(&key),
             };
             return Err(e);
         }
@@ -407,10 +516,53 @@ impl SlotFloors {
 
     /// Drops the floors of a lease that ended, and saves.
     pub fn forget_lease(&mut self, lease_id: u64) -> Result<(), SlotError> {
-        let before = (self.slots.len(), self.gateways.len());
-        self.slots.retain(|(lease, _), _| *lease != lease_id);
-        self.gateways.retain(|(lease, _), _| *lease != lease_id);
-        if before == (self.slots.len(), self.gateways.len()) {
+        let before = (
+            self.slots.len(),
+            self.gateways.len(),
+            self.legacy_slots.len(),
+            self.legacy_gateways.len(),
+            self.openers.len(),
+        );
+        self.slots.retain(|(lease, _, _), _| *lease != lease_id);
+        self.gateways.retain(|(lease, _, _), _| *lease != lease_id);
+        self.legacy_slots.retain(|(lease, _), _| *lease != lease_id);
+        self.legacy_gateways
+            .retain(|(lease, _), _| *lease != lease_id);
+        self.openers.retain(|(lease, _), _| *lease != lease_id);
+        let after = (
+            self.slots.len(),
+            self.gateways.len(),
+            self.legacy_slots.len(),
+            self.legacy_gateways.len(),
+            self.openers.len(),
+        );
+        if before == after {
+            return Ok(());
+        }
+        self.save()
+    }
+
+    /// The key whose frame opened the slot's line; None for a line with no record (the account's key).
+    pub fn opener(&self, lease_id: u64, slot: u8) -> Option<[u8; 32]> {
+        self.openers.get(&(lease_id, slot)).copied()
+    }
+
+    /// Records the key whose frame opened the slot's line, and saves it.
+    pub fn set_opener(
+        &mut self,
+        lease_id: u64,
+        slot: u8,
+        signer: [u8; 32],
+    ) -> Result<(), SlotError> {
+        if self.openers.insert((lease_id, slot), signer) == Some(signer) {
+            return Ok(());
+        }
+        self.save()
+    }
+
+    /// Forgets the slot's opener once its line is gone, and saves it.
+    pub fn clear_opener(&mut self, lease_id: u64, slot: u8) -> Result<(), SlotError> {
+        if self.openers.remove(&(lease_id, slot)).is_none() {
             return Ok(());
         }
         self.save()
@@ -418,24 +570,56 @@ impl SlotFloors {
 
     fn save(&self) -> Result<(), SlotError> {
         let file = FloorFile {
+            openers: self
+                .openers
+                .iter()
+                .map(|((lease, slot), signer)| OpenerRow {
+                    lease: *lease,
+                    slot: *slot,
+                    signer: hex::encode(signer),
+                })
+                .collect(),
             slots: self
                 .slots
                 .iter()
-                .map(|((lease, slot), (revision, digest))| SlotRow {
+                .map(|((lease, slot, signer), (revision, digest))| SlotRow {
                     lease: *lease,
                     slot: *slot,
                     revision: *revision,
                     digest: hex::encode(digest),
+                    signer: Some(hex::encode(signer)),
                 })
+                .chain(
+                    self.legacy_slots
+                        .iter()
+                        .map(|((lease, slot), (revision, digest))| SlotRow {
+                            lease: *lease,
+                            slot: *slot,
+                            revision: *revision,
+                            digest: hex::encode(digest),
+                            signer: None,
+                        }),
+                )
                 .collect(),
             gateways: self
                 .gateways
                 .iter()
-                .map(|((lease, gw), revision)| GatewayRow {
+                .map(|((lease, gw, signer), revision)| GatewayRow {
                     lease: *lease,
                     gateway: hex::encode(gw),
                     revision: *revision,
+                    signer: Some(hex::encode(signer)),
                 })
+                .chain(
+                    self.legacy_gateways
+                        .iter()
+                        .map(|((lease, gw), revision)| GatewayRow {
+                            lease: *lease,
+                            gateway: hex::encode(gw),
+                            revision: *revision,
+                            signer: None,
+                        }),
+                )
                 .collect(),
         };
         let bytes = serde_json::to_vec(&file).map_err(|e| SlotError::Floor(e.to_string()))?;
@@ -466,7 +650,7 @@ impl SlotFloors {
 #[allow(clippy::too_many_arguments)]
 pub fn read_slot_with_keys(
     frame: &[u8],
-    consumer: &[u8; 32],
+    who: Signing,
     genesis: &[u8; 32],
     lease_id: u64,
     slot: u8,
@@ -478,7 +662,7 @@ pub fn read_slot_with_keys(
 ) -> Result<ReadOutcome, SlotError> {
     for key in std::iter::once(private_key).chain(previous.iter()) {
         match read_slot(
-            frame, consumer, genesis, lease_id, slot, now, head_block, key, floors,
+            frame, who, genesis, lease_id, slot, now, head_block, key, floors,
         ) {
             Err(SlotError::Open) => continue,
             other => return other,
@@ -492,13 +676,13 @@ fn fixed_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
 }
 
 /// Reads one slot end to end (LH22, LH27, LH28). The order: the frame, the slot's standing, the unseal,
-/// the declaration's lease, revision and consumer account, its composite check, then the floors. An
+/// the declaration's lease, revision and signing key, its composite check, then the floors. An
 /// expired frame or an expiry block that has passed is a withdrawal: it moves the floors and comes back
 /// as Withdrawn, not as a declaration.
 #[allow(clippy::too_many_arguments)]
 pub fn read_slot(
     frame: &[u8],
-    consumer: &[u8; 32],
+    who: Signing,
     genesis: &[u8; 32],
     lease_id: u64,
     slot: u8,
@@ -507,9 +691,9 @@ pub fn read_slot(
     private_key: &PrivateKey,
     floors: &mut SlotFloors,
 ) -> Result<ReadOutcome, SlotError> {
-    let f = verify_frame(frame, consumer, genesis, lease_id, slot)?;
+    let f = verify_frame(frame, &who.signer, genesis, lease_id, slot)?;
     let digest: [u8; 32] = Sha256::digest(&f.sealed).into();
-    let standing = floors.standing(lease_id, slot, f.revision, &digest)?;
+    let standing = floors.standing(lease_id, slot, who, f.revision, &digest)?;
     let plain = open_declaration(private_key, genesis, lease_id, slot, &f.sealed)?;
     if plain.len() > MAX_FRAME_BYTES {
         return Err(SlotError::Malformed);
@@ -518,14 +702,15 @@ pub fn read_slot(
     if d.lease != lease_id
         || d.revision != f.revision
         || d.genesis != *genesis
-        || d.account != *consumer
+        // The declaration's account is the Ed25519 half of its composite key: the key that signed the frame.
+        || d.account != who.signer
     {
         return Err(SlotError::Mismatch);
     }
     d.verify()
         .map_err(|e| SlotError::Declaration(e.to_string()))?;
 
-    let gateway_floor = floors.gateway_floor(lease_id, &d.gateway);
+    let gateway_floor = floors.gateway_floor(lease_id, &d.gateway, who);
     match standing {
         // LH36: a declaration older than the gateway's newest, from any slot, is refused whether
         // it declares or withdraws.
@@ -536,11 +721,11 @@ pub fn read_slot(
     }
     let withdrawn = f.not_after <= now || d.expiry <= head_block;
     if withdrawn {
-        floors.accept(lease_id, slot, &d.gateway, f.revision, digest)?;
+        floors.accept(lease_id, slot, &d.gateway, who, f.revision, digest)?;
         return Ok(ReadOutcome::Withdrawn { gateway: d.gateway });
     }
     if standing == Standing::New {
-        floors.accept(lease_id, slot, &d.gateway, f.revision, digest)?;
+        floors.accept(lease_id, slot, &d.gateway, who, f.revision, digest)?;
     }
     let payload_digest: [u8; 32] = Sha256::digest(&plain).into();
     Ok(ReadOutcome::Declared(Box::new(DeclaredSlot {
@@ -552,6 +737,14 @@ pub fn read_slot(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A signing identity whose key is its account: the floors of an account that never changed its key.
+    fn same(key: u8) -> Signing {
+        Signing {
+            account: [key; 32],
+            signer: [key; 32],
+        }
+    }
     use agent_core::composite::{CompositeKeyPair, ParamSet};
     use agent_core::gateway_ingress::{suffix_of, INGRESS_CONTEXT};
     use ed25519_dalek::{Signer, SigningKey};
@@ -658,25 +851,25 @@ pub(crate) mod tests {
     fn the_floors_survive_a_restart_and_the_same_declaration_is_read_again() {
         let (dir, mut floors) = temp_floors("slot-floors-restart");
         let gw = [7u8; 32];
-        floors.accept(9, 2, &gw, 5, [1u8; 32]).unwrap();
+        floors.accept(9, 2, &gw, same(7), 5, [1u8; 32]).unwrap();
         let reopened = SlotFloors::open(&floors.path).unwrap();
-        assert_eq!(reopened.slot_floor(9, 2), 5);
-        assert_eq!(reopened.gateway_floor(9, &gw), 5);
+        assert_eq!(reopened.slot_floor(9, 2, same(7)), 5);
+        assert_eq!(reopened.gateway_floor(9, &gw, same(7)), 5);
         assert_eq!(
-            reopened.standing(9, 2, 5, &[1u8; 32]).unwrap(),
+            reopened.standing(9, 2, same(7), 5, &[1u8; 32]).unwrap(),
             Standing::Same
         );
         assert_eq!(
-            reopened.standing(9, 2, 5, &[2u8; 32]),
+            reopened.standing(9, 2, same(7), 5, &[2u8; 32]),
             Err(SlotError::Stale),
             "the same revision with other bytes is stale"
         );
         assert_eq!(
-            reopened.standing(9, 2, 4, &[1u8; 32]),
+            reopened.standing(9, 2, same(7), 4, &[1u8; 32]),
             Err(SlotError::Stale)
         );
         assert_eq!(
-            reopened.standing(9, 2, 6, &[2u8; 32]).unwrap(),
+            reopened.standing(9, 2, same(7), 6, &[2u8; 32]).unwrap(),
             Standing::New
         );
         let mode = std::fs::metadata(&floors.path).unwrap();
@@ -850,7 +1043,10 @@ pub(crate) mod tests {
 
         let outcome = read_slot_with_keys(
             &frame,
-            &consumer,
+            Signing {
+                account: consumer,
+                signer: consumer,
+            },
             &genesis,
             lease,
             slot,
@@ -870,7 +1066,10 @@ pub(crate) mod tests {
         let mut floors = SlotFloors::open(&dir.join("other.json")).unwrap();
         let refused = read_slot_with_keys(
             &frame,
-            &consumer,
+            Signing {
+                account: consumer,
+                signer: consumer,
+            },
             &genesis,
             lease,
             slot,
@@ -907,7 +1106,10 @@ pub(crate) mod tests {
 
         let outcome = read_slot(
             &frame,
-            &consumer,
+            Signing {
+                account: consumer,
+                signer: consumer,
+            },
             &genesis,
             lease,
             slot,
@@ -925,13 +1127,23 @@ pub(crate) mod tests {
         assert_eq!(got.declaration.revision, revision);
         assert_eq!(got.declaration.port, 8080);
         assert_eq!(
-            floors.gateway_floor(lease, &got.declaration.gateway),
+            floors.gateway_floor(
+                lease,
+                &got.declaration.gateway,
+                Signing {
+                    account: consumer,
+                    signer: consumer
+                }
+            ),
             revision
         );
         // The same copy read again (a restart) is still current: it is the gateway's newest.
         let again = read_slot(
             &frame,
-            &consumer,
+            Signing {
+                account: consumer,
+                signer: consumer,
+            },
             &genesis,
             lease,
             slot,
@@ -949,7 +1161,10 @@ pub(crate) mod tests {
         let (dir, mut floors) = temp_floors("slot-read-restart");
         let out = read_slot(
             &frame,
-            &d.account,
+            Signing {
+                account: d.account,
+                signer: d.account,
+            },
             &d.genesis,
             d.lease,
             0,
@@ -965,7 +1180,10 @@ pub(crate) mod tests {
         let mut restarted = SlotFloors::open(&floors.path).unwrap();
         let again = read_slot(
             &frame,
-            &d.account,
+            Signing {
+                account: d.account,
+                signer: d.account,
+            },
             &d.genesis,
             d.lease,
             0,
@@ -988,7 +1206,10 @@ pub(crate) mod tests {
         let (dir, mut floors) = temp_floors("slot-withdrawn");
         let out = read_slot(
             &frame,
-            &d.account,
+            Signing {
+                account: d.account,
+                signer: d.account,
+            },
             &d.genesis,
             d.lease,
             0,
@@ -1004,7 +1225,14 @@ pub(crate) mod tests {
             "an expired frame is not Ok (LH28)"
         );
         assert_eq!(
-            floors.slot_floor(d.lease, 0),
+            floors.slot_floor(
+                d.lease,
+                0,
+                Signing {
+                    account: d.account,
+                    signer: d.account
+                }
+            ),
             d.revision,
             "the withdrawal moves the floor"
         );
@@ -1017,7 +1245,10 @@ pub(crate) mod tests {
         let (dir, mut floors) = temp_floors("slot-expiry-block");
         let out = read_slot(
             &frame,
-            &d.account,
+            Signing {
+                account: d.account,
+                signer: d.account,
+            },
             &d.genesis,
             d.lease,
             0,
@@ -1039,7 +1270,10 @@ pub(crate) mod tests {
         other[0] ^= 1;
         assert!(read_slot(
             &frame,
-            &other,
+            Signing {
+                account: other,
+                signer: other
+            },
             &d.genesis,
             d.lease,
             0,
@@ -1058,7 +1292,10 @@ pub(crate) mod tests {
         let (dir, mut floors) = temp_floors("slot-gateway-floor");
         read_slot(
             &frame,
-            &d.account,
+            Signing {
+                account: d.account,
+                signer: d.account,
+            },
             &d.genesis,
             d.lease,
             0,
@@ -1094,7 +1331,10 @@ pub(crate) mod tests {
         };
         let got = read_slot(
             &copy_in_slot_1,
-            &d.account,
+            Signing {
+                account: d.account,
+                signer: d.account,
+            },
             &d.genesis,
             d.lease,
             1,
@@ -1114,10 +1354,10 @@ pub(crate) mod tests {
     fn the_gateway_floor_never_moves_down() {
         let (dir, mut floors) = temp_floors("gw-floor-down");
         let gw = [7u8; 32];
-        floors.accept(9, 0, &gw, 8, [1; 32]).unwrap();
-        floors.accept(9, 1, &gw, 3, [2; 32]).unwrap();
+        floors.accept(9, 0, &gw, same(7), 8, [1; 32]).unwrap();
+        floors.accept(9, 1, &gw, same(7), 3, [2; 32]).unwrap();
         assert_eq!(
-            floors.gateway_floor(9, &gw),
+            floors.gateway_floor(9, &gw, same(7)),
             8,
             "a lower revision lowered the gateway floor (LH36)"
         );
@@ -1128,14 +1368,14 @@ pub(crate) mod tests {
     fn a_lease_keeps_floors_for_at_most_four_gateways() {
         let (dir, mut floors) = temp_floors("gw-cap");
         for i in 0..MAX_GATEWAYS_PER_LEASE as u8 {
-            floors.accept(9, 0, &[i; 32], 1, [0; 32]).unwrap();
+            floors.accept(9, 0, &[i; 32], same(7), 1, [0; 32]).unwrap();
         }
         assert_eq!(
-            floors.accept(9, 0, &[9; 32], 1, [0; 32]),
+            floors.accept(9, 0, &[9; 32], same(7), 1, [0; 32]),
             Err(SlotError::TooManyGateways)
         );
-        floors.accept(9, 0, &[0; 32], 2, [0; 32]).unwrap();
-        assert_eq!(floors.gateway_floor(9, &[0; 32]), 2);
+        floors.accept(9, 0, &[0; 32], same(7), 2, [0; 32]).unwrap();
+        assert_eq!(floors.gateway_floor(9, &[0; 32], same(7)), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1145,7 +1385,10 @@ pub(crate) mod tests {
         let (dir, mut floors) = temp_floors("same-below-gw");
         read_slot(
             &frame,
-            &d.account,
+            Signing {
+                account: d.account,
+                signer: d.account,
+            },
             &d.genesis,
             d.lease,
             0,
@@ -1157,11 +1400,24 @@ pub(crate) mod tests {
         .unwrap();
         // A later declaration for the same gateway lands in another slot.
         floors
-            .accept(d.lease, 1, &d.gateway, d.revision + 5, [9; 32])
+            .accept(
+                d.lease,
+                1,
+                &d.gateway,
+                Signing {
+                    account: d.account,
+                    signer: d.account,
+                },
+                d.revision + 5,
+                [9; 32],
+            )
             .unwrap();
         let again = read_slot(
             &frame,
-            &d.account,
+            Signing {
+                account: d.account,
+                signer: d.account,
+            },
             &d.genesis,
             d.lease,
             0,
