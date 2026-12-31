@@ -5,7 +5,7 @@
 ## Set up once
 
 ```bash
-tenantctl secrets init --root root.seed                  # the secrets root, if you have none
+tenantctl secrets init --root root.seed                  # the secrets root, if you have none (sealed under a passphrase: prompted twice)
 tenantctl object keygen --root root.seed --out storage.key   # the storage client key, recovered with the root
 tenantctl object key --key storage.key                   # its public half: ask each node operator to list it
 ```

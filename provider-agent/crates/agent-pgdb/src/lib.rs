@@ -1118,6 +1118,7 @@ pub mod rules;
 pub mod setup_cleanup;
 mod start_gate;
 pub mod started;
+pub mod volumes;
 /// The access file, the init SQL and the server command live only in `rules` (the reviewed copy, ADR-058 amendment 4).
 pub use rules::{check_start_files, hba_conf, init_sql, server_command, INIT_FILE_NAME};
 pub use start_gate::{prepare_start, start_checked, AccessChecked};

@@ -156,6 +156,18 @@ type AdmissionStore interface {
 
 // admit returns the current admission for queueID, or refuses.
 func (n *Node) admit(queueID []byte) (*queueregistry.Admitted, error) {
+	a, err := n.lookupAdmission(queueID)
+	if err != nil {
+		return nil, err
+	}
+	if err := n.currentAdmission(queueID, a); err != nil {
+		return nil, err
+	}
+	return a, nil
+}
+
+// lookupAdmission finds the queue's admission in memory. It reads no chain.
+func (n *Node) lookupAdmission(queueID []byte) (*queueregistry.Admitted, error) {
 	if n.cfg.Admissions == nil || n.cfg.Registry == nil {
 		return nil, errors.New("no queue admission is configured")
 	}
@@ -163,15 +175,19 @@ func (n *Node) admit(queueID []byte) (*queueregistry.Admitted, error) {
 	if !ok {
 		return nil, errors.New("queue is not admitted to this node")
 	}
+	return a, nil
+}
+
+// currentAdmission confirms the admission against the chain and sizes the queue on this node. It reads the
+// chain (one finalized height, then a renewal when due), so callers run it only after the caller is known to be
+// listed; a refusal from the in-memory list costs no read.
+func (n *Node) currentAdmission(queueID []byte, a *queueregistry.Admitted) error {
 	if err := a.Current(n.cfg.Registry); err != nil {
-		return nil, err
+		return err
 	}
 	n.cfg.Store.SetQueueProducers(queueID, len(a.Policy.Producers))
 	n.cfg.Store.SetQueueRetentionDays(queueID, a.Policy.RetentionDays)
-	if err := n.ReserveQueue(queueID, a.Policy.MaxBytes); err != nil {
-		return nil, err
-	}
-	return a, nil
+	return n.ReserveQueue(queueID, a.Policy.MaxBytes)
 }
 
 // ErrNoRoom is a refusal at admission: the queue's size does not fit this node's own settings, or the policy
@@ -300,29 +316,39 @@ func (n *Node) producerKeyInForce(caller callerauth.Request, compositePub []byte
 	return nil
 }
 
-// admitProducer is the Append check: the entry's producer must be listed.
+// admitProducer is the Append check: the entry's producer must be listed. The list is checked in memory first, so
+// an unlisted producer costs no chain read.
 func (n *Node) admitProducer(queueID, compositePub []byte) error {
-	a, err := n.admit(queueID)
+	a, err := n.listedProducer(queueID, compositePub)
 	if err != nil {
 		return err
 	}
-	if !a.AllowsProducer(compositePub) {
-		return errors.New("producer is not listed for this queue")
+	return n.currentAdmission(queueID, a)
+}
+
+// listedProducer finds the queue's admission and refuses a producer it does not list. It reads no chain.
+func (n *Node) listedProducer(queueID, compositePub []byte) (*queueregistry.Admitted, error) {
+	a, err := n.lookupAdmission(queueID)
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	if !a.AllowsProducer(compositePub) {
+		return nil, errors.New("producer is not listed for this queue")
+	}
+	return a, nil
 }
 
 // admitConsumer is the check for Receive, Ack and DeadLetters: the caller must
-// be a listed consumer.
+// be a listed consumer. As with admitProducer, the list comes first.
 func (n *Node) admitConsumer(queueID []byte, account [32]byte) error {
-	a, err := n.admit(queueID)
+	a, err := n.lookupAdmission(queueID)
 	if err != nil {
 		return err
 	}
 	if !a.AllowsConsumer(account) {
 		return errNotAReader
 	}
-	return nil
+	return n.currentAdmission(queueID, a)
 }
 
 // Node serves the four queue operations over loopback gRPC.

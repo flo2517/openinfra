@@ -14,6 +14,7 @@ use bollard::container::NetworkStats;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -90,6 +91,9 @@ pub(crate) fn read_bandwidth_for_interface(
 /// and traversing to it via `/proc/<pid>/root` reads that same mount,
 /// not the host's. This is the same technique `nsenter -t <pid> -n cat
 /// /sys/class/net/eth0/iflink` and `ip link` use internally.
+///
+/// What is mounted in the container is partly the image's choice, so the file is
+/// read only if the kernel wrote it: see [`open_container_iflink`].
 pub(crate) fn resolve_veth_name(
     sys_root: &Path,
     container_pid: i64,
@@ -98,7 +102,13 @@ pub(crate) fn resolve_veth_name(
         .join("proc")
         .join(container_pid.to_string())
         .join("root/sys/class/net/eth0/iflink");
-    let iflink = read_u64(&iflink_path)?;
+    // A test's tree of ordinary files is not under the real root.
+    let iflink = if sys_root == Path::new("/") {
+        let contents = open_container_iflink(container_pid).and_then(read_regular);
+        parse_u64(&iflink_path, contents)?
+    } else {
+        read_u64(&iflink_path)?
+    };
 
     let net_class_dir = sys_root.join("sys/class/net");
     let entries = fs::read_dir(&net_class_dir).map_err(|error| {
@@ -137,13 +147,74 @@ fn read_counter(sys_root: &Path, iface: &str, stat: &str) -> Result<u64, Executo
 /// More than any decimal u64 and its newline.
 const MAX_COUNTER_BYTES: u64 = 32;
 
-/// Reads one sysfs file: a small regular file, never through a final
-/// symlink.
-fn read_bounded(path: &Path) -> std::io::Result<String> {
-    let file = fs::OpenOptions::new()
+/// Opens the `iflink` of the container's `eth0`, on the sysfs Docker mounted at
+/// `/sys` and nowhere else: `/sys` is not a symlink and is a sysfs, and nothing is
+/// mounted over a directory on the way.
+fn open_container_iflink(container_pid: i64) -> std::io::Result<fs::File> {
+    let root = fs::File::open(format!("/proc/{container_pid}/root"))?;
+    let sys = open_beneath(
+        &root,
+        c"sys",
+        libc::O_PATH | libc::O_DIRECTORY,
+        libc::RESOLVE_NO_SYMLINKS,
+    )?;
+    // SAFETY: `statfs` is plain data, and `fstatfs` fills it for an open descriptor.
+    let mut about: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(sys.as_raw_fd(), &mut about) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if about.f_type != libc::SYSFS_MAGIC {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the container's /sys is not a sysfs",
+        ));
+    }
+    open_beneath(
+        &sys,
+        c"class/net/eth0/iflink",
+        libc::O_RDONLY | libc::O_NONBLOCK,
+        libc::RESOLVE_NO_XDEV,
+    )
+}
+
+/// `openat2` that never leaves `directory`, by `..`, a symlink or a magic link.
+fn open_beneath(
+    directory: &fs::File,
+    path: &std::ffi::CStr,
+    flags: libc::c_int,
+    resolve: u64,
+) -> std::io::Result<fs::File> {
+    // SAFETY: `open_how` is plain data, for which zero is the default.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (flags | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS | resolve;
+    // SAFETY: the descriptor, the string and `how` live through the call.
+    let opened = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            directory.as_raw_fd(),
+            path.as_ptr(),
+            &how,
+            std::mem::size_of::<libc::open_how>(),
+        )
+    };
+    if opened < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the kernel just gave this descriptor, and nothing else owns it.
+    Ok(unsafe { fs::File::from_raw_fd(opened as RawFd) })
+}
+
+/// Opens one sysfs file, never through a final symlink.
+fn open_nofollow(path: &Path) -> std::io::Result<fs::File> {
+    fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+        .open(path)
+}
+
+/// Reads one sysfs file: a small regular file.
+fn read_regular(file: fs::File) -> std::io::Result<String> {
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -156,7 +227,11 @@ fn read_bounded(path: &Path) -> std::io::Result<String> {
 }
 
 fn read_u64(path: &Path) -> Result<u64, ExecutorError> {
-    read_bounded(path)
+    parse_u64(path, open_nofollow(path).and_then(read_regular))
+}
+
+fn parse_u64(path: &Path, contents: std::io::Result<String>) -> Result<u64, ExecutorError> {
+    contents
         .map_err(|error| ExecutorError::Engine(format!("read {}: {error}", path.display())))?
         .trim()
         .parse::<u64>()
@@ -207,6 +282,65 @@ mod tests {
         assert_eq!(network_counters(None), None);
         assert_eq!(network_counters(Some(&HashMap::new())), None);
         assert_eq!(network_counters(Some(&other)), None);
+    }
+
+    /// Needs root, `unshare`, `ip` and the right to mount. Without them it says why
+    /// and returns; `OPENINFRA_REQUIRE_NETNS_TESTS=1` turns that skip into a failure.
+    #[test]
+    fn the_interface_is_read_from_the_containers_sysfs_and_nowhere_else() {
+        use std::io::BufRead;
+        struct Process(std::process::Child);
+        impl Drop for Process {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        // A process with its own mounts and network, and `script` run in it.
+        let start = |script: &str| {
+            let script = format!(
+                "set -e; mount -t sysfs sysfs /sys; ip link add eth0 type veth peer name peer0; \
+                 {script}; echo ready; exec sleep 60"
+            );
+            let mut process = Process(
+                std::process::Command::new("unshare")
+                    .args(["--mount", "--net", "sh", "-c", &script])
+                    .stdout(std::process::Stdio::piped())
+                    .spawn()
+                    .ok()?,
+            );
+            let mut line = String::new();
+            let output = process.0.stdout.take().expect("output");
+            std::io::BufReader::new(output).read_line(&mut line).ok()?;
+            (line == "ready\n").then_some(process)
+        };
+        let read = |process: &Process| {
+            open_container_iflink(i64::from(process.0.id())).and_then(read_regular)
+        };
+
+        let Some(usual) = start("true") else {
+            assert!(
+                std::env::var_os("OPENINFRA_REQUIRE_NETNS_TESTS").is_none(),
+                "this test must run here"
+            );
+            eprintln!("skipped: no namespace of its own for the test");
+            return;
+        };
+        let peer: u64 = read(&usual).expect("eth0").trim().parse().expect("index");
+        assert!(peer > 1, "the other end of the pair, not the loopback");
+
+        let over_sys = "mount -t tmpfs tmpfs /sys; mkdir -p /sys/class/net/eth0; \
+                        echo 1 > /sys/class/net/eth0/iflink";
+        let over_net = "mount -t tmpfs tmpfs /sys/class/net";
+        for script in [
+            over_sys.to_string(),
+            format!("{over_net}; mkdir /sys/class/net/eth0; echo 1 > /sys/class/net/eth0/iflink"),
+            format!("{over_net}; ln -s /sys/devices/virtual/net/lo /sys/class/net/eth0"),
+            format!("{over_net}; ln -s ../../devices/virtual/net/lo /sys/class/net/eth0"),
+        ] {
+            let process = start(&script).expect("the same process with other mounts");
+            read(&process).expect_err(&script);
+        }
     }
 
     #[test]

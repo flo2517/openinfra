@@ -113,7 +113,7 @@ register_cleanup "rm -rf \"$work\""
 (umask 077 && head -c 32 /dev/urandom >"$work/storage.key")
 tenant_key="$("$tenantctl" object key --key "$work/storage.key" 2>/dev/null)"
 [[ "$tenant_key" =~ ^[0-9a-f]{64}$ ]] || fail "no storage public key"
-"$tenantctl" secrets init --root "$work/root.seed" >/dev/null
+head -c 32 /dev/urandom >"$work/root.seed" && chmod 600 "$work/root.seed" # a plain 32-byte root: secrets init now seals it under a passphrase, which these suites do not use
 snapshot_key_id="$("$tenantctl" snapshot keygen --out "$work/snapshot.seed")"
 [[ "$snapshot_key_id" =~ ^[0-9a-f]{64}$ ]] || fail "no snapshot key"
 mkdir -p "$work/vault"
