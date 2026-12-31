@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use serde::{Deserialize, Serialize};
+use tracing::info;
 
 use crate::key_change_period::{self, KeyChange, Period, PERIOD_BLOCKS};
 
@@ -146,6 +147,14 @@ impl KeyChangeStore {
             Some(current) if current != *key_in_force => {
                 let mut change = KeyChange::first_seen(*account, current, head, now);
                 change.applied = std::mem::take(&mut record.applied_under_current);
+                info!(
+                    account = %hex_of(account),
+                    old_key = %hex_of(&current),
+                    changed_at_block = head,
+                    period_seconds = key_change_period::period_seconds(),
+                    period_blocks = PERIOD_BLOCKS,
+                    "key change period started: the replaced key keeps its deliveries until the period ends"
+                );
                 record.changes.push(change);
                 record.current_key = Some(*key_in_force);
                 dirty = true;
@@ -157,9 +166,20 @@ impl KeyChangeStore {
             let before = change.high_water_unix;
             if change.observe(now, head) == Period::Open {
                 open.push(change.clone());
-            } else if !change.applied.is_empty() {
-                change.applied.clear();
-                dirty = true;
+            } else {
+                if !change.applied.is_empty() {
+                    change.applied.clear();
+                    dirty = true;
+                }
+                if !change.closed_logged {
+                    change.closed_logged = true;
+                    dirty = true;
+                    info!(
+                        account = %hex_of(account),
+                        old_key = %hex_of(&change.old_key),
+                        "key change period ended: the replaced key no longer signs anything here"
+                    );
+                }
             }
             dirty |= change.high_water_unix != before;
         }
@@ -189,6 +209,10 @@ impl KeyChangeStore {
         }
         Ok(())
     }
+}
+
+fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn key_in_force_digest(frame: &[u8]) -> [u8; 32] {
