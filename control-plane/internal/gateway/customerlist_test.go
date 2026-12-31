@@ -60,6 +60,19 @@ func TestTheCustomerListIsReadAndABadLineRefusesIt(t *testing.T) {
 	}
 }
 
+// A list with more customers than one process may hold is refused.
+func TestACustomerListIsBounded(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "customers.txt")
+	text := ""
+	for i := 1; i <= MaxCustomers+1; i++ {
+		text += fmt.Sprintf("c%d.example.test %s %s 127.0.0.1:%d\n", i, filled(byte(i)), filled(1), 9100+i)
+		writeList(t, path, text)
+		if _, err := ReadCustomerList(path); (err == nil) != (i <= MaxCustomers) {
+			t.Fatalf("%d customers: %v", i, err)
+		}
+	}
+}
+
 // A customer with two names has one intake: both lines carry its address, and reading the same list
 // again is not a change of address.
 func TestACustomerWithTwoNamesHasOneIntake(t *testing.T) {

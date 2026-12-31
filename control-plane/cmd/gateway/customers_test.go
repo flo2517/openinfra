@@ -103,7 +103,7 @@ func TestCustomersGetTheirOwnIntakesAndARemovalRetiresOnlyThatOne(t *testing.T) 
 		"one.example.test "+hexFill(1)+" "+hexFill(2)+" "+ports[0],
 		"two.example.test "+hexFill(3)+" "+hexFill(4)+" "+ports[1],
 	)
-	cs, err := newCustomerIntakes(list, map[string]string{"--sni-listen": "127.0.0.1:1"}, buildFor(t))
+	cs, err := newCustomerIntakes(acct(7), list, map[string]string{"--sni-listen": "127.0.0.1:1"}, buildFor(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,6 +133,79 @@ func TestCustomersGetTheirOwnIntakesAndARemovalRetiresOnlyThatOne(t *testing.T) 
 		t.Fatalf("the other customer's intake stopped: %v", err)
 	} else {
 		_ = conn.Close()
+	}
+}
+
+// A reload retires a customer that is gone, gives its address to a new one, tries a customer whose intake did
+// not start again, and leaves the list in force when a line names the command's own group.
+func TestAReloadRetiresStartsAndTriesAgain(t *testing.T) {
+	ports := freeLoopbackPorts(t, 2)
+	path := filepath.Join(t.TempDir(), "customers.txt")
+	write := func(lines ...string) {
+		t.Helper()
+		if err := writeFile(path, strings.Join(lines, "\n")+"\n"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	line := func(name string, account byte, addr string) string {
+		return name + ".example.test " + hexFill(account) + " " + hexFill(2) + " " + addr
+	}
+	build := buildFor(t)
+	write(line("one", 1, ports[0]))
+	list, err := gateway.ReadCustomerList(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newCustomerIntakes(acct(1), list, nil, build); err == nil {
+		t.Fatal("the command's own group was accepted as a customer")
+	}
+	cs, err := newCustomerIntakes(acct(7), list, nil, build)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cs.startAll(t.Context(), t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	l := newTestSNI(t)
+	reload := func() {
+		cs.reload(t.Context(), path, l, nil, build, func(ctx context.Context, slot *customerSlot) error {
+			_, err := slot.intake.Start(ctx, slot.entry.Intake)
+			return err
+		}, noRoute, t.Logf)
+	}
+	answers := func(addr string) bool {
+		conn, err := net.DialTimeout("tcp", addr, time.Second)
+		if err == nil {
+			_ = conn.Close()
+		}
+		return err == nil
+	}
+
+	write(line("one", 1, ports[0]), line("group", 7, ports[1]))
+	reload()
+	if len(cs.byAcct) != 1 || answers(ports[1]) {
+		t.Fatal("a list that names the command's own group was applied")
+	}
+
+	// The new customer takes the address of the one that is gone. The other address is busy.
+	busy, err := net.Listen("tcp", ports[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(line("two", 3, ports[0]), line("three", 4, ports[1]))
+	reload()
+	if cs.byAcct[acct(1)] != nil || cs.byAcct[acct(3)] == nil || !answers(ports[0]) {
+		t.Fatal("the new customer does not answer on the freed address")
+	}
+	if cs.byAcct[acct(4)] != nil {
+		t.Fatal("a customer whose intake did not start is in force")
+	}
+	if err := busy.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reload()
+	if cs.byAcct[acct(4)] == nil || !answers(ports[1]) {
+		t.Fatal("the customer whose intake did not start was not tried again")
 	}
 }
 

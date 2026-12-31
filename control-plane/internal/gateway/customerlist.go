@@ -71,6 +71,13 @@ func ReadCustomerList(path string) (CustomerList, error) {
 			return nil, fmt.Errorf("customer list line %d is not a host name, an account, a commitment and an intake address", n)
 		}
 	}
+	customers := map[[32]byte]struct{}{}
+	for _, e := range list {
+		customers[e.Account] = struct{}{}
+	}
+	if len(customers) > MaxCustomers {
+		return nil, fmt.Errorf("the customer list holds %d customers, at most %d", len(customers), MaxCustomers)
+	}
 	if err := sc.Err(); err != nil {
 		return nil, err
 	}

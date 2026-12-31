@@ -289,7 +289,7 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 	// The customer list (off by default): each customer gets its own intake on its own loopback address.
 	var customers *customerIntakes
 	var customerBuild func(gateway.CustomerEntry) (*gateway.CustomerIntake, error)
-	reserved := map[string]string{"--intake-listen": s.intakeAddr, "--route-listen": s.routeAddr, "--sni-listen": s.sniAddr, "--own-listen": s.ownAddr}
+	reserved := map[string]string{"--intake": s.intakeAddr, "--listen": s.routeAddr, "--sni-listen": s.sniAddr, "--own-addr": s.ownAddr}
 	if s.customerList != "" {
 		if s.ownDomain {
 			_ = revisions.Close()
@@ -312,7 +312,7 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 		customerBuild = func(e gateway.CustomerEntry) (*gateway.CustomerIntake, error) {
 			return gateway.NewCustomerIntake(e.Account, s.account, s.genesis, gatewaychain.Leases{Chain: chain}, revisions, gatewaychain.OwnPresentKey(chain), head, readShare)
 		}
-		customers, err = newCustomerIntakes(list, reserved, customerBuild)
+		customers, err = newCustomerIntakes(s.consumer, list, reserved, customerBuild)
 		if err != nil {
 			_ = revisions.Close()
 			return nil, fmt.Errorf("--customer-list: %w", err)
@@ -345,7 +345,11 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 		a.ownLn = oln
 	}
 	if s.sniAddr != "" {
-		sni, err := gateway.NewSNIListener(gateway.SNIConfig{Enabled: true, ListenAddr: s.sniAddr, OtherConns: gw.MaxConns()})
+		customerIntakes := 0
+		if s.customerList != "" {
+			customerIntakes = gateway.MaxCustomers
+		}
+		sni, err := gateway.NewSNIListener(gateway.SNIConfig{Enabled: true, ListenAddr: s.sniAddr, OtherConns: gw.MaxConns(), CustomerIntakes: customerIntakes})
 		if err != nil {
 			_ = revisions.Close()
 			_ = ln.Close()
