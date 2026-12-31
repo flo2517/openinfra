@@ -543,19 +543,19 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	var connectDatabaseProvider *[32]byte
-	if *connectDir != "" {
-		// Read before anything is paid: the database's provider is shown when its lease is readable.
-		dbProvider, err := databaseLeaseProvider(context.Background(), client, *connectDir)
-		if err != nil {
-			return err
-		}
-		connectDatabaseProvider = &dbProvider
-		fmt.Println("notice: " + connectNotice(dbProvider))
-	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// A connecting container is useful on the database's provider only, so that provider is known before anything is paid.
+	var databaseProvider [32]byte
+	if *connectDir != "" {
+		databaseProvider, err = databaseLeaseProvider(ctx, client, *connectDir)
+		if err != nil {
+			return fmt.Errorf("--database-connect-dir: %w (nothing was paid by this run)", err)
+		}
+		fmt.Println("notice: " + connectProviderNotice(databaseProvider))
+	}
 
 	// grantLogs issues the log grant of a lease that is placed and delivered. Its failure leaves the workload
 	// running; the command that issues the grant again is printed with the lease id.
@@ -701,6 +701,9 @@ func run(args []string) error {
 	if err != nil {
 		return fmt.Errorf("%w (nothing was paid by this run)", err)
 	}
+	if *connectDir != "" {
+		checkProvider = sameProviderCheck(databaseProvider, checkProvider)
+	}
 	spec := tenantclient.SpecInputs{
 		ImageSignerPolicy: signerPolicy,
 		WorkloadID:        workload,
@@ -770,20 +773,6 @@ func run(args []string) error {
 		}
 		beforeDelivery = databaseEpochStep(client, *databaseDir, dbFiles.GroupID, [32]byte(dbFiles.Pin), os.Stdout)
 	}
-	if connectDatabaseProvider != nil {
-		// A connecting container must land on its database's provider: checked after the scheduling call and
-		// before anything is delivered.
-		database, inner := *connectDatabaseProvider, checkProvider
-		checkProvider = func(ctx context.Context, provider [32]byte) error {
-			if provider != database {
-				return containerElsewhere(database, provider)
-			}
-			if inner != nil {
-				return inner(ctx, provider)
-			}
-			return nil
-		}
-	}
 	result, err := tenantclient.Submit(ctx, client, tenantclient.SubmitOptions{
 		BeforeDelivery: beforeDelivery,
 		Spec:           spec,
@@ -820,6 +809,9 @@ func run(args []string) error {
 		fmt.Printf("lease:        %d\n", result.LeaseID)
 		fmt.Printf("provider:     %x\n", result.Provider)
 		fmt.Printf("check it:     tenantctl status --chain <rpc> --lease-id %d (it says what to do if the lease does not start)\n", result.LeaseID)
+		if errors.Is(err, errOtherProvider) {
+			return fmt.Errorf("%w\n%s", err, otherProviderAdvice(result.LeaseID))
+		}
 		if errors.Is(err, tenantclient.ErrProviderRefused) {
 			return fmt.Errorf("%w\n%s", err, signerRefusalMoney(result.LeaseID, workload))
 		}
