@@ -123,10 +123,10 @@ pub fn public_testnet_chain_spec_from(
     treasury: Option<&str>,
 ) -> Result<ChainSpec, String> {
     let treasury = treasury.ok_or_else(|| format!("{PUBLIC_TESTNET_TREASURY_ENV} is required"))?;
-    let treasury = AccountId::from(
-        decode_32_bytes(treasury.trim())
-            .map_err(|error| format!("{PUBLIC_TESTNET_TREASURY_ENV}: {error}"))?,
-    );
+    let treasury_bytes = decode_32_bytes(treasury.trim())
+        .map_err(|error| format!("{PUBLIC_TESTNET_TREASURY_ENV}: {error}"))?;
+    refuse_known_key(&treasury_bytes, PUBLIC_TESTNET_TREASURY_ENV)?;
+    let treasury = AccountId::from(treasury_bytes);
     let authorities = parse_public_testnet_authorities(authority_contents)?;
     let balances = parse_public_testnet_allocation(allocation_contents, allocation_cap)?;
     // The fee cannot be paid to an account that does not exist, so the
@@ -212,6 +212,7 @@ pub fn parse_public_testnet_allocation(
         };
         let account_bytes = decode_32_bytes(account_hex)
             .map_err(|error| format!("allocation line {line_no}: account {error}"))?;
+        refuse_known_key(&account_bytes, &format!("allocation line {line_no}"))?;
         let amount: u64 = amount
             .parse()
             .map_err(|error| format!("allocation line {line_no}: amount: {error}"))?;
@@ -251,6 +252,7 @@ pub fn parse_governance_members(contents: &str) -> Result<Vec<AccountId>, String
         let line_no = index + 1;
         let bytes = decode_32_bytes(line)
             .map_err(|error| format!("governance members line {line_no}: account {error}"))?;
+        refuse_known_key(&bytes, &format!("governance members line {line_no}"))?;
         if !seen.insert(bytes) {
             return Err(format!(
                 "governance members line {line_no}: account listed twice"
@@ -292,6 +294,14 @@ pub fn parse_public_testnet_authorities(
             .map_err(|error| format!("authorities line {line_no}: aura key {error}"))?;
         let grandpa_bytes = decode_32_bytes(grandpa_hex)
             .map_err(|error| format!("authorities line {line_no}: grandpa key {error}"))?;
+        refuse_known_key(
+            &aura_bytes,
+            &format!("authorities line {line_no}: aura key"),
+        )?;
+        refuse_known_key(
+            &grandpa_bytes,
+            &format!("authorities line {line_no}: grandpa key"),
+        )?;
         // The chain would take a repeated key and count its vote twice (ADR-085).
         if !seen.insert(aura_bytes) || !seen.insert(grandpa_bytes) {
             return Err(format!("authorities line {line_no}: a key is listed twice"));
@@ -305,6 +315,31 @@ pub fn parse_public_testnet_authorities(
         return Err("public testnet authorities file lists no authority".to_string());
     }
     Ok(authorities)
+}
+
+/// Refuses a key that anyone can know: the all-zero key, and every public key of the development keyring in either
+/// scheme. Each list of the public testnet genesis is checked with it (the authorities, the governance members, the
+/// allocation and the treasury), since a genesis cannot be corrected once a network runs.
+fn refuse_known_key(key: &[u8; 32], what: &str) -> Result<(), String> {
+    if *key == [0u8; 32] {
+        return Err(format!(
+            "{what}: the all-zero key is nobody's and is refused"
+        ));
+    }
+    if known_public_keys().contains(key) {
+        return Err(format!(
+            "{what}: a key of the development keyring is refused"
+        ));
+    }
+    Ok(())
+}
+
+/// Every public key of the development keyring, in both schemes. Names are not checked, only keys.
+fn known_public_keys() -> Vec<[u8; 32]> {
+    sp_keyring::Sr25519Keyring::iter()
+        .map(|keyring| keyring.public().0)
+        .chain(sp_keyring::Ed25519Keyring::iter().map(|keyring| keyring.public().0))
+        .collect()
 }
 
 fn decode_32_bytes(hex_key: &str) -> Result<[u8; 32], String> {
@@ -462,11 +497,67 @@ mod tests {
         parse_public_testnet_allocation, parse_public_testnet_authorities,
         public_testnet_chain_spec_from, refuse_test_clocks, AccountId,
     };
+    use polkadot_sdk::sp_keyring;
 
     #[test]
     fn a_public_testnet_spec_takes_no_test_clock() {
         assert!(refuse_test_clocks(true).is_err());
         assert!(refuse_test_clocks(false).is_ok());
+    }
+
+    /// A key of the development keyring, or the all-zero key, in each of the four lists of the public testnet
+    /// genesis, in every position: refused. A key nobody knows passes.
+    #[test]
+    fn a_public_testnet_list_refuses_a_known_key_in_every_position() {
+        let alice_sr = hex::encode(sp_keyring::Sr25519Keyring::Alice.public().0);
+        let alice_ed = hex::encode(sp_keyring::Ed25519Keyring::Alice.public().0);
+        let zero = hex::encode([0u8; 32]);
+        let good = hex::encode([9u8; 32]);
+        for bad in [&alice_sr, &alice_ed, &zero] {
+            assert!(
+                parse_public_testnet_authorities(&format!("{good} {bad}\n")).is_err(),
+                "a known key as the grandpa key: {bad}"
+            );
+            assert!(
+                parse_public_testnet_authorities(&format!("{bad} {good}\n")).is_err(),
+                "a known key as the aura key: {bad}"
+            );
+            assert!(
+                parse_governance_members(&format!("{bad}\n")).is_err(),
+                "a known key as a governance member: {bad}"
+            );
+            assert!(
+                parse_public_testnet_allocation(&format!("{bad} 5\n"), 100).is_err(),
+                "a known key in the allocation: {bad}"
+            );
+        }
+        assert!(
+            parse_public_testnet_authorities(&format!("{good} {}\n", hex::encode([8u8; 32])))
+                .is_ok()
+        );
+        assert!(parse_governance_members(&format!("{good}\n")).is_ok());
+        assert!(parse_public_testnet_allocation(&format!("{good} 5\n"), 100).is_ok());
+    }
+
+    #[test]
+    fn a_public_testnet_treasury_refuses_a_known_key() {
+        let alice_sr = hex::encode(sp_keyring::Sr25519Keyring::Alice.public().0);
+        let alice_ed = hex::encode(sp_keyring::Ed25519Keyring::Alice.public().0);
+        let zero = hex::encode([0u8; 32]);
+        for bad in [&alice_sr, &alice_ed, &zero] {
+            let refused = public_testnet_chain_spec_from(
+                &format!("{} {}\n", hex::encode([9u8; 32]), hex::encode([8u8; 32])),
+                &three_members(),
+                "",
+                0,
+                Some(bad),
+            );
+            let message = refused.expect_err("a known treasury key must be refused");
+            assert!(
+                message.contains("refused"),
+                "not the key refusal: {message}"
+            );
+        }
     }
 
     fn three_members() -> String {
