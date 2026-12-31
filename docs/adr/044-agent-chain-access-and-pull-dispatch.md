@@ -797,8 +797,8 @@ units on new orders does the work, then can neither close it nor be paid.
 **Rule.**
 1. **The reserve.** It is the most that it can cost to close and collect every open order the Agent holds: 15 units
    for an open escrow (closing 10, collecting 5), 5 for a charge that is only held, nothing for a lease without an
-   escrow of its own. An escrow the Agent can no longer close (its lease ended without starting, or every try is spent)
-   counts for nothing, so a tenant that leaves one there takes no units from the reserve.
+   escrow of its own. An escrow the Agent can't close (its lease ended without starting, its workload failed before the
+   lease started, or every try is spent) counts for nothing, so a tenant that leaves one there takes no units from the reserve.
 2. **A new order** is taken only while the free units cover the reserve and the new order's own fees, 19 units from
    its start to its pay. Below that, a pushed order is refused with `not_enough_for_fees` and the figures, and an order
    placed on chain is not fetched: its deployment timeout releases it.

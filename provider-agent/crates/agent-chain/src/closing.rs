@@ -549,6 +549,18 @@ mod tests {
         let mut lease = chain.lease(agent.account, LeaseState::Created);
         chain.with_lease(7, &lease);
         assert_eq!(needs!(), OPEN_ORDER_FEES, "it may still start");
+        // Its workload failed first: nothing is left to close, whatever the term.
+        let mut record = agent.state.workload("workload-7").unwrap();
+        for (phase, lease_state, fees) in [
+            (WorkloadPhase::Failed, LeaseState::Created, 0),
+            (WorkloadPhase::Failed, LeaseState::Active, OPEN_ORDER_FEES),
+            (WorkloadPhase::Running, LeaseState::Created, OPEN_ORDER_FEES),
+        ] {
+            record.phase = phase;
+            agent.state.store_workload(&record).unwrap();
+            chain.with_lease(7, &chain.lease(agent.account, lease_state));
+            assert_eq!(needs!(), fees, "{phase:?}, {lease_state:?}");
+        }
         lease.end = 1;
         chain.with_lease(7, &lease);
         assert_eq!(needs!(), 0);
