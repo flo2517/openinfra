@@ -224,7 +224,7 @@ func writeSealedFolder(contents leaseContents) (string, error) {
 		default:
 			continue
 		}
-		if err := os.WriteFile(filepath.Join(dir, file), named.Versions[0].Data, 0o600); err != nil {
+		if err := writeFileDurable(filepath.Join(dir, file), named.Versions[0].Data); err != nil {
 			os.RemoveAll(dir)
 			return "", fmt.Errorf("write %s: %w", file, err)
 		}
@@ -456,7 +456,7 @@ func keepOffChainEvidence(dir string, leaseID uint64, label string, heads []offC
 			node = strings.NewReplacer(":", "_", "/", "_").Replace(h.Nodes[0])
 		}
 		name := filepath.Join(evidence, fmt.Sprintf("%s-off-chain-%020d-%s.head", label, h.Height, node))
-		if err := os.WriteFile(name, h.Data, 0o600); err != nil {
+		if err := writeFileDurable(name, h.Data); err != nil {
 			return fmt.Errorf("keep the evidence %s: %w", name, err)
 		}
 	}
