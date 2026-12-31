@@ -6738,7 +6738,11 @@ async fn main() -> Result<()> {
             account_hex,
         } => {
             let account = parse_hex32("--account-hex", &account_hex)?;
-            give_volume_account(&load_trusted_config()?.executor.state_path, &volume_id, account)?;
+            give_volume_account(
+                &load_trusted_config()?.executor.state_path,
+                &volume_id,
+                account,
+            )?;
             println!("volume {volume_id} now belongs to account {account_hex}");
         }
         Commands::DatabaseVolumes(command) => handle_database_volumes(command).await?,
