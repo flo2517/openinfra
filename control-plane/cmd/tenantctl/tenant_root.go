@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/openinfra/network/internal/tenantkeystore"
@@ -18,7 +19,7 @@ import (
 // loadTenantRoot opens the secrets root at path, prompting for its passphrase
 // when the file is sealed.
 func loadTenantRoot(path string) (*tenantsecrets.Root, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := readOwnerOnlyFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("tenantsecrets: read the seed file: %w", err)
 	}
@@ -35,7 +36,12 @@ func loadTenantRoot(path string) (*tenantsecrets.Root, error) {
 		defer zeroBytes(seed)
 		return tenantsecrets.RootFromSeed(seed)
 	}
-	root, err := tenantsecrets.LoadRoot(path)
+	// The bytes read above are used: a second read of the path could be another file.
+	defer zeroBytes(raw)
+	if len(raw) != tenantsecrets.SeedSize {
+		return nil, fmt.Errorf("%w: %d bytes", tenantsecrets.ErrBadSeedFile, len(raw))
+	}
+	root, err := tenantsecrets.RootFromSeed(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -70,4 +76,24 @@ func saveTenantRoot(root *tenantsecrets.Root, path string) error {
 	seed := root.Seed()
 	defer zeroBytes(seed)
 	return sealAndWrite(seed, path, false)
+}
+
+// readOwnerOnlyFile reads a secret file that group and others must not read,
+// the rule the wallet seed reader applies. The mode is checked on the opened
+// file, so the check and the read are the same file.
+func readOwnerOnlyFile(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("%s has mode %04o; it must not be readable by group or others (chmod 600)",
+			path, info.Mode().Perm())
+	}
+	return io.ReadAll(f)
 }
