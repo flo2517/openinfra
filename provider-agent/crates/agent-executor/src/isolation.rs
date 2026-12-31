@@ -369,6 +369,94 @@ mod tests {
         assert!(script.contains("ip6 daddr fd00:1::/64 accept"));
     }
 
+    /// Real packets, in a network namespace of its own that has no Docker rule at all: a "host" with the
+    /// shared bridge, two workloads on it, and a second machine with a private and a public address.
+    /// Needs root, `unshare`, `ip`, `nft` and `python3`. Without them it says why and returns;
+    /// `OPENINFRA_REQUIRE_NETNS_TESTS=1` turns that skip into a failure.
+    #[test]
+    fn the_policy_alone_keeps_workloads_apart_and_off_the_host() {
+        const SCRIPT: &str = r#"
+set -e
+mount -t sysfs sysfs /sys
+ip link set lo up
+ip link add oinfra0 type bridge
+ip addr add 172.30.0.1/24 dev oinfra0
+ip link set oinfra0 up
+pids=
+trap 'kill $pids 2>/dev/null' EXIT
+machine() {
+  unshare --net sleep 60 & pid=$!
+  pids="$pids $pid"
+  while [ "$(readlink /proc/$pid/ns/net)" = "$(readlink /proc/self/ns/net)" ]; do sleep 0.05; done
+}
+serve() { nsenter -t "$1" -n python3 -m http.server 8080 --bind 0.0.0.0 >/dev/null 2>&1 & pids="$pids $!"; }
+for n in 2 3; do
+  machine
+  ip link add veth$n type veth peer name eth0 netns $pid
+  ip link set veth$n master oinfra0 up
+  nsenter -t $pid -n sh -ec "ip addr add 172.30.0.$n/24 dev eth0; ip link set eth0 up; ip route add default via 172.30.0.1"
+  eval "workload$n=$pid"
+done
+machine
+ip link add out type veth peer name eth0 netns $pid
+ip addr add 10.9.0.1/24 dev out
+ip link set out up
+nsenter -t $pid -n sh -ec 'ip link set lo up; ip addr add 10.9.0.2/24 dev eth0; ip addr add 8.9.9.9/32 dev lo
+  ip link set eth0 up; ip route add default via 10.9.0.1'
+ip route add 8.9.9.9/32 via 10.9.0.2
+echo 1 > /proc/sys/net/ipv4/ip_forward
+serve $pid
+serve $workload3
+python3 -m http.server 8080 --bind 0.0.0.0 >/dev/null 2>&1 & pids="$pids $!"
+look() {
+  nsenter -t $workload2 -n python3 - "$1" <<'PY'
+import socket, sys, time
+found = []
+for name, address in (("neighbour", "172.30.0.3"), ("host", "172.30.0.1"), ("private", "10.9.0.2"), ("public", "8.9.9.9")):
+    for _ in range(20 if sys.argv[1] == "none" else 1):
+        try:
+            socket.create_connection((address, 8080), 1).close()
+            found.append(name)
+            break
+        except OSError:
+            time.sleep(0.1)
+print(sys.argv[1], *found)
+PY
+}
+look none
+nft -f "$POLICY"
+# As Docker sets it for a bridge whose containers are kept apart.
+echo 1 > /proc/sys/net/bridge/bridge-nf-call-iptables
+look on
+"#;
+        let policy = tempfile::NamedTempFile::new().expect("file");
+        std::fs::write(policy.path(), ruleset(&[], &[])).expect("write");
+        let output = std::process::Command::new("unshare")
+            .args(["--mount", "--net", "bash", "-c", SCRIPT])
+            .env("POLICY", policy.path())
+            .output();
+        let (seen, errors) = match &output {
+            Ok(output) => (
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            ),
+            Err(error) => (String::new(), error.to_string()),
+        };
+        // The first line, with no policy, shows that every target answers.
+        if !seen.starts_with("none neighbour host private public\n") {
+            assert!(
+                std::env::var_os("OPENINFRA_REQUIRE_NETNS_TESTS").is_none(),
+                "this test must run here: {seen}{errors}"
+            );
+            eprintln!("skipped: no namespace of its own for the test: {errors}");
+            return;
+        }
+        assert_eq!(
+            seen, "none neighbour host private public\non public\n",
+            "{errors}"
+        );
+    }
+
     #[test]
     fn resolvers_are_opened_on_port_53_only() {
         let found = resolvers(

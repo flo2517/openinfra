@@ -3997,6 +3997,8 @@ const MAX_PULL_OUTCOMES: usize = 64;
 /// CP2b: a pull's bytes are sampled every WATCH_TICK. A pull that someone waits for, past RATE_FLOOR_AGE,
 /// and that moved under MIN_PULL_RATE bytes a second over RATE_WINDOW gives its place up (an attempt).
 const WATCH_TICK: Duration = Duration::from_secs(5);
+/// How often the default network isolation is checked while a workload runs.
+const ISOLATION_CHECK_EVERY: Duration = Duration::from_secs(60);
 const RATE_WINDOW: Duration = Duration::from_secs(30);
 const RATE_FLOOR_AGE: Duration = Duration::from_secs(60);
 const MIN_PULL_RATE: u64 = 256 * 1024;
@@ -6385,12 +6387,44 @@ impl DockerExecutor {
         true
     }
 
+    /// Watches the running workloads: their containers ([`Self::watch_exits`]) and the network policy they
+    /// run behind ([`Self::watch_isolation`]). The two do not wait for each other: a probe takes seconds.
+    /// Never returns.
+    pub async fn watch_containers(&self) {
+        tokio::join!(self.watch_exits(), self.watch_isolation());
+    }
+
+    /// Reports, while a workload runs, a host whose default isolation cannot be confirmed any more. It
+    /// repairs nothing: the policy is loaded by `network-policy apply --watch`, not by the Agent.
+    async fn watch_isolation(&self) {
+        loop {
+            tokio::time::sleep(ISOLATION_CHECK_EVERY).await;
+            if let Err(error) = self.check_isolation_while_running().await {
+                error!(%error, "default network isolation could not be confirmed while workloads run; check that `openinfra-agent network-policy apply --watch` runs on this host");
+            }
+        }
+    }
+
+    /// Probes the default isolation if a container workload runs. The policy is one table for every
+    /// workload bridge, so the shared network's probe speaks for all of them.
+    async fn check_isolation_while_running(&self) -> Result<()> {
+        let running = self
+            .state
+            .workloads()?
+            .iter()
+            .any(|record| watched_container(record).is_some());
+        if running {
+            self.engine.verify_isolation().await?;
+        }
+        Ok(())
+    }
+
     /// Notices the containers that stop by themselves: at once through Docker's
     /// events, and on every [`EXIT_CHECK_INTERVAL`] whatever the events said.
     /// On that interval the lost ones are looked at again, and security rules
     /// that are gone from the host are put back.
     /// Never returns.
-    pub async fn watch_containers(&self) {
+    async fn watch_exits(&self) {
         let mut tick = tokio::time::interval(EXIT_CHECK_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut exits: Option<ContainerExits> = None;
@@ -14488,6 +14522,36 @@ mod tests {
     }
 
     /// ADR-079: a host that does not enforce the network policy runs nothing.
+    #[tokio::test]
+    async fn isolation_is_checked_only_while_a_workload_runs() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        set(&engine.fail_isolation, true);
+        executor
+            .check_isolation_while_running()
+            .await
+            .expect("no workload runs, so nothing is checked");
+        set(&engine.fail_isolation, false);
+        let request = request(Uuid::new_v4(), Uuid::new_v4());
+        let workload = request.workload_id.clone();
+        executor.deploy(request).await.expect("deploy");
+        executor
+            .check_isolation_while_running()
+            .await
+            .expect("the policy is in place");
+        set(&engine.fail_isolation, true);
+        executor
+            .check_isolation_while_running()
+            .await
+            .expect_err("a running workload and no policy is reported");
+        executor.stop(&workload).await.expect("stop");
+        executor
+            .check_isolation_while_running()
+            .await
+            .expect("the workload is stopped, so nothing is checked");
+    }
+
     #[tokio::test]
     async fn a_host_without_the_network_policy_refuses_the_deploy() {
         let directory = tempfile::tempdir().expect("directory");
