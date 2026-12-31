@@ -39,8 +39,29 @@ type submitRecord struct {
 // a record of that id sits beside the wallet, its salt is used instead: the rerun is then the same request, and
 // the record's spec check refuses a rerun whose spec differs. Records of two salts under one id are refused.
 func resolveSubmitSalt(explicit, seed []byte, genesis [32]byte, workload string, idGiven bool, walletPath string, keyChanged bool, notice io.Writer) ([]byte, error) {
-	if explicit != nil {
+	if explicit != nil && !idGiven {
 		return explicit, nil
+	}
+	if explicit != nil {
+		// An explicit salt with an id is still checked against the records of that id beside the wallet: a
+		// salt that is not one of them would make a second order for the same id.
+		resolved, err := filepath.EvalSymlinks(walletPath)
+		if err != nil {
+			return nil, fmt.Errorf("resolve the wallet path: %w", err)
+		}
+		salts, err := submitRecordSalts(filepath.Dir(resolved), workload)
+		if err != nil {
+			return nil, err
+		}
+		if len(salts) == 0 {
+			return explicit, nil
+		}
+		for _, salt := range salts {
+			if bytes.Equal(salt, explicit) {
+				return explicit, nil
+			}
+		}
+		return nil, fmt.Errorf("--workload-id %s has submit records under another salt, and none under the --salt-hex given: refused before paying (nothing was paid by this run). Run again with the salt of that order, or with another --workload-id", workload)
 	}
 	derived, err := tenantclient.DeriveSpecSalt(seed, genesis, workload)
 	if err != nil {
@@ -69,14 +90,14 @@ func resolveSubmitSalt(explicit, seed []byte, genesis [32]byte, workload string,
 	return derived, nil
 }
 
-// findSubmitRecordSalt looks in dir for the submit records that hold workloadID. It returns their salt, or none when
-// no record holds the id. Two different salts under one id are an error: the caller cannot tell which order it is.
-func findSubmitRecordSalt(dir, workloadID string) ([]byte, bool, error) {
+// submitRecordSalts returns the distinct salts of the submit records in dir that hold workloadID. It returns none
+// when no record holds the id.
+func submitRecordSalts(dir, workloadID string) ([][]byte, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, false, fmt.Errorf("read the wallet folder for submit records: %w", err)
+		return nil, fmt.Errorf("read the wallet folder for submit records: %w", err)
 	}
-	var salt []byte
+	var salts [][]byte
 	for _, entry := range entries {
 		name := entry.Name()
 		if entry.IsDir() || !strings.Contains(name, ".submit-") || !strings.HasSuffix(name, ".json") {
@@ -84,25 +105,48 @@ func findSubmitRecordSalt(dir, workloadID string) ([]byte, bool, error) {
 		}
 		raw, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil {
-			return nil, false, fmt.Errorf("read the submit record %s: %w", name, err)
+			return nil, fmt.Errorf("read the submit record %s: %w", name, err)
 		}
 		var record submitRecord
 		if err := json.Unmarshal(raw, &record); err != nil {
-			return nil, false, fmt.Errorf("the submit record %s is not valid: %w", name, err)
+			return nil, fmt.Errorf("the submit record %s is not valid: %w", name, err)
 		}
 		if record.WorkloadID != workloadID {
 			continue
 		}
 		recordSalt, err := hex.DecodeString(record.Salt)
 		if err != nil || len(recordSalt) != tenantclient.SaltLen {
-			return nil, false, fmt.Errorf("the submit record %s holds no valid salt", name)
+			return nil, fmt.Errorf("the submit record %s holds no valid salt", name)
 		}
-		if salt != nil && !bytes.Equal(salt, recordSalt) {
-			return nil, false, fmt.Errorf("two submit records of --workload-id %s hold different salts: refused before paying (nothing was paid by this run)", workloadID)
+		known := false
+		for _, salt := range salts {
+			if bytes.Equal(salt, recordSalt) {
+				known = true
+				break
+			}
 		}
-		salt = recordSalt
+		if !known {
+			salts = append(salts, recordSalt)
+		}
 	}
-	return salt, salt != nil, nil
+	return salts, nil
+}
+
+// findSubmitRecordSalt looks in dir for the submit records that hold workloadID. It returns their salt, or none when
+// no record holds the id. Two different salts under one id are an error: the caller cannot tell which order it is.
+func findSubmitRecordSalt(dir, workloadID string) ([]byte, bool, error) {
+	salts, err := submitRecordSalts(dir, workloadID)
+	if err != nil {
+		return nil, false, err
+	}
+	switch len(salts) {
+	case 0:
+		return nil, false, nil
+	case 1:
+		return salts[0], true, nil
+	default:
+		return nil, false, fmt.Errorf("two submit records of --workload-id %s hold different salts: refused before paying (nothing was paid by this run)", workloadID)
+	}
 }
 
 // checkGroupRecords compares each replica of a group with its record beside the wallet, and refuses a changed spec. It
