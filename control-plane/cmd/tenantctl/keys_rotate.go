@@ -131,7 +131,8 @@ type rotationChain interface {
 	PresentKey(ctx context.Context, account [32]byte) ([32]byte, error)
 	FreeBalance(ctx context.Context, account [32]byte) (uint64, error)
 	// Rotate sends the rotation signed by the key in oldSeed, to the key in newSeed, and returns once it is finalized.
-	Rotate(ctx context.Context, oldSeed, newSeed []byte) error
+	// It signs for the chain of this genesis only.
+	Rotate(ctx context.Context, genesis [32]byte, oldSeed, newSeed []byte) error
 }
 
 // liveRotationChain is the rotation's chain: the finalized head for reads, and the same call the provider's rotate-key sends.
@@ -164,11 +165,13 @@ func (c liveRotationChain) FreeBalance(ctx context.Context, account [32]byte) (u
 	return blockchainbridge.FinalizedFreeBalance(ctx, c.rpc, account)
 }
 
-func (c liveRotationChain) Rotate(ctx context.Context, oldSeed, newSeed []byte) error {
+func (c liveRotationChain) Rotate(ctx context.Context, genesis [32]byte, oldSeed, newSeed []byte) error {
 	signer, err := blockchainbridge.NewRegistrarFromSeed(c.rpc, oldSeed)
 	if err != nil {
 		return err
 	}
+	// The registrar asks the node for its genesis again: what is signed is for the chain that was checked, or not at all.
+	signer.ExpectGenesis(genesis)
 	// A key made by an earlier rotation acts for its account through act_as; without this the call is signed for the key.
 	if err := signer.ResolveIdentity(ctx); err != nil {
 		return fmt.Errorf("read which account this key acts for; not rotating: %w", err)
@@ -366,7 +369,7 @@ func rotateWith(ctx context.Context, chain rotationChain, opts keysRotateOptions
 	if err := writeRotationMarker(opts.newPath, record); err != nil {
 		return err
 	}
-	if err := chain.Rotate(ctx, oldSeed, newSeed); err != nil {
+	if err := chain.Rotate(ctx, genesis, oldSeed, newSeed); err != nil {
 		return fmt.Errorf("the rotation was not finalized: %w (run this command again; the new keystore stays)", err)
 	}
 	fmt.Fprintf(out, "rotated: the account %x now acts with the new key %x, finalized.\n", account, newAccount)

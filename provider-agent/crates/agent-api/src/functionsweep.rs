@@ -45,7 +45,10 @@ pub async fn sweep_once(
                     report.live.push(lease_id);
                 }
             }
-            Ok(Some(_)) | Ok(None) => {
+            // The runtime never removes a lease: a missing one is a node that is behind, or another
+            // chain, and says nothing about the end before the end the function was delivered with.
+            Ok(None) if now < function.lease_end_unix => report.unreadable.push(lease_id),
+            Ok(_) => {
                 service.remove(lease_id);
                 store
                     .remove_function(lease_id)
@@ -442,7 +445,19 @@ pub async fn recover_ties(
     let stored = store.functions();
     let lease_ids: Vec<u64> = pending.keys().copied().collect();
     for lease_id in lease_ids {
-        let lease = match chain.read_lease(lease_id).await {
+        let read = chain.read_lease(lease_id).await;
+        let before_its_end = |lease_id| {
+            pending
+                .get(&lease_id)
+                .is_some_and(|entry: &PendingTie| now < entry.lease_end_unix)
+        };
+        let lease = match read {
+            // No such lease: not its end, as in `sweep_once`.
+            Ok(None) if before_its_end(lease_id) => {
+                defer(pending, lease_id, now);
+                report.unreadable.push(lease_id);
+                continue;
+            }
             Err(_) => {
                 defer(pending, lease_id, now);
                 report.unreadable.push(lease_id);
@@ -510,7 +525,7 @@ pub async fn recover_ties(
                         _ => false,
                     };
                     if !fresh_ok {
-                        if fresh.is_err() {
+                        if !matches!(fresh, Ok(Some(_))) {
                             defer(pending, lease_id, now);
                             report.waiting.push(lease_id);
                             continue;
@@ -988,6 +1003,37 @@ mod recovery_tests {
             *fetch.asked.lock().unwrap(),
             vec![(TenantAccount::from_committed_lease([5; 32]), 7)]
         );
+    }
+
+    /// The runtime never removes a lease: a node that shows none is behind. The function waits, for its
+    /// calls and for its image, until the end it was delivered with.
+    #[tokio::test]
+    async fn a_lease_the_node_does_not_show_ends_a_function_only_at_its_own_end() {
+        let (service, store, mut pending, _dir) = restarted(8);
+        let chain = chain_with(9, lease(5, LeaseState::Active));
+        let end = pending[&8].lease_end_unix;
+        let registry = Registry::default();
+
+        let swept = sweep_once(&service, &store, &chain, end - 1).await.unwrap();
+        assert_eq!((swept.unreadable, swept.removed), (vec![8], vec![]));
+        let report = recover_ties(
+            &mut pending,
+            &service,
+            &store,
+            &chain,
+            &fetch_with(Ok(())),
+            &pull_ok(),
+            &registry,
+            &|_: u64| {},
+            end - 1,
+        )
+        .await;
+        assert_eq!((report.unreadable, report.ended), (vec![8], vec![]));
+        assert!(pending.contains_key(&8));
+
+        let swept = sweep_once(&service, &store, &chain, end).await.unwrap();
+        assert_eq!(swept.removed, vec![8]);
+        assert!(store.functions().unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -12,8 +12,8 @@ import (
 
 // OpenWorkloadStates mirrors internal/workloadapi's own "open,
 // provider-assigned" state list (see migration 000008's covering index)
-// -- a workload that has left this set (COMPLETED, or never scheduled at
-// all) no longer holds a claim against its project's quota. A FAILED one
+// -- a workload that has left this set (COMPLETED, STOPPED)
+// no longer holds a claim against its project's quota. A FAILED one
 // does while its lease is open (holdsOpenLeaseSQL below), as it does against
 // its provider's capacity.
 //
@@ -27,13 +27,14 @@ import (
 // CommittedUsage would need to acquire another one just to read through
 // it) -- uses the exact same list, not a second, hand-copied one that
 // could silently drift.
-var OpenWorkloadStates = []string{"LEASE_PENDING", "LEASED", "DEPLOYING", "STOPPING", "RUNNING"}
+// REQUESTED and SCHEDULING count too: a workload is reserved from the moment it is submitted, not only once it is leased.
+var OpenWorkloadStates = []string{"REQUESTED", "SCHEDULING", "LEASE_PENDING", "LEASED", "DEPLOYING", "STOPPING", "RUNNING"}
 
 // holdsOpenLeaseSQL mirrors workloadapi's holdsOpenLeaseSQL, the one rule for a
 // workload that still holds its provider's capacity and its owner's place: its
-// lease is open on the chain. The rule is repeated here because workloadapi's
+// lease is open on the chain, or its order was sent and may still get one. The rule is repeated here because workloadapi's
 // constant is unexported; both must change together.
-const holdsOpenLeaseSQL = `((w.state = 'FAILED' OR (w.state = 'STOPPED' AND w.lease_close_deferred)) AND w.lease_id IS NOT NULL AND w.lease_released_at IS NULL)`
+const holdsOpenLeaseSQL = `((w.state = 'FAILED' OR (w.state = 'STOPPED' AND w.lease_close_deferred)) AND (w.lease_id IS NOT NULL OR w.chain_order_sent_at IS NOT NULL) AND w.lease_released_at IS NULL)`
 
 // HoldsQuotaSQL is the one rule for a workload (alias w) that counts toward its
 // project's quota; $2 is OpenWorkloadStates. CommittedUsage and the volume

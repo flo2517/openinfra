@@ -153,6 +153,15 @@ func (w *Worker) scheduleOnChain(ctx context.Context, item workloadapi.Workload,
 		return false, nil
 	}
 
+	// Written before anything is sent: a stop or the last retry can end the
+	// workload while its order is under way, and the janitor then looks for the
+	// lease. A workload already stopped is refused here, and nothing is sent.
+	if err := w.store.MarkChainOrderSent(ctx, item); err != nil {
+		if errors.Is(err, workloadapi.ErrConflict) {
+			return true, err
+		}
+		return true, w.retry(ctx, item, "ORDER_NOT_RECORDED", err)
+	}
 	scheduleCtx, cancel := context.WithTimeout(ctx, onChainScheduleTimeout)
 	defer cancel()
 	decision, err := w.onChain.ScheduleWorkload(scheduleCtx, request)

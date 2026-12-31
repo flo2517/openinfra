@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -33,7 +34,11 @@ var ErrSequenceTaken = errors.New("eventlog: this sequence already holds a diffe
 
 // ErrRejected wraps the reason AppendProviderSigned quarantined an entry
 // into event_log_rejections instead of accepting it.
-type ErrRejected struct{ Reason error }
+type ErrRejected struct {
+	Reason error
+	// detail goes to the rejection's row only, never to the provider.
+	detail string
+}
 
 func (e *ErrRejected) Error() string { return "eventlog: rejected: " + e.Reason.Error() }
 func (e *ErrRejected) Unwrap() error { return e.Reason }
@@ -53,6 +58,34 @@ type PostgresRepository struct {
 	// from this key never count. Until it is set, acks and pruning fail closed.
 	controlPlaneKey    [32]byte
 	hasControlPlaneKey bool
+	// refusals counts the rejection rows each provider caused in the present window.
+	refusals refusalBudget
+}
+
+// maxRefusalRows is how many rejection rows one provider can add per refusalWindow. A provider chooses
+// what it sends, so without a limit it chooses the size of the table too. What comes after is still
+// refused, and logged once per window.
+const (
+	maxRefusalRows = 1000
+	refusalWindow  = 24 * time.Hour
+)
+
+type refusalBudget struct {
+	mu    sync.Mutex
+	since time.Time
+	rows  map[string]int
+}
+
+// take counts one row for providerID. It reports whether the row may be written, and whether it is the
+// first one that may not.
+func (b *refusalBudget) take(providerID string, now time.Time) (allowed, first bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.rows == nil || now.Sub(b.since) >= refusalWindow {
+		b.since, b.rows = now, make(map[string]int)
+	}
+	b.rows[providerID]++
+	return b.rows[providerID] <= maxRefusalRows, b.rows[providerID] == maxRefusalRows+1
 }
 
 func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
@@ -178,28 +211,41 @@ func (r *PostgresRepository) AppendControlPlaneSigned(ctx context.Context, tx pg
 // event_log_rejections (never silently dropped, ADR-039 §6) and returned
 // as *ErrRejected.
 func (r *PostgresRepository) AppendProviderSigned(ctx context.Context, tx pgx.Tx, entry Entry, expectedSigner [32]byte) error {
-	// Recorded via r.pool, deliberately NOT via tx: a caller returning an
-	// *ErrRejected from this method is expected to roll tx back (nothing
-	// else in it should commit either), and a rejection recorded inside a
-	// transaction that then gets rolled back would vanish along with it
-	// -- silently defeating ADR-039 §6's "quarantine, never silently
-	// drop" guarantee for exactly the cases that guarantee exists for.
-	// The audit trail must survive independently of what the caller does
-	// with its own transaction.
+	err := r.appendProviderSigned(ctx, tx, entry, expectedSigner)
+	var rejected *ErrRejected
+	if errors.As(err, &rejected) {
+		// Recorded via r.pool, deliberately NOT via tx: a caller returning an
+		// *ErrRejected from this method is expected to roll tx back (nothing
+		// else in it should commit either), and a rejection recorded inside a
+		// transaction that then gets rolled back would vanish along with it
+		// -- silently defeating ADR-039 §6's "quarantine, never silently
+		// drop" guarantee for exactly the cases that guarantee exists for.
+		r.quarantine(ctx, entry, rejected)
+	}
+	return err
+}
+
+// quarantine records a refused entry on the pool. A caller that serves several requests at once ends its
+// own transaction first: each one waiting for a second connection while it holds one can use up the pool.
+func (r *PostgresRepository) quarantine(ctx context.Context, entry Entry, rejected *ErrRejected) {
+	if err := r.RecordRejection(ctx, Rejection{SubjectType: entry.SubjectType, SubjectID: entry.SubjectID, Sequence: &entry.Sequence, EventID: &entry.EventID, Reason: rejected.Reason.Error(), Detail: rejected.detail}); err != nil {
+		// ADR-039 §6's "quarantine, never silently drop" extends to the
+		// quarantine write itself: if the rejection row cannot be
+		// recorded (degraded database), the rejection still reaches
+		// the caller, but the loss of its audit trail must not be
+		// silent -- log it loudly.
+		slog.Error("eventlog: failed to record a rejection in event_log_rejections; the audit trail for this rejected entry is lost",
+			"subject_type", string(entry.SubjectType),
+			"sequence", entry.Sequence,
+			"reason", rejected.Reason.Error(),
+			"error", err)
+	}
+}
+
+// appendProviderSigned is AppendProviderSigned without the record of a refusal. It uses no connection but tx.
+func (r *PostgresRepository) appendProviderSigned(ctx context.Context, tx pgx.Tx, entry Entry, expectedSigner [32]byte) error {
 	reject := func(reason error, detail string) error {
-		if err := r.RecordRejection(ctx, Rejection{SubjectType: entry.SubjectType, SubjectID: entry.SubjectID, Sequence: &entry.Sequence, EventID: &entry.EventID, Reason: reason.Error(), Detail: detail}); err != nil {
-			// ADR-039 §6's "quarantine, never silently drop" extends to the
-			// quarantine write itself: if the rejection row cannot be
-			// recorded (degraded database), the rejection still reaches
-			// the caller as *ErrRejected below, but the loss of its audit
-			// trail must not be silent -- log it loudly.
-			slog.Error("eventlog: failed to record a rejection in event_log_rejections; the audit trail for this rejected entry is lost",
-				"subject_type", string(entry.SubjectType),
-				"sequence", entry.Sequence,
-				"reason", reason.Error(),
-				"error", err)
-		}
-		return &ErrRejected{Reason: reason}
+		return &ErrRejected{Reason: reason, detail: detail}
 	}
 	if entry.SignerPublicKey != expectedSigner {
 		return reject(errors.New("signer_public_key does not match the expected signer for this subject"), "")
@@ -221,7 +267,7 @@ func (r *PostgresRepository) AppendProviderSigned(ctx context.Context, tx pgx.Tx
 		// A taken sequence. The same entry again, byte for byte, is success:
 		// the first answer was lost and the Agent is resending it. A different
 		// entry at this sequence is an equivocation attempt and is refused.
-		stored, found, err := r.entryAtSequence(ctx, entry.SubjectType, entry.SubjectID, entry.Sequence)
+		stored, found, err := entryAtSequence(ctx, tx, entry.SubjectType, entry.SubjectID, entry.Sequence)
 		if err != nil {
 			return fmt.Errorf("eventlog: load the entry at a taken sequence: %w", err)
 		}
@@ -352,10 +398,19 @@ func nullIfEmpty(s string) any {
 // single call's page size; callers needing a subject's whole history page
 // through by passing the last-seen sequence back in as sinceSequence.
 func (r *PostgresRepository) ExportSubject(ctx context.Context, subjectType SubjectType, subjectID []byte, sinceSequence uint64, limit int) ([]Entry, error) {
+	return exportSubject(ctx, r.pool, subjectType, subjectID, sinceSequence, limit)
+}
+
+// rowsQuerier is the pool or a transaction.
+type rowsQuerier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+func exportSubject(ctx context.Context, q rowsQuerier, subjectType SubjectType, subjectID []byte, sinceSequence uint64, limit int) ([]Entry, error) {
 	if limit <= 0 || limit > 10000 {
 		limit = 10000
 	}
-	rows, err := r.pool.Query(ctx, `
+	rows, err := q.Query(ctx, `
 		SELECT event_id, subject_id, sequence, prev_event_hash, event_type, payload, payload_hash,
 		       chain_anchor_lease_id, chain_anchor_block_hash, signer_public_key, signature, composite_signature, recorded_at
 		FROM event_log
@@ -598,11 +653,7 @@ var ErrSubjectTypeNotProviderSignable = errors.New("eventlog: this subject type 
 // already-stored entry is an idempotent success (ADR-039 §4).
 func (r *PostgresRepository) SubmitProviderSigned(ctx context.Context, providerID string, entry Entry, expectedSigner [32]byte) error {
 	reject := func(reason error) error {
-		if err := r.RecordRejection(ctx, Rejection{SubjectType: entry.SubjectType, SubjectID: entry.SubjectID, Sequence: &entry.Sequence, EventID: &entry.EventID, Reason: reason.Error()}); err != nil {
-			slog.Error("eventlog: failed to record a provider-signed rejection; the audit trail for this rejected entry is lost",
-				"subject_type", string(entry.SubjectType), "sequence", entry.Sequence, "reason", reason.Error(), "error", err)
-		}
-		return &ErrRejected{Reason: reason}
+		return r.refuse(ctx, providerID, entry, &ErrRejected{Reason: reason})
 	}
 	workloadID := string(entry.SubjectID)
 	switch entry.SubjectType {
@@ -626,14 +677,14 @@ func (r *PostgresRepository) SubmitProviderSigned(ctx context.Context, providerI
 		if err != nil {
 			return reject(err)
 		}
-		covered, found, err := r.entryAtSequence(ctx, entry.SubjectType, entry.SubjectID, payload.CoveredSequence)
+		covered, found, err := entryAtSequence(ctx, r.pool, entry.SubjectType, entry.SubjectID, payload.CoveredSequence)
 		if err != nil {
 			return fmt.Errorf("eventlog: load the entry a snapshot covers: %w", err)
 		}
 		if !found {
 			return reject(fmt.Errorf("%w: sequence %d is not in the log", ErrSnapshotCheck, payload.CoveredSequence))
 		}
-		anchored, found, err := r.entryAtSequence(ctx, entry.SubjectType, entry.SubjectID, payload.AnchorSequence)
+		anchored, found, err := entryAtSequence(ctx, r.pool, entry.SubjectType, entry.SubjectID, payload.AnchorSequence)
 		if err != nil {
 			return fmt.Errorf("eventlog: load the anchor entry of a snapshot: %w", err)
 		}
@@ -650,7 +701,7 @@ func (r *PostgresRepository) SubmitProviderSigned(ctx context.Context, providerI
 	if entry.ChainAnchor != nil && r.anchors == nil {
 		return ErrAnchorCheckUnavailable
 	}
-	if stored, found, err := r.entryAtSequence(ctx, entry.SubjectType, entry.SubjectID, entry.Sequence); err != nil {
+	if stored, found, err := entryAtSequence(ctx, r.pool, entry.SubjectType, entry.SubjectID, entry.Sequence); err != nil {
 		return fmt.Errorf("eventlog: load the entry at the sequence: %w", err)
 	} else if found && sameStoredEntry(stored, entry) {
 		return nil
@@ -690,17 +741,34 @@ func (r *PostgresRepository) SubmitProviderSigned(ctx context.Context, providerI
 		return err
 	}
 	if !owned && (recorded || !heldOnChain) {
+		_ = tx.Rollback(ctx)
 		return reject(ErrNotSubjectOwner)
 	}
-	if err := r.AppendProviderSigned(ctx, tx, entry, expectedSigner); err != nil {
-		// AppendProviderSigned has already recorded its own rejection on the
-		// pool, so the transaction must not commit anything else.
+	if err := r.appendProviderSigned(ctx, tx, entry, expectedSigner); err != nil {
+		// The connection goes back before the refusal takes one.
+		_ = tx.Rollback(ctx)
+		var rejected *ErrRejected
+		if errors.As(err, &rejected) {
+			return r.refuse(ctx, providerID, entry, rejected)
+		}
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("eventlog: commit provider-signed append: %w", err)
 	}
 	return nil
+}
+
+// refuse records a provider's refused entry, within that provider's budget, and returns the refusal.
+func (r *PostgresRepository) refuse(ctx context.Context, providerID string, entry Entry, rejected *ErrRejected) error {
+	allowed, first := r.refusals.take(providerID, time.Now())
+	if allowed {
+		r.quarantine(ctx, entry, rejected)
+	} else if first {
+		slog.Error("eventlog: this provider's refused entries are no longer recorded today; they are still refused",
+			"provider_id", providerID, "recorded", maxRefusalRows, "reason", rejected.Reason.Error())
+	}
+	return rejected
 }
 
 type rowQuerier interface {
@@ -722,7 +790,7 @@ func workloadHolder(ctx context.Context, q rowQuerier, workloadID, providerID st
 
 // holdsLeaseOnChain is the ownership rule for a workload with no record here
 // (ADR-039 Amendment 4): the entry is PROVIDER_ATTESTED, its workload id is a
-// canonical UUID, and the lease it anchors to names, at the anchor block, the
+// canonical UUID (or, for an abandoned lease, a commitment), and the lease it anchors to names, at the anchor block, the
 // provider account that the submitting provider id is the SHA-256 of. The
 // chain holds no workload id, so this proves that the provider holds the
 // lease, not that the lease is for this workload: a reader compares the
@@ -732,7 +800,11 @@ func (r *PostgresRepository) holdsLeaseOnChain(providerID, workloadID string, en
 		return false, nil
 	}
 	if id, err := uuid.Parse(workloadID); err != nil || id.String() != workloadID {
-		return false, nil
+		// An abandoned lease has no workload id: its STOPPED entry is filed under the commitment its
+		// scheduling record carried (ADR-039 Amendment 6).
+		if entry.EventType != "STOPPED" || !isCommitmentSubject(workloadID) {
+			return false, nil
+		}
 	}
 	account, found, err := r.leaseProviders.LeaseProviderAtBlock(entry.ChainAnchor.LeaseID, entry.ChainAnchor.BlockHash)
 	if err != nil {
@@ -742,12 +814,19 @@ func (r *PostgresRepository) holdsLeaseOnChain(providerID, workloadID string, en
 	return found && hex.EncodeToString(digest[:]) == providerID, nil
 }
 
+// isCommitmentSubject reports whether s is a 32-byte commitment as 0x and lowercase hex.
+func isCommitmentSubject(s string) bool {
+	digits, ok := strings.CutPrefix(s, "0x")
+	raw, err := hex.DecodeString(digits)
+	return ok && err == nil && len(raw) == 32 && hex.EncodeToString(raw) == digits
+}
+
 // entryAtSequence loads the entry at one sequence of a subject, if it exists.
-func (r *PostgresRepository) entryAtSequence(ctx context.Context, subjectType SubjectType, subjectID []byte, sequence uint64) (Entry, bool, error) {
+func entryAtSequence(ctx context.Context, q rowsQuerier, subjectType SubjectType, subjectID []byte, sequence uint64) (Entry, bool, error) {
 	if sequence == 0 {
 		return Entry{}, false, nil
 	}
-	entries, err := r.ExportSubject(ctx, subjectType, subjectID, sequence-1, 1)
+	entries, err := exportSubject(ctx, q, subjectType, subjectID, sequence-1, 1)
 	if err != nil {
 		return Entry{}, false, err
 	}
