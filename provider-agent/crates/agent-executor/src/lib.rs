@@ -16829,7 +16829,8 @@ mod tests {
                     .output()
                     .expect("run");
                 format!(
-                    "{}{}",
+                    "[exit {}] {}{}",
+                    output.status,
                     String::from_utf8_lossy(&output.stdout),
                     String::from_utf8_lossy(&output.stderr)
                 )
@@ -16837,10 +16838,26 @@ mod tests {
             let rate_on = |id: String, egress: i32| {
                 let engine = &engine;
                 let agent_log = &agent_log;
+                let run = &run;
                 async move {
                     let pid = engine.container_pid(&id).await.expect("running");
                     let veth = bandwidth::resolve_veth_name(std::path::Path::new("/"), pid)
                         .expect("interface");
+                    eprintln!("DIAG container {id} pid {pid} egress {egress} resolved veth {veth}");
+                    eprintln!("DIAG host link: {}", run("ip", &["-o", "link", "show", "dev", &veth]));
+                    eprintln!(
+                        "DIAG container eth0: {}",
+                        run("sudo", &["nsenter", "-t", &pid.to_string(), "-n", "ip", "-o", "link", "show", "eth0"])
+                    );
+                    eprintln!("DIAG veths now: {}", run("ip", &["-o", "link", "show", "type", "veth"]));
+                    let snapshot = |label: &str| {
+                        eprintln!("DIAG {label} filters: {}", run("tc", &["-s", "filter", "show", "dev", &veth, "parent", "ffff:"]));
+                        eprintln!("DIAG {label} qdiscs: {}", run("tc", &["-s", "qdisc", "show", "dev", &veth]));
+                    };
+                    snapshot("at-once");
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    snapshot("after-2s");
+                    eprintln!("DIAG agent log so far: {}", agent_log.text());
                     let filters = run("tc", &["filter", "show", "dev", &veth, "parent", "ffff:"]);
                     let qdiscs = run("tc", &["qdisc", "show", "dev", &veth]);
                     assert!(
