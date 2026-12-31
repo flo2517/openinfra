@@ -136,6 +136,7 @@ openssl genpkey -algorithm ed25519 -out "$gw9_dir/transport.pem" 2>/dev/null
 gw9_account="$(openssl pkey -in "$gw9_dir/gw-key.pem" -pubout -outform DER | tail -c 32 | od -An -tx1 -v | tr -d ' \n')"
 openssl pkey -in "$gw9_dir/transport.pem" -pubout -outform DER | tail -c 32 >"$gw9_dir/transport-public.bin"
 openssl pkey -in "$gw9_dir/transport.pem" -outform DER | tail -c 32 | od -An -tx1 -v | tr -d ' \n' >"$gw9_dir/transport.seed"
+chmod 600 "$gw9_dir/transport.seed"
 SUBSTRATE_RPC_URL="$chain_rpc" "$repo_root/deployments/scripts/fund-dev-providers.sh" "$gw9_account:suite109-gateway" >/dev/null 2>&1 \
   || fail "could not fund the own-domain gateway"
 "$stack_dir/gwtool" register "$chain_rpc" "$gw9_dir/gw-key.pem" "$gw9_dir/transport-public.bin" "127.0.0.1:$own_intake_port" \
