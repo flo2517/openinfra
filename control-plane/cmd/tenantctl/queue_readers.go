@@ -211,9 +211,6 @@ func runQueueReaders(args []string, out io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("--bundle does not parse: %w", err)
 	}
-	if err := bundle.Verify(); err != nil {
-		return fmt.Errorf("--bundle does not verify: %w", err)
-	}
 	plan, err := planReaders(bundle, adds, removes)
 	if err != nil {
 		return err
@@ -234,9 +231,19 @@ func runQueueReaders(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	keyCtx, cancelKey := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancelKey()
+	// After a change of key the wallet acts for the account that owns the queue (ADR-045 Amendment 12).
+	if err := client.ActForItsAccount(keyCtx); err != nil {
+		return err
+	}
 	owner := client.Account()
 	if owner != bundle.Policy.Owner {
 		return errors.New("the wallet is not the queue's owner in the bundle: only the owner changes its readers")
+	}
+	inForce, err := client.KeyInForce(keyCtx, owner)
+	if err != nil {
+		return fmt.Errorf("the account's key in force cannot be read; not changing readers: %w", err)
 	}
 	rec, err := queueFinalRead(*chainRPC, *trustRPC, owner, bundle.QueueID)
 	if err != nil {
@@ -246,6 +253,10 @@ func runQueueReaders(args []string, out io.Writer) error {
 	if !done {
 		if err := checkNotStale(bundle, rec); err != nil {
 			return err
+		}
+		// The chain holds this bundle's version, so the key that signed it may have been replaced since.
+		if err := bundle.VerifyRecorded(rec.Commitment, rec.Version); err != nil {
+			return fmt.Errorf("--bundle does not verify: %w", err)
 		}
 	}
 	printReaderPlan(out, bundle, plan, len(adds) > 0, len(removes) > 0)
@@ -272,11 +283,15 @@ func runQueueReaders(args []string, out io.Writer) error {
 		return err
 	}
 	sign := func(version uint32) (*queueregistry.Bundle, error) {
-		next, err := queueregistry.NewBundle(ck, bundle.Nonce, version, plan.policy, bundle.ReplicaSet)
+		next, err := queueregistry.NewBundle(ck, inForce.Present, bundle.Nonce, version, plan.policy, bundle.ReplicaSet)
 		if err != nil {
 			return nil, err
 		}
 		next.Replicas = bundle.Replicas
+		// The bundle's replica list and nonce are checked here too, for a change that an earlier run made final.
+		if err := next.VerifyRecorded(plan.commitment, version); err != nil {
+			return nil, fmt.Errorf("the new bundle does not verify: %w", err)
+		}
 		return next, nil
 	}
 	version := rec.Version
