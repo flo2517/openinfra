@@ -3051,11 +3051,11 @@ impl pallet_queue_registry::WeightInfo for QueueRegistryWeightInfo {
     }
 
     fn update_commitment() -> Weight {
-        measured(27_700_000, 300, 5, 3)
+        measured(27_700_000, 3_800, 5, 3)
     }
 
     fn retire() -> Weight {
-        measured(27_600_000, 300, 5, 3)
+        measured(27_600_000, 3_800, 5, 3)
     }
 
     fn remove() -> Weight {
