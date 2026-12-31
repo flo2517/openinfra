@@ -131,6 +131,9 @@ type OwnIntake struct {
 	mu       sync.Mutex
 	lookups  map[string][]time.Time // DN31: lookup starts per account, the last minute
 	inflight chan struct{}          // DN31: lookups running now
+
+	// reads bounds the requests that read the chain.
+	reads readBudget
 	// decideMu serializes the decision: the count of pairs, the open or replace of the name,
 	// and the record of the floor happen as one step (DN35). Network lookups run outside it.
 	decideMu sync.Mutex
@@ -247,6 +250,7 @@ func NewOwnIntake(cfg OwnIntakeConfig) (*OwnIntake, error) {
 		in.load()
 	}
 	in.restore()
+	in.reads.seed(in.v1, in.now())
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v2/ingress", in.serve)
 	mux.HandleFunc("POST /v2/status", in.status)
@@ -369,7 +373,9 @@ func (in *OwnIntake) Serve(ctx context.Context, ln net.Listener) error {
 		<-ctx.Done()
 		_ = srv.Close()
 	}()
-	err := srv.Serve(ln)
+	// One request a connection: an idle connection would keep a place that others wait for.
+	srv.SetKeepAlivesEnabled(false)
+	err := srv.Serve(limitConnections(ln, intakeMaxConns))
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
@@ -416,6 +422,13 @@ func (in *OwnIntake) serveBody(w http.ResponseWriter, r *http.Request, body []by
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	// The pair handler has taken this request from the same key's budget already.
+	if pair == nil {
+		if code := in.reads.take(d.Key, in.now()); code != 0 {
+			w.WriteHeader(code)
+			return
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), intakeReqTimeout)
 	defer cancel()
 	hash, number, err := in.cfg.Head(ctx)
@@ -438,6 +451,7 @@ func (in *OwnIntake) serveBody(w http.ResponseWriter, r *http.Request, body []by
 		w.WriteHeader(code)
 		return
 	}
+	in.reads.proved(d.Key, in.now())
 	h, err := d.RecordHashOf(in.cfg.OwnGenesis)
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)

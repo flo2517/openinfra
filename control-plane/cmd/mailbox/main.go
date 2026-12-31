@@ -78,6 +78,8 @@ func run(args []string) error {
 	logGrantsPerConsumer := flags.Int("log-grants-per-consumer", 16, "with --log-grants: the parts one consumer account may hold at once (429 past it)")
 	maxHeldBytes := flags.Int("max-held-bytes", mailbox.DefaultMaxHeldBytes, "the byte budget shared by every store but the endpoint and lease endpoint records. Puts beyond it are refused (503)")
 	putsPerSource := flags.Int("puts-per-source", mailbox.DefaultPutsPerSourcePerMinute, "the PUTs one source address may send in a minute (429 past it); 0 removes the limit, for a mailbox behind a proxy that limits on its own")
+	unprovenPuts := flags.Int("unproven-puts-per-source", mailbox.DefaultUnprovenPutsPerSourcePerMinute, "the PUTs without a valid signature of the lease's customer that one source address may send in a minute (429 past it); 0 removes the limit, for a mailbox behind a proxy that limits on its own")
+	leaseLookups := flags.Int("lease-lookups-per-second", mailbox.DefaultLeaseLookupsPerSecond, "how many leases the mailbox reads from the chain in a second to check PUTs, for all sources together (503 past it); 0 removes the limit")
 	chainCache := flags.Duration("chain-cache", 3*time.Second, "how long a lease read from the chain is reused by the requests that follow; 0 reads every time")
 	layersLeases := flags.Int("layers-max-leases", 1024, "the image-layers store's held-lease bound (ADR-077 LY6b): a part lasts for the whole lease, so this defaults to the spec store's bound. Puts beyond it are refused (503)")
 	layersPerConsumer := flags.Int("layers-per-consumer", 16, "the image-layers parts one consumer account may hold at once (ADR-077 LY6b): a consumer past it is refused (429)")
@@ -138,7 +140,11 @@ func run(args []string) error {
 		return fmt.Errorf("chain RPC client: %w", err)
 	}
 	store := mailbox.NewStore(*maxLeases)
-	server := mailbox.NewServer(store, mailbox.NewCachingValidator(mailbox.NewRPCValidator(rpc), *chainCache), logger)
+	validator := mailbox.NewRPCValidator(rpc)
+	if err := validator.SetLeaseLookupLimit(*leaseLookups); err != nil {
+		return fmt.Errorf("--lease-lookups-per-second: %w", err)
+	}
+	server := mailbox.NewServer(store, mailbox.NewCachingValidator(validator, *chainCache), logger)
 	if *ingressDecls {
 		if err := server.ConfigureIngress(*ingressLeases, *ingressPerConsumer); err != nil {
 			return err
@@ -159,6 +165,9 @@ func run(args []string) error {
 	}
 	if err := server.ConfigureByteBudget(*maxHeldBytes); err != nil {
 		return err
+	}
+	if err := server.ConfigureUnprovenPutLimit(*unprovenPuts); err != nil {
+		return fmt.Errorf("--unproven-puts-per-source: %w", err)
 	}
 	if err := server.ConfigurePutLimit(*putsPerSource); err != nil {
 		return err

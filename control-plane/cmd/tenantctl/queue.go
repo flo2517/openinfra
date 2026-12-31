@@ -157,7 +157,7 @@ func runQueueReceive(args []string, out io.Writer) error {
 	visibility := fs.Uint64("visibility-blocks", 10, "blocks a received message stays hidden")
 	maxReceives := fs.Uint64("max-receives", 3, "receives before the message is dead-lettered")
 	queueIDHex := fs.String("queue-id-hex", "", "the queue id as hex (use this for queues made by `queue create` and `queue send`)")
-	consumerPrivate := fs.String("consumer-private-file", "", "the consumer's hybrid private key (hex, mode 600): opens the payload and prints it")
+	consumerPrivate := fs.String("consumer-private-file", "", "the consumer's hybrid private key (sealed under a passphrase, or a plain-hex key from before; mode 600): opens the payload and prints it")
 	producerPub := fs.String("producer-pub-file", "", "the producer's composite public key, pinned by the consumer (hex): required with --consumer-private-file")
 	src := quorumSource{timeout: defaultReplicaTimeout}
 	fs.StringVar(&src.bundlePath, "bundle", "", "the owner's setup bundle: reads from the policy's replicas and delivers only on a write quorum (ADR-060 Amendment 5)")
@@ -298,7 +298,7 @@ func runQueueAck(args []string, out io.Writer) error {
 	sequence := fs.Uint64("sequence", 0, "sequence to acknowledge (required)")
 	skipFlag := fs.Bool("skip-unopened", false, "settle the next sequence as unreadable with this key, as a dead letter, when a quorum agrees on its sequence and --entry-hash and it does not open; needs --bundle, --chain-rpc, --consumer-private-file and --producer-pub-file")
 	entryHashHex := fs.String("entry-hash", "", "the agreed entry hash of the sequence to skip, as hex (with --skip-unopened)")
-	consumerPrivate := fs.String("consumer-private-file", "", "the consumer's hybrid private key (hex, mode 600), to prove the entry does not open (with --skip-unopened)")
+	consumerPrivate := fs.String("consumer-private-file", "", "the consumer's hybrid private key (sealed under a passphrase, or a plain-hex key from before; mode 600), to prove the entry does not open (with --skip-unopened)")
 	producerPub := fs.String("producer-pub-file", "", "the producer's composite public key, pinned by the consumer (hex; with --skip-unopened)")
 	deadLetter := fs.Bool("dead-letter", false, "settle the opened sequence as a dead letter instead of acknowledging it (ADR-060 Amendment 7); single-node only")
 	queueIDHex := fs.String("queue-id-hex", "", "the queue id as hex (use this for queues made by `queue create` and `queue send`)")
@@ -505,7 +505,7 @@ func runQueueDeadLetters(args []string, out io.Writer) error {
 	var f queueFlags
 	registerQueueFlags(fs, &f)
 	queueIDHex := fs.String("queue-id-hex", "", "the queue id as hex (use this for queues made by `queue create` and `queue send`)")
-	consumerPrivate := fs.String("consumer-private-file", "", "the consumer's hybrid private key (hex, mode 600): opens the bodies")
+	consumerPrivate := fs.String("consumer-private-file", "", "the consumer's hybrid private key (sealed under a passphrase, or a plain-hex key from before; mode 600): opens the bodies")
 	producerPub := fs.String("producer-pub-file", "", "the producer's composite public key, pinned by the consumer (hex)")
 	src := quorumSource{timeout: defaultReplicaTimeout}
 	fs.DurationVar(&src.timeout, "replica-timeout", defaultReplicaTimeout, "how long to wait for each replica")

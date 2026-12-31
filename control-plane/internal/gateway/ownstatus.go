@@ -84,6 +84,10 @@ func (in *OwnIntake) status(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
+	if code := in.reads.take(key, in.now()); code != 0 {
+		w.WriteHeader(code)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), intakeReqTimeout)
 	defer cancel()
 	hash, number, err := in.cfg.Head(ctx)

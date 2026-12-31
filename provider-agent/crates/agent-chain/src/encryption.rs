@@ -203,6 +203,16 @@ pub fn load_previous_keys(path: &Path) -> Result<Vec<PrivateKey>, KeyFileError> 
     Ok(keys)
 }
 
+/// Which key the seed file holds: the BLAKE2b-256 of its public key. `None` when there is no file yet. A
+/// rotation compares it to know whether the pair was already replaced.
+pub fn key_pair_id(path: &Path) -> Result<Option<[u8; 32]>, KeyFileError> {
+    if !path_exists(path)? {
+        return Ok(None);
+    }
+    let (_, public) = load_or_generate_key_pair(path)?;
+    Ok(Some(crate::codec::blake2_256(&public.to_bytes())))
+}
+
 /// Takes a new key pair, published at the Agent's next start. The replaced
 /// seed joins those kept in [`previous_key_path`]: none is dropped, because
 /// the chain may still list any of them (the new one is published only once the

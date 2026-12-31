@@ -81,12 +81,17 @@ func signerPolicyFromFlags(ctx context.Context, client *tenantclient.Client, gen
 	}, nil
 }
 
-// signerRefusalMoney says what a customer whose lease went to a refused provider gets back, and how.
-func signerRefusalMoney(leaseID uint64, workload string) string {
+// refusedLeaseMoney says what a customer whose lease went to a refused provider gets back, and how.
+func refusedLeaseMoney(leaseID uint64) string {
 	return fmt.Sprintf("Do not fund the escrow of lease %d: the lease stays pending and its workload does not start. "+
 		"`tenantctl stop --wallet <seed> --chain <rpc> --lease-id %d` ends it at any time and returns an escrow in the same call; "+
 		"from 200 blocks after the lease was scheduled (about 10 minutes) it returns the whole deposit too, and earlier the base deposit is burned. "+
 		"An abandon returns the deposit but does not close a funded escrow: ask for it with `tenantctl escrow refund`. "+
-		"The transaction fees are never returned. If the provider may enforce by now, run again with --workload-id %s and the same flags: nothing is paid twice.",
-		leaseID, leaseID, workload)
+		"The transaction fees are never returned.",
+		leaseID, leaseID)
+}
+
+// signerRefusalMoney adds the way to try the same order again once the provider enforces the signer policy.
+func signerRefusalMoney(leaseID uint64, workload string) string {
+	return refusedLeaseMoney(leaseID) + fmt.Sprintf(" If the provider may enforce by now, run again with --workload-id %s and the same flags: nothing is paid twice.", workload)
 }

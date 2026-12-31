@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"time"
 
@@ -604,6 +605,54 @@ func (r *PostgresRepository) ListRunningWorkloads(ctx context.Context, afterWork
 	return scanRunningWorkloads(rows)
 }
 
+// awaitsFinalStatement is a stopped workload w whose final statement is still
+// asked for: its window f, joined by joinWindow, has time left.
+var awaitsFinalStatement = `(w.state IN ('STOPPED', 'FAILED')
+		  AND w.updated_at > now() - make_interval(secs => ` + finalStatementLimit + `)
+		  AND COALESCE(f.open_seconds, 0) < ` + finalStatementGrace + `
+		  AND NOT EXISTS (
+		        SELECT 1 FROM metering_evidence e
+		        WHERE e.workload_id = w.workload_id AND e.final_statement))`
+
+const joinWindow = `LEFT JOIN final_statement_windows f
+		  ON f.workload_id = w.workload_id AND f.stopped_at = w.updated_at`
+
+var (
+	finalStatementLimit = strconv.Itoa(FinalStatementLimitSeconds)
+	finalStatementGrace = strconv.Itoa(FinalStatementGraceSeconds)
+)
+
+// CountFinalStatementWindows implements CollectableWorkloadLister. A provider is
+// refused here exactly when keyinforce.CheckInForce refuses it: the chain was
+// not read recently enough, or a rotation of its key is not settled. An Agent
+// that does not answer is not refused, so its time counts. Every Control Plane
+// on this database takes the rows in the same order, so two never wait for each
+// other.
+func (r *PostgresRepository) CountFinalStatementWindows(ctx context.Context, maxStep time.Duration) error {
+	if _, err := r.pool.Exec(ctx, `DELETE FROM final_statement_windows WHERE stopped_at < now() - interval '2 days'`); err != nil {
+		return err
+	}
+	_, err := r.pool.Exec(ctx, `
+		INSERT INTO final_statement_windows (workload_id, stopped_at, open_seconds, counted_at)
+		SELECT w.workload_id, w.updated_at,
+		       COALESCE(f.open_seconds, 0) + CASE
+		         WHEN p.composite_key_pending OR p.key_in_force_unknown
+		           OR ($1::float8 > 0 AND (p.key_checked_at IS NULL OR p.key_checked_at < now() - make_interval(secs => $1::float8)))
+		         THEN 0
+		         ELSE GREATEST(0, LEAST($2::float8, CEIL(EXTRACT(EPOCH FROM now() - COALESCE(f.counted_at, w.updated_at)))))
+		       END,
+		       now()
+		FROM workloads w
+		JOIN providers p ON p.provider_id = w.provider_id
+		`+joinWindow+`
+		WHERE `+awaitsFinalStatement+`
+		ORDER BY w.workload_id
+		ON CONFLICT (workload_id) DO UPDATE
+		SET stopped_at = EXCLUDED.stopped_at, open_seconds = EXCLUDED.open_seconds, counted_at = EXCLUDED.counted_at`,
+		keyinforce.MaxAge().Seconds(), maxStep.Seconds())
+	return err
+}
+
 // LookupWorkloads returns the RUNNING or final-statement-eligible workloads
 // among ids, with their providers (MU10). A retry the page no longer holds is
 // looked up here, so it is not dropped just because the page moved on.
@@ -614,16 +663,11 @@ func (r *PostgresRepository) LookupWorkloads(ctx context.Context, ids []string) 
 	rows, err := r.pool.Query(ctx, `
 		SELECT w.workload_id::text, w.provider_id
 		FROM workloads w
+		`+joinWindow+`
 		WHERE w.provider_id IS NOT NULL
 		  AND w.workload_id::text = ANY($1)
-		  AND (
-		        w.state = 'RUNNING'
-		     OR (w.state IN ('STOPPED', 'FAILED')
-		         AND w.updated_at > now() - make_interval(secs => $2)
-		         AND NOT EXISTS (
-		               SELECT 1 FROM metering_evidence e
-		               WHERE e.workload_id = w.workload_id AND e.final_statement)))
-		ORDER BY w.workload_id::text`, ids, FinalStatementGraceSeconds)
+		  AND (w.state = 'RUNNING' OR `+awaitsFinalStatement+`)
+		ORDER BY w.workload_id::text`, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -631,7 +675,7 @@ func (r *PostgresRepository) LookupWorkloads(ctx context.Context, ids []string) 
 }
 
 // ListFinalStatementWorkloads returns up to limit workloads that left RUNNING
-// within graceSeconds and have no accepted final statement yet, whose
+// with their window still open and no accepted final statement yet, whose
 // workload_id sorts after afterWorkloadID. It pages by a cursor like
 // ListRunningWorkloads (MU8): a provider that never answers cannot keep the
 // same first rows in every sweep and starve the rest of the window.
@@ -642,15 +686,12 @@ func (r *PostgresRepository) ListFinalStatementWorkloads(ctx context.Context, af
 	rows, err := r.pool.Query(ctx, `
 		SELECT w.workload_id::text, w.provider_id
 		FROM workloads w
+		`+joinWindow+`
 		WHERE w.provider_id IS NOT NULL
-		  AND w.state IN ('STOPPED', 'FAILED')
-		  AND w.updated_at > now() - make_interval(secs => $3)
 		  AND w.workload_id::text > $1
-		  AND NOT EXISTS (
-		        SELECT 1 FROM metering_evidence e
-		        WHERE e.workload_id = w.workload_id AND e.final_statement)
+		  AND `+awaitsFinalStatement+`
 		ORDER BY w.workload_id::text
-		LIMIT $2`, afterWorkloadID, limit, FinalStatementGraceSeconds)
+		LIMIT $2`, afterWorkloadID, limit)
 	if err != nil {
 		return nil, err
 	}
