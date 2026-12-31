@@ -785,3 +785,48 @@ Status: Accepted by the repository owner on 2026-12-30. This text merges with th
 - A layers part and a spec are accepted while the lease is `Created`; no delivery is accepted for a lease that is over or names another Agent.
 
 **Effect on the rest of this ADR (on acceptance).** Amendment 9's rule for function calls is unchanged. This amendment adds the deliveries of ADR-045 Amendment 12 to §2.
+
+## Amendment 11 — the Agent keeps the fees that end its open orders (Accepted, 2026-12-31)
+
+Status: Accepted by the coordinator under the repository owner's delegation for technical decisions.
+
+**Why.** Closing an order and collecting its pay are signed calls, and the chain refuses a call when the account can't
+pay its fee. The Agent reported a low balance (ADR-046 §2) and went on taking orders. An Agent that spends its last
+units on new orders does the work, then can neither close it nor be paid.
+
+**Rule.**
+1. **The reserve.** It is the most that it can cost to close and collect every open order the Agent holds: 15 units
+   for an open escrow (closing 10, collecting 5), 5 for a charge that is only held, nothing for a lease without an
+   escrow of its own. An escrow the Agent can no longer close (its lease ended without starting, or every try is spent)
+   counts for nothing, so a tenant that leaves one there takes no units from the reserve.
+2. **A new order** is taken only while the free units cover the reserve and the new order's own fees, 19 units from
+   its start to its pay. Below that, a pushed order is refused with `not_enough_for_fees` and the figures, and an order
+   placed on chain is not fetched: its deployment timeout releases it.
+3. **The offer goes.** `remove_offer` may now also be signed in this case, and only if the units left still cover the
+   reserve after it. Amendment 7's rule 2 is unchanged for a pause. The heartbeat reports nothing free, with unchanged
+   totals.
+4. **Back by itself.** Once the free units reach the need plus 20, the offer is published again and orders are taken.
+   The margin keeps the Agent from paying for a withdrawal and a new offer again and again.
+5. **What is open goes on.** A stop, a closing, a payout, and a repeated deployment of an order that is already here
+   never read the reserve. Only a partial statement does: it is skipped when its fee would come out of the reserve, and
+   the closing statement charges the same usage.
+6. **The operator is told.** One error in the log when orders stop being taken, one line when they are taken again,
+   and a `Fees:` line in `agent-cli doctor` with the free units, the reserve and the need.
+
+**What does not change.** No new call and no new storage item: the balance, the leases, the escrows and the held
+charges are read already. Without a chain source, and until the first successful reading, nothing is refused. A failed
+reading keeps the last one. The fees come from `sdk/vectors/provider-fees.json`, which a runtime test compares with the
+runtime's own prices.
+
+**Limit.** The balance is read once a minute. Every order taken since the last reading counts with all its fees.
+
+**Tests required.**
+- A new order is refused by name one unit below the need and taken at the need; a deployment that is already here is
+  not refused.
+- An order placed on chain is not fetched while the account is short, is fetched once it is funded, and is abandoned at
+  its timeout.
+- The offer is withdrawn once, not when the withdrawal can't be paid from outside the reserve, and is published again
+  once the account is funded.
+- What a lease still needs follows its escrow, its hold, its state and the closing tries left.
+- A partial statement is not sent from the reserve.
+- The fees equal those of the runtime.

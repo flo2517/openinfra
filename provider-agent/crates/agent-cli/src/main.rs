@@ -487,6 +487,21 @@ fn payment_status(config: Option<&AgentConfig>) -> String {
     }
 }
 
+/// The `doctor` line about fees (ADR-044 Amendment 11), from what the running
+/// Agent last read on the chain.
+fn fees_status(config: Option<&AgentConfig>, now_unix: u64) -> String {
+    let Some(config) = config else {
+        return "UNKNOWN (no readable config.yaml)".to_string();
+    };
+    match agent_core::fees::read_status(&config.executor.state_path, now_unix) {
+        None => "UNKNOWN (no running Agent read the chain in the last 10 minutes)".to_string(),
+        Some(status) if status.takes_orders => format!("OK ({status})"),
+        Some(status) => format!(
+            "NO NEW ORDER IS TAKEN ({status}). Fund this Agent's account (`agent-cli account`)"
+        ),
+    }
+}
+
 async fn handle_doctor() -> Result<()> {
     let identity_ok = std::path::Path::new("identity.key").exists();
     let config_ok = std::path::Path::new("config.yaml").exists();
@@ -498,7 +513,12 @@ async fn handle_doctor() -> Result<()> {
     println!("Identity: {}", if identity_ok { "OK" } else { "MISSING" });
     println!("Config: {}", if config_ok { "OK" } else { "MISSING" });
     println!("Docker: {}", if docker_ok { "OK" } else { "UNAVAILABLE" });
-    println!("Payment: {}", payment_status(load_config().ok().as_ref()));
+    let config = load_config().ok();
+    println!("Payment: {}", payment_status(config.as_ref()));
+    println!(
+        "Fees: {}",
+        fees_status(config.as_ref(), lease_records::unix_now())
+    );
     println!("Network isolation: {}", isolation_status().await);
     println!("Disk quota: {}", disk_quota_status().await);
     Ok(())
@@ -2101,7 +2121,14 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             Some(_) => own_public_key(identity_manager.as_ref()).await?,
             None => account,
         };
-        float::spawn_monitor(Arc::clone(verifier), payer, config.chain.float_threshold);
+        float::spawn_monitor(
+            Arc::clone(verifier),
+            payer,
+            config.chain.float_threshold,
+            account,
+            Arc::clone(&local_state),
+            config.executor.state_path.clone(),
+        );
     }
     // design §4.1/§4.4: the confirmation queue (single-flight per lease,
     // sequential nonces, bounded finality wait, restart rescan). Submissions
@@ -5786,10 +5813,13 @@ fn resource_capability(
         } else {
             None
         };
-    // Paused, or in `off`: nothing is free, so the Control Plane's scheduler places
-    // nothing here either. The totals stay, and with them what already runs.
+    // Paused, in `off`, or short of fees: nothing is free, so the Control Plane's
+    // scheduler places nothing here either. The totals stay, and with them what
+    // already runs.
     let paused = config.chain.chain_mode == agent_core::ChainMode::Off
-        || !agent_core::pause::takes_work(&config.executor.state_path);
+        || !agent_core::pause::takes_work(&config.executor.state_path)
+        || agent_core::fees::read_status(&config.executor.state_path, lease_records::unix_now())
+            .is_some_and(|fees| !fees.takes_orders);
     sharedv1::ResourceCapability {
         cpu_total: inventory.cpu_cores,
         cpu_available: if paused { 0.0 } else { inventory.cpu_cores },
@@ -7368,6 +7398,31 @@ mod tests {
         assert_eq!(free(&config), (0.0, 0, 0));
         agent_core::pause::resume(&config.executor.state_path).expect("resume");
         assert_eq!(free(&config), (8.0, 12_000, 40));
+        let mut fees = agent_core::fees::FeeStatus {
+            free: 20,
+            open_orders: 1,
+            reserved: 15,
+            needed: 34,
+            takes_orders: false,
+            read_at_unix: lease_records::unix_now(),
+        };
+        let path = &config.executor.state_path;
+        agent_core::fees::write_status(path, &fees).expect("status");
+        assert_eq!(free(&config), (0.0, 0, 0));
+        assert_eq!(
+            fees_status(Some(&config), lease_records::unix_now()),
+            "NO NEW ORDER IS TAKEN (20 units free, 15 kept to close and collect 1 open order(s), \
+             34 needed for a new one). Fund this Agent's account (`agent-cli account`)"
+        );
+        fees.free = 34;
+        fees.takes_orders = true;
+        agent_core::fees::write_status(path, &fees).expect("status");
+        assert_eq!(free(&config), (8.0, 12_000, 40));
+        assert!(
+            fees_status(Some(&config), lease_records::unix_now()).starts_with("OK (34 units free")
+        );
+        // An Agent that stopped long ago says nothing about now.
+        assert!(fees_status(Some(&config), lease_records::unix_now() + 3600).starts_with("UNKNOWN"));
         config.chain.chain_mode = agent_core::ChainMode::Off;
         assert_eq!(free(&config), (0.0, 0, 0));
     }

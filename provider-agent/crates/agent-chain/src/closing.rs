@@ -504,6 +504,74 @@ mod tests {
         put(chain, dispute_storage_key(7), value);
     }
 
+    /// ADR-044 Amendment 11: what a lease still needs, from its escrow, its hold
+    /// and what the Agent can still do about them.
+    #[tokio::test]
+    async fn the_fees_a_lease_still_needs_follow_its_escrow() {
+        use crate::fee_reserve::owed_fees;
+        use crate::payout::payout_hold_storage_key;
+        use agent_core::fees::{COLLECT_FEE, OPEN_ORDER_FEES};
+
+        let chain = TestChain::new();
+        let agent = agent(WorkloadPhase::Running);
+        let mut over = BTreeSet::new();
+        macro_rules! needs {
+            () => {
+                owed_fees(&chain, &agent.account, &agent.state, &mut over)
+                    .await
+                    .unwrap()[&7]
+            };
+        }
+        assert_eq!(needs!(), 0, "no escrow");
+        escrow(&chain, &[8; 32], 0);
+        assert_eq!(needs!(), 0, "another provider's");
+        for open in [0, 3] {
+            escrow(&chain, &agent.account, open);
+            assert_eq!(needs!(), OPEN_ORDER_FEES, "funded, then disputed");
+        }
+        // Every try to close it is spent.
+        let genesis = chain.signing_genesis_hash().await.unwrap();
+        let spent = |attempts| ClosingAttempt {
+            since_block: 1,
+            attempts,
+        };
+        agent
+            .state
+            .put_closing_attempt(&genesis, 7, &spent(MAX_CLOSE_ATTEMPTS))
+            .unwrap();
+        assert_eq!(needs!(), 0);
+        agent
+            .state
+            .put_closing_attempt(&genesis, 7, &spent(1))
+            .unwrap();
+        assert_eq!(needs!(), OPEN_ORDER_FEES);
+        // It ended without starting: only its tenant can close it.
+        let mut lease = chain.lease(agent.account, LeaseState::Created);
+        chain.with_lease(7, &lease);
+        assert_eq!(needs!(), OPEN_ORDER_FEES, "it may still start");
+        lease.end = 1;
+        chain.with_lease(7, &lease);
+        assert_eq!(needs!(), 0);
+
+        escrow(&chain, &agent.account, 1);
+        let hold = |amount: u64| {
+            let mut value = amount.to_le_bytes().to_vec();
+            value.extend_from_slice(&[0; 4 + 1]);
+            value
+        };
+        put(&chain, payout_hold_storage_key(7), hold(8));
+        assert_eq!(needs!(), COLLECT_FEE);
+        put(&chain, payout_hold_storage_key(7), hold(7));
+        assert_eq!(needs!(), 0, "too small to be collected");
+        assert!(over.is_empty(), "it still runs");
+
+        let mut record = agent.state.workload("workload-7").unwrap();
+        record.phase = WorkloadPhase::Stopped;
+        agent.state.store_workload(&record).unwrap();
+        assert_eq!(needs!(), 0);
+        assert!(over.contains(&7), "not read again");
+    }
+
     /// The executor's part: makes a record final, and notes how many calls had
     /// been sent by then.
     struct Retirer<'a> {

@@ -26,6 +26,7 @@ pub mod endpoint_record;
 pub mod epoch_fence;
 pub mod errors;
 pub mod eventlog;
+pub mod fees;
 pub mod float;
 pub mod gate;
 pub mod gateway_ingress;
