@@ -57,6 +57,8 @@ use uuid::Uuid;
 
 const MIB: i64 = 1024 * 1024;
 const NANOS_PER_CPU: f64 = 1_000_000_000.0;
+/// The smallest CPU order, 0.01 core: the smallest limit that the kernel takes.
+pub const MIN_NANO_CPUS: i64 = 10_000_000;
 
 /// Every workload container is attached to this dedicated bridge network,
 /// never to Docker's default bridge. Inter-container communication is disabled
@@ -6041,6 +6043,11 @@ impl DockerExecutor {
             ));
         }
         let nano_cpus = nano_cpus as i64;
+        if nano_cpus < MIN_NANO_CPUS {
+            return Err(ExecutorError::InvalidRequest(
+                "cpu_cores must be at least 0.01".to_string(),
+            ));
+        }
         let mut hasher = Sha256::new();
         hasher.update(request.lease_id.as_bytes());
         hasher.update([0]);
@@ -17171,6 +17178,13 @@ mod tests {
         let mut invalid = request(Uuid::new_v4(), Uuid::new_v4());
         invalid.limits.as_mut().expect("limits").cpu_cores = f32::NAN;
         assert!(executor.deploy(invalid).await.is_err());
+        // Below the smallest order.
+        for cores in [0.000_000_000_1, 0.000_009, 0.009] {
+            let mut small = request(Uuid::new_v4(), Uuid::new_v4());
+            small.limits.as_mut().expect("limits").cpu_cores = cores;
+            let error = executor.deploy(small).await.expect_err("below 0.01 core");
+            assert!(error.to_string().contains("at least 0.01"), "{error}");
+        }
 
         let first = request(Uuid::new_v4(), Uuid::new_v4());
         executor.deploy(first.clone()).await.expect("first");

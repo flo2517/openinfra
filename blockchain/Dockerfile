@@ -40,6 +40,11 @@ RUN cargo build --locked --release -p openinfra-node ${NODE_FEATURES:+--features
 
 FROM deps AS final
 ARG NODE_FEATURES=""
+# The commit the image is built from, as the full or short hash. Without it the node reports
+# 00000000000 in its version, because a build context without .git has no hash to read. With it
+# the build script uses this value (substrate-build-script-utils reads SUBSTRATE_CLI_GIT_COMMIT_HASH),
+# and the check below refuses an image whose binary does not show it.
+ARG SUBSTRATE_CLI_GIT_COMMIT_HASH
 RUN cd /src && xargs -r -a .deps-stubs rm -f && rm -f .deps-stubs
 COPY . /src
 # Touching the workspace sources to "now" before cargo runs forces the
@@ -51,6 +56,7 @@ RUN find /src -path /src/target -prune -o -type f -exec touch {} + \
     && cargo build --locked --release -p openinfra-node ${NODE_FEATURES:+--features "$NODE_FEATURES"} \
     && cp /src/target/release/openinfra-node /tmp/openinfra-node \
     && bash /src/docker/check-runtime-version.sh /tmp/openinfra-node \
+    && bash -c 'if [ -n "$SUBSTRATE_CLI_GIT_COMMIT_HASH" ]; then /tmp/openinfra-node --version | grep -qF -- "-${SUBSTRATE_CLI_GIT_COMMIT_HASH:0:11}" || { echo "the binary does not show the commit $SUBSTRATE_CLI_GIT_COMMIT_HASH" >&2; exit 1; }; fi' \
     && rm -rf /src/target
 
 FROM debian:bookworm-slim@sha256:abd67ffcfa541b485a3dff59865ab629aa048a6c613e639d36e7456b0b229241

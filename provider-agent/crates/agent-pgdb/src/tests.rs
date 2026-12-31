@@ -3366,6 +3366,20 @@ mod caller_tests {
         assert!(spec_from_block(&b, Uuid::new_v4(), 1 << 30).is_ok());
     }
 
+    /// A database takes the same smallest CPU order as any container.
+    #[test]
+    fn a_block_below_the_smallest_cpu_order_is_refused() {
+        let mut b = block();
+        for (nano_cpus, accepted) in [(1, false), (9_999_999, false), (10_000_000, true)] {
+            b.nano_cpus = nano_cpus;
+            assert_eq!(
+                spec_from_block(&b, Uuid::new_v4(), 1 << 30).is_ok(),
+                accepted,
+                "{nano_cpus}"
+            );
+        }
+    }
+
     /// ADR-075 Amendment 2: a second database with the same tenant and group id is refused, and a
     /// withdrawn database frees its group id.
     #[tokio::test]

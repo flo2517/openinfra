@@ -202,6 +202,8 @@ func (s *Server) createPort(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case errors.Is(err, ErrSubnetPoolExhausted):
 		osauth.WriteError(w, http.StatusConflict, "Conflict", ErrSubnetPoolExhausted.Error())
+	case writeCapRefusal(w, err):
+		return
 	case err != nil:
 		slog.Error("neutron: port creation failed", "error", err)
 		osauth.WriteError(w, http.StatusServiceUnavailable, "Service Unavailable", "port creation unavailable")
