@@ -552,7 +552,11 @@ mod tests {
                 0,
                 Some(bad),
             );
-            let message = refused.expect_err("a known treasury key must be refused");
+            // ChainSpec has no Debug, so the refusal is matched rather than unwrapped with expect_err.
+            let message = match refused {
+                Ok(_) => panic!("a known treasury key must be refused: {bad}"),
+                Err(message) => message,
+            };
             assert!(
                 message.contains("refused"),
                 "not the key refusal: {message}"
