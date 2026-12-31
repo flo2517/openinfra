@@ -777,7 +777,8 @@ pub async fn authorize_tenant(
         .await;
     match &outcome {
         // The chain view is at fault, not the caller: an honest source must not be locked out when it returns.
-        Err(CallerAuthError::ChainRead(_)) => {}
+        // A full nonce cache is the Agent's own state, so it is not the caller's fault either.
+        Err(CallerAuthError::ChainRead(_)) | Err(CallerAuthError::NonceCacheFull) => {}
         Err(_) => limiter.record_failure(source, now),
         Ok(_) => limiter.record_success(source, now),
     }
@@ -1460,6 +1461,69 @@ mod tests {
         assert!(
             limiter.may_read(&unknown, 101),
             "the budget resets each second"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_full_nonce_cache_does_not_lock_the_source_out() {
+        let v = CallerVerifier::new(
+            CallerAuthConfig {
+                enabled: true,
+                max_nonces: 1,
+                ..CallerAuthConfig::default()
+            },
+            AGENT,
+            0,
+        );
+        let limiter = FailureLimiter::new(1, 60, 16);
+        let source: SourceKey = [41; 16];
+        let filled = signed(7, [8; NONCE_LEN], 1_000, b"b");
+        let refused = signed(7, [9; NONCE_LEN], 1_000, b"b");
+        let leases = table(filled.account, true);
+        let genesis_hash = genesis();
+        let first = authorize_tenant(
+            &v,
+            &limiter,
+            &source,
+            &filled,
+            b"b",
+            &genesis_hash,
+            METHOD,
+            800,
+            &leases,
+        )
+        .await;
+        assert!(first.is_ok());
+        // The cache is full: the call is refused, and so is every later call while it stays full.
+        let second = authorize_tenant(
+            &v,
+            &limiter,
+            &source,
+            &refused,
+            b"b",
+            &genesis_hash,
+            METHOD,
+            801,
+            &leases,
+        )
+        .await;
+        assert_eq!(second, Err(CallerAuthError::NonceCacheFull));
+        let third = authorize_tenant(
+            &v,
+            &limiter,
+            &source,
+            &refused,
+            b"b",
+            &genesis_hash,
+            METHOD,
+            802,
+            &leases,
+        )
+        .await;
+        assert_eq!(
+            third,
+            Err(CallerAuthError::NonceCacheFull),
+            "a full cache is not the caller's failure: the source is not locked out"
         );
     }
 

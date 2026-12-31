@@ -7221,7 +7221,11 @@ impl DockerExecutor {
             for mount in &record.volume_mounts {
                 let name = &mount.volume_name;
                 if name.starts_with(VOLUME_NAME_PREFIX) && !kept.contains(name) {
-                    let owner = self.consumer_of(&record.lease_id, record.tenant)?;
+                    // A damaged account names nobody: the volume counts, and other accounts still deploy.
+                    let owner = match self.consumer_of(&record.lease_id, record.tenant) {
+                        Err(ExecutorError::State(LocalStateError::CorruptAccount(_))) => None,
+                        owner => owner?,
+                    };
                     pending.insert(name.clone(), owner);
                 }
             }
