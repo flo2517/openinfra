@@ -85,6 +85,13 @@ var ErrProviderMismatch = errors.New("volume is bound to a different provider")
 // never attached to it in the first place).
 var ErrNotAttached = errors.New("volume is not attached to this workload")
 
+// ErrWorkloadStarted is AttachVolume/DetachVolume's failure when the workload may have a container: the volume is
+// mounted when the container is made, so nothing would be mounted or unmounted.
+var ErrWorkloadStarted = errors.New("the workload may have a container")
+
+// deleteFinishTimeout bounds what is recorded after the Agent's answer.
+var deleteFinishTimeout = 10 * time.Second
+
 // Volume is one durable cinder_volumes row.
 type Volume struct {
 	VolumeID           string
@@ -138,33 +145,27 @@ type Repository interface {
 	// ErrProviderMismatch is returned -- ADR-034 §1's permanent
 	// provider binding. Returns ErrNotFound if volumeID does not name a
 	// live row owned by projectID, ErrNotAvailable if it does but is not
-	// 'available'.
+	// 'available', ErrWorkloadStarted if the workload may have a container.
 	AttachVolume(ctx context.Context, volumeID, projectID, providerID, workloadID, mountPath string, readOnly bool) (Volume, error)
 	// DetachVolume atomically transitions volumeID from 'in-use' back to
 	// 'available', clearing attached_workload_id/mount_path but
 	// preserving provider_id (ADR-034 §2: the Docker-level volume is not
 	// deleted on detach, and stays pinned to its provider). Returns
 	// ErrNotAttached unless volumeID is currently 'in-use' and attached
-	// to exactly workloadID.
+	// to exactly workloadID, and ErrWorkloadStarted if that workload may
+	// have a container.
 	DetachVolume(ctx context.Context, volumeID, projectID, workloadID string) (Volume, error)
 	// BeginDelete atomically transitions volumeID from 'available' to
-	// 'deleting'. Returns ErrNotFound unless volumeID names a live row
-	// owned by projectID, ErrNotAvailable if it does but is not
-	// 'available' (Cinder's own real behavior: an in-use volume must be
-	// detached first).
+	// 'deleting', or leaves it 'deleting' for a repeated delete. Returns
+	// ErrNotFound unless volumeID names a live row owned by projectID,
+	// ErrNotAvailable if it is in use (Cinder's own real behavior: an
+	// in-use volume must be detached first).
 	BeginDelete(ctx context.Context, volumeID, projectID string) (Volume, error)
 	// FinishDelete sets deleted_at on a 'deleting' row, completing the
 	// delete lifecycle after secure deletion (§6) has succeeded (or was
 	// never needed -- a volume with no provider_id was never created on
 	// any provider host, so there is no Docker-level state to delete).
 	FinishDelete(ctx context.Context, volumeID string) error
-	// AbortDelete rolls a 'deleting' row back to 'available' -- called
-	// when the owning provider could not be reached to run secure
-	// deletion (VolumeDispatcher failure/timeout), so a transient
-	// provider outage does not strand the volume in 'deleting' forever
-	// (which would also block a retried delete, since BeginDelete only
-	// starts from 'available').
-	AbortDelete(ctx context.Context, volumeID string) error
 }
 
 // AuditRecorder mirrors internal/openstackapi/glance.AuditRecorder's
@@ -403,13 +404,13 @@ func (s *Server) getVolume(w http.ResponseWriter, r *http.Request) {
 // attached (provider_id nil) has no Docker-level state at all, so its
 // row is finished immediately. A volume that was attached at least once
 // requires reaching its bound provider to run secure deletion (ADR-034
-// §6) before the row is finished -- if that provider cannot be reached
-// (no dispatcher configured, or the dispatch itself fails/times out),
-// the row is rolled back to 'available' (AbortDelete) and the request
-// fails with 503: never marked deleted without confirmation (AGENTS.md's
-// "never report success before authoritative confirmation", extended
-// here from deployment confirmation to deletion confirmation), and never
-// left stuck in 'deleting' forever either -- a caller can simply retry.
+// §6) before the row is finished. If that fails, for whatever reason, the
+// request answers 503 and the row stays 'deleting': the Agent wipes in a task
+// of its own, and even its refusal can come after a wipe or during one, so the
+// data may be gone and the volume is never offered again. It is not marked
+// deleted either (AGENTS.md's "never report success before authoritative
+// confirmation"). The same DELETE sent again dispatches again, and the Agent's
+// deletion is idempotent.
 func (s *Server) deleteVolume(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
@@ -443,7 +444,6 @@ func (s *Server) deleteVolume(w http.ResponseWriter, r *http.Request) {
 	if volume.ProviderID != nil {
 		if s.dispatcher == nil {
 			slog.Error("cinder: volume has provider-bound state but no VolumeDispatcher is configured; secure deletion cannot run", "volume_id", volumeID, "provider_id", *volume.ProviderID)
-			s.abortDelete(ctx, volumeID)
 			s.audit(ctx, identity.UserID, "openstack.volume.delete", "volume", volumeID, "error")
 			writeCinderError(w, http.StatusServiceUnavailable, "volumeFault", "volume deletion unavailable: cannot reach the owning provider right now")
 			return
@@ -452,28 +452,32 @@ func (s *Server) deleteVolume(w http.ResponseWriter, r *http.Request) {
 		err := s.dispatcher.DeleteVolume(deleteCtx, *volume.ProviderID, volumeID)
 		deleteCancel()
 		if err != nil {
-			slog.Error("cinder: Agent-side secure deletion failed", "volume_id", volumeID, "provider_id", *volume.ProviderID, "error", err)
-			s.abortDelete(ctx, volumeID)
-			s.audit(ctx, identity.UserID, "openstack.volume.delete", "volume", volumeID, "error")
-			writeCinderError(w, http.StatusServiceUnavailable, "volumeFault", "volume deletion unavailable: the owning provider could not securely delete it")
+			slog.Error("cinder: Agent-side secure deletion not confirmed; the volume stays 'deleting' and the same delete can be sent again", "volume_id", volumeID, "provider_id", *volume.ProviderID, "error", err)
+			finishCtx, finishCancel := afterDispatch(r)
+			defer finishCancel()
+			s.audit(finishCtx, identity.UserID, "openstack.volume.delete", "volume", volumeID, "error")
+			writeCinderError(w, http.StatusServiceUnavailable, "volumeFault", "the owning provider did not confirm the deletion: the volume stays 'deleting'; send the same delete again")
 			return
 		}
 	}
 
-	if err := s.repository.FinishDelete(ctx, volumeID); err != nil {
+	finishCtx, finishCancel := afterDispatch(r)
+	defer finishCancel()
+	// A row that is gone was finished by the same delete sent twice.
+	if err := s.repository.FinishDelete(finishCtx, volumeID); err != nil && !errors.Is(err, ErrNotFound) {
 		slog.Error("cinder: volume delete finalization failed", "error", err)
-		s.audit(ctx, identity.UserID, "openstack.volume.delete", "volume", volumeID, "error")
+		s.audit(finishCtx, identity.UserID, "openstack.volume.delete", "volume", volumeID, "error")
 		writeCinderError(w, http.StatusServiceUnavailable, "volumeFault", "volume deletion unavailable")
 		return
 	}
-	s.audit(ctx, identity.UserID, "openstack.volume.delete", "volume", volumeID, "success")
+	s.audit(finishCtx, identity.UserID, "openstack.volume.delete", "volume", volumeID, "success")
 	w.WriteHeader(http.StatusAccepted)
 }
 
-func (s *Server) abortDelete(ctx context.Context, volumeID string) {
-	if err := s.repository.AbortDelete(ctx, volumeID); err != nil {
-		slog.Error("cinder: could not roll a failed delete back to available; volume is stuck in 'deleting'", "volume_id", volumeID, "error", err)
-	}
+// afterDispatch is the context for what is recorded once the Agent has answered. Its time starts at the call, so it
+// is made after the dispatch: neither a long wipe nor a client that hung up may keep the row from being finished.
+func afterDispatch(r *http.Request) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(r.Context()), deleteFinishTimeout)
 }
 
 type volumeActionRequest struct {
@@ -565,6 +569,9 @@ func (s *Server) attachVolume(w http.ResponseWriter, r *http.Request, identity o
 	case errors.Is(err, ErrProviderMismatch):
 		s.audit(ctx, identity.UserID, "openstack.volume.attach", "volume", volumeID, "denied")
 		writeCinderError(w, http.StatusBadRequest, "badRequest", "Volume "+volumeID+" is bound to a different provider than instance "+instanceUUID+".")
+	case errors.Is(err, ErrWorkloadStarted):
+		s.audit(ctx, identity.UserID, "openstack.volume.attach", "volume", volumeID, "denied")
+		writeCinderError(w, http.StatusConflict, "conflictingRequest", "instance "+instanceUUID+" is started, or may still have a container: a volume is attached before its server starts.")
 	case err != nil:
 		slog.Error("cinder: volume attach failed", "error", err)
 		s.audit(ctx, identity.UserID, "openstack.volume.attach", "volume", volumeID, "error")
@@ -602,6 +609,9 @@ func (s *Server) detachVolume(w http.ResponseWriter, r *http.Request, identity o
 	case errors.Is(err, ErrNotAttached):
 		s.audit(ctx, identity.UserID, "openstack.volume.detach", "volume", volumeID, "denied")
 		writeCinderError(w, http.StatusBadRequest, "badRequest", "Volume "+volumeID+" is not attached to any instance.")
+	case errors.Is(err, ErrWorkloadStarted):
+		s.audit(ctx, identity.UserID, "openstack.volume.detach", "volume", volumeID, "denied")
+		writeCinderError(w, http.StatusConflict, "conflictingRequest", "instance "+*existing.AttachedWorkloadID+" is started, or may still have a container: delete the server first.")
 	case err != nil:
 		slog.Error("cinder: volume detach failed", "error", err)
 		s.audit(ctx, identity.UserID, "openstack.volume.detach", "volume", volumeID, "error")
