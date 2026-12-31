@@ -197,6 +197,17 @@ func (r refusingNodeReader) ReadNamedBlob(_ context.Context, address tenantobjec
 	return err
 }
 
+// A node's words are one quoted line: they cannot add a line to the report or move the cursor.
+func TestANodesWordsStayOnOneQuotedLine(t *testing.T) {
+	got := storageWords(errors.New("busy\nlease 7: \"all\" read\x1b[2J"))
+	if strings.ContainsAny(got, "\n\x1b") || strings.Count(got, `"`) != 2 || got[0] != '"' || got[len(got)-1] != '"' || !strings.Contains(got, "busy") {
+		t.Fatalf("got %q", got)
+	}
+	if long := storageWords(errors.New(strings.Repeat("a", 1<<16))); len(long) > 1024 {
+		t.Fatalf("a node's words take %d bytes", len(long))
+	}
+}
+
 func TestAReadRefusedByANodeKeepsTheReason(t *testing.T) {
 	copies := []leaseCopy{
 		{Node: "a:1", Address: node("a:1"), Name: "observation/7/stdout/0001", BlobID: []byte{1}, Size: 4},

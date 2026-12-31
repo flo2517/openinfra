@@ -176,12 +176,18 @@ func listLeaseCopiesWithReasons(ctx context.Context, lister nodeLister, nodes []
 		mine, err := listOneNode(ctx, lister, node, leaseID)
 		if err != nil {
 			unanswered = append(unanswered, node.HostPort)
-			reasons[node.HostPort] = err.Error()
+			reasons[node.HostPort] = storageWords(err)
 			continue
 		}
 		copies = append(copies, mine...)
 	}
 	return copies, unanswered, reasons, nil
+}
+
+// storageWords is a storage node's refusal as it is printed. The node is another party, so its text comes out as one
+// short line of printable characters, in quotes: it cannot move the cursor or pass for a line of this report.
+func storageWords(err error) string {
+	return `"` + strings.ReplaceAll(gatewayWords([]byte(err.Error())), `"`, "'") + `"`
 }
 
 // listOneNode pages through one node's listing. It returns the reason when the listing does not end.
@@ -313,7 +319,7 @@ func fetchCheckedContents(ctx context.Context, reader rawReader, copies []leaseC
 			done()
 			if err != nil {
 				named.Unserved = append(named.Unserved, c.Node)
-				out.Refusals = append(out.Refusals, fmt.Sprintf("%s from %s: %v", name, c.Node, err))
+				out.Refusals = append(out.Refusals, fmt.Sprintf("%s from %s: %s", name, c.Node, storageWords(err)))
 				continue
 			}
 			if accept != nil {
