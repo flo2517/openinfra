@@ -411,6 +411,9 @@ func snapshotCreate(ctx context.Context, a snapshotCreateArgs) (snapshotAnchor, 
 	}, nil
 }
 
+// failedCreateCleanup bounds the cleanup after a failed create.
+const failedCreateCleanup = 2 * time.Minute
+
 // forgetFailedCreate erases the key of a snapshot whose upload failed and
 // removes the objects that upload may have stored, so their storage deposits
 // are released. It returns the error to report, naming what is still left.
@@ -420,15 +423,26 @@ func forgetFailedCreate(ctx context.Context, a snapshotCreateArgs, err error) er
 		return err
 	}
 	id := hex.EncodeToString(failed.SnapshotID[:])
-	rep, ferr := tenantsnapshot.Forget(ctx, a.vault, a.remove, failed.SnapshotID, failed.Chunks)
+	// An interrupt is one way a create fails, and it has already ended ctx: the
+	// cleanup gets its own time.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failedCreateCleanup)
+	defer cancel()
+	// An object the upload never reached is not something left behind.
+	remove := func(ctx context.Context, name string) error {
+		if err := a.remove(ctx, name); !errors.Is(err, tenantobjects.ErrNoSuchObject) {
+			return err
+		}
+		return nil
+	}
+	rep, ferr := tenantsnapshot.Forget(ctx, a.vault, remove, failed.SnapshotID, failed.Chunks)
 	if ferr != nil {
 		return fmt.Errorf("%w; erasing snapshot %s also failed: %v", err, id, ferr)
 	}
 	if len(rep.ObjectsFailed) > 0 {
-		return fmt.Errorf("%w; snapshot %s: its key is erased, and these objects could not be removed or were never stored: %s",
+		return fmt.Errorf("%w; snapshot %s: its key is erased, but these objects are not removed everywhere (`tenantctl object prune` tries again): %s",
 			err, id, strings.Join(rep.ObjectsFailed, ", "))
 	}
-	return fmt.Errorf("%w; snapshot %s: its key is erased and the objects it stored are removed", err, id)
+	return fmt.Errorf("%w; snapshot %s: its key is erased and the objects it stored are removed (`tenantctl object prune` clears a copy a node did not confirm)", err, id)
 }
 
 func writeAnchor(path string, anchor snapshotAnchor) error {
