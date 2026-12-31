@@ -135,7 +135,8 @@ type WorkloadRef struct {
 	// Reservation is what the workload reserved on its provider, which limits
 	// what it can be billed.
 	Reservation Reservation
-	// Runs is when the workload ran; empty counts it from its creation.
+	// Runs is when the workload ran: empty when it never did, nil when that is
+	// not known, which counts it from its creation.
 	Runs []Run
 	// StopRequestedAt is when its customer asked for it to stop, zero when
 	// they have not.
@@ -150,7 +151,6 @@ func (w WorkloadRef) billingBound(received time.Time) BillingBound {
 	}
 	runs := w.Runs
 	if runs == nil {
-		// No lifecycle record was read at all: the row is all there is.
 		runs = []Run{{From: w.CreatedAt}}
 	}
 	bound := BillingBound{Reservation: w.Reservation}
