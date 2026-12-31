@@ -229,8 +229,9 @@ impl FinalityTracker {
 /// 46 -> 47: what a signed call costs (ADR-046 Amendment 3).
 /// 47 -> 48: rules corrected after a review; no call changes.
 /// 48 -> 49 / 29 -> 30: pallet-authorities (ADR-085); the Agent signs none of its calls.
-pub const EXPECTED_SPEC_VERSION: u32 = 49;
-pub const EXPECTED_TRANSACTION_VERSION: u32 = 30;
+/// 49 -> 50 / 30 -> 31: a deposit for each queue record (ADR-073 Amendment 4); the Agent signs no queue call.
+pub const EXPECTED_SPEC_VERSION: u32 = 50;
+pub const EXPECTED_TRANSACTION_VERSION: u32 = 31;
 
 /// The runtime version pair an Agent build was compiled for (see
 /// [`EXPECTED_SPEC_VERSION`]/[`EXPECTED_TRANSACTION_VERSION`]): what a source

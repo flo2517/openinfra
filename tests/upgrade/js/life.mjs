@@ -513,4 +513,37 @@ export const life = {
       await until('five blocks finalized with the new list', async () => (await finalized()) >= target);
     });
   },
+  async 50(api) {
+    const deposits = async () => (await api.query.queueRegistry.queueDeposits.entries()).length;
+    const queues = api.tx.queueRegistry;
+    const free = async () => (await api.query.system.account(K.t1.address)).data.free.toBigInt();
+    const record = async (name) => api.query.queueRegistry.queues(K.t1.address, h(name));
+    await step('50: a new queue holds 10 units', async () => {
+      const before = await deposits();
+      await send(api, K.t1, queues.register(h('queue 50'), h('c50')));
+      equal('deposits', await deposits(), before + 1);
+      equal('deposit', Number(api.consts.queueRegistry.queueDeposit), 10);
+    });
+    await step('50: only a retired queue is removed, and its 10 units come back', async () => {
+      await send(api, K.t1, queues.remove(h('queue 50')), { expect: 'queueRegistry.NotRetired' });
+      await send(api, K.t1, queues.retire(h('queue 50')));
+      const before = await free();
+      await send(api, K.t1, queues.remove(h('queue 50')));
+      equal('deposits', await deposits(), 0);
+      equal('the record', (await record('queue 50')).isNone, true);
+      if ((await free()) > before + 10n) throw new Error('more than the deposit came back');
+    });
+    await step('50: a queue from before the deposits is removed, and returns nothing', async () => {
+      if (!(await record('queue')).unwrap().retired.isTrue) await send(api, K.t1, queues.retire(h('queue')));
+      const before = await free();
+      await send(api, K.t1, queues.remove(h('queue')));
+      equal('the record', (await record('queue')).isNone, true);
+      if ((await free()) > before) throw new Error('units came back for a queue that held none');
+    });
+    await step('50: a name that comes back starts above every removed version', async () => {
+      const highest = (await api.query.queueRegistry.highestRemovedVersion()).toNumber();
+      await send(api, K.t1, queues.register(h('queue'), h('c51')));
+      equal('version', (await record('queue')).unwrap().version.toNumber(), highest + 1);
+    });
+  },
 };

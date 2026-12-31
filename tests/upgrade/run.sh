@@ -24,7 +24,12 @@ start)
   if [ ! -e "$WORK/state.json" ]; then
     [ ! -e "$WORK" ] || { echo "$WORK already exists" >&2; exit 1; }
     bash "$here/net.sh" start "$out/node-$1"
-    sleep 12
+    # A client that connects too early can hang; validators that register after block 100 are in no committee of round 1.
+    for _ in $(seq 60); do
+      curl -s -m 3 -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"chain_getHeader","params":[]}' \
+        "http://127.0.0.1:$RPC" | grep -q '"number":"0x[1-9a-f]' && break
+      sleep 1
+    done
   fi
   js fill.mjs
   ;;
