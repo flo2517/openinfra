@@ -470,8 +470,6 @@ func run(args []string) error {
 			return err
 		}
 		secrets = append(secrets, connection...)
-		// Read before anything is paid.
-		fmt.Println("notice: " + databaseSameProviderNotice())
 	}
 	var database *tenantclient.DatabaseInputs
 	// With a database block the managed container is the lease's only container, so the lease's limits
@@ -554,6 +552,16 @@ func run(args []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// A connecting container is useful on the database's provider only, so that provider is known before anything is paid.
+	var databaseProvider [32]byte
+	if *connectDir != "" {
+		databaseProvider, err = databaseLeaseProvider(ctx, client, *connectDir)
+		if err != nil {
+			return fmt.Errorf("--database-connect-dir: %w (nothing was paid by this run)", err)
+		}
+		fmt.Println("notice: " + connectProviderNotice(databaseProvider))
+	}
 
 	// grantLogs issues the log grant of a lease that is placed and delivered. Its failure leaves the workload
 	// running; the command that issues the grant again is printed with the lease id.
@@ -699,6 +707,9 @@ func run(args []string) error {
 	if err != nil {
 		return fmt.Errorf("%w (nothing was paid by this run)", err)
 	}
+	if *connectDir != "" {
+		checkProvider = sameProviderCheck(databaseProvider, checkProvider)
+	}
 	spec := tenantclient.SpecInputs{
 		ImageSignerPolicy: signerPolicy,
 		WorkloadID:        workload,
@@ -796,6 +807,9 @@ func run(args []string) error {
 		fmt.Printf("lease:        %d\n", result.LeaseID)
 		fmt.Printf("provider:     %x\n", result.Provider)
 		fmt.Printf("check it:     tenantctl status --chain <rpc> --lease-id %d (it says what to do if the lease does not start)\n", result.LeaseID)
+		if errors.Is(err, errOtherProvider) {
+			return fmt.Errorf("%w\n%s", err, otherProviderAdvice(result.LeaseID))
+		}
 		if errors.Is(err, tenantclient.ErrProviderRefused) {
 			return fmt.Errorf("%w\n%s", err, signerRefusalMoney(result.LeaseID, workload))
 		}

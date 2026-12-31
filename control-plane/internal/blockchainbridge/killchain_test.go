@@ -161,3 +161,31 @@ func TestDefaultEscrowFeeFollowsThePallet(t *testing.T) {
 		t.Fatalf("pallet-escrow's DefaultFeeBasisPoints is %q, want %d", match, defaultEscrowFeeBasisPoints)
 	}
 }
+
+// request_unbond is pinned to the pallet's own source, and a bond's value is described or refused, never guessed.
+func TestRequestUnbondCallAndBondDescription(t *testing.T) {
+	source, err := os.ReadFile("../../../blockchain/pallets/provider-registry/src/lib.rs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`#\[pallet::call_index\(4\)\]\s*#\[pallet::weight\([^\n]*\)\]\s*pub fn request_unbond\(`).Match(source) {
+		t.Fatal("request_unbond is no longer call 4 of the provider registry")
+	}
+	if call := EncodeRequestUnbondCall(); !bytes.Equal(call, []byte{10, 4}) {
+		t.Fatalf("call = %x", call)
+	}
+	for _, tc := range []struct {
+		value []byte
+		want  string
+	}{
+		{[]byte{5, 0, 0, 0, 0, 0, 0, 0, 0}, "active:5"},
+		{[]byte{5, 0, 0, 0, 0, 0, 0, 0, 1, 9, 0, 0, 0}, "exiting:5:9"},
+		{[]byte{5, 0, 0, 0, 0, 0, 0, 0, 1}, ""},
+		{nil, ""},
+	} {
+		got, err := describeBond(tc.value)
+		if got != tc.want || (err == nil) != (tc.want != "") {
+			t.Errorf("describeBond(%x) = %q, %v; want %q", tc.value, got, err, tc.want)
+		}
+	}
+}

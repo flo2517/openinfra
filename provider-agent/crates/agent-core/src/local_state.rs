@@ -2588,6 +2588,13 @@ impl LocalState {
         Ok(())
     }
 
+    /// Drops the note of an unowned database volume, once an operator has ended the volume.
+    pub fn forget_unowned_database_volume(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        self.unowned.remove(workload_id.as_bytes())?;
+        self.unowned.flush()?;
+        Ok(())
+    }
+
     /// The database volumes that are kept with no retention entry, as (record id, volume name).
     pub fn unowned_database_volumes(&self) -> Result<Vec<(String, String)>, LocalStateError> {
         let mut out = Vec::new();

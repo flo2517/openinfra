@@ -54,18 +54,25 @@ func runSecrets(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 		if err != nil {
 			return err
 		}
-		if err := root.Save(*rootPath); err != nil {
+		if err := saveTenantRoot(root, *rootPath); err != nil {
 			return err
 		}
 		return printPhrase(root, stdout, stderr, "Secrets root created at "+*rootPath+".")
 	case "phrase":
-		root, err := tenantsecrets.LoadRoot(*rootPath)
+		root, err := loadTenantRoot(*rootPath)
 		if err != nil {
 			return err
 		}
 		return printPhrase(root, stdout, stderr, "")
 	default: // recover
-		phrase, err := bufio.NewReader(stdin).ReadString('\n')
+		// The phrase and the passphrase prompts that follow share one piped
+		// stdin. A reader of its own would buffer the passphrase lines and
+		// then lose them, so the process stdin goes through the shared reader.
+		phraseReader := bufio.NewReader(stdin)
+		if f, ok := stdin.(*os.File); ok && f == os.Stdin {
+			phraseReader = stdinReader
+		}
+		phrase, err := phraseReader.ReadString('\n')
 		if err != nil && !errors.Is(err, io.EOF) {
 			return fmt.Errorf("read the recovery phrase: %w", err)
 		}
@@ -73,7 +80,7 @@ func runSecrets(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 		if err != nil {
 			return err
 		}
-		if err := root.Save(*rootPath); err != nil {
+		if err := saveTenantRoot(root, *rootPath); err != nil {
 			return err
 		}
 		fmt.Fprintln(stderr, "Secrets root recovered to "+*rootPath+".")

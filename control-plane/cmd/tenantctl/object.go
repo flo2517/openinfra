@@ -52,7 +52,6 @@ import (
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/storagedirectory"
-	"github.com/openinfra/network/internal/tenantsecrets"
 	"github.com/openinfra/network/pkg/tenantclient"
 	"github.com/openinfra/network/pkg/tenantobjects"
 )
@@ -272,7 +271,7 @@ func runObject(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 	if f.root != "" {
-		root, err := tenantsecrets.LoadRoot(f.root)
+		root, err := loadTenantRoot(f.root)
 		if err != nil {
 			return err
 		}

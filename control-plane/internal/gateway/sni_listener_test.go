@@ -398,7 +398,11 @@ func TestWithdrawalsRacingAdmissionsLeaveNothingBehind(t *testing.T) {
 			}
 		}()
 	}
-	for i := 0; i < 300; i++ {
+	// Withdraw and restore for 300 rounds, and for longer while no connection has been served yet: on a
+	// loaded runner a hello can take longer than one window, and the race is only exercised with a served
+	// connection. The 10 s cap keeps a listener that serves nothing failing, not hanging.
+	started := time.Now()
+	for i := 0; i < 300 || (served.Load() == 0 && time.Since(started) < 10*time.Second); i++ {
 		l.RemoveRoute("a.example.test")
 		_ = l.SetRoute("a.example.test", gw)
 		time.Sleep(2 * time.Millisecond)

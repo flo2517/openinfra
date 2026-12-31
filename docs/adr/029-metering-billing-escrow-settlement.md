@@ -983,8 +983,9 @@ counted only while the Control Plane could accept the statement.
   itself was not asking.
 - **What counts:** everything else. An Agent that does not answer gets no extra time.
 - **The end:** 23 hours after the stop, whatever happened in between. A payer can take back what is left of its escrow
-  one day after the lease ended (`EscrowRefundWindow`). A Control Plane lease has no escrow today; the rule holds if
-  one gets one.
+  one day after the lease ended (`EscrowRefundWindow`). A Control Plane lease has no escrow today. These 23
+  hours start at the stop that the Control Plane recorded, which can come after the lease's end: before such a lease
+  gets an escrow, they must start at the lease's end.
 - The count is stored (`final_statement_windows`), so a restart neither loses it nor starts it again. A workload that
   runs again and stops later gets a new hour.
 - A final statement carries the totals up to the stop, so the tenant pays for the same usage as if it had come at once.

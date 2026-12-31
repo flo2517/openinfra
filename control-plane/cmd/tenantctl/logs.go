@@ -30,7 +30,6 @@ import (
 	"github.com/openinfra/network/internal/providerkey"
 	"github.com/openinfra/network/internal/queueregistry"
 	"github.com/openinfra/network/internal/tenantkeystore"
-	"github.com/openinfra/network/internal/tenantsecrets"
 	"github.com/openinfra/network/pkg/tenantclient"
 	"github.com/openinfra/network/pkg/tenantobjects"
 )
@@ -1134,7 +1133,7 @@ func fetchObservationObjects(ctx context.Context, endpoint, index, rootPath, key
 	}
 	key := ed25519.NewKeyFromSeed(seed)
 	zeroBytes(seed)
-	root, err := tenantsecrets.LoadRoot(rootPath)
+	root, err := loadTenantRoot(rootPath)
 	if err != nil {
 		return "", err
 	}

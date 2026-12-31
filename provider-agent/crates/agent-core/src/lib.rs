@@ -1157,6 +1157,12 @@ pub struct ExecutorSettings {
     /// one of the four quotas with no local check before being handed to
     /// `tc`.
     pub max_egress_mbps: i32,
+    /// The outgoing limit a workload gets when its order declares none (0). It is the
+    /// provider's own rule, so no order is left without one: an order with no declared limit
+    /// is held to this, not to no limit at all. Must be above 0; `max_egress_mbps` caps it.
+    /// Read it through [`ExecutorSettings::egress_limit`].
+    #[serde(default = "default_egress_mbps")]
+    pub default_egress_mbps: i32,
     /// ADR-051 §3/§5: the host directory under which each workload's secrets
     /// are written (one `<workload_id>/` subdirectory each) and bind-mounted
     /// read-only into its container. It MUST be on a memory-backed filesystem
@@ -1352,6 +1358,24 @@ fn default_vmm_kvm_group() -> String {
     "kvm".to_string()
 }
 
+/// The default outgoing limit of a workload that declares none, in megabits per second.
+fn default_egress_mbps() -> i32 {
+    100
+}
+
+impl ExecutorSettings {
+    /// The outgoing limit, in megabits per second, of an order that declares `declared`: that
+    /// value, or the provider's default when it declares none (0). A provider whose maximum is
+    /// below the default is held to its maximum.
+    pub fn egress_limit(&self, declared: i32) -> i32 {
+        if declared == 0 {
+            self.default_egress_mbps.min(self.max_egress_mbps)
+        } else {
+            declared
+        }
+    }
+}
+
 impl Default for ExecutorSettings {
     fn default() -> Self {
         Self {
@@ -1361,6 +1385,7 @@ impl Default for ExecutorSettings {
             max_memory_mb: 16_384,
             pids_limit: 128,
             max_egress_mbps: 10_000,
+            default_egress_mbps: default_egress_mbps(),
             secrets_dir: default_secrets_dir(),
             isolation_probe_image: default_isolation_probe_image(),
             max_container_disk_mb: default_max_disk_mb(),
