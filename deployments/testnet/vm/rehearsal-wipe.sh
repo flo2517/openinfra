@@ -19,6 +19,22 @@
 set -euo pipefail
 cd /
 
+# The one system file the final check may keep: the key of the fwupd package, installed by
+# prepare-vm.sh, not written by a rehearsal. Exactly this path, a regular file owned by root; any
+# other path, even with the same name, still stops the check.
+SYSTEM_KEY=/var/lib/fwupd/pki/secret.key
+keep_system_file() {
+  local path
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    if [ "$path" = "$SYSTEM_KEY" ] && [ -f "$path" ] && [ ! -L "$path" ] && [ "$(stat -c '%u' "$path")" = 0 ]; then
+      echo "system file, kept: $path" >&2
+    else
+      printf '%s\n' "$path"
+    fi
+  done
+}
+
 # The whole script is one function, read before it starts: the wipe also overwrites this file, and
 # bash reads a script again from the disk while it runs.
 main() {
@@ -117,6 +133,7 @@ left=$(
        -o -path /etc/ssl/private -o -path /var/lib/cloud \) -prune -o \
     -type f -size -64k -exec grep -lE -e '-----BEGIN [A-Z ]*PRIVATE KEY-----' {} + || true
 )
+left=$(printf '%s\n' "$left" | keep_system_file || true)
 if [ -n "$left" ]; then
   echo "rehearsal-wipe: NOT finished, this is left:" >&2
   sort -u <<<"$left" >&2
