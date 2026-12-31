@@ -237,6 +237,9 @@ func ownDeclaration(ck *compositesig.PrivateKey, name string, salt [32]byte, lea
 
 // postOwnDeclaration sends a sealed declaration to the gateway's own-domain intake (POST /v2/ingress).
 func postOwnDeclaration(base string, sealed []byte) (int, string, error) {
+	if err := checkHTTPSOrLoopback(strings.TrimRight(base, "/")); err != nil {
+		return 0, "", errors.New("the intake must be https, or loopback http for tests")
+	}
 	url := strings.TrimRight(base, "/") + "/v2/ingress"
 	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Post(url, "application/octet-stream", bytes.NewReader(sealed))
