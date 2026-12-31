@@ -16672,6 +16672,9 @@ mod tests {
             max_memory_mb: 256,
             max_container_disk_mb: 16,
             max_volume_disk_mb: 16,
+            // The runner's Docker has no XFS pquota, so it cannot enforce the disk
+            // quota. The row is about egress, so it runs with the development waiver.
+            allow_unenforced_disk_quota_dev: true,
             ..Default::default()
         };
         let default = settings.default_egress_mbps;
