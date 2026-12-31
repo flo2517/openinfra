@@ -141,6 +141,8 @@ pub enum LocalStateError {
     Storage(#[from] sled::Error),
     #[error("stored heartbeat sequence is corrupt")]
     CorruptSequence,
+    #[error("a stored {0} account is not 32 bytes long: the record is damaged")]
+    CorruptAccount(&'static str),
     #[error("heartbeat sequence overflow")]
     SequenceOverflow,
     #[error("stored event-log head for {0} is corrupt")]
@@ -844,9 +846,18 @@ pub struct VolumeDeadline {
     pub wall_until: i64,
 }
 
-/// A stored account. One of another length is not one: it names nobody.
-fn account(stored: Option<sled::IVec>) -> Result<Option<[u8; 32]>, LocalStateError> {
-    Ok(stored.map(|bytes| <[u8; 32]>::try_from(&bytes[..]).unwrap_or_default()))
+/// A stored account. A value of another length is damaged, so it is an error, never a key: the all-zero
+/// key is a real key in both signature schemes, so it cannot stand for "nobody".
+fn account(
+    stored: Option<sled::IVec>,
+    what: &'static str,
+) -> Result<Option<[u8; 32]>, LocalStateError> {
+    match stored {
+        None => Ok(None),
+        Some(bytes) => <[u8; 32]>::try_from(&bytes[..])
+            .map(Some)
+            .map_err(|_| LocalStateError::CorruptAccount(what)),
+    }
 }
 
 pub struct LocalState {
@@ -1903,7 +1914,7 @@ impl LocalState {
 
     /// The consumer account a volume was created for.
     pub fn volume_consumer(&self, volume_name: &str) -> Result<Option<[u8; 32]>, LocalStateError> {
-        account(self.volume_consumers.get(volume_name.as_bytes())?)
+        account(self.volume_consumers.get(volume_name.as_bytes())?, "volume")
     }
 
     /// Records `consumer` as the volume's account, unless it has one. Returns
@@ -2064,8 +2075,20 @@ impl LocalState {
     ) -> Result<std::collections::HashSet<String>, LocalStateError> {
         let mut ids = std::collections::HashSet::new();
         for record in self.workloads()? {
-            if self.record_account(&record)? == Some(account) {
-                ids.insert(record.workload_id);
+            match self.record_account(&record) {
+                Ok(Some(held)) if held == account => {
+                    ids.insert(record.workload_id);
+                }
+                Ok(_) => {}
+                // One damaged record must not hide every other customer's workloads: skip it and say so.
+                Err(LocalStateError::CorruptAccount(what)) => {
+                    tracing::warn!(
+                        workload = %record.workload_id,
+                        what,
+                        "skipping a workload record with a damaged account"
+                    );
+                }
+                Err(error) => return Err(error),
             }
         }
         Ok(ids)
@@ -2075,6 +2098,7 @@ impl LocalState {
         account(
             self.lease_consumers
                 .get(self.lease_key(lease_id.as_bytes())?)?,
+            "lease",
         )
     }
 
@@ -3450,6 +3474,30 @@ mod tests {
         }
         let state = open_local_state(directory.path());
         assert_eq!(state.next_heartbeat_sequence().expect("second sequence"), 2);
+    }
+
+    #[test]
+    fn a_damaged_stored_account_is_an_error_and_never_the_zero_key() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let state = open_local_state(directory.path());
+        state
+            .lease_consumers
+            .insert(state.lease_key(b"7").expect("key"), &[1u8; 5][..])
+            .expect("insert");
+        state
+            .volume_consumers
+            .insert(b"vol-1", &[2u8; 31][..])
+            .expect("insert");
+        assert!(matches!(
+            state.lease_consumer("7"),
+            Err(LocalStateError::CorruptAccount("lease"))
+        ));
+        assert!(matches!(
+            state.volume_consumer("vol-1"),
+            Err(LocalStateError::CorruptAccount("volume"))
+        ));
+        state.note_lease_consumer("8", [3u8; 32]).expect("note");
+        assert_eq!(state.lease_consumer("8").expect("read"), Some([3u8; 32]));
     }
 
     #[test]
