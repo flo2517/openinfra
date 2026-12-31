@@ -153,6 +153,10 @@ fn a_round_that_can_still_be_disputed_is_no_breach() {
     let provider = id(1);
     chain(std::slice::from_ref(&provider)).execute_with(|| {
         register_provider(&provider);
+        assert_ok!(ProviderRegistry::bond_stake(
+            signed(&provider),
+            MinProviderStake::get()
+        ));
         bad_rounds(&provider, 1..4);
         System::set_block_number(ValidatorDisputeWindow::get());
         assert_noop!(
@@ -259,4 +263,50 @@ fn creating_a_lease_has_a_weight() {
     });
     let weight = call.get_dispatch_info().call_weight;
     assert!(weight.ref_time() > 0 && weight.proof_size() > 0);
+}
+
+/// ADR-036 Amendment 3: without a bond, or with one that is used up, no penalty is
+/// opened, and the bond placed afterwards has nothing to pay for.
+#[test]
+fn a_penalty_needs_a_bond_that_was_there_before() {
+    let provider = id(1);
+    let bond = || ProviderRegistry::bond_stake(signed(&provider), MinProviderStake::get());
+    let refused = |first| {
+        assert_noop!(
+            breach(&provider, first),
+            pallet_provider_slashing::Error::<Runtime>::NoBond
+        );
+    };
+    let nothing_to_execute = || {
+        assert_noop!(
+            ProviderSlashing::execute_slash(signed(&id(9)), provider.clone(), Compute),
+            pallet_provider_slashing::Error::<Runtime>::NoPendingSlash
+        );
+    };
+    chain(std::slice::from_ref(&provider)).execute_with(|| {
+        register_provider(&provider);
+        start_round(500);
+        bad_rounds(&provider, 497..500);
+        refused(497);
+        assert_ok!(bond());
+        nothing_to_execute();
+
+        // The whole bond goes, by any path; its record stays.
+        pallet_provider_registry::Pallet::<Runtime>::slash_bond(&provider, u64::MAX);
+        assert_eq!(
+            pallet_provider_registry::ProviderBonds::<Runtime>::get(&provider)
+                .map(|bond| bond.stake),
+            Some(0)
+        );
+        start_round(510);
+        bad_rounds(&provider, 507..514);
+        refused(507);
+        assert_ok!(bond());
+        nothing_to_execute();
+        assert_noop!(
+            breach(&provider, 508),
+            pallet_provider_slashing::Error::<Runtime>::RoundAlreadySlashed
+        );
+        assert_ok!(breach(&provider, 511));
+    });
 }

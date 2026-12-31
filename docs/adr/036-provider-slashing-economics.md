@@ -498,3 +498,14 @@ deadline. No migration.
 The deposit is held, returned and burned as above; an appeal without the balance is refused; an
 unanswered appeal is refused to `execute_slash` one block before the deadline and applied at it; the
 rounds up to the one of a new bond are refused; a round at the last block of its dispute window is refused.
+
+## Amendment 3 (2026-12-30): a penalty needs a bond
+
+Status: Accepted, 2026-12-30, by the coordinator under the repository owner's delegation. In force from runtime version 49. Changes §2.
+
+- `record_breach` is refused (`NoBond`) when the provider has no bond, or one that is used up. So an open penalty
+  always has a bond behind it, placed before the rounds it answers for.
+- A bond that was used up and is filled again counts as a new bond (Amendment 2): it answers for the rounds after.
+
+Tests required: a breach refused without a bond; rounds scored without a bond, then a bond, then nothing to execute; the
+same with a bond that was used up.

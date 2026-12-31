@@ -24,18 +24,25 @@ type lifecycleEntry struct {
 // The first opens at the last DEPLOYING before it, which is written before the
 // Agent is asked to start, so never after the start.
 //
-// Where the log does not say, the row does: with no RUNNING entry the workload
-// counts from its creation, and one that is stopped or failed with a run still
-// open left running when its row last changed.
+// With no RUNNING entry, the workload may still have run: its container can be
+// up while the lease is not yet seen active, and the Agent's answer can be lost.
+// It then counts from the DEPLOYING entry. One that no Agent was ever asked to
+// start counts for nothing (neverDeployed).
+//
+// Where the log does not say, the row does: a workload counts from its creation,
+// and one that is stopped or failed with a run still open left running when its
+// row last changed.
 func runsFrom(entries []lifecycleEntry, createdAt time.Time, state string, updatedAt time.Time) []Run {
 	var runs []Run
 	var deployingAt, from, firstEnd time.Time
-	ran, running := false, false
+	ran, running, scheduled := false, false, false
 	for _, entry := range entries {
 		switch entry.eventType {
+		case "SCHEDULING":
+			scheduled = true
 		case "DEPLOYING":
 			if !ran {
-				deployingAt = entry.at
+				deployingAt, firstEnd = entry.at, time.Time{}
 			}
 		case "RUNNING":
 			if running {
@@ -58,8 +65,14 @@ func runsFrom(entries []lifecycleEntry, createdAt time.Time, state string, updat
 	}
 	ended := state == "STOPPED" || state == "FAILED"
 	switch {
+	case !ran && deployingAt.IsZero() && neverDeployed(state, scheduled, !firstEnd.IsZero()):
+		// Empty, not nil: billingBound counts nil from the creation.
+		return []Run{}
 	case !ran:
 		run := Run{From: createdAt}
+		if !deployingAt.IsZero() {
+			run.From = deployingAt
+		}
 		if ended {
 			run.To = updatedAt
 			if !firstEnd.IsZero() {
@@ -78,4 +91,20 @@ func runsFrom(entries []lifecycleEntry, createdAt time.Time, state string, updat
 		return append(runs, Run{From: runs[len(runs)-1].To})
 	}
 	return runs
+}
+
+// neverDeployed says that no Agent was asked to start a workload with no
+// DEPLOYING and no RUNNING entry. Its state proves it before the deployment.
+// Later, only a log that was kept from the first step to the end does: a row
+// that moved on without an entry was written while the log was off.
+func neverDeployed(state string, scheduled, endRecorded bool) bool {
+	switch state {
+	case "REQUESTED", "SCHEDULING", "LEASE_PENDING", "LEASED":
+		return true
+	case "STOPPING":
+		return scheduled
+	case "STOPPED", "FAILED":
+		return scheduled && endRecorded
+	}
+	return false
 }

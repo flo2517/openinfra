@@ -75,6 +75,15 @@ func run(args []string) error {
 	if rpcURL == "" {
 		return errors.New("SUBSTRATE_RPC_URL is required")
 	}
+	if args[0] == "authority" {
+		chain, err := blockchainbridge.NewRPCClient(rpcURL, &http.Client{})
+		if err != nil {
+			return fmt.Errorf("configure Substrate RPC client: %w", err)
+		}
+		if done, err := authorityReads(context.Background(), chain, args[1:]); done {
+			return err
+		}
+	}
 	keyFile := os.Getenv("VALIDATOR_SIGNER_KEY_FILE")
 	if keyFile == "" {
 		return errors.New("VALIDATOR_SIGNER_KEY_FILE is required (a PKCS#8 PEM Ed25519 key, distinct from any Control Plane bridge or provider key)")
@@ -153,6 +162,8 @@ func run(args []string) error {
 		return runUpgradeCommand(ctx, registrar, command)
 	case "governance":
 		return runGovernance(ctx, chain, registrar, args[1:])
+	case "authority":
+		return runAuthority(ctx, chain, registrar, args[1:])
 	case "expire-dispute":
 		if len(args) != 4 {
 			return errors.New("usage: networkvalidator expire-dispute <provider-hex> <round> <dimension>")
@@ -474,7 +485,7 @@ func runLoop(chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Regi
 }
 
 func usageError() error {
-	return errors.New("usage: networkvalidator <register <stake> | status | mailboxes <chain-spec.json> | request-exit | withdraw | run | dispute <provider-hex> <round> <dimension> | expire-dispute <provider-hex> <round> <dimension> | rotate-key <new-key.pem> | governance <propose-scheduling|propose-verify|vote|execute|show> | propose-upgrade | approve-upgrade | reject-proposal | execute-upgrade | apply-upgrade>")
+	return errors.New("usage: networkvalidator <register <stake> | status | mailboxes <chain-spec.json> | request-exit | withdraw | run | dispute <provider-hex> <round> <dimension> | expire-dispute <provider-hex> <round> <dimension> | rotate-key <new-key.pem> | authority <show|new-keys|replace-keys|report-double-vote> | governance <propose-scheduling|propose-verify|propose-adopt-authorities|propose-admit-authority|propose-remove-authority|propose-authority-operator|vote|execute|show> | propose-upgrade | approve-upgrade | reject-proposal | execute-upgrade | apply-upgrade>")
 }
 
 // chainRPCHTTPClient is the validator's client for the Substrate RPC. The

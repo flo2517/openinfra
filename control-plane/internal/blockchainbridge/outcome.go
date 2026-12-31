@@ -53,6 +53,8 @@ func moduleErrorName(pallet, code byte) string {
 		return "Rewards." + rewardsErrorNames[code]
 	case pallet == schedulingPalletIndex && int(code) < len(schedulingErrorNames):
 		return "Scheduling." + schedulingErrorNames[code]
+	case pallet == authoritiesPalletIndex && int(code) < len(authoritiesErrorNames):
+		return "Authorities." + authoritiesErrorNames[code]
 	}
 	return fmt.Sprintf("pallet %d error %d", pallet, code)
 }

@@ -72,8 +72,7 @@ mod suite {
 
     #[benchmark]
     fn record_breach() {
-        let provider: T::AccountId = account("provider", 0, 0);
-        seed_candidate::<T>(&provider);
+        let provider = bonded_provider::<T>();
         pallet_provider_slashing::LastSlashedRound::<T>::insert((&provider, DIMENSION), 1);
         // The day has challenge windows, but none of the streak's rounds.
         pallet_storage::Days::<T>::insert(

@@ -167,7 +167,7 @@ func runWriteGrantIssue(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(*outPath, append(out, '\n'), 0o600); err != nil {
+	if err := writeFileDurable(*outPath, append(out, '\n')); err != nil {
 		return err
 	}
 	fmt.Fprintf(stdout, "write grant for lease %d written to %s (expires at finalized height %d)\n", lease, *outPath, *expiryValue)

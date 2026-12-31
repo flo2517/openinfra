@@ -15,6 +15,8 @@ import (
 	"github.com/openinfra/network/internal/observationbatch"
 	"github.com/openinfra/network/pkg/tenantlogs"
 	"github.com/openinfra/network/pkg/tenantobjects"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // The contents step of `logs --lease N`: each listed name is read from every node that lists it, the
@@ -192,7 +194,9 @@ func listOneNode(ctx context.Context, lister nodeLister, node tenantobjects.Node
 		if !ok {
 			return nil, errors.New("no time left for this node")
 		}
-		p, err := lister.ListNamed(lctx, node, prefix, after)
+		p, err := retryBusy(lctx, func() (tenantobjects.NamedPage, error) {
+			return lister.ListNamed(lctx, node, prefix, after)
+		})
 		done()
 		if err != nil {
 			return nil, err
@@ -213,6 +217,34 @@ func listOneNode(ctx context.Context, lister nodeLister, node tenantobjects.Node
 	}
 	// The page bound was reached without the listing ending: the node is not answered (SG94).
 	return nil, errors.New("the listing does not end within the page limit")
+}
+
+// busyAttempts bounds the tries of a read or a listing that a node refuses as busy. busyPace is the wait
+// before each further try: the node frees a tenant's places only when the connection of the last call closes,
+// which is not at once.
+const busyAttempts = 5
+
+var busyPace = 200 * time.Millisecond
+
+// retryBusy runs call again, after a growing wait, while the node answers it is busy. Any other answer is
+// returned at once, and so is the busy one after the last try.
+func retryBusy[T any](ctx context.Context, call func() (T, error)) (T, error) {
+	var value T
+	var err error
+	for attempt := 0; attempt < busyAttempts; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return value, ctx.Err()
+			case <-time.After(busyPace * time.Duration(attempt)):
+			}
+		}
+		value, err = call()
+		if status.Code(err) != codes.ResourceExhausted {
+			return value, err
+		}
+	}
+	return value, err
 }
 
 // fetchLeaseContents reads each listed name from every node that lists it, and groups the copies by
@@ -271,7 +303,10 @@ func fetchCheckedContents(ctx context.Context, reader rawReader, copies []leaseC
 				named.Unserved = append(named.Unserved, c.Node)
 				continue
 			}
-			err := reader.ReadNamedBlob(rctx, c.Address, c.BlobID, c.Size, maxObjectBytes, &buf)
+			_, err := retryBusy(rctx, func() (struct{}, error) {
+				buf.Reset()
+				return struct{}{}, reader.ReadNamedBlob(rctx, c.Address, c.BlobID, c.Size, maxObjectBytes, &buf)
+			})
 			if err != nil && rctx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
 				timedOut[c.Node] = true
 			}

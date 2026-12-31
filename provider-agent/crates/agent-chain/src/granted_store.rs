@@ -261,6 +261,62 @@ impl<T: Putter + ?Sized> Putter for Arc<T> {
     }
 }
 
+/// Tries one node gets for one object, the first included.
+const COPY_ATTEMPTS: usize = 3;
+
+/// The wait before a further try, times the tries made: a busy node frees a place only once an earlier
+/// connection has closed.
+const COPY_PAUSE: Duration = Duration::from_millis(200);
+
+/// The longest all further tries for one object may take together. The object is already held by a quorum
+/// and the queue waits behind it, so a node that is down must not hold back the lease's other logs.
+const COPY_RETRY_WITHIN: Duration = Duration::from_secs(3);
+
+/// Tries again each node whose answer failed after a quorum already held the object: up to `attempts` tries
+/// each, and no longer than `within` for all of them. A final refusal, and a node that let its call run out
+/// of time, are not tried again. It returns the nodes that still fail, with their last refusal, so that the
+/// caller can name them: a copy that is missing is never silent.
+async fn retry_missing<F, Fut>(
+    answers: &mut [Result<(), GrantedRefusal>],
+    attempts: usize,
+    pause: Duration,
+    within: Duration,
+    mut try_once: F,
+) -> Vec<(usize, GrantedRefusal)>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = Result<(), GrantedRefusal>>,
+{
+    let deadline = tokio::time::Instant::now() + within;
+    let mut still = Vec::new();
+    for (index, answer) in answers.iter_mut().enumerate() {
+        let Err(mut last) = answer.clone() else {
+            continue;
+        };
+        for tried in 1..attempts {
+            if is_final(&last) || last.code == tonic::Code::DeadlineExceeded {
+                break;
+            }
+            let again = async {
+                tokio::time::sleep(pause * u32::try_from(tried).unwrap_or(u32::MAX)).await;
+                try_once(index).await
+            };
+            match tokio::time::timeout_at(deadline, again).await {
+                Ok(Ok(())) => {
+                    *answer = Ok(());
+                    break;
+                }
+                Ok(Err(refusal)) => last = refusal,
+                Err(_) => break,
+            }
+        }
+        if answer.is_err() {
+            still.push((index, last));
+        }
+    }
+    still
+}
+
 /// Writes one object to every node and returns the quorum's decision (SG31): every node is asked.
 pub struct QuorumPutter {
     pub targets: Vec<NodeTarget>,
@@ -287,7 +343,41 @@ impl Putter for QuorumPutter {
                 .map(|_| ()),
             );
         }
-        decide(&answers, WRITE_QUORUM)
+        let decision = decide(&answers, WRITE_QUORUM);
+        // A quorum may hold the object while another node failed: that node is tried again, and a
+        // copy still missing after that is logged by node, never dropped silently.
+        if decision.is_ok() {
+            let still = retry_missing(
+                &mut answers,
+                COPY_ATTEMPTS,
+                COPY_PAUSE,
+                COPY_RETRY_WITHIN,
+                |index| async move {
+                    put_granted_one(
+                        &self.targets[index],
+                        &self.identity,
+                        &self.grant,
+                        name,
+                        bytes,
+                        self.call_timeout,
+                    )
+                    .await
+                    .map(|_| ())
+                },
+            )
+            .await;
+            for (index, refusal) in still {
+                tracing::warn!(
+                    node = %self.targets[index].address,
+                    code = ?refusal.code,
+                    // The node's own words: escaped and cut, since the node is another party.
+                    message = ?refusal.message.chars().take(200).collect::<String>(),
+                    object = %name,
+                    "a storage node still lacks this copy after the quorum held it"
+                );
+            }
+        }
+        decision
     }
 }
 
@@ -463,6 +553,83 @@ impl BatchStore for GrantedStore {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const LONG: Duration = Duration::from_secs(60);
+
+    // Once a quorum holds the object, a node that failed is tried again, and one that still fails is named.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_that_failed_after_the_quorum_is_tried_again_then_named() {
+        let mut answers = vec![
+            Ok(()),
+            Err(refusal(tonic::Code::Unavailable)),
+            Err(refusal(tonic::Code::Unavailable)),
+        ];
+        let calls = AtomicUsize::new(0);
+        // Node 1 answers on its second try; node 2 never does.
+        let still = retry_missing(&mut answers, 3, Duration::ZERO, LONG, |index| {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if index == 1 && n >= 1 {
+                    Ok(())
+                } else {
+                    Err(refusal(tonic::Code::Unavailable))
+                }
+            }
+        })
+        .await;
+        assert!(
+            answers[1].is_ok(),
+            "node 1 was tried again and held the copy"
+        );
+        assert_eq!(
+            still.len(),
+            1,
+            "node 2 still fails after 3 tries and is named: {still:?}"
+        );
+        assert_eq!(still[0].0, 2);
+    }
+
+    // A refusal that is final is not tried again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_final_refusal_after_the_quorum_is_not_tried_again() {
+        let mut answers = vec![Ok(()), Ok(()), Err(refusal(tonic::Code::PermissionDenied))];
+        let calls = AtomicUsize::new(0);
+        let still = retry_missing(&mut answers, 3, Duration::ZERO, LONG, |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Ok(()) }
+        })
+        .await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "a final refusal is not sent again"
+        );
+        assert_eq!(still.len(), 1);
+    }
+
+    // Nodes that hang hold the queue no longer than the bound, all together, and are still named. One that
+    // already let a whole call run out of time is not asked again.
+    #[tokio::test(start_paused = true)]
+    async fn nodes_that_hang_do_not_hold_the_queue() {
+        let mut answers = vec![
+            Ok(()),
+            Ok(()),
+            Err(refusal(tonic::Code::Unavailable)),
+            Err(refusal(tonic::Code::Unavailable)),
+            Err(refusal(tonic::Code::DeadlineExceeded)),
+        ];
+        let asked = Mutex::new(Vec::new());
+        let start = tokio::time::Instant::now();
+        let within = Duration::from_secs(3);
+        let still = retry_missing(&mut answers, 3, COPY_PAUSE, within, |index| {
+            asked.lock().unwrap().push(index);
+            std::future::pending()
+        })
+        .await;
+        assert!(start.elapsed() <= within + Duration::from_millis(10));
+        assert_eq!(still.iter().map(|s| s.0).collect::<Vec<_>>(), [2, 3, 4]);
+        assert!(!asked.lock().unwrap().contains(&4));
+    }
 
     fn refusal(code: tonic::Code) -> GrantedRefusal {
         GrantedRefusal {
