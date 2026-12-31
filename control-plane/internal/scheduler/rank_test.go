@@ -96,6 +96,18 @@ func TestRankTreatsUnknownReputationAsDefaultNotZero(t *testing.T) {
 	}
 }
 
+// A failed chain read is not a clean record: such a provider still ranks, but not under a reputation floor.
+func TestRankLeavesAnUnreadReputationOutOfAFloor(t *testing.T) {
+	requirements := &sharedv1.ResourceRequirements{Cpu: 1, RamMb: 512}
+	candidates := []Candidate{{ProviderID: "unread", AgentEndpoint: "https://a", CPUAvailableCores: 4, RAMAvailableMB: 4096, ReputationUnread: true}}
+	for floor, want := range map[float32]int{0: 1, 1: 0} {
+		constraints := &sharedv1.WorkloadConstraints{MinReputation: floor}
+		if decision := testRanker().Rank(sharedv1.WorkloadProfile_WORKLOAD_PROFILE_COMPUTE_INTENSIVE, requirements, constraints, candidates); len(decision.Ranked) != want {
+			t.Errorf("floor %v: %d ranked, want %d", floor, len(decision.Ranked), want)
+		}
+	}
+}
+
 func TestRankEnforcesMinReputationConstraint(t *testing.T) {
 	requirements := &sharedv1.ResourceRequirements{Cpu: 1, RamMb: 512}
 	constraints := &sharedv1.WorkloadConstraints{MinReputation: 700} // 0..1000 scale, see ADR note in rank.go

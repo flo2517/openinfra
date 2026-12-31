@@ -111,8 +111,19 @@ Rules:
    must come from one commit.
 2. Read the boot node's peer id from its key (`openinfra-node key inspect-node-key --file
    material/bootnode.key`), then write the chain spec with
-   `deployments/testnet/scripts/export-spec.sh` (README step 2) and record the hash it
-   prints in the operator's notes.
+   `deployments/testnet/scripts/export-spec.sh` (README step 2). The files of keys hold bare
+   hex, without the `0x` that `openinfra-node key generate` prints: the export refuses it. Then
+   check that no key everyone knows (the development accounts, the all-zero key) is in them:
+
+   ```bash
+   cd deployments/testnet/material
+   python3 ../scripts/check-no-known-keys.py chain-spec.json authorities.txt \
+     governance-members.txt allocation.txt "$TREASURY"
+   ```
+
+   It must end with status 0. Only then record the hash of the spec in the operator's notes and
+   publish it. Do not search the spec by hand instead: the runtime's own code holds two of these
+   keys as constants, which gives nobody any right, and zeros are ordinary empty fields there.
 3. Create `.env` from `.env.example` (mode 0600), fill in the passwords and
    `OPENINFRA_TESTNET_BOOTNODE=/dns4/bootnode/tcp/30333/ws/p2p/<peer id>`, then start the chain:
    `docker compose -f docker-compose.yml up -d --build --wait`. Go on only when the boot node
@@ -138,10 +149,32 @@ mailboxes. The files of `deployments/testnet/` do not start it.
    installs (`docker info` shows `overlayfs`), accepts the limit and ignores it there too. Follow
    "Disk quota" in `deployments/provider-agent.md`, and keep the log settings of section 1 in the
    same `daemon.json`. What Docker already holds is hidden by the new mount, so do this first.
-2. **Network isolation.** Run `openinfra-agent network-policy apply --watch 10` as root, as a
-   service that starts after Docker and always restarts (`Restart=always` in systemd). Loading the
-   rules once is not enough: a firewall reload can remove them, and containers that already run
-   would then reach the VM's own services.
+2. **Network isolation.** Run the watcher as a systemd unit, `/etc/systemd/system/openinfra-network-policy.service`,
+   enabled at boot, which runs `openinfra-agent network-policy apply --watch 10` as root. It loads the rules before
+   Docker starts, it does not stop when Docker does, and it never gives up:
+
+   ```ini
+   [Unit]
+   Description=OpenInfra workload network policy
+   After=nftables.service
+   Before=docker.service
+   StartLimitIntervalSec=0
+
+   [Service]
+   ExecStartPre=/usr/local/bin/openinfra-agent network-policy apply
+   ExecStart=/usr/local/bin/openinfra-agent network-policy apply --watch 10
+   Restart=always
+   RestartSec=2
+
+   [Install]
+   WantedBy=multi-user.target
+   ```
+
+   `sudo systemctl daemon-reload`, then `sudo systemctl enable --now openinfra-network-policy.service`. Root runs
+   `/usr/local/bin/openinfra-agent`, so that file belongs to root and the Agent's user cannot write to it. The Agent is started only
+   after the checks of point 5 pass. If the Agent is a unit too, give it `After=` and `Wants=` on this one. Loading
+   the rules once is not enough: a firewall reload can remove them, and containers that already run would then reach
+   the VM's own services.
 3. **State folder.** On a new chain the Agent starts with no `.openinfra-state`. If one is there
    from another chain, move it aside first.
 4. **Configuration** (`config.yaml`, `chain:`): `mailboxes` lists both local mailboxes, and
@@ -155,7 +188,12 @@ grep -Eq '^    min_price_[a-z_]+: [1-9]' config.yaml || fail 'chain.payment is m
 report=$(openinfra-agent doctor) || fail 'doctor did not run'
 grep -qx 'Network isolation: OK' <<<"$report" || fail 'network isolation is not in place'
 grep -qx 'Disk quota: OK' <<<"$report" || fail 'the disk quota is not enforced'
+systemctl is-enabled --quiet openinfra-network-policy.service || fail 'the network policy watcher is not enabled at boot'
+systemctl is-active --quiet openinfra-network-policy.service || fail 'the network policy watcher is not running'
 ```
+
+`doctor` checks the rules at that moment; the two `systemctl` lines check the watcher that keeps them loaded
+(it loads them again every 10 seconds; the Agent checks them before it starts a container, not while one runs).
 
 The `Payment:` line of `doctor` only looks at `chain_mode`: it says OK without `chain.payment`.
 The disk quota check matters most here: the Agent ignores the development waiver only when a Control
@@ -250,7 +288,8 @@ and the data services in Docker. Findings, in the order a new operator meets the
    Timing on the public runtime: voting lasts 3 hours of blocks, then the proposal waits one
    day (execution delay). Plan one day.
 6. **Fees and the new runtime.** Runtime 47 changes the fees (about 210 units free for an
-   order) and gives a new key 250 units. The real network must start on runtime 47.
+   order). Joining costs about 41 units and each order about 19 (read from the runtime code), so a
+   provider needs its bond plus fees for many orders before it earns anything. The real network must start on runtime 47.
 
 ## Commissioning on the real network (what the code says, 30 December)
 
@@ -291,8 +330,11 @@ accounts (the faucet and the bridge are in `allocation.txt`). Add one more there
 to fund other accounts, with its key off the VM. The first provider's account is funded from it
 with `controlplane-admin fund-account <account-hex> <amount>`. Do not use the bridge's or the
 faucet's key: a running service signs with it, and the two would take each other's place in
-the queue. Fund enough for the bond (`MinStake`) and the fees (about 250 units
-for a new key under runtime 47). Do this before the provider's `register_provider`.
+the queue. The first provider gets its bond (1,000 units) plus 1,000 units for fees,
+so 2,000 in all: at about 41 units to join and about 19 per order, the fees cover some 50 orders before income.
+These two figures are estimates: read the account's balance after the first order.
+A provider with no units left can neither close an order nor collect. Do this before the provider's
+`register_provider`.
 
 **Rehearsal difference, stated plainly.** The spec export refuses a node built with
 `fast-governance` (blockchain/node/src/chain_spec.rs, `refuse_test_clocks`): by design, a

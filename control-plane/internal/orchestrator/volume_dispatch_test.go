@@ -98,15 +98,13 @@ func TestDeployingDispatchPopulatesVolumesFromRealAttachedCinderVolumes(t *testi
 	}
 	workloadID := uuid.NewString()
 	const leaseID = 42
-	// Seeded directly in 'DEPLOYING' (bypassing REQUESTED/SCHEDULING/
-	// LEASE_PENDING/LEASED, none of which this test needs to exercise --
-	// migration 000004's own CHECK constraints require only provider_id
-	// and lease_id for 'DEPLOYING', not container_id) so the very next
-	// processOne call below claims it and takes the DEPLOYING branch
-	// directly.
+	// Seeded in 'LEASED' (bypassing REQUESTED/SCHEDULING/LEASE_PENDING,
+	// none of which this test needs to exercise) because a volume is
+	// attached before the deployment starts, then moved to 'DEPLOYING'
+	// below so that the next processOne call takes that branch directly.
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO workloads (workload_id, request_id, request_hash, definition, image, state, provider_id, project_id, lease_id)
-		VALUES ($1,$2,$3,$4,$5,'DEPLOYING',$6,$7,$8)`,
+		VALUES ($1,$2,$3,$4,$5,'LEASED',$6,$7,$8)`,
 		workloadID, uuid.NewString(), make([]byte, 32), definition,
 		"busybox@sha256:"+strings.Repeat("b", 64), providerID, project.ProjectID, leaseID); err != nil {
 		t.Fatal(err)
@@ -126,6 +124,9 @@ func TestDeployingDispatchPopulatesVolumesFromRealAttachedCinderVolumes(t *testi
 	}
 	if attached.State != cinder.StateInUse {
 		t.Fatalf("attached.State = %q, want %q", attached.State, cinder.StateInUse)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE workloads SET state = 'DEPLOYING' WHERE workload_id = $1`, workloadID); err != nil {
+		t.Fatal(err)
 	}
 
 	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: providerID, AgentEndpoint: "https://agent:50052", Account: make([]byte, 32), PublicKey: make([]byte, 32)}}

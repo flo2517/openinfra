@@ -215,6 +215,8 @@ func (s *Server) createPort(w http.ResponseWriter, r *http.Request) {
 		osauth.WriteError(w, http.StatusConflict, "Conflict", ErrSubnetPoolExhausted.Error())
 	case errors.Is(err, ErrSecurityGroupNotFound):
 		osauth.WriteError(w, http.StatusBadRequest, "Bad Request", "port.security_groups references a security group not owned by this project")
+	case writeCapRefusal(w, err):
+		return
 	case err != nil:
 		slog.Error("neutron: port creation failed", "error", err)
 		osauth.WriteError(w, http.StatusServiceUnavailable, "Service Unavailable", "port creation unavailable")

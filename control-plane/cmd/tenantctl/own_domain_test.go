@@ -380,6 +380,68 @@ func TestDeclareResignWithdrawRoundTripsThroughTheRealIntake(t *testing.T) {
 	}
 }
 
+// The string to remove is the one that was published, also after a key change, and only once no other lease of
+// the name uses it.
+func TestWithdrawPrintsThePublishedStringOnce(t *testing.T) {
+	r := newOwnTestRig(t)
+	var out bytes.Buffer
+	for _, lease := range []string{"7", "8"} {
+		if err := runOwnDeclare(r.args("wallet", "--name", "tenant.example.org", "--lease", lease, "--port", "8080"), &out); err != nil {
+			t.Fatalf("declare lease %s: %v\n%s", lease, err, out.String())
+		}
+	}
+	published := ownTXTPrefix + r.state(t).Names["tenant.example.org"].Leases["7"].H
+	copy(r.chain.present[:], r.rotated.PublicKey()[:32])
+	out.Reset()
+	if err := runOwnWithdraw(r.args("rotated", "--name", "tenant.example.org", "--lease", "7"), &out); err != nil {
+		t.Fatalf("withdraw lease 7: %v\n%s", err, out.String())
+	}
+	if strings.Contains(out.String(), "remove") {
+		t.Fatalf("lease 8 still uses the string:\n%s", out.String())
+	}
+	out.Reset()
+	if err := runOwnWithdraw(r.args("rotated", "--name", "tenant.example.org", "--lease", "8"), &out); err != nil {
+		t.Fatalf("withdraw lease 8: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "remove this string from the zone: "+published) {
+		t.Fatalf("the published string %s is not named:\n%s", published, out.String())
+	}
+}
+
+// Only an answer that closed the name, or found nothing, lets the entry go; a refusal that a later revision
+// cannot help does not ask for a rerun.
+func TestWithdrawKeepsTheEntryUnlessTheGatewayClosedTheName(t *testing.T) {
+	for _, c := range []struct {
+		status      int
+		reply       string
+		gone, rerun bool
+	}{
+		{http.StatusAccepted, "withdrawn\n", true, false},
+		{http.StatusAccepted, "nothing held\n", true, false},
+		{http.StatusAccepted, "", false, false},
+		{http.StatusNoContent, "", false, false},
+		{http.StatusConflict, "the revision is below the name's floor: run again with a later revision\n", false, true},
+		{http.StatusConflict, "", false, false},
+		{http.StatusServiceUnavailable, "", false, false},
+	} {
+		r := newOwnTestRig(t)
+		var out bytes.Buffer
+		if err := runOwnDeclare(r.args("wallet", "--name", "tenant.example.org", "--lease", "7", "--port", "8080"), &out); err != nil {
+			t.Fatalf("declare: %v\n%s", err, out.String())
+		}
+		r.intake.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(c.status)
+			_, _ = w.Write([]byte(c.reply))
+		})
+		out.Reset()
+		err := runOwnWithdraw(r.args("wallet", "--name", "tenant.example.org", "--lease", "7"), &out)
+		_, held := r.state(t).Names["tenant.example.org"]
+		if (err == nil) != c.gone || held == c.gone || strings.Contains(out.String(), "run the withdrawal again") != c.rerun {
+			t.Errorf("%d %q: err %v, entry held %v\n%s", c.status, c.reply, err, held, out.String())
+		}
+	}
+}
+
 // TestWithdrawWholeNameWorksFromAnotherComputer withdraws every lease of a name with only the
 // account and the name, as a customer on another computer would.
 func TestWithdrawWholeNameWorksFromAnotherComputer(t *testing.T) {

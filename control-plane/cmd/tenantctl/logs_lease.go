@@ -227,6 +227,8 @@ func runLogsLease(args []string) error {
 	if err != nil {
 		return err
 	}
+	// The listing names every copy the nodes returned; only the newest heads are downloaded (SG112).
+	listed := copies
 	copies = selectHeadCopies(copies, headReadLimit, saved)
 	contents, err := fetchCheckedContents(ctx, store, batchCopies(copies), sig.accept)
 	if err != nil {
@@ -237,11 +239,14 @@ func runLogsLease(args []string) error {
 	if streamErr != nil {
 		return streamErr
 	}
-	union := tenantlogs.Merge(listingsFromCopies(nodes, copies, unanswered))
+	union := tenantlogs.Merge(listingsFromCopies(nodes, listed, unanswered))
 	if err := reportLeaseListing(os.Stdout, *leaseID, len(nodes), union, *strict); err != nil {
 		return err
 	}
 	reasons := append(append([]string(nil), contents.incompleteReasons()...), incomplete...)
+	if sig.absent {
+		reasons = append(reasons, fmt.Sprintf("the chain has no lease %d: the record was read alone", sig.leaseID))
+	}
 	if union.Incomplete {
 		reasons = append([]string{"a node did not answer"}, reasons...)
 	}
