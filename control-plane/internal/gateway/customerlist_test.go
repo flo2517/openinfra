@@ -22,26 +22,31 @@ func filledBytes(b byte) [32]byte {
 	return out
 }
 
-// The list is read line by line: a name, an account and a commitment. A bad or missing field refuses the
-// whole read.
+// The list is read line by line: a name, an account, a commitment and an intake address. A bad or
+// missing field refuses the whole read.
 func TestTheCustomerListIsReadAndABadLineRefusesIt(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "customers.txt")
-	writeList(t, path, "# names of customers\nshop.example.test "+filled(0x0a)+" "+filled(0x1a)+" # one\n\nblog.example.test 0x"+filled(0x0b)[0:]+" "+filled(0x1b)+"\n")
+	writeList(t, path, "# names of customers\nshop.example.test "+filled(0x0a)+" "+filled(0x1a)+" 127.0.0.1:9101 # one\n\nblog.example.test 0x"+filled(0x0b)+" "+filled(0x1b)+" 127.0.0.1:9102\n")
 	list, err := ReadCustomerList(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := CustomerEntry{Account: filledBytes(0x0a), Commitment: filledBytes(0x1a)}
+	want := CustomerEntry{Account: filledBytes(0x0a), Commitment: filledBytes(0x1a), Intake: "127.0.0.1:9101"}
 	if len(list) != 2 || list["shop.example.test"] != want {
 		t.Fatalf("read %v, want two names", list)
 	}
 	for _, bad := range []string{
-		"Shop.example.test " + filled(1) + " " + filled(2),
-		"shop.example.test " + filled(1),
-		"shop.example.test " + filled(1) + " " + filled(2) + " extra",
-		"shop.example.test " + filled(1) + " " + strings.Repeat("00", 32),
-		"shop.example.test " + filled(1) + " 0a",
-		"shop.example.test " + filled(1) + " " + filled(2) + "\nshop.example.test " + filled(1) + " " + filled(2),
+		"Shop.example.test " + filled(1) + " " + filled(2) + " 127.0.0.1:9101",
+		"shop.example.test " + filled(1) + " " + filled(2),
+		"shop.example.test " + filled(1) + " " + filled(2) + " 127.0.0.1:9101 extra",
+		"shop.example.test " + filled(1) + " " + strings.Repeat("00", 32) + " 127.0.0.1:9101",
+		"shop.example.test " + filled(1) + " 0a 127.0.0.1:9101",
+		"shop.example.test " + filled(1) + " " + filled(2) + " 192.0.2.10:9101",
+		"shop.example.test " + filled(1) + " " + filled(2) + " 127.0.0.1:0",
+		"shop.example.test " + filled(1) + " " + filled(2) + " 127.0.0.1",
+		"shop.example.test " + filled(1) + " " + filled(2) + " [::1]",
+		"shop.example.test " + filled(1) + " " + filled(2) + " 127.0.0.1:9101\nshop.example.test " + filled(1) + " " + filled(2) + " 127.0.0.1:9102",
+		"shop.example.test " + filled(1) + " " + filled(2) + " 127.0.0.1:9101\nblog.example.test " + filled(3) + " " + filled(4) + " 127.0.0.1:9101",
 	} {
 		writeList(t, path, bad+"\n")
 		if _, err := ReadCustomerList(path); err == nil {
@@ -53,15 +58,32 @@ func TestTheCustomerListIsReadAndABadLineRefusesIt(t *testing.T) {
 	}
 }
 
+// An intake address that changes for a customer in force refuses the reload, and a new customer
+// with a new address is allowed.
+func TestAnIntakeAddressDoesNotMoveWithoutARestart(t *testing.T) {
+	in := CustomerList{"shop.example.test": {Account: filledBytes(1), Intake: "127.0.0.1:9101"}}
+	same := CustomerList{"shop.example.test": {Account: filledBytes(1), Intake: "127.0.0.1:9101"}, "blog.example.test": {Account: filledBytes(2), Intake: "127.0.0.1:9102"}}
+	if err := CheckIntakesUnchanged(in, same); err != nil {
+		t.Fatalf("an unchanged address with a new customer is refused: %v", err)
+	}
+	moved := CustomerList{"shop.example.test": {Account: filledBytes(1), Intake: "127.0.0.1:9199"}}
+	if err := CheckIntakesUnchanged(in, moved); err == nil {
+		t.Fatal("a moved intake address was allowed without a restart")
+	}
+	if err := CheckIntakesUnchanged(nil, moved); err != nil {
+		t.Fatalf("the first list is refused: %v", err)
+	}
+}
+
 // A list applies the names: a new name is served for its customer, a name that moves to another
 // customer closes its connection first, a name no longer listed is removed, and a name that cannot be
 // set does not stop the others.
 func TestApplyingACustomerListMovesAndRemovesNames(t *testing.T) {
 	clk := &clock{now: time.Unix(1_700_000_000, 0)}
 	l := startSNI(t, SNIConfig{})
-	a := CustomerEntry{Account: filledBytes(1), Commitment: filledBytes(11)}
-	b := CustomerEntry{Account: filledBytes(2), Commitment: filledBytes(12)}
-	bad := CustomerEntry{Account: filledBytes(9), Commitment: filledBytes(19)}
+	a := CustomerEntry{Account: filledBytes(1), Commitment: filledBytes(11), Intake: "127.0.0.1:9101"}
+	b := CustomerEntry{Account: filledBytes(2), Commitment: filledBytes(12), Intake: "127.0.0.1:9102"}
+	bad := CustomerEntry{Account: filledBytes(9), Commitment: filledBytes(19), Intake: "127.0.0.1:9109"}
 	gatewayFor := func(e CustomerEntry) (*Gateway, error) {
 		if e.Account == bad.Account {
 			return nil, errors.New("the customer has no gateway")
@@ -89,19 +111,6 @@ func TestApplyingACustomerListMovesAndRemovesNames(t *testing.T) {
 	}
 }
 
-// replaceList writes the file the way an operator should: a new file renamed over the old one, so the
-// watcher never reads a half-written file (a truncated file is an empty, valid list).
-func replaceList(t *testing.T, path, text string) {
-	t.Helper()
-	tmp := path + ".new"
-	if err := os.WriteFile(tmp, []byte(text), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // The watcher applies a changed list without a restart, and keeps the list in force when the file is
 // bad or gone.
 func TestTheCustomerListIsReadAgainWithoutARestart(t *testing.T) {
@@ -109,7 +118,7 @@ func TestTheCustomerListIsReadAgainWithoutARestart(t *testing.T) {
 	l := startSNI(t, SNIConfig{})
 	gatewayFor := func(CustomerEntry) (*Gateway, error) { return sniGateway(t, startSNIReplica(t, "w"), clk), nil }
 	path := filepath.Join(t.TempDir(), "customers.txt")
-	writeList(t, path, "shop.example.test "+filled(0x0c)+" "+filled(0x1c)+"\n")
+	writeList(t, path, "shop.example.test "+filled(0x0c)+" "+filled(0x1c)+" 127.0.0.1:9103\n")
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
@@ -127,9 +136,22 @@ func TestTheCustomerListIsReadAgainWithoutARestart(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	replaceList(t, path, "shop.example.test "+filled(0x0c)+"\n")
+	// Replace by rename: a truncated file reads as an empty, valid list and would remove the name.
+	replaceList(t, path, "shop.example.test "+filled(0x0c)+" "+filled(0x1c)+" 127.0.0.1:9199\n")
 	time.Sleep(50 * time.Millisecond)
 	if _, ok := l.ownedNames()["shop.example.test"]; !ok {
-		t.Fatal("a bad list took the name down")
+		t.Fatal("an intake address that moved took the name down")
 	}
 }
+
+// replaceList writes the file the way an operator should: a new file renamed over the old one.
+func replaceList(t *testing.T, path, text string) {
+	t.Helper()
+	tmp := path + ".new"
+	writeList(t, tmp, text)
+	if err := renameFile(tmp, path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func renameFile(from, to string) error { return os.Rename(from, to) }

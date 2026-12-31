@@ -6,23 +6,29 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
 
-// CustomerEntry is a customer: its account, and the commitment of the replica group it is served by.
+// CustomerEntry is a customer: its account, the commitment of the replica group it is served by, and
+// the loopback address its own declaration intake listens on (host and explicit port, never port 0).
 type CustomerEntry struct {
 	Account    [32]byte
 	Commitment [32]byte
+	Intake     string
 }
 
 // CustomerList maps each name served for a customer to that customer.
 type CustomerList map[string]CustomerEntry
 
 // ReadCustomerList reads the list: one line a name, the customer's account and its commitment (32
-// bytes of hex each), '#' starts a comment. A line with a missing or malformed field refuses the whole
-// list, so the caller keeps the list it has.
+// bytes of hex each), and the loopback address of its declaration intake with an explicit port. '#'
+// starts a comment. A line with a missing or malformed field refuses the whole list, and so does an
+// intake address that is not loopback, has no explicit port, or is used by two customers. The caller
+// keeps the list it has.
 func ReadCustomerList(path string) (CustomerList, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -36,7 +42,7 @@ func ReadCustomerList(path string) (CustomerList, error) {
 		fields := strings.Fields(line)
 		switch {
 		case len(fields) == 0:
-		case len(fields) == 3 && listedHostName(fields[0]):
+		case len(fields) == 4 && listedHostName(fields[0]):
 			account, err := hex32Field(fields[1])
 			if err != nil {
 				return nil, fmt.Errorf("customer list line %d: the account is not 32 non-zero bytes of hex", n)
@@ -45,12 +51,21 @@ func ReadCustomerList(path string) (CustomerList, error) {
 			if err != nil {
 				return nil, fmt.Errorf("customer list line %d: the commitment is not 32 non-zero bytes of hex", n)
 			}
+			intake, err := loopbackIntake(fields[3])
+			if err != nil {
+				return nil, fmt.Errorf("customer list line %d: the intake address: %v", n, err)
+			}
 			if _, dup := list[fields[0]]; dup {
 				return nil, fmt.Errorf("customer list line %d: the name is listed twice", n)
 			}
-			list[fields[0]] = CustomerEntry{Account: account, Commitment: commitment}
+			for other, e := range list {
+				if e.Intake == intake {
+					return nil, fmt.Errorf("customer list line %d: the intake address is used by %s too", n, other)
+				}
+			}
+			list[fields[0]] = CustomerEntry{Account: account, Commitment: commitment, Intake: intake}
 		default:
-			return nil, fmt.Errorf("customer list line %d is not a host name, an account and a commitment", n)
+			return nil, fmt.Errorf("customer list line %d is not a host name, an account, a commitment and an intake address", n)
 		}
 	}
 	if err := sc.Err(); err != nil {
@@ -130,6 +145,10 @@ func WatchCustomerList(ctx context.Context, l *SNIListener, path string, inForce
 				logf("customer list: not read, the list in force stays: %v", err)
 				continue
 			}
+			if err := CheckIntakesUnchanged(inForce, list); err != nil {
+				logf("customer list: not applied, the list in force stays: %v", err)
+				continue
+			}
 			if sameCustomerList(list, inForce) {
 				continue
 			}
@@ -147,10 +166,45 @@ func sameCustomerList(a, b CustomerList) bool {
 	if len(a) != len(b) {
 		return false
 	}
-	for n, acc := range a {
-		if other, ok := b[n]; !ok || other != acc {
+	for n, e := range a {
+		if other, ok := b[n]; !ok || other != e {
 			return false
 		}
 	}
 	return true
+}
+
+// loopbackIntake checks an intake address: a loopback IP literal, an explicit port that is not 0.
+func loopbackIntake(s string) (string, error) {
+	host, port, err := net.SplitHostPort(s)
+	if err != nil {
+		return "", errors.New("not host:port")
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return "", errors.New("not a loopback IP literal")
+	}
+	if port == "" || port == "0" {
+		return "", errors.New("the port must be explicit, not 0")
+	}
+	p, err := strconv.Atoi(port)
+	if err != nil || p < 1 || p > 65535 {
+		return "", errors.New("the port is not a number from 1 to 65535")
+	}
+	return net.JoinHostPort(ip.String(), port), nil
+}
+
+// CheckIntakesUnchanged refuses a reloaded list in which a customer that is in force has another intake
+// address. The address changes only with a restart, so no customer's declarations move without one.
+func CheckIntakesUnchanged(inForce, next CustomerList) error {
+	byAccount := map[[32]byte]string{}
+	for _, e := range inForce {
+		byAccount[e.Account] = e.Intake
+	}
+	for name, e := range next {
+		if was, ok := byAccount[e.Account]; ok && was != e.Intake {
+			return fmt.Errorf("%s: the intake address changed; it changes only with a restart", name)
+		}
+	}
+	return nil
 }
