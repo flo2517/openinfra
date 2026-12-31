@@ -3,6 +3,7 @@ package glance
 import (
 	"context"
 	"errors"
+	"github.com/openinfra/network/internal/openstackapi/createkey"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -17,16 +18,37 @@ func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
 
 func (r *PostgresRepository) CreateImage(ctx context.Context, image Image) (Image, error) {
 	image.ImageID = uuid.NewString()
-	err := r.pool.QueryRow(ctx, `
+	if err := insertImage(ctx, r.pool, &image); err != nil {
+		return Image{}, err
+	}
+	return image, nil
+}
+
+// CreateImageWithKey creates an image under an Idempotency-Key (ADR-087). A repeat with the same request returns the
+// image the first call made (replayed true) and no second row.
+func (r *PostgresRepository) CreateImageWithKey(ctx context.Context, image Image, key, requestHash string) (Image, bool, error) {
+	id, replayed, err := createkey.Run(ctx, r.pool, "glance.image", image.ProjectID, key, requestHash, uuid.NewString,
+		func(ctx context.Context, q createkey.Querier, id string) error {
+			image.ImageID = id
+			return insertImage(ctx, q, &image)
+		})
+	if err != nil {
+		return Image{}, false, err
+	}
+	if replayed {
+		stored, err := r.GetImage(ctx, id, image.ProjectID)
+		return stored, true, err
+	}
+	return image, false, nil
+}
+
+func insertImage(ctx context.Context, q createkey.Querier, image *Image) error {
+	return q.QueryRow(ctx, `
 		INSERT INTO glance_images (image_id, project_id, name, source_ref, digest_sha256, size_bytes, visibility)
 		VALUES ($1,$2,$3,$4,$5,$6,$7)
 		RETURNING created_at, updated_at`,
 		image.ImageID, image.ProjectID, image.Name, image.SourceRef, image.DigestSHA256, image.SizeBytes, image.Visibility,
 	).Scan(&image.CreatedAt, &image.UpdatedAt)
-	if err != nil {
-		return Image{}, err
-	}
-	return image, nil
 }
 
 // GetImage returns ErrNotFound unless imageID names a row projectID may
