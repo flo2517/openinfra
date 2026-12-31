@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -148,6 +149,14 @@ func snapshotRun(command string, args []string, stdout, stderr io.Writer) error 
 	if command == "prune" && keepLast < 1 {
 		return errors.New("prune needs --keep-last N with N of at least 1")
 	}
+	if command == "create" {
+		// Refused here, before anything is uploaded and paid for.
+		if _, err := os.Lstat(anchorOut); err == nil {
+			return fmt.Errorf("--anchor-out: %s already exists and may be the only pointer to an earlier snapshot; name another file", anchorOut)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("--anchor-out: %w", err)
+		}
+	}
 	keepGiven := false
 	flags.Visit(func(f *flag.Flag) {
 		if f.Name == "keep-last" {
@@ -232,7 +241,7 @@ func snapshotRun(command string, args []string, stdout, stderr io.Writer) error 
 	switch command {
 	case "create":
 		anchor, err := snapshotCreate(ctx, snapshotCreateArgs{
-			snapshotKey: snapshotKey, vault: vault, put: put, stream: stream, chainGenesis: chainGenesis,
+			snapshotKey: snapshotKey, vault: vault, put: put, remove: remove, stream: stream, chainGenesis: chainGenesis,
 		})
 		if err != nil {
 			return err
@@ -270,7 +279,7 @@ func snapshotRun(command string, args []string, stdout, stderr io.Writer) error 
 					return "", nil, err
 				}
 				anchor, err := snapshotCreate(ctx, snapshotCreateArgs{
-					snapshotKey: snapshotKey, vault: vault, put: put, stream: stream, chainGenesis: chainGenesis,
+					snapshotKey: snapshotKey, vault: vault, put: put, remove: remove, stream: stream, chainGenesis: chainGenesis,
 				})
 				if err != nil {
 					return "", nil, err
@@ -358,6 +367,7 @@ type snapshotCreateArgs struct {
 	snapshotKey  string
 	vault        *tenantsnapshot.KeyVault
 	put          tenantsnapshot.ObjectPut
+	remove       func(context.Context, string) error
 	stream       any
 	chainGenesis func(context.Context) ([32]byte, error)
 }
@@ -398,7 +408,7 @@ func snapshotCreate(ctx context.Context, a snapshotCreateArgs) (snapshotAnchor, 
 	}
 	m, err := tenantsnapshot.Create(ctx, a.vault, a.put, params, stream)
 	if err != nil {
-		return snapshotAnchor{}, err
+		return snapshotAnchor{}, forgetFailedCreate(ctx, a, err)
 	}
 	return snapshotAnchor{
 		SnapshotID:   hex.EncodeToString(params.SnapshotID[:]),
@@ -409,12 +419,66 @@ func snapshotCreate(ctx context.Context, a snapshotCreateArgs) (snapshotAnchor, 
 	}, nil
 }
 
+// failedCreateCleanup bounds the cleanup after a failed create.
+const failedCreateCleanup = 2 * time.Minute
+
+// forgetFailedCreate erases the key of a snapshot whose upload failed and
+// removes the objects that upload may have stored, so their storage deposits
+// are released. It returns the error to report, naming what is still left.
+func forgetFailedCreate(ctx context.Context, a snapshotCreateArgs, err error) error {
+	var failed *tenantsnapshot.CreateFailed
+	if !errors.As(err, &failed) {
+		return err
+	}
+	id := hex.EncodeToString(failed.SnapshotID[:])
+	// An interrupt is one way a create fails, and it has already ended ctx: the
+	// cleanup gets its own time.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failedCreateCleanup)
+	defer cancel()
+	// An object the upload never reached is not something left behind.
+	remove := func(ctx context.Context, name string) error {
+		if err := a.remove(ctx, name); !errors.Is(err, tenantobjects.ErrNoSuchObject) {
+			return err
+		}
+		return nil
+	}
+	rep, ferr := tenantsnapshot.Forget(ctx, a.vault, remove, failed.SnapshotID, failed.Chunks)
+	if ferr != nil {
+		return fmt.Errorf("%w; erasing snapshot %s also failed: %v", err, id, ferr)
+	}
+	if len(rep.ObjectsFailed) > 0 {
+		return fmt.Errorf("%w; snapshot %s: its key is erased, but these objects are not removed everywhere (`tenantctl object prune` tries again): %s",
+			err, id, strings.Join(rep.ObjectsFailed, ", "))
+	}
+	return fmt.Errorf("%w; snapshot %s: its key is erased and the objects it stored are removed (`tenantctl object prune` clears a copy a node did not confirm)", err, id)
+}
+
+// writeAnchor writes the anchor to a new file. An existing file is refused,
+// not replaced: it may be the only pointer to an earlier snapshot. The upload
+// is already done when this runs, so an error carries the whole anchor, which
+// holds no secret: without it the uploaded snapshot could not be read again.
 func writeAnchor(path string, anchor snapshotAnchor) error {
 	encoded, err := json.MarshalIndent(anchor, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(encoded, '\n'), 0o600)
+	failed := func(err error) error {
+		return fmt.Errorf("snapshot %s is uploaded, but its anchor is not written: %w\nsave this anchor to a file, it is the only pointer to the snapshot:\n%s",
+			anchor.SnapshotID, err, encoded)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return failed(err)
+	}
+	_, err = f.Write(append(encoded, '\n'))
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(path)
+		return failed(err)
+	}
+	return nil
 }
 
 // readAnchor loads an anchor file and the snapshot's DEK from the vault.

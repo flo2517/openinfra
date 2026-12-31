@@ -175,7 +175,9 @@ func loadOwnState(path, genesis, account string) (*ownState, error) {
 	return st, nil
 }
 
-// saveOwnState writes the state atomically with mode 0600: a temporary file, then a rename.
+// saveOwnState writes the state atomically with mode 0600: the file is synced
+// before the rename, and the folder after it. The state holds the salt of a
+// name already printed for the customer, so a crash must not lose it.
 func saveOwnState(path string, st *ownState) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
@@ -184,23 +186,7 @@ func saveOwnState(path string, st *ownState) error {
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".own-*.tmp")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(append(b, '\n')); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), path)
+	return writeFileDurable(path, append(b, '\n'))
 }
 
 // nextRevision is the larger of the current time and the last stored revision plus one.
