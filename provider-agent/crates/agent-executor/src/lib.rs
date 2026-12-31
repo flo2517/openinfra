@@ -16658,11 +16658,11 @@ mod tests {
     }
 
     /// SG196 against a real daemon and kernel: an order that declares no outgoing limit gets the provider's
-    /// default on its interface, and a declared one keeps its own rate.
+    /// default on its interface, and a declared one keeps its own rate. Runs in CI as root, with
+    /// OPENINFRA_TEST_DOCKER_IMAGE; without that variable it returns, and CI then fails on the missing `limit:` line.
     #[tokio::test]
-    #[ignore = "needs a Docker daemon, tc as root, and OPENINFRA_TEST_QUOTA_IMAGE"]
     async fn docker_integration_an_order_without_a_declared_limit_gets_the_default() {
-        let Ok(image) = std::env::var("OPENINFRA_TEST_QUOTA_IMAGE") else {
+        let Ok(image) = std::env::var("OPENINFRA_TEST_DOCKER_IMAGE") else {
             return;
         };
         let directory = tempfile::tempdir().expect("directory");
@@ -16720,6 +16720,7 @@ mod tests {
             rate_on(id.clone(), expected).await;
             executor.stop(&request.workload_id).await.expect("stop");
         }
+        println!("limit: no declared limit gets {default} Mbit/s, a declared 50 keeps 50");
     }
 
     /// Against a real daemon: what `never_started` reads is what Docker writes.
