@@ -431,6 +431,9 @@ volume="$(docker inspect -f '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}{
   || fail "the stop was refused (see $work/stop.txt)"
 wait_until 180 5 "the database container has stopped" bash -c "! docker ps -q --filter label=openinfra.database-name=$db_wid | grep -q ." \
   || fail "the database container is still running after its lease ended"
+# A clean stop removes the container (the volume stays): no container of this database is left, not even stopped.
+wait_until 180 5 "the database container is removed" bash -c "! docker ps -aq --filter label=openinfra.database-name=$db_wid | grep -q ." \
+  || fail "the database container is still there after its lease ended (a stopped container is not removed)"
 docker volume inspect "$volume" >/dev/null 2>&1 || fail "the kept volume is gone before its 7 days"
 
 log "7. the kept volume still holds the data"
