@@ -645,6 +645,12 @@ jobs:
           export OPENINFRA_TEST_DISK_QUOTA=unenforced
           cargo build --locked -p agent-cli
           sudo ./target/debug/agent-cli network-policy apply
+          # The owner step before this one left its daemon and its image file behind: stop the daemon, then unmount
+          # and remove its file, so this step starts from a new file system.
+          sudo kill "$(cat /run/quota-docker.pid 2>/dev/null)" 2>/dev/null || true
+          sleep 5
+          sudo umount /mnt/quota-docker 2>/dev/null || true
+          sudo rm -f /var/quota-docker.img
           sudo apt-get install -y -q xfsprogs >/dev/null
           sudo truncate -s 4G /var/quota-docker.img
           sudo mkfs.xfs -q /var/quota-docker.img
