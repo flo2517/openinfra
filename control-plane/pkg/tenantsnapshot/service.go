@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 
 	"github.com/openinfra/network/internal/compositesig"
@@ -20,6 +21,21 @@ type CreateParams struct {
 	CreatedAtBlock uint64
 	Consistency    uint8
 }
+
+// CreateFailed is the error of a Create that failed after the snapshot's key
+// was saved. Chunks is how many chunks the pass may have stored (zero when
+// nothing was sealed yet). Pass SnapshotID and Chunks to Forget.
+type CreateFailed struct {
+	SnapshotID [32]byte
+	Chunks     uint32
+	Err        error
+}
+
+func (e *CreateFailed) Error() string {
+	return fmt.Sprintf("tenantsnapshot: create %x: %v", e.SnapshotID[:4], e.Err)
+}
+
+func (e *CreateFailed) Unwrap() error { return e.Err }
 
 // Create saves the snapshot's key in the vault first, so the key exists before
 // any ciphertext does, and an ID already in the vault is refused there (the
@@ -40,14 +56,19 @@ func Create(ctx context.Context, vault *KeyVault, put ObjectPut, p CreateParams,
 	if err := vault.Save(p.SnapshotID, p.DEK); err != nil {
 		return ManifestV1{}, err
 	}
+	var sealedChunks uint32
+	failed := func(err error) error {
+		return &CreateFailed{SnapshotID: p.SnapshotID, Chunks: sealedChunks, Err: err}
+	}
 	ciphers := map[uint32][]byte{}
 	sum, err := NewSealer(p.DEK, p.SnapshotID).Seal(bytes.NewReader(stream), func(c ChunkInfo, ct []byte) error {
 		ciphers[c.Index] = append([]byte(nil), ct...)
 		return nil
 	})
 	if err != nil {
-		return ManifestV1{}, err
+		return ManifestV1{}, failed(err)
 	}
+	sealedChunks = uint32(len(sum.Chunks))
 	m := ManifestV1{
 		SnapshotID:     p.SnapshotID,
 		ChainGenesis:   p.ChainGenesis,
@@ -63,15 +84,15 @@ func Create(ctx context.Context, vault *KeyVault, put ObjectPut, p CreateParams,
 	}
 	man, err := m.Encode()
 	if err != nil {
-		return ManifestV1{}, err
+		return ManifestV1{}, failed(err)
 	}
 	sig, err := SignManifest(p.Key, p.ChainGenesis, p.SnapshotID, man)
 	if err != nil {
-		return ManifestV1{}, err
+		return ManifestV1{}, failed(err)
 	}
 	if err := UploadSnapshotPacked(ctx, put, p.SnapshotID, man, sig,
 		func(i uint32) ([]byte, error) { return ciphers[i], nil }, sum.Chunks); err != nil {
-		return ManifestV1{}, err
+		return ManifestV1{}, failed(err)
 	}
 	return m, nil
 }
