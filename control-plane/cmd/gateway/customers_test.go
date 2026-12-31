@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/openinfra/network/internal/gateway"
+	"github.com/openinfra/network/internal/pki"
 	"github.com/openinfra/network/internal/replicaroute"
 )
 
@@ -367,7 +368,7 @@ func servedBy(t *testing.T, l *gateway.SNIListener, name string, backends []net.
 	refused := make(chan struct{})
 	go func() {
 		defer close(refused)
-		_ = tls.Client(conn, &tls.Config{ServerName: name, MinVersion: tls.VersionTLS12}).Handshake()
+		_ = tls.Client(conn, &tls.Config{ServerName: name, MinVersion: tls.VersionTLS12, CurvePreferences: pki.CurvePreferences()}).Handshake()
 	}()
 	reached := make(chan int, len(backends))
 	for i, b := range backends {
