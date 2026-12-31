@@ -5872,6 +5872,9 @@ fn apply_executor_env_overrides(config: &mut AgentConfig) -> Result<()> {
     if let Some(value) = parse_env("OPENINFRA_AGENT_MAX_EGRESS_MBPS")? {
         config.executor.max_egress_mbps = value;
     }
+    if let Some(value) = parse_env("OPENINFRA_AGENT_DEFAULT_EGRESS_MBPS")? {
+        config.executor.default_egress_mbps = value;
+    }
     if let Some(value) = parse_env("OPENINFRA_AGENT_MAX_CONTAINER_DISK_MB")? {
         config.executor.max_container_disk_mb = value;
     }
