@@ -184,11 +184,11 @@ mailboxes. The files of `deployments/testnet/` do not start it.
 
    ```bash
    sudo install -d -m 0700 -o openinfra -g openinfra /srv/docker/openinfra-agent
-   [ "$(stat -c %d /srv/docker/data)" = "$(stat -c %d /srv/docker/openinfra-agent)" ] && echo 'same disk'
+   [ "$(stat -c %d "$(docker info -f '{{.DockerRootDir}}')")" = "$(stat -c %d /srv/docker/openinfra-agent)" ] && echo 'same disk'
    ```
 
-   The second command must print `same disk`. Never put the folder inside `/srv/docker/data`, which
-   is Docker's own. If the Agent is a systemd unit, give it
+   The second command must print `same disk`. Never put the folder inside Docker's own root
+   (`docker info -f '{{.DockerRootDir}}'`, which is `/srv/docker/data` on this VM). If the Agent is a systemd unit, give it
    `RequiresMountsFor=/srv/docker/openinfra-agent`.
 4. **Configuration** (`config.yaml`, `chain:`): `mailboxes` lists both local mailboxes, and
    `payment` holds the provider's prices.
