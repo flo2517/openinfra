@@ -78,6 +78,10 @@ func TestSNILoopbackLoad(t *testing.T) {
 	}
 	t.Logf("%s", fmt.Sprintf("served %d, refused %d, failed %d in %ds: %.0f served a second; latency p50 %v p99 %v",
 		ok.Load(), refused.Load(), failed.Load(), seconds, float64(ok.Load())/seconds, pct(0.50), pct(0.99)))
+	// A run that serves nothing measured nothing: fail rather than report a pass.
+	if ok.Load() == 0 {
+		t.Fatalf("no connection was served (refused %d, failed %d): the measurement is void", refused.Load(), failed.Load())
+	}
 }
 
 func envIs(key, want string) bool {
