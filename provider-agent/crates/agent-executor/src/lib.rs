@@ -24452,11 +24452,7 @@ mod tests {
         );
         // Both volumes are written as the image's user, which is how a tenant uses them: the owner change
         // (ADR-034) gives each new volume to that user before any container gets it.
-        let rows = [
-            ("/tmp", None),
-            ("/data", None),
-            ("/alertmanager", None),
-        ];
+        let rows = [("/tmp", None), ("/data", None), ("/alertmanager", None)];
         for (directory, user) in rows {
             for (megabytes, fits) in [(1, true), (64, false)] {
                 let (code, output) = run_in(
