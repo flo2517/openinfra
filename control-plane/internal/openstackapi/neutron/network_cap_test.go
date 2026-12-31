@@ -108,3 +108,50 @@ func TestAProjectWithNoQuotaRowGetsTheDefaultCap(t *testing.T) {
 		t.Fatalf("with no quota row, the default cap must refuse: got %d: %v", status, body)
 	}
 }
+
+// With no quota row there is still one lock: creates that race for the last slot of the default cap admit one.
+func TestConcurrentCreatesWithNoQuotaRowAdmitOnlyTheLast(t *testing.T) {
+	ctx, server := newTestServer(t, &fakeZoneLister{})
+	projectID := createTestProject(t, ctx, server.pool)
+	token := mintProjectScopedToken(t, ctx, server.pool, server.users, projectID)
+	if _, err := server.pool.Exec(ctx, `INSERT INTO neutron_security_groups (security_group_id, project_id, name, description)
+		SELECT gen_random_uuid(), $1, 'bulk-' || g, '' FROM generate_series(1, $2) AS g`, projectID, 499); err != nil {
+		t.Fatal(err)
+	}
+	var created atomic.Int32
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Go(func() {
+			if status, _ := doJSON(t, server.handler, "POST", "/v2.0/security-groups", token, map[string]any{"security_group": map[string]any{"name": uuid.NewString()}}); status == http.StatusCreated {
+				created.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	if created.Load() != 1 || countRows(t, server, "neutron_security_groups", projectID) != 500 {
+		t.Fatalf("%d creates passed for one free slot", created.Load())
+	}
+}
+
+// Deleting a group gives back its rules' places as well as its own.
+func TestADeletedGroupGivesBackThePlacesOfItsRules(t *testing.T) {
+	ctx, server := newTestServer(t, &fakeZoneLister{})
+	projectID := createTestProject(t, ctx, server.pool)
+	token := mintProjectScopedToken(t, ctx, server.pool, server.users, projectID)
+	setObjectCap(t, server, projectID, 2)
+	for round := range 3 {
+		status, body := doJSON(t, server.handler, "POST", "/v2.0/security-groups", token, map[string]any{"security_group": map[string]any{"name": "g"}})
+		if status != http.StatusCreated {
+			t.Fatalf("round %d: group: got %d: %v", round, status, body)
+		}
+		id := body["security_group"].(map[string]any)["id"].(string)
+		if status, body := doJSON(t, server.handler, "POST", "/v2.0/security-group-rules", token, map[string]any{"security_group_rule": map[string]any{
+			"security_group_id": id, "direction": "ingress", "protocol": "tcp", "port_range_min": 443, "port_range_max": 443, "remote_ip_prefix": "0.0.0.0/0",
+		}}); status != http.StatusCreated {
+			t.Fatalf("round %d: rule: got %d: %v", round, status, body)
+		}
+		if status, body := doJSON(t, server.handler, "DELETE", "/v2.0/security-groups/"+id, token, nil); status != http.StatusNoContent {
+			t.Fatalf("round %d: delete: got %d: %v", round, status, body)
+		}
+	}
+}
