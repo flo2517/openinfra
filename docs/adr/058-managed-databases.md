@@ -612,3 +612,17 @@ A customer should pay only for a connection that works. A named provider makes t
 - An order naming two different providers is refused before anything is paid.
 - A named provider that cannot take the order is refused before anything is paid, with its reason.
 - An order without a named provider shows the notice naming the database's provider before payment.
+
+### The later version: an optional provider in the scheduling call (Proposed, not for the version now queued)
+
+Rule 1 above, as a chain rule. The scheduling call's constraints gain one optional field, the provider's account. Unset, placement is as today. Set, the call places the workload only on that provider, and the chain refuses the call before the deposit is taken when that provider cannot take it. This is the only way a customer names a provider without skipping the refund and give-up rules, because the lease then goes through the scheduling record that those rules read.
+
+What each part needs:
+
+- **The chain (scheduling pallet).** A new optional field in the constraints, and a check at the start of the call: the named provider must be eligible and active, must have the capacity, zone and VM support the requirements ask for, and must not be the same account in a different role. The deposit and the reservation happen only after the check passes. Its own runtime version, after those queued now; it is not part of tonight's versions.
+- **tenantctl.** A `--provider` flag on the database and on each connecting container. The same provider for all of them; the notice before payment names it; a refusal from the chain is printed before anything is paid. The database's and each container's orders name the same account, checked before the first order is sent.
+- **The refund and give-up rules.** The scheduling record of a named lease is the one the existing rules read: a lease that never starts is closed with its deposit returned by the same rules as an unnamed one. No new refund rule. The named provider does not change the escrow.
+
+Tests required (for the later version): a named provider with no capacity is refused before the deposit; two named providers for one database are refused by tenantctl before payment; a named lease that never starts is closed by the existing rule.
+
+Until then, the notice before payment says which provider holds the database (rule 4 above), and tenantctl warns before payment when a connecting container would land on another provider, where it can know that before payment.
