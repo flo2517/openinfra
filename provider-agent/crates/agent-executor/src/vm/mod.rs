@@ -2163,6 +2163,13 @@ impl VmDeployRequest {
                     .to_string(),
             ));
         }
+        // The same for the port rules a tenant attached: nothing applies them to a VM, and one that
+        // runs without them is open where its tenant closed it.
+        if request.security_context.is_some() {
+            return Err(ExecutorError::InvalidRequest(
+                "security groups are not supported for VM workloads".to_string(),
+            ));
+        }
         let vm_spec = request.vm.as_ref().ok_or_else(|| {
             ExecutorError::InvalidRequest(
                 "vm spec is required for a VM-flavored DeployRequest".to_string(),
@@ -6261,6 +6268,17 @@ mod tests {
         }];
         let error = VmDeployRequest::try_from_proto(&request).expect_err("refused");
         assert!(error.to_string().contains("secrets are not supported"));
+    }
+
+    /// Even with no rule, which means that nothing may pass.
+    #[test]
+    fn a_vm_request_with_security_groups_is_refused() {
+        let mut request = proto_vm_deploy_request(&Uuid::new_v4().to_string(), "digest");
+        request.security_context = Some(agent_api::proto::PortSecurityContext::default());
+        let error = VmDeployRequest::try_from_proto(&request).expect_err("refused");
+        assert!(error
+            .to_string()
+            .contains("security groups are not supported"));
     }
 
     #[tokio::test]

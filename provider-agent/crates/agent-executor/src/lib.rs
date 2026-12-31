@@ -950,6 +950,64 @@ fn pinned_image_parts(image: &str) -> Option<(&str, &str)> {
     (well_formed && valid_image_name(name)).then_some((name, digest))
 }
 
+/// The registry `image` names, `host[:port]`, as Docker reads it: the part before the first
+/// slash, when it has a dot or a colon or is `localhost`. Otherwise it is Docker's own registry.
+fn registry_of(image: &str) -> Option<&str> {
+    let (first, _) = image.split_once('/')?;
+    (first.contains(['.', ':']) || first == "localhost").then_some(first)
+}
+
+/// Whether the operator lists `registry` as its own: `host:port`, or `host` for every port.
+fn is_listed_registry(registry: &str, listed: &str) -> bool {
+    let host = registry.split_once(':').map_or(registry, |(host, _)| host);
+    listed
+        .split(',')
+        .map(str::trim)
+        .any(|entry| !entry.is_empty() && (entry == registry || entry == host))
+}
+
+/// Docker pulls from the host's own network, so an order must not choose an address inside it.
+/// `listed` holds the registries that the operator allows there. The name is resolved again by
+/// Docker: this stops an address given in the open, not a name that changes in between, nor an
+/// address that a registry sends Docker to. The host's firewall is what stops those.
+async fn check_registry(image: &str, listed: &str) -> Result<(), ExecutorError> {
+    let Some(registry) = registry_of(image) else {
+        return Ok(());
+    };
+    if is_listed_registry(registry, listed) {
+        return Ok(());
+    }
+    let (host, port) = registry.split_once(':').unwrap_or((registry, "443"));
+    let refused = || {
+        ExecutorError::InvalidRequest("the image's registry is not at a public address".to_string())
+    };
+    let port: u16 = port.parse().map_err(|_| refused())?;
+    let addresses: Vec<_> = tokio::time::timeout(
+        REGISTRY_LOOKUP_TIMEOUT,
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .map_err(|_| "timed out".to_string())
+    .and_then(|found| found.map_err(|error| error.to_string()))
+    .map_err(|error| {
+        warn!(image, %error, "the image's registry could not be resolved");
+        ExecutorError::Engine("the image's registry could not be resolved".to_string())
+    })?
+    .collect();
+    if addresses.is_empty()
+        || addresses
+            .iter()
+            .any(|address| !agent_core::lease_endpoint_record::is_public(&address.to_string()))
+    {
+        warn!(image, ?addresses, "an image's registry is not at a public address: the pull is refused (OPENINFRA_AGENT_PRIVATE_REGISTRIES lists the ones this operator allows)");
+        return Err(refused());
+    }
+    Ok(())
+}
+
+/// The longest wait for the address of an image's registry.
+const REGISTRY_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// IL1: the longest one Docker call for a removal may take before the Agent gives up on it for now.
 const IMAGE_REMOVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// IL1: the most removals one pass asks Docker for. The rest wait for the next pass.
@@ -1622,7 +1680,18 @@ impl BollardEngine {
             Ok(_) => {}
             Err(bollard::errors::Error::DockerResponseServerError {
                 status_code: 404, ..
-            }) => self.pull_image(image).await?,
+            }) => {
+                let own_mirror = self
+                    .mirror
+                    .as_deref()
+                    .is_some_and(|mirror| pinned_mirror_parts(image, mirror).is_some());
+                if !own_mirror {
+                    let listed =
+                        std::env::var("OPENINFRA_AGENT_PRIVATE_REGISTRIES").unwrap_or_default();
+                    check_registry(image, &listed).await?;
+                }
+                self.pull_image(image).await?
+            }
             Err(error) => return Err(ExecutorError::Engine(error.to_string())),
         }
         let local = tokio::time::timeout(IMAGE_INSPECT_TIMEOUT, self.docker.inspect_image(image))
@@ -3664,19 +3733,84 @@ fn plan_volume_holders(holders: &[HolderView]) -> Result<Vec<String>, String> {
 ///
 /// Only regular files are written; symlinks and special files are left
 /// alone.
+///
+/// The names are the workload's choice, so no name may end the pass: a directory
+/// too deep to be named from `root` is moved up to it first, and an entry that
+/// fails is reported once the others are done.
 fn overwrite_directory_contents(root: &Path) -> std::io::Result<()> {
     if !root.exists() {
         return Ok(());
     }
+    let mut failure = None;
+    let mut moved = 0u64;
     let mut pending = vec![root.to_path_buf()];
-    while let Some(directory) = pending.pop() {
-        for entry in std::fs::read_dir(&directory)? {
-            let entry = entry?;
-            let file_type = entry.file_type()?;
-            if file_type.is_dir() {
-                pending.push(entry.path());
-            } else if file_type.is_file() {
-                overwrite_file(&entry.path())?;
+    while let Some(mut directory) = pending.pop() {
+        if directory.as_os_str().len() > root.as_os_str().len() + WIPE_PATH_BYTES {
+            match move_up(root, &directory, &mut moved) {
+                Ok(target) => directory = target,
+                Err(error) => {
+                    failure.get_or_insert(error);
+                    continue;
+                }
+            }
+        }
+        if let Err(error) = overwrite_entries(&directory, &mut pending, &mut failure) {
+            failure.get_or_insert(error);
+        }
+    }
+    // The caller removes the files next, and the kernel drops what it has not written yet of a removed
+    // file: without this, the zeros of the last seconds never reach the disk.
+    if let Err(error) = sync_file_system(root) {
+        failure.get_or_insert(error);
+    }
+    failure.map_or(Ok(()), Err)
+}
+
+/// Writes everything pending on `path`'s file system to its disk. One call for the whole volume: a
+/// call for each file would wait for the disk as many times as the workload has files.
+fn sync_file_system(path: &Path) -> std::io::Result<()> {
+    let directory = std::fs::File::open(path)?;
+    // SAFETY: syncfs only takes a file descriptor this function owns.
+    if unsafe { libc::syncfs(directory.as_raw_fd()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The longest path, below the volume's root, that the overwrite reads by name. The
+/// kernel takes 4096 bytes, and a name inside has up to 255.
+const WIPE_PATH_BYTES: usize = 1024;
+
+/// Moves `directory` to a free name directly under `root`.
+fn move_up(root: &Path, directory: &Path, moved: &mut u64) -> std::io::Result<std::path::PathBuf> {
+    loop {
+        let target = root.join(format!(".openinfra-wipe-{moved}"));
+        *moved += 1;
+        match std::fs::symlink_metadata(&target) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::rename(directory, &target)?;
+                return Ok(target);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Overwrites the files of one directory and adds its directories to `pending`.
+fn overwrite_entries(
+    directory: &Path,
+    pending: &mut Vec<std::path::PathBuf>,
+    failure: &mut Option<std::io::Error>,
+) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            pending.push(entry.path());
+        } else if file_type.is_file() {
+            if let Err(error) = overwrite_file(&entry.path()) {
+                failure.get_or_insert(error);
             }
         }
     }
@@ -16703,6 +16837,97 @@ mod tests {
         assert_eq!(fs::read(&target).expect("read"), b"keep me");
         // The open itself refuses a symlink, whatever the listing said.
         assert!(overwrite_file(&volume.path().join("file-link")).is_err());
+    }
+
+    #[tokio::test]
+    async fn an_image_is_not_pulled_from_an_address_inside_the_hosts_networks() {
+        let pinned = |name: &str| format!("{name}@sha256:{}", "a".repeat(64));
+        for name in [
+            "127.0.0.1:9000/a",
+            "169.254.169.254:80/a",
+            "192.168.1.1/a",
+            "10.0.0.8:5000/a/b",
+            "localhost/a",
+            "localhost:5000/a",
+            // Numbers that a resolver may read as 127.0.0.1.
+            "127.1:80/a",
+            "0:80/a",
+            "192.168.1.1:99999/a",
+        ] {
+            assert!(check_registry(&pinned(name), "").await.is_err(), "{name}");
+        }
+        for name in ["busybox", "library/busybox", "8.8.8.8/a", "8.8.8.8:5000/a"] {
+            check_registry(&pinned(name), "").await.expect(name);
+        }
+        for (listed, allowed) in [
+            ("127.0.0.1:9000", true),
+            ("10.0.0.8, 127.0.0.1", true),
+            ("127.0.0.1:900", false),
+            (" , ", false),
+        ] {
+            let outcome = check_registry(&pinned("127.0.0.1:9000/a"), listed).await;
+            assert_eq!(outcome.is_ok(), allowed, "{listed}");
+        }
+    }
+
+    /// A workload that nests directories past the longest path the kernel takes, and leaves an entry
+    /// that can't be written, doesn't keep the rest from being zeroed.
+    #[test]
+    fn overwrite_reaches_files_deeper_than_the_longest_path() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let volume = tempfile::tempdir().expect("volume");
+        // The name the overwrite would take first is the workload's already.
+        std::fs::write(volume.path().join(".openinfra-wipe-0"), b"taken").expect("write");
+        let name = std::ffi::CString::new(vec![b'd'; 200]).expect("name");
+        let mut fd = std::fs::File::open(volume.path()).expect("open");
+        let mut deepest = Vec::new();
+        for _ in 0..60 {
+            use std::os::fd::{AsRawFd as _, FromRawFd as _};
+            // SAFETY: a live directory descriptor and a NUL-terminated name; the new descriptor is owned.
+            unsafe {
+                assert_eq!(libc::mkdirat(fd.as_raw_fd(), name.as_ptr(), 0o755), 0);
+                let next = libc::openat(fd.as_raw_fd(), name.as_ptr(), libc::O_DIRECTORY);
+                assert!(next >= 0);
+                fd = std::fs::File::from_raw_fd(next);
+            }
+            let inside = format!("/proc/self/fd/{}/secret", fd.as_raw_fd());
+            std::fs::write(&inside, b"secret").expect("write");
+            deepest.push(std::fs::File::open(&inside).expect("open"));
+        }
+        assert!(60 * std::ffi::OsStr::from_bytes(name.as_bytes()).len() > 4096);
+
+        overwrite_directory_contents(volume.path()).expect("overwrite");
+        for file in deepest {
+            let mut content = [1u8; 6];
+            file.read_exact_at(&mut content, 0).expect("read");
+            assert_eq!(content, [0; 6]);
+        }
+        std::fs::remove_dir_all(volume.path()).expect("nothing is too deep to be removed");
+    }
+
+    #[test]
+    fn an_entry_that_fails_is_reported_after_the_others_are_overwritten() {
+        let volume = tempfile::tempdir().expect("volume");
+        for name in ["a", "b", "c"] {
+            std::fs::write(volume.path().join(name), b"secret").expect("write");
+        }
+        // A program that runs can't be opened for writing, by root either.
+        let program = volume.path().join("running");
+        std::fs::copy("/bin/sleep", &program).expect("copy");
+        let mut child = std::process::Command::new(&program)
+            .arg("30")
+            .spawn()
+            .expect("start");
+        let outcome = overwrite_directory_contents(volume.path());
+        child.kill().expect("kill");
+        child.wait().expect("wait");
+        assert!(outcome.is_err());
+        for name in ["a", "b", "c"] {
+            assert_eq!(
+                std::fs::read(volume.path().join(name)).expect("read"),
+                [0; 6]
+            );
+        }
     }
 
     #[test]

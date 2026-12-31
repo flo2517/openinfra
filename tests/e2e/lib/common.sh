@@ -33,6 +33,9 @@ set -a
 . "$repo_root/.env"
 set +a
 
+# Some suites serve their images from a registry on this machine, which an Agent refuses by default.
+export OPENINFRA_AGENT_PRIVATE_REGISTRIES=127.0.0.1
+
 # run_id: unique per invocation of the *dispatcher* (run.sh exports it so
 # every suite in one `make e2e` run shares it and their resource names
 # don't collide with a concurrent or previous run); a suite invoked
