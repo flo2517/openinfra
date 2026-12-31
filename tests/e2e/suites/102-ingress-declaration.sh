@@ -300,6 +300,25 @@ slots_out="$(ingress show --mailbox "$mailbox_url" --lease "$lease" --state "$te
 grep -q "$gw_account" <<<"$slots_out" || fail "show: the slot does not name the gateway: $slots_out"
 log "show: the mailbox slot holds the declaration for gateway $gw_account"
 
+# The tenant's record keeps the signed declaration of each slot, in the file form that `show --file` reads. The
+# offline check verifies that file with no chain and no mailbox, and prints its label and lease.
+decl_file="$stack_dir/declaration.json"
+python3 -I -c '
+import json, sys
+state = json.load(open(sys.argv[1]))
+for rec in state.get("slots", {}).values():
+    if rec.get("gateway", "").lower() == sys.argv[2].lower() and rec.get("declaration"):
+        with open(sys.argv[3], "w") as f:
+            json.dump(rec["declaration"], f)
+        break
+else:
+    sys.exit(1)
+' "$tenant_state" "$gw_account" "$decl_file" || fail "the tenant's record holds no declaration for gateway $gw_account"
+show_file_out="$(ingress show --file "$decl_file")" || fail "show --file refused the declaration the tenant signed: $show_file_out"
+grep -q "label:    shop" <<<"$show_file_out" && grep -q "lease:    $lease" <<<"$show_file_out" \
+  || fail "show --file printed other fields: $show_file_out"
+log "show --file: the declaration verifies offline (label shop, lease $lease)"
+
 # The Agent publishes the lease's record once the relay serves the lease (its slot read and publication
 # take up to about 40 s). Wait on that condition: the record held by the mailbox, not a fixed sleep.
 # The record route answers only a registered gateway's signed read (ADR-069 Amendment 3), so an unsigned

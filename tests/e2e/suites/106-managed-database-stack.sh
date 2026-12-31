@@ -342,6 +342,30 @@ echo "[106] the database's address moved from $db_ip_before to $db_ip_after; the
 wait_until 180 5 "the same string reads the row after the move" read_row "$customer" \
   || fail "the customer's string does not reach the database after it moved to another address"
 
+log "3c. the Agent restarts while its light client cannot reach the chain: the existing database starts again by itself once the chain is synced"
+# The Agent reads the chain through its light client. The chain node stops, the database stops, and the Agent restarts
+# with no chain to sync from. The Agent is started directly (not by restart_agent, which waits for the database to start).
+chain_node="$(service_container_id blockchain-node)"
+[[ -n "$chain_node" ]] || fail "the chain node is not running"
+docker stop "$chain_node" >/dev/null || fail "could not stop the chain node"
+docker stop "$db_container" >/dev/null || fail "could not stop the database container"
+old_agent="$(agent_pid)"
+kill "$old_agent" 2>/dev/null || true
+for _ in $(seq 1 30); do kill -0 "$old_agent" 2>/dev/null || break; sleep 1; done
+OPENINFRA_AGENT_MANAGED_DATABASES=1 launch_agent "$agent_dir" "$agent_pid_file" \
+  || fail "the host Agent did not restart while the chain was down"
+sleep 60  # the Agent's start runs with the chain down
+docker start "$chain_node" >/dev/null || fail "could not start the chain node"
+rpc_port="$(e2e_port BLOCKCHAIN_RPC_PORT 9944)"
+chain_synced() {
+  curl -sf -H 'content-type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"system_health","params":[]}' \
+    "http://127.0.0.1:$rpc_port/" | grep -q '"isSyncing":false'
+}
+wait_until 300 5 "the chain node reports it is synced again" chain_synced \
+  || fail "the chain node did not sync again"
+wait_until 300 5 "the existing database serves its row again" read_row "$customer" \
+  || fail "the existing database did not start again by itself once the chain was synced"
+
 log "4. another tenant cannot reach the database: neither by its name nor by its address"
 other_wid="$(workload_id)"
 "$tenantctl" submit --wallet "$work/other.key" --chain "$chain" --mailboxes "$mailbox_url" --image "$customer_image" \
@@ -427,6 +451,9 @@ volume="$(docker inspect -f '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}{
   || fail "the stop was refused (see $work/stop.txt)"
 wait_until 180 5 "the database container has stopped" bash -c "! docker ps -q --filter label=openinfra.database-name=$db_wid | grep -q ." \
   || fail "the database container is still running after its lease ended"
+# A clean stop removes the container (the volume stays): no container of this database is left, not even stopped.
+wait_until 180 5 "the database container is removed" bash -c "! docker ps -aq --filter label=openinfra.database-name=$db_wid | grep -q ." \
+  || fail "the database container is still there after its lease ended (a stopped container is not removed)"
 docker volume inspect "$volume" >/dev/null 2>&1 || fail "the kept volume is gone before its 7 days"
 
 log "7. the kept volume still holds the data"
