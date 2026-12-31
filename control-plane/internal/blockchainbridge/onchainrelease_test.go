@@ -110,6 +110,46 @@ func TestReleaseUnstartedLeaseThatNeverFinalizesTimesOutNamed(t *testing.T) {
 	}
 }
 
+// The account's lock is not held while a release waits for finality, and a second sweep joins the
+// transaction that can still be included instead of signing another.
+func TestReleaseUnstartedLeaseWaitsWithoutTheLockAndSubmitsOnce(t *testing.T) {
+	chain := &fakeScheduleChain{storage: map[string][]byte{}, head: 900 + deploymentTimeoutBlocks}
+	registrar := newScheduleTestRegistrar(t, chain)
+	installSchedulingRecord(chain, releaseLease, 900)
+	submitted := make(chan struct{})
+	chain.onSubmit = func(*fakeScheduleChain) { close(submitted) }
+	first := make(chan error, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go func() {
+		_, err := registrar.ReleaseUnstartedLease(ctx, releaseLease)
+		first <- err
+	}()
+	<-submitted
+
+	second, stop := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer stop()
+	if _, err := registrar.ReleaseUnstartedLease(second, releaseLease); !errors.Is(err, ErrReleaseNotFinalized) {
+		t.Fatalf("second sweep err = %v, want ErrReleaseNotFinalized", err)
+	}
+	free, done := context.WithTimeout(context.Background(), time.Second)
+	defer done()
+	if err := registrar.lock(free); err != nil {
+		t.Fatalf("the account's lock is held during the finality wait: %v", err)
+	}
+	registrar.mu.Unlock()
+
+	chain.del(ScheduledLeasesStorageKey(releaseLease))
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	chain.mu.Lock()
+	defer chain.mu.Unlock()
+	if len(chain.submitted) != 1 {
+		t.Fatalf("submitted %d transactions, want 1", len(chain.submitted))
+	}
+}
+
 // If a deployment gets confirmed between the check and the abandon, the chain
 // refuses; that surfaces as "confirmed", never as a release.
 func TestReleaseUnstartedLeaseLosingTheRaceToAConfirmationReportsConfirmed(t *testing.T) {

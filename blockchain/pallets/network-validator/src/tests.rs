@@ -3321,6 +3321,8 @@ fn an_even_committee_takes_the_mean_of_the_two_middle_scores() {
     for (held, scores, expected) in [
         (0, &[9_001u16, 9_000, 4_000, 4_000][..], 6_500),
         (5_000, &[9_000, 8_000, 4_000], 6_500),
+        // The middle pair sums to an odd 12_003: the half is rounded down.
+        (0, &[5_000, 6_001, 6_002, 8_000], 6_001),
     ] {
         new_test_ext().execute_with(|| {
             clear_recorded();

@@ -628,6 +628,20 @@ impl ChainVerifier for OperatorNodeSource {
         }
     }
 
+    async fn read_storage_many_finalized(
+        &self,
+        keys: &[Vec<u8>],
+    ) -> Result<Vec<Option<Vec<u8>>>, ChainError> {
+        let head = self.finalized_head().await?;
+        let value = self
+            .rpc(
+                "state_queryStorageAt",
+                crate::verifier::query_storage_params(keys, &head),
+            )
+            .await?;
+        crate::verifier::parse_query_storage_response(keys, &head, &value)
+    }
+
     async fn read_storage_keys_paged(
         &self,
         prefix: &[u8],

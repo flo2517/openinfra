@@ -184,6 +184,7 @@ pub async fn activate_once(
     account: &[u8; 32],
     timing: &SubmitTiming,
 ) -> Result<ActivateOutcome, ActivateError> {
+    verifier.readiness().await?;
     let (status, stake) = read_facts(verifier, account).await?;
     match decide_activate(status, stake, MIN_PROVIDER_STAKE) {
         ActivatePlan::AlreadyActive => return Ok(ActivateOutcome::AlreadyActive),

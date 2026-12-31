@@ -83,21 +83,20 @@
 //! verified finalized head, so a forged or unfinalized lease is never
 //! discoverable (suite 60's rows 1/2 carry that property end to end).
 //!
-//! **Bounds (named, fail-closed).** Each cycle enumerates at most
-//! `SCAN_MAX_PAGES × SCAN_PAGE_COUNT` keys per map; a chain whose lease set
-//! exceeds the bound truncates the scan LOUDLY (warn, transition-throttled)
-//! -- an undiscovered lease is never deployed or abandoned (fail closed),
-//! and the verified push path still works. The watcher is stateless across
-//! restarts by design (J5's discipline: no new sled state): a restart
-//! re-discovers from the chain and dedupes against the durable records.
+//! **Bounds (ADR-044 Amendment 12).** Each lease the chain placed is read once,
+//! by its number, from the last one read. Only this Agent's leases that are not
+//! over are read again. The leases created without the chain's placement are
+//! found by walking the `Leases` map, one page per pass. What was read is saved
+//! per chain ([`LeaseIndex`]), so a restart goes on from there. Each part of a
+//! pass has a time limit, and the next pass goes on where this one stopped.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent_core::local_state::{LocalState, LocalStateError, WorkloadPhase};
+use agent_core::local_state::{LeaseIndex, LocalState, LocalStateError, WorkloadPhase};
 use async_trait::async_trait;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::abandon::AbandonSubmitter;
 use crate::codec::{self, LeaseState, SchedulingRecord};
@@ -112,13 +111,21 @@ use crate::verifier::{ChainError, ChainVerifier};
 /// design -- slice 1's contract), and identical semantics on both sources.
 const WATCH_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
-/// Keys per `state_getKeysPaged` call (the node-side page bound).
+/// Leases read with one request, and keys of the `Leases` map read per pass.
 const SCAN_PAGE_COUNT: u32 = 256;
 
-/// Pages per map per cycle: the bounded-scan ceiling (16 × 256 = 4096 keys).
-/// A lease set larger than this truncates the scan loudly -- fail closed
-/// (module doc's Bounds paragraph).
-const SCAN_MAX_PAGES: usize = 16;
+/// The most leases, on average, in one slice of the `Leases` map.
+const SLICE_LEASES: u64 = 4_096;
+
+/// The longest a pass reads leases it has not seen yet. The request being
+/// answered when it is over is finished first.
+const NEW_LEASES_LIMIT: Duration = Duration::from_secs(10);
+/// The longest a pass takes over this Agent's open leases, mailboxes included.
+/// The lease being handled when it is over is finished first.
+const OPEN_LEASES_LIMIT: Duration = Duration::from_secs(20);
+/// Leases of the map walk remembered as needing nothing more. Beyond that they
+/// are read again at each turn of the walk.
+const MAP_SETTLED_LIMIT: usize = 65_536;
 
 /// ADR-038's `DeploymentTimeout` in blocks, mirroring the runtime constant
 /// (blockchain/runtime/src/lib.rs:331, `DeploymentTimeout: u32 = 4096`). The
@@ -129,14 +136,55 @@ const SCAN_MAX_PAGES: usize = 16;
 /// runtime until its config moves), never silently.
 pub const DEPLOYMENT_TIMEOUT_BLOCKS: u32 = 4096;
 
-/// Abandon enqueues per lease per process lifetime. The submitter's own
-/// bounded attempts (3 per enqueue) already bound submissions; this bounds
-/// the watcher's RE-enqueue loop so a persistently-refused abandonment
-/// (e.g. a confirmation landed in a way the effect re-read missed) cannot
-/// spin forever. Recovery: a restart re-discovers the lease (the record is
-/// still on chain) and resumes -- the same recovery shape the confirmation
-/// flow's restart rescan gives.
-const ABANDON_ENQUEUE_LIMIT: u32 = 3;
+/// Abandonments of one lease that follow each other without a wait. The
+/// submitter bounds the submissions of each (3).
+const ABANDON_TRIES_AT_ONCE: u32 = 3;
+/// The wait after them (ten minutes), doubled after each further try: one that
+/// is refused for good must not spend the account's fees, and one refused for
+/// want of fees lands once the account is funded.
+const ABANDON_FIRST_WAIT_BLOCKS: u64 = 200;
+/// The longest wait between two abandonments of a lease (six hours).
+const ABANDON_MAX_WAIT_BLOCKS: u64 = 7_200;
+
+/// The slice of the `Leases` map that the walk is in: a key prefix with about
+/// [`SLICE_LEASES`] leases or fewer. To answer one page, the light client fetches
+/// every key under the prefix it is given, so the prefix must not be the whole map
+/// of a chain with many leases. The keys start with a hash, so the slices are even.
+fn map_slice(cursor: Option<&[u8]>, placed: u64) -> Vec<u8> {
+    let map = codec::leases_map_prefix();
+    let mut slice = map.to_vec();
+    let mut leases = placed;
+    while leases > SLICE_LEASES {
+        let next = cursor.and_then(|cursor| cursor.get(slice.len()));
+        slice.push(next.copied().unwrap_or(0));
+        leases /= 256;
+    }
+    slice
+}
+
+/// The slice after this one, `None` after the last.
+fn slice_after(mut slice: Vec<u8>) -> Option<Vec<u8>> {
+    while slice.len() > codec::leases_map_prefix().len() {
+        match slice.pop()? {
+            u8::MAX => {}
+            byte => {
+                slice.push(byte + 1);
+                return Some(slice);
+            }
+        }
+    }
+    None
+}
+
+/// What the chain holds for a lease number it gave out.
+enum Placement {
+    Record(Result<SchedulingRecord, codec::CodecError>),
+    /// The lease without its record: released, or read at an older head than the
+    /// lease itself ([`PullWatcher::was_released`] tells the two apart).
+    Unplaced(Result<codec::Lease, codec::CodecError>),
+    /// Neither is there yet at the head that was read.
+    NotThere,
+}
 
 /// One scan cycle's observable actions (tests + the run loop's logging).
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -159,9 +207,9 @@ pub struct ScanOutcome {
     /// lease, hook refusal): the lease stays tracked until the timeout
     /// abandons it.
     pub delivery_refused: usize,
-    /// The enumeration hit the page bound on at least one map (incomplete
-    /// discovery -- logged loudly, never silent).
-    pub truncated: bool,
+    /// Something is left for the next pass, at the same finalized head too: a
+    /// time limit was reached, or a read failed.
+    pub behind: bool,
 }
 
 impl ScanOutcome {
@@ -180,6 +228,16 @@ struct WatcherState {
     /// PQ13: the scheduled lease the last pass handled; the next pass starts after it, so the same
     /// leases are not always first in line for a deploy task.
     last_scheduled_served: Option<u64>,
+    /// The first open lease the last pass had no time for: the next one starts there.
+    resume_at: Option<u64>,
+    /// What was read of this chain's leases, as saved. `None`: not loaded yet.
+    index: Option<LeaseIndex>,
+    /// Leases of the map walk that need nothing more: over, or another provider's.
+    map_settled: HashSet<u64>,
+    /// The lease whose delivery the pass is asking for now.
+    delivering: Option<u64>,
+    /// Leases whose delivery ended in a panic: not asked for again. The deployment timeout still abandons them.
+    not_delivered: HashSet<u64>,
     /// Lease id to the next restart of its kept container.
     restarts: HashMap<u64, RestartBackoff>,
     /// The finalized block number of the last completed scan.
@@ -215,14 +273,10 @@ struct WatcherState {
     /// at any candidate. Without this line a missing delivery was silent: a
     /// 404 at every locator, or no candidate at all, looked like nothing.
     delivery_pending: HashSet<u64>,
-    /// Successful abandon enqueues per lease (capped at
-    /// [`ABANDON_ENQUEUE_LIMIT`]).
-    abandon_enqueues: HashMap<u64, u32>,
-    /// Leases whose abandonment attempts are exhausted (logged once).
-    abandon_exhausted: HashSet<u64>,
-    /// The truncation flag's last value (None/false = complete); drives the
-    /// transition-throttled truncation warning.
-    truncated: bool,
+    /// Abandonments queued per lease, and the block from which the next may be.
+    abandon_tries: HashMap<u64, (u32, u64)>,
+    /// The finalized height went back below the last one scanned, and the log says so.
+    height_went_back: bool,
 }
 
 /// The first wait after a restart attempt, doubled after each further one.
@@ -360,7 +414,7 @@ impl PullWatcher {
             actions,
             state: Mutex::new(WatcherState::default()),
         };
-        tokio::spawn(async move { watcher.run().await })
+        tokio::spawn(Arc::new(watcher).run())
     }
 
     /// True when `TerminalLeaseBlocks[lease_id]` is set at the finalized head
@@ -396,6 +450,11 @@ impl PullWatcher {
         let Some(stop) = self.actions.as_ref() else {
             return Ok(0);
         };
+        // As for a scan: a lease is only read at a fresh head of a runtime this
+        // Agent was built for.
+        if self.verifier.readiness().await.is_err() {
+            return Ok(0);
+        }
         let records = self
             .local_state
             .chain_workloads()
@@ -523,10 +582,8 @@ impl PullWatcher {
                             ),
                         }
                     }
-                    let mut stopped_record = record.clone();
-                    stopped_record.phase = WorkloadPhase::Stopped;
                     // The other leases that ended must not wait for this write.
-                    if let Err(error) = self.local_state.store_workload(&stopped_record) {
+                    if let Err(error) = self.local_state.note_stopped(&record.workload_id) {
                         warn!(
                             lease_id,
                             workload_id = %record.workload_id,
@@ -563,14 +620,31 @@ impl PullWatcher {
     /// The watch loop: poll at the block cadence, scan on every new
     /// finalized head, log every cycle's actions. A failed cycle is logged
     /// and retried -- never fatal, never silent.
-    async fn run(self) {
+    ///
+    /// The scan and the sweep that stops finished workloads have a loop each, so
+    /// a long scan delays no stop. Each pass runs in a task of its own: a panic
+    /// ends neither loop. The lease whose delivery panicked is not delivered
+    /// again by this process.
+    async fn run(self: Arc<Self>) {
         info!(
             "pull watcher started (chain_mode = pull): watching finalized ScheduledLeases + \
              Leases for leases naming this Agent's account (ADR-044 §4)"
         );
+        tokio::join!(self.scan_loop(), self.stop_loop());
+    }
+
+    async fn scan_loop(self: &Arc<Self>) {
         loop {
             tokio::time::sleep(WATCH_POLL_INTERVAL).await;
-            match self.scan_once().await {
+            let watcher = Arc::clone(self);
+            let scan = tokio::spawn(async move { watcher.scan_once().await }).await;
+            match scan.unwrap_or_else(|error| {
+                let mut state = self.lock_state();
+                let lease_id = state.delivering.take();
+                state.not_delivered.extend(lease_id);
+                error!(?lease_id, %error, "pull watcher: a scan ended in a panic; its lease is not delivered again");
+                Ok(ScanOutcome::default())
+            }) {
                 Ok(outcome) if !outcome.is_quiet() => {
                     info!(
                         scheduled_seen = outcome.scheduled_seen,
@@ -580,7 +654,7 @@ impl PullWatcher {
                         abandon_enqueued = outcome.abandon_enqueued,
                         specs_delivered = outcome.specs_delivered,
                         delivery_refused = outcome.delivery_refused,
-                        truncated = outcome.truncated,
+                        behind = outcome.behind,
                         "pull watcher: scan cycle complete"
                     );
                 }
@@ -592,8 +666,21 @@ impl PullWatcher {
                     );
                 }
             }
-            if let Err(error) = self.stop_finished_leases().await {
-                warn!(%error, "pull watcher: terminal-lease sweep failed; retrying next cycle");
+        }
+    }
+
+    async fn stop_loop(self: &Arc<Self>) {
+        loop {
+            tokio::time::sleep(WATCH_POLL_INTERVAL).await;
+            let watcher = Arc::clone(self);
+            match tokio::spawn(async move { watcher.stop_finished_leases().await }).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    warn!(%error, "pull watcher: terminal-lease sweep failed; retrying next cycle");
+                }
+                Err(error) => {
+                    error!(%error, "pull watcher: a terminal-lease sweep ended in a panic; retrying next cycle");
+                }
             }
         }
     }
@@ -643,121 +730,346 @@ impl PullWatcher {
             finalized_hash = %format!("0x{}", hex::encode(head.hash)),
             "pull watcher: scan at the finalized head"
         );
-        if head.number <= self.lock_state().last_scanned {
-            return Ok(outcome);
-        }
-        self.sweep_kept_layers().await;
-
-        // -- Bounded enumeration of both maps (awaits; no state lock held).
-        let (scheduled_keys, scheduled_truncated) =
-            enumerate_map(&*self.verifier, &codec::scheduled_leases_map_prefix()).await?;
-        let (lease_keys, leases_truncated) =
-            enumerate_map(&*self.verifier, &codec::leases_map_prefix()).await?;
-        outcome.truncated = scheduled_truncated || leases_truncated;
-
-        // -- The on-chain scheduling path: ScheduledLeases records (the
-        // WorkloadScheduled event's storage equivalent). `handled` collects
-        // every lease id with a scheduled record: schedule_workload creates
-        // the ScheduledLeases record AND the Leases entry atomically, so an
-        // on-chain-scheduled lease appears in BOTH maps -- the off-chain
-        // loop below must skip them (they belong to the scheduled path,
-        // processed here; double-processing would log/act twice for one
-        // lease).
-        let mut handled: HashSet<u64> = HashSet::new();
-        // PQ13: the pass starts after the last lease it served, so a lease that waits for a task
-        // slot is not passed over by the same leases every time.
-        let mut ordered: Vec<(u64, Vec<u8>)> = Vec::with_capacity(scheduled_keys.len());
-        for key in &scheduled_keys {
-            match codec::lease_id_from_map_key(key) {
-                Ok(lease_id) => ordered.push((lease_id, key.clone())),
-                // A malformed key is refused in the loop below, with its own log line.
-                Err(_) => ordered.push((u64::MAX, key.clone())),
-            }
-        }
-        ordered.sort_by_key(|(lease_id, _)| *lease_id);
-        let last_served = self.lock_state().last_scheduled_served;
-        let start = last_served.map_or(0, |last| ordered.partition_point(|(id, _)| *id <= last));
-        ordered.rotate_left(start);
-        let rotated: Vec<Vec<u8>> = ordered.into_iter().map(|(_, key)| key).collect();
-        for key in &rotated {
-            let lease_id = match codec::lease_id_from_map_key(key) {
-                Ok(lease_id) => lease_id,
-                Err(error) => {
-                    // A malformed key under the map prefix is a decode
-                    // refusal for THAT key -- loud, never fatal to the cycle.
-                    warn!(
-                        key = %hex::encode(key),
-                        %error,
-                        "pull watcher: skipping a malformed ScheduledLeases key"
-                    );
-                    continue;
-                }
-            };
-            let record = match self.verifier.read_scheduled(lease_id).await? {
-                Some(record) => record,
-                // Removed between enumeration and read (an abandonment
-                // landed): nothing to do.
-                None => continue,
-            };
-            handled.insert(lease_id);
-            if record.provider != self.account {
-                continue;
-            }
-            outcome.scheduled_seen += 1;
-            self.process_scheduled(lease_id, &record, head.number, &mut outcome)
-                .await?;
-        }
-
-        // -- The off-chain path: Leases entries (ADR-044 §4's clause) --
-        // leases with a ScheduledLeases record belong to the on-chain path
-        // and are skipped (see `handled` above).
-        for key in &lease_keys {
-            let lease_id = match codec::lease_id_from_map_key(key) {
-                Ok(lease_id) => lease_id,
-                Err(error) => {
-                    warn!(
-                        key = %hex::encode(key),
-                        %error,
-                        "pull watcher: skipping a malformed Leases key"
-                    );
-                    continue;
-                }
-            };
-            if handled.contains(&lease_id) {
-                continue;
-            }
-            let lease = match self.verifier.read_lease(lease_id).await? {
-                Some(lease) => lease,
-                None => continue,
-            };
-            if lease.provider != self.account {
-                continue;
-            }
-            outcome.leases_seen += 1;
-            self.process_offchain(lease_id, &lease, head.number, &mut outcome);
-        }
-
-        // -- Truncation logging (transition-throttled) + the scan mark.
         {
             let mut state = self.lock_state();
-            if outcome.truncated {
-                if !state.truncated {
-                    state.truncated = true;
+            if head.number <= state.last_scanned {
+                if head.number < state.last_scanned && !state.height_went_back {
+                    state.height_went_back = true;
                     warn!(
-                        max_keys = SCAN_MAX_PAGES * SCAN_PAGE_COUNT as usize,
-                        "pull watcher: discovery scan TRUNCATED -- the chain's lease set exceeds \
-                         this Agent's bounded scan; discovery is incomplete. Fail closed: an \
-                         undiscovered lease is never deployed or abandoned, and the verified \
-                         push path still works. Raise the bounds or accept the gap."
+                        finalized = head.number,
+                        last_scanned = state.last_scanned,
+                        "pull watcher: the finalized height went back; no lease is read until it \
+                         passes the last one read (if the chain started over, restart the Agent)"
                     );
                 }
-            } else if state.truncated {
-                state.truncated = false;
-                info!("pull watcher: discovery scan complete again (no truncation)");
+                return Ok(outcome);
             }
-            state.last_scanned = head.number;
+            state.height_went_back = false;
+        }
+        self.sweep_kept_layers(head.number).await;
+
+        let genesis = self.verifier.signing_genesis_hash().await?;
+        let mut index = self.lease_index(&genesis);
+
+        // -- The on-chain scheduling path: `ScheduledLeases` records (the
+        // WorkloadScheduled event's storage equivalent), new ones first.
+        match self.read_new_leases(&mut index).await {
+            Ok(caught_up) => outcome.behind |= !caught_up,
+            Err(error) => {
+                warn!(%error, next = index.next_unread, "pull watcher: new leases could not be read; retrying next cycle");
+                outcome.behind = true;
+            }
+        }
+        // Saved before anything is done with them.
+        self.keep_lease_index(&genesis, &index);
+        self.serve_open_leases(&mut index, head.number, &mut outcome)
+            .await;
+
+        // -- The off-chain path: the other `Leases` entries (ADR-044 §4's clause).
+        if let Err(error) = self
+            .walk_lease_map(&mut index, head.number, &mut outcome)
+            .await
+        {
+            warn!(%error, "pull watcher: the lease map could not be read; retrying next cycle");
+            outcome.behind = true;
+        }
+        self.keep_lease_index(&genesis, &index);
+        if !outcome.behind {
+            self.lock_state().last_scanned = head.number;
         }
         Ok(outcome)
+    }
+
+    /// What was read of this chain's leases. Nothing, or something unreadable,
+    /// means reading them all again, which is only slower.
+    fn lease_index(&self, genesis: &[u8; 32]) -> LeaseIndex {
+        if let Some(index) = &self.lock_state().index {
+            return index.clone();
+        }
+        let index = self
+            .local_state
+            .lease_index(genesis)
+            .unwrap_or_else(|error| {
+                warn!(%error, "pull watcher: the saved lease index could not be read; reading every lease again");
+                None
+            })
+            .unwrap_or(LeaseIndex {
+                next_unread: codec::LEASE_ID_SPACE_BASE,
+                ..LeaseIndex::default()
+            });
+        self.lock_state().index = Some(index.clone());
+        index
+    }
+
+    /// Saves what changed. If the write fails, this process still remembers it
+    /// and only a restart reads those leases again.
+    fn keep_lease_index(&self, genesis: &[u8; 32], index: &LeaseIndex) {
+        if self.lock_state().index.as_ref() == Some(index) {
+            return;
+        }
+        if let Err(error) = self.local_state.store_lease_index(genesis, index) {
+            warn!(%error, "pull watcher: the lease index could not be saved");
+        }
+        self.lock_state().index = Some(index.clone());
+    }
+
+    /// Reads the leases the chain placed since the last pass, by number, and
+    /// adds this Agent's to the open ones. A lease's provider never changes, so
+    /// another's is never read again. Returns whether all of them were read.
+    async fn read_new_leases(&self, index: &mut LeaseIndex) -> Result<bool, ChainError> {
+        let next = self.verifier.read_next_lease_id().await?;
+        if next < index.next_unread && index.next_unread > codec::LEASE_ID_SPACE_BASE {
+            warn!(
+                next,
+                last_read = index.next_unread,
+                "pull watcher: the chain has fewer leases than were read before (it started over, \
+                 or this node is behind); reading them all again"
+            );
+            index.next_unread = codec::LEASE_ID_SPACE_BASE;
+            index.open.clear();
+            self.lock_state().map_settled.clear();
+        }
+        let started = tokio::time::Instant::now();
+        while index.next_unread < next {
+            if started.elapsed() >= NEW_LEASES_LIMIT {
+                return Ok(false);
+            }
+            let batch: Vec<u64> = (index.next_unread..next)
+                .take(SCAN_PAGE_COUNT as usize)
+                .collect();
+            let records = self.read_placements(&batch).await?;
+            for (lease_id, placement) in batch.into_iter().zip(records) {
+                match placement {
+                    // This read saw an older head than the one before.
+                    Placement::NotThere => return Ok(false),
+                    Placement::Record(Ok(record)) if record.provider != self.account => {}
+                    Placement::Unplaced(Ok(lease)) if lease.provider != self.account => {}
+                    // The open leases tell whether one of ours was released. One that can't
+                    // be decoded doesn't hide the next ones: it is tried again there too.
+                    Placement::Record(_) | Placement::Unplaced(_) => {
+                        index.open.insert(lease_id);
+                    }
+                }
+                index.next_unread = lease_id + 1;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether a lease with no `ScheduledLeases` record had one: it was abandoned
+    /// or cancelled. The runtime then ends the lease: it is completed, or its `end`
+    /// moves to that block. One that still runs was read at an older head than its
+    /// record.
+    fn was_released(&self, lease: &codec::Lease, head_number: u64) -> bool {
+        lease.provider != self.account
+            || matches!(lease.state, LeaseState::Completed | LeaseState::Expired)
+            || head_number >= u64::from(lease.end)
+    }
+
+    /// The placements of these leases, in their order. For those without a record,
+    /// the record and the lease are read again together, at one head.
+    async fn read_placements(&self, lease_ids: &[u64]) -> Result<Vec<Placement>, ChainError> {
+        let keys: Vec<Vec<u8>> = lease_ids
+            .iter()
+            .map(|id| codec::scheduled_leases_storage_key(*id))
+            .collect();
+        let records = self.verifier.read_storage_many_finalized(&keys).await?;
+        let absent: Vec<Vec<u8>> = lease_ids
+            .iter()
+            .zip(&records)
+            .filter(|(_, record)| record.is_none())
+            .flat_map(|(id, _)| {
+                [
+                    codec::scheduled_leases_storage_key(*id),
+                    codec::leases_storage_key(*id),
+                ]
+            })
+            .collect();
+        let mut again = if absent.is_empty() {
+            Vec::new()
+        } else {
+            self.verifier.read_storage_many_finalized(&absent).await?
+        }
+        .into_iter();
+        Ok(records
+            .into_iter()
+            .map(|record| {
+                let (record, lease) = match record {
+                    Some(record) => (Some(record), None),
+                    None => (again.next().flatten(), again.next().flatten()),
+                };
+                match (record, lease) {
+                    (Some(bytes), _) => Placement::Record(SchedulingRecord::decode(&bytes)),
+                    (None, Some(bytes)) => Placement::Unplaced(codec::Lease::decode(&bytes)),
+                    (None, None) => Placement::NotThere,
+                }
+            })
+            .collect())
+    }
+
+    /// Handles this Agent's open leases until the time limit, and drops those
+    /// that are over. An error on one of them passes over that one only.
+    async fn serve_open_leases(
+        &self,
+        index: &mut LeaseIndex,
+        head_number: u64,
+        outcome: &mut ScanOutcome,
+    ) {
+        // PQ13: the pass starts after the last lease it served, so a lease that waits for a task
+        // slot is not passed over by the same leases every time.
+        let mut ordered: Vec<u64> = index.open.iter().copied().collect();
+        let start = {
+            let mut state = self.lock_state();
+            match (state.resume_at.take(), state.last_scheduled_served) {
+                (Some(resume), _) => ordered.partition_point(|id| *id < resume),
+                (None, Some(last)) => ordered.partition_point(|id| *id <= last),
+                (None, None) => 0,
+            }
+        };
+        ordered.rotate_left(start);
+        let started = tokio::time::Instant::now();
+        for (position, lease_id) in ordered.into_iter().enumerate() {
+            if position > 0 && started.elapsed() >= OPEN_LEASES_LIMIT {
+                self.lock_state().resume_at = Some(lease_id);
+                outcome.behind = true;
+                return;
+            }
+            match self.serve_open_lease(lease_id, head_number, outcome).await {
+                Ok(true) => {
+                    index.open.remove(&lease_id);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    warn!(lease_id, %error, "pull watcher: a lease could not be read; retrying next cycle");
+                    outcome.behind = true;
+                }
+            }
+        }
+    }
+
+    /// Returns whether the lease is over for the watcher: no later pass has
+    /// anything to do for it.
+    async fn serve_open_lease(
+        &self,
+        lease_id: u64,
+        head_number: u64,
+        outcome: &mut ScanOutcome,
+    ) -> Result<bool, ChainError> {
+        let record = match self.read_placements(&[lease_id]).await?.pop() {
+            Some(Placement::Record(record)) => record.map_err(ChainError::Decode)?,
+            Some(Placement::Unplaced(lease)) => {
+                return Ok(self.was_released(&lease.map_err(ChainError::Decode)?, head_number));
+            }
+            Some(Placement::NotThere) | None => return Ok(false),
+        };
+        if record.provider != self.account {
+            return Ok(true);
+        }
+        outcome.scheduled_seen += 1;
+        let lease = self.verifier.read_lease(lease_id).await?;
+        self.process_scheduled(lease_id, &record, lease.as_ref(), head_number, outcome)
+            .await?;
+        let deploying = self
+            .delivery
+            .as_ref()
+            .is_some_and(|delivery| delivery.is_deploying(lease_id));
+        let Some(lease) = lease.filter(|_| !deploying) else {
+            return Ok(false);
+        };
+        match lease.state {
+            LeaseState::Completed | LeaseState::Expired => Ok(true),
+            // Past its end, only an abandonment is left, and a confirmed lease has none.
+            _ if head_number >= u64::from(lease.end) => {
+                Ok(self.verifier.read_confirmation(lease_id).await? != 0)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// One page of the `Leases` map, for the leases created without the chain's
+    /// placement: their numbers follow no order. The walk starts over at the
+    /// map's end. It goes through the map slice by slice ([`map_slice`]).
+    async fn walk_lease_map(
+        &self,
+        index: &mut LeaseIndex,
+        head_number: u64,
+        outcome: &mut ScanOutcome,
+    ) -> Result<(), ChainError> {
+        let placed = index.next_unread.saturating_sub(codec::LEASE_ID_SPACE_BASE);
+        let slice = map_slice(index.map_cursor.as_deref(), placed);
+        let start = index
+            .map_cursor
+            .as_deref()
+            .filter(|cursor| cursor.len() > slice.len());
+        let mut page = self
+            .verifier
+            .read_storage_keys_paged(&slice, SCAN_PAGE_COUNT, start)
+            .await?;
+        let slice_is_done = page.len() < SCAN_PAGE_COUNT as usize;
+        // Sources differ on whether the start key is included.
+        if let Some(start) = start {
+            page.retain(|key| key.as_slice() > start);
+        }
+        let mut lease_ids = Vec::with_capacity(page.len());
+        for key in &page {
+            match codec::lease_id_from_map_key(key) {
+                // From this number on, the chain placed it: it is read by its number.
+                Ok(lease_id) if lease_id >= codec::LEASE_ID_SPACE_BASE => {}
+                Ok(lease_id) => {
+                    if !self.lock_state().map_settled.contains(&lease_id) {
+                        lease_ids.push(lease_id);
+                    }
+                }
+                // A malformed key is refused alone, never fatal to the cycle.
+                Err(error) => warn!(
+                    key = %hex::encode(key),
+                    %error,
+                    "pull watcher: skipping a malformed Leases key"
+                ),
+            }
+        }
+        if !lease_ids.is_empty() {
+            let keys: Vec<Vec<u8>> = lease_ids
+                .iter()
+                .map(|id| codec::leases_storage_key(*id))
+                .collect();
+            let values = self.verifier.read_storage_many_finalized(&keys).await?;
+            for (lease_id, value) in lease_ids.into_iter().zip(values) {
+                match value.as_deref().map(codec::Lease::decode) {
+                    Some(Ok(lease)) => self.walk_one(lease_id, &lease, head_number, outcome),
+                    // Read again at the walk's next turn.
+                    Some(Err(error)) => {
+                        warn!(lease_id, %error, "pull watcher: a lease could not be decoded");
+                    }
+                    None => {}
+                }
+            }
+        }
+        index.map_cursor = if slice_is_done {
+            slice_after(slice)
+        } else {
+            page.pop()
+        };
+        Ok(())
+    }
+
+    fn walk_one(
+        &self,
+        lease_id: u64,
+        lease: &codec::Lease,
+        head_number: u64,
+        outcome: &mut ScanOutcome,
+    ) {
+        let ours = lease.provider == self.account;
+        if ours {
+            outcome.leases_seen += 1;
+            self.process_offchain(lease_id, lease, head_number, outcome);
+        }
+        let over = matches!(lease.state, LeaseState::Completed | LeaseState::Expired);
+        let mut state = self.lock_state();
+        if (!ours || over) && state.map_settled.len() < MAP_SETTLED_LIMIT {
+            state.map_settled.insert(lease_id);
+        }
     }
 
     /// One discovered on-chain-scheduled lease (a `ScheduledLeases` record
@@ -767,6 +1079,7 @@ impl PullWatcher {
         &self,
         lease_id: u64,
         record: &SchedulingRecord,
+        lease: Option<&codec::Lease>,
         head_number: u64,
         outcome: &mut ScanOutcome,
     ) -> Result<(), ChainError> {
@@ -788,8 +1101,8 @@ impl PullWatcher {
         // The record may be of another chain that numbered its leases alike.
         let mut local = self.local_record_state(lease_id);
         if local == LocalRecordState::Present {
-            if let Some(lease) = self.verifier.read_lease(lease_id).await? {
-                self.compare_with_lease(lease_id, &lease);
+            if let Some(lease) = lease {
+                self.compare_with_lease(lease_id, lease);
                 local = self.local_record_state(lease_id);
             }
         }
@@ -843,8 +1156,7 @@ impl PullWatcher {
         // write set does not extend to them -- and skipping them keeps the
         // terminal hook's release and abandon's release from ever
         // double-dipping on the same lease.
-        let lease = self.verifier.read_lease(lease_id).await?;
-        let lease_state = match &lease {
+        let lease_state = match lease {
             Some(lease) => lease.state,
             None => {
                 // A ScheduledLeases record without a Leases entry: state
@@ -885,7 +1197,7 @@ impl PullWatcher {
             // the chain already released (and the runtime would refuse the
             // confirmation of an abandoned lease: its ScheduledLeases
             // record is gone).
-            self.maybe_enqueue_abandon(lease_id, outcome);
+            self.maybe_enqueue_abandon(lease_id, head_number, outcome);
             return Ok(());
         }
 
@@ -900,18 +1212,23 @@ impl PullWatcher {
         // Nothing new starts while a change of chain waits for the operator:
         // `chain_records` says so in the log.
         // The same for an order the account can't pay to the end (Amendment 11).
-        let takes_work = match self.local_state.check_new_order(&lease_id.to_string()) {
-            Ok(()) => true,
-            Err(error @ LocalStateError::NotEnoughForFees(_)) => {
-                if self.mark_once(&WatcherSetsRef::DeliveryRefused, lease_id) {
-                    warn!(lease_id, %error, "pull watcher: order not taken");
+        let refused_here = self.lock_state().not_delivered.contains(&lease_id);
+        let takes_work = !refused_here
+            && match self.local_state.check_new_order(&lease_id.to_string()) {
+                Ok(()) => true,
+                Err(error @ LocalStateError::NotEnoughForFees(_)) => {
+                    if self.mark_once(&WatcherSetsRef::DeliveryRefused, lease_id) {
+                        warn!(lease_id, %error, "pull watcher: order not taken");
+                    }
+                    false
                 }
-                false
-            }
-            Err(_) => false,
-        };
+                Err(_) => false,
+            };
         if let Some(delivery) = self.delivery.as_ref().filter(|_| takes_work) {
-            match delivery.try_deliver(lease_id).await {
+            self.lock_state().delivering = Some(lease_id);
+            let delivered = delivery.try_deliver(lease_id).await;
+            self.lock_state().delivering = None;
+            match delivered {
                 Ok(DeliveryOutcome::Handed) => {
                     // PQ4: the deploy runs in its own task; the lease is settled when that task ends.
                     // PQ19: only a hand-off moves the scan's start. A lease that waits for a slot
@@ -1174,13 +1491,17 @@ impl PullWatcher {
     /// IL7b: a lease whose layers the delivery kept, and that ended without a ScheduledLeases
     /// record this watcher saw (cancelled by its tenant, or abandoned by someone else), gives them
     /// back. Only a lease that is gone or completed or expired counts: a disputed one stays reserved.
-    async fn sweep_kept_layers(&self) {
+    async fn sweep_kept_layers(&self, head_number: u64) {
         let Some(delivery) = self.delivery.clone() else {
             return;
         };
         for lease_id in delivery.kept_leases().await {
             let ended = match self.verifier.read_lease(lease_id).await {
                 Ok(None) => true,
+                // A lease ended before it started stays Created, and its `end` moves to that block.
+                Ok(Some(lease)) if lease.state == LeaseState::Created => {
+                    head_number >= u64::from(lease.end)
+                }
                 Ok(Some(lease)) => {
                     matches!(lease.state, LeaseState::Completed | LeaseState::Expired)
                 }
@@ -1199,42 +1520,38 @@ impl PullWatcher {
         }
     }
 
-    /// The fail-closed enqueue (ADR-044 §4): bounded per lease per process
-    /// lifetime (module doc's [`ABANDON_ENQUEUE_LIMIT`]); recovery is a
-    /// restart's re-discovery.
-    fn maybe_enqueue_abandon(&self, lease_id: u64, outcome: &mut ScanOutcome) {
+    /// Queues the abandonment of a lease past its deployment timeout, again and
+    /// again until the chain shows it, with a growing wait after the first tries.
+    fn maybe_enqueue_abandon(&self, lease_id: u64, head_number: u64, outcome: &mut ScanOutcome) {
         let mut state = self.lock_state();
-        let attempts = state.abandon_enqueues.entry(lease_id).or_insert(0);
-        if *attempts >= ABANDON_ENQUEUE_LIMIT {
-            if state.abandon_exhausted.insert(lease_id) {
-                warn!(
-                    lease_id,
-                    limit = ABANDON_ENQUEUE_LIMIT,
-                    "pull watcher: abandonment attempts exhausted for this lease in this \
-                     process lifetime; a restart's re-discovery resumes it (the lease stays \
-                     unconfirmed and its capacity stays reserved until one lands)"
-                );
-            }
+        let (tries, not_before) = state.abandon_tries.entry(lease_id).or_default();
+        // The submitter's single-flight dedupe: false = already in flight
+        // (the worker owns it; the next cycle re-checks).
+        if head_number < *not_before || !self.abandon.enqueue(lease_id) {
             return;
         }
-        // The submitter's single-flight dedupe: false = already in flight
-        // (the worker owns it; no wasted count, the next cycle re-checks).
-        if self.abandon.enqueue(lease_id) {
-            *attempts += 1;
-            outcome.abandon_enqueued += 1;
-            // IL7: past the timeout nothing deploys this lease, so what the delivery kept for it
-            // is given back now (the handler checks that no workload record holds it).
-            if let Some(delivery) = self.delivery.clone() {
-                tokio::spawn(async move { delivery.abandoned(lease_id).await });
-            }
-            info!(
-                lease_id,
-                attempt = *attempts,
-                "pull watcher: no spec by DeploymentTimeout -- failing closed: abandoning the \
-                 lease to release its capacity (reusing the permissionless \
-                 abandon_unstarted_lease path, ADR-044 §2/§4)"
-            );
+        *tries += 1;
+        let wait = match tries.checked_sub(ABANDON_TRIES_AT_ONCE) {
+            None => 0,
+            Some(waits) => ABANDON_FIRST_WAIT_BLOCKS
+                .saturating_mul(1 << waits.min(16))
+                .min(ABANDON_MAX_WAIT_BLOCKS),
+        };
+        *not_before = head_number + wait;
+        outcome.abandon_enqueued += 1;
+        // IL7: past the timeout nothing deploys this lease, so what the delivery kept for it
+        // is given back now (the handler checks that no workload record holds it).
+        if let Some(delivery) = self.delivery.clone() {
+            tokio::spawn(async move { delivery.abandoned(lease_id).await });
         }
+        info!(
+            lease_id,
+            attempt = *tries,
+            next_try_in_blocks = wait,
+            "pull watcher: no spec by DeploymentTimeout -- failing closed: abandoning the \
+             lease to release its capacity (reusing the permissionless \
+             abandon_unstarted_lease path, ADR-044 §2/§4)"
+        );
     }
 
     fn compare_with_lease(&self, lease_id: u64, lease: &codec::Lease) {
@@ -1309,46 +1626,18 @@ enum WatcherSetsRef {
     DeliveryPending,
 }
 
-/// Enumerates every key under a map prefix, bounded by
-/// [`SCAN_MAX_PAGES`] pages of [`SCAN_PAGE_COUNT`] keys. Returns
-/// `(keys, truncated)`. Pagination is robust to the node's `start_key`
-/// semantics (inclusive or exclusive): any key at or before the previous
-/// page's last key is dropped, so the walk never double-counts or skips.
-async fn enumerate_map(
-    verifier: &dyn ChainVerifier,
-    prefix: &[u8; 32],
-) -> Result<(Vec<Vec<u8>>, bool), ChainError> {
-    let mut keys: Vec<Vec<u8>> = Vec::new();
-    let mut start: Option<Vec<u8>> = None;
-    for _page in 0..SCAN_MAX_PAGES {
-        let page = verifier
-            .read_storage_keys_paged(prefix, SCAN_PAGE_COUNT, start.as_deref())
-            .await?;
-        let raw_len = page.len();
-        let mut page = page;
-        if let Some(last) = start.as_ref() {
-            page.retain(|key| key.as_slice() > last.as_slice());
-        }
-        if page.is_empty() {
-            return Ok((keys, false));
-        }
-        start = page.last().cloned();
-        keys.extend(page);
-        if raw_len < SCAN_PAGE_COUNT as usize {
-            // The node returned fewer than a full page: the map is exhausted.
-            return Ok((keys, false));
-        }
-    }
-    // The page bound was hit with full pages: the scan is incomplete.
-    Ok((keys, true))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::codec::{Lease, SchedulingRecord};
     use crate::testutil::TestChain;
     use agent_core::identity::{Ed25519IdentityManager, IdentityManager};
+
+    /// The first numbers the chain gives to the leases it places.
+    const PLACED: u64 = codec::LEASE_ID_SPACE_BASE;
+    const LEASE_7: u64 = PLACED + 7;
+    const LEASE_8: u64 = PLACED + 8;
+    const LEASE_42: u64 = PLACED + 42;
 
     fn test_identity(seed_byte: u8) -> (Arc<dyn IdentityManager>, [u8; 32], tempfile::TempDir) {
         let seed = [seed_byte; 32];
@@ -1500,8 +1789,9 @@ mod tests {
         // DeploymentTimeout and unconfirmed: exactly the shape this Agent
         // would abandon if its own lease -- so a provider-filter leak would
         // submit an abandonment for it.
-        fx.chain.with_scheduled(42, &scheduled_record(other, 90));
-        fx.chain.with_lease(42, &active_lease(other));
+        fx.chain
+            .with_scheduled(LEASE_42, &scheduled_record(other, 90));
+        fx.chain.with_lease(LEASE_42, &active_lease(other));
         fx.chain.finalized_number.store(
             90 + u64::from(DEPLOYMENT_TIMEOUT_BLOCKS),
             std::sync::atomic::Ordering::SeqCst,
@@ -1576,12 +1866,11 @@ mod tests {
         );
         // An on-chain-scheduled variant: same dedupe (no abandonment even
         // past the timeout -- the lease is deployed).
+        let fx = fixture(0x45);
+        reserve_local(&fx.local_state, "workload-42", LEASE_42);
         fx.chain
-            .finalized_number
-            .store(101, std::sync::atomic::Ordering::SeqCst);
-        fx.chain
-            .with_scheduled(42, &scheduled_record(fx.account, 90));
-        fx.chain.with_lease(42, &active_lease(fx.account));
+            .with_scheduled(LEASE_42, &scheduled_record(fx.account, 90));
+        fx.chain.with_lease(LEASE_42, &active_lease(fx.account));
         // Far past the DeploymentTimeout: the fail-closed path would fire
         // on an undeployed lease -- the dedupe must still win.
         fx.chain.finalized_number.store(
@@ -1601,8 +1890,8 @@ mod tests {
         // An on-chain-scheduled lease (ScheduledLeases record + live lease),
         // scheduled at block 90, unconfirmed, no spec, no local record.
         fx.chain
-            .with_scheduled(7, &scheduled_record(fx.account, 90));
-        fx.chain.with_lease(7, &active_lease(fx.account));
+            .with_scheduled(LEASE_7, &scheduled_record(fx.account, 90));
+        fx.chain.with_lease(LEASE_7, &active_lease(fx.account));
 
         // Before the DeploymentTimeout elapses: awaiting spec, NO abandonment.
         let outcome = fx.watcher.scan_once().await.expect("scan");
@@ -1626,30 +1915,33 @@ mod tests {
         }
         assert_eq!(
             fx.chain.submitted_calls()[0],
-            crate::abandon::abandon_unstarted_lease_call(7)
+            crate::abandon::abandon_unstarted_lease_call(LEASE_7)
         );
     }
 
     #[tokio::test]
-    async fn abandonment_is_bounded_per_lease_per_process_lifetime() {
+    async fn an_abandonment_that_does_not_land_is_tried_again_after_a_growing_wait() {
         let fx = fixture(0x66);
         fx.chain
-            .with_scheduled(7, &scheduled_record(fx.account, 90));
-        fx.chain.with_lease(7, &active_lease(fx.account));
+            .with_scheduled(LEASE_7, &scheduled_record(fx.account, 90));
+        fx.chain.with_lease(LEASE_7, &active_lease(fx.account));
 
-        // The submitter never lands the effect (the mock does not simulate
-        // acceptance): each cycle re-enqueues until the bound, then stops.
-        // The head must ADVANCE each cycle -- the watcher scans only on a
-        // new finalized block (finalized-only, no re-scan of the same head).
-        let mut total = 0;
-        let mut head = 90 + u64::from(DEPLOYMENT_TIMEOUT_BLOCKS);
-        for _cycle in 0..(ABANDON_ENQUEUE_LIMIT + 2) {
-            head += 1;
+        // The effect never lands on this chain. A pass runs only at a new head.
+        let first = 91 + u64::from(DEPLOYMENT_TIMEOUT_BLOCKS);
+        for (after, tried) in [
+            (0, 1),
+            (1, 1),
+            (2, 1),
+            (3, 0),
+            (201, 0),
+            (202, 1),
+            (601, 0),
+            (602, 1),
+        ] {
             fx.chain
                 .finalized_number
-                .store(head, std::sync::atomic::Ordering::SeqCst);
-            // Drain the previous enqueue so the next cycle's enqueue is not
-            // deduped by the in-flight set.
+                .store(first + after, std::sync::atomic::Ordering::SeqCst);
+            // The queue is empty again, so only the wait can hold the next one back.
             for _ in 0..300 {
                 if fx.abandon.pending() == 0 {
                     break;
@@ -1657,12 +1949,49 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             let outcome = fx.watcher.scan_once().await.expect("scan");
-            total += outcome.abandon_enqueued;
+            assert_eq!(outcome.abandon_enqueued, tried, "{after} blocks later");
         }
-        assert_eq!(
-            total as u32, ABANDON_ENQUEUE_LIMIT,
-            "the watcher stops re-enqueueing at the bound"
-        );
+    }
+
+    /// A view that isn't fresh, or a runtime this Agent wasn't built for, stops nothing.
+    #[tokio::test]
+    async fn no_workload_is_stopped_on_a_view_that_is_not_ready() {
+        let fx = fixture(0x3b);
+        reserve_local(&fx.local_state, "w-42", 42);
+        let mut ended = active_lease(fx.account);
+        ended.state = LeaseState::Completed;
+        fx.chain.with_lease(42, &ended);
+        let stop = Arc::new(RecordingStop::default());
+        let watcher = PullWatcher {
+            actions: Some(Arc::clone(&stop) as Arc<dyn LeaseActions>),
+            ..fx.watcher
+        };
+        for (not_ready, stopped) in [(true, 0), (false, 1)] {
+            fx.chain
+                .not_ready
+                .store(not_ready, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(
+                watcher.stop_finished_leases().await.expect("sweep"),
+                stopped
+            );
+        }
+    }
+
+    /// The log says once that the height went back, and the next higher head is read.
+    #[tokio::test]
+    async fn a_height_that_goes_back_is_noticed_until_it_rises_again() {
+        let fx = fixture(0x3c);
+        for (height, noticed) in [(100, false), (90, true), (100, true), (101, false)] {
+            fx.chain
+                .finalized_number
+                .store(height, std::sync::atomic::Ordering::SeqCst);
+            fx.watcher.scan_once().await.expect("scan");
+            assert_eq!(
+                fx.watcher.lock_state().height_went_back,
+                noticed,
+                "{height}"
+            );
+        }
     }
 
     #[derive(Default)]
@@ -1732,7 +2061,7 @@ mod tests {
         tenant: [u8; 32],
         commitment: Option<[u8; 32]>,
     ) -> (Fixture, Arc<RecordingStop>) {
-        reserve_local(&fx.local_state, workload_id, 7);
+        reserve_local(&fx.local_state, workload_id, LEASE_7);
         let mut record = fx.local_state.workload(workload_id).expect("record");
         record.phase = WorkloadPhase::Failed;
         record.tenant = Some(tenant);
@@ -1746,7 +2075,7 @@ mod tests {
             });
         fx.local_state.store_workload(&record).expect("store");
         fx.chain
-            .with_scheduled(7, &scheduled_record(fx.account, 90));
+            .with_scheduled(LEASE_7, &scheduled_record(fx.account, 90));
         let actions = Arc::new(RecordingStop::default());
         let mut fx = fx;
         fx.watcher.actions = Some(Arc::clone(&actions) as Arc<dyn LeaseActions>);
@@ -1764,7 +2093,9 @@ mod tests {
     async fn a_failed_workload_of_a_confirmed_lease_is_restarted_with_growing_waits() {
         let fx = fixture(0x51);
         let lease = active_lease(fx.account);
-        fx.chain.with_lease(7, &lease).with_confirmation(7, 95);
+        fx.chain
+            .with_lease(LEASE_7, &lease)
+            .with_confirmation(LEASE_7, 95);
         let (fx, actions) = failed_workload(fx, lease.consumer, Some(lease.resource_hash));
         let attempts = || actions.restarted.lock().unwrap().len();
 
@@ -1782,7 +2113,9 @@ mod tests {
     async fn a_failed_database_is_not_restarted_by_the_pull_watcher() {
         let fx = fixture(0x51);
         let lease = active_lease(fx.account);
-        fx.chain.with_lease(7, &lease).with_confirmation(7, 95);
+        fx.chain
+            .with_lease(LEASE_7, &lease)
+            .with_confirmation(LEASE_7, 95);
         let (fx, actions) = failed_workload_named(
             fx,
             "pgdb-00000000-0000-4000-8000-000000000007",
@@ -1794,7 +2127,9 @@ mod tests {
 
         // The same record under an ordinary name is restarted at the same block: the refusal is the name.
         let fx = fixture(0x51);
-        fx.chain.with_lease(7, &lease).with_confirmation(7, 95);
+        fx.chain
+            .with_lease(LEASE_7, &lease)
+            .with_confirmation(LEASE_7, 95);
         let (fx, actions) = failed_workload_named(
             fx,
             "00000000-0000-4000-8000-000000000007",
@@ -1810,7 +2145,9 @@ mod tests {
         for (steady, next_wait) in [(RESTART_STEADY_BLOCKS - 1, 40), (RESTART_STEADY_BLOCKS, 5)] {
             let fx = fixture(0x51);
             let lease = active_lease(fx.account);
-            fx.chain.with_lease(7, &lease).with_confirmation(7, 95);
+            fx.chain
+                .with_lease(LEASE_7, &lease)
+                .with_confirmation(LEASE_7, 95);
             let (fx, actions) = failed_workload(fx, lease.consumer, Some(lease.resource_hash));
             let attempts = || actions.restarted.lock().unwrap().len();
             let set_phase = |phase| {
@@ -1874,8 +2211,8 @@ mod tests {
             let mut lease = active_lease(fx.account);
             change(&mut lease);
             fx.chain
-                .with_lease(7, &lease)
-                .with_confirmation(7, confirmation);
+                .with_lease(LEASE_7, &lease)
+                .with_confirmation(LEASE_7, confirmation);
             let (fx, actions) = failed_workload(fx, tenant, commitment);
 
             scan_at(&fx, 100).await;
@@ -2321,9 +2658,9 @@ mod tests {
         // to release; disputed leases stay reserved. Abandoning either would
         // double-dip the release paths.
         for (lease_id, state) in [
-            (7u64, LeaseState::Completed),
-            (8, LeaseState::Expired),
-            (9, LeaseState::Disputed),
+            (LEASE_7, LeaseState::Completed),
+            (LEASE_8, LeaseState::Expired),
+            (LEASE_42, LeaseState::Disputed),
         ] {
             let fx = fixture(0x77);
             fx.chain
@@ -2354,9 +2691,9 @@ mod tests {
         // not even try (and logs check 4's lost-state class).
         let fx = fixture(0x88);
         fx.chain
-            .with_scheduled(7, &scheduled_record(fx.account, 90));
-        fx.chain.with_lease(7, &active_lease(fx.account));
-        fx.chain.with_confirmation(7, 95);
+            .with_scheduled(LEASE_7, &scheduled_record(fx.account, 90));
+        fx.chain.with_lease(LEASE_7, &active_lease(fx.account));
+        fx.chain.with_confirmation(LEASE_7, 95);
         fx.chain.finalized_number.store(
             90 + u64::from(DEPLOYMENT_TIMEOUT_BLOCKS),
             std::sync::atomic::Ordering::SeqCst,
@@ -2384,29 +2721,7 @@ mod tests {
         assert_eq!(fx.chain.submission_count(), 0);
     }
 
-    // --- enumeration bounds --------------------------------------------------
-
-    #[tokio::test]
-    async fn a_lease_set_larger_than_the_bound_truncates_loudly_not_silently() {
-        let fx = fixture(0xaa);
-        // More leases than SCAN_MAX_PAGES × SCAN_PAGE_COUNT keys: the scan
-        // truncates (flagged), and the leases within the bound are still
-        // processed -- fail closed, never silently incomplete.
-        let total = SCAN_MAX_PAGES as u64 * SCAN_PAGE_COUNT as u64 + 5;
-        for i in 0..total {
-            fx.chain.with_lease(i, &active_lease(fx.account));
-        }
-        let outcome = fx.watcher.scan_once().await.expect("scan");
-        assert!(outcome.truncated, "the truncation must be flagged");
-        assert!(
-            outcome.leases_seen > 0,
-            "the bounded prefix is still processed"
-        );
-        assert!(
-            (outcome.leases_seen + outcome.deduped) < total as usize,
-            "the scan did not silently cover everything"
-        );
-    }
+    // --- the walk of the lease map ------------------------------------------
 
     #[tokio::test]
     async fn malformed_keys_are_skipped_loudly_not_fatal() {
@@ -2428,54 +2743,390 @@ mod tests {
         );
     }
 
-    // --- the enumeration helper --------------------------------------------
+    // --- leases read by their number (ADR-044 Amendment 12) ------------------
 
-    #[tokio::test]
-    async fn enumerate_map_pages_and_stops_at_exhaustion() {
-        let chain = TestChain::new();
-        // 300 keys under the prefix: two pages of 256 -> the second page is
-        // partial -> exhausted, not truncated.
-        for i in 0..300u64 {
-            chain
-                .storage
-                .lock()
-                .unwrap()
-                .insert(codec::leases_storage_key(i), vec![0u8; 1]);
-        }
-        let (keys, truncated) = enumerate_map(&chain, &codec::leases_map_prefix())
-            .await
-            .expect("enumerate");
-        assert!(!truncated);
-        assert_eq!(keys.len(), 300, "every key is collected exactly once");
-        let mut sorted = keys.clone();
-        sorted.sort();
-        assert_eq!(keys, sorted, "keys arrive in ascending order");
-        // No duplicates across the page boundary.
-        let mut unique = keys.clone();
-        unique.dedup();
-        assert_eq!(unique.len(), keys.len());
+    const OTHER: [u8; 32] = [0x99; 32];
+
+    /// Places a lease of `provider` on the chain.
+    fn place(chain: &TestChain, lease_id: u64, provider: [u8; 32]) {
+        chain.with_scheduled(lease_id, &scheduled_record(provider, 90));
+        chain.with_lease(lease_id, &active_lease(provider));
     }
 
-    #[tokio::test]
-    async fn enumerate_map_respects_the_start_key_pagination() {
-        let chain = TestChain::new();
-        for i in 0..10u64 {
-            chain
-                .storage
-                .lock()
-                .unwrap()
-                .insert(codec::leases_storage_key(i), vec![0u8; 1]);
+    /// How often this lease's scheduling record was read since the last call.
+    fn records_read(chain: &TestChain) -> HashMap<u64, usize> {
+        let mut count = HashMap::new();
+        for key in chain.reads.lock().unwrap().drain(..) {
+            if key.starts_with(&codec::scheduled_leases_map_prefix()) {
+                *count
+                    .entry(codec::lease_id_from_map_key(&key).expect("lease key"))
+                    .or_default() += 1;
+            }
         }
-        let (all, _) = enumerate_map(&chain, &codec::leases_map_prefix())
-            .await
-            .expect("enumerate");
-        // Resume after the 4th key: the walk continues, never repeats.
-        let resumed = chain
-            .read_storage_keys_paged(&codec::leases_map_prefix(), SCAN_PAGE_COUNT, Some(&all[3]))
-            .await
-            .expect("paged");
-        assert!(resumed.iter().all(|key| key.as_slice() > all[3].as_slice()));
-        assert_eq!(resumed.len(), all.len() - 4);
+        count
+    }
+
+    fn open_leases(watcher: &PullWatcher) -> Vec<u64> {
+        let state = watcher.lock_state();
+        state
+            .index
+            .iter()
+            .flat_map(|index| index.open.clone())
+            .collect()
+    }
+
+    /// The same Agent after a restart: a new watcher on the same local state.
+    fn restarted(fx: &Fixture) -> PullWatcher {
+        PullWatcher {
+            verifier: Arc::clone(&fx.chain) as Arc<dyn ChainVerifier>,
+            account: fx.account,
+            local_state: Arc::clone(&fx.local_state),
+            abandon: Arc::clone(&fx.abandon),
+            delivery: None,
+            actions: None,
+            state: Mutex::new(WatcherState::default()),
+        }
+    }
+
+    fn next_block(chain: &TestChain) {
+        chain
+            .finalized_number
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The numbers and the first value are the runtime's.
+    #[test]
+    fn the_lease_numbers_match_the_pallet_source() {
+        let read = |relative: &str| {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
+            std::fs::read_to_string(&path).expect("pallet source")
+        };
+        let scheduling = read("../../../blockchain/pallets/scheduling/src/lib.rs");
+        assert!(scheduling
+            .contains("pub type NextLeaseId<T: Config> = StorageValue<_, u64, ValueQuery>;"));
+        assert!(scheduling.contains(
+            "pub const LEASE_ID_SPACE_BASE: u64 = pallet_openinfra_lease::RESERVED_ID_BASE;"
+        ));
+        let lease = read("../../../blockchain/pallets/lease/src/lib.rs");
+        assert!(lease.contains("pub const RESERVED_ID_BASE: u64 = 1u64 << 32;"));
+        assert_eq!(codec::LEASE_ID_SPACE_BASE, 1u64 << 32);
+    }
+
+    /// 5,000 leases, three of them ours, the last one included: all are found, and another
+    /// provider's is read once, also across a restart.
+    #[tokio::test]
+    async fn every_lease_of_a_long_list_is_found_and_the_others_are_read_once() {
+        let fx = fixture(0x31);
+        let ours = [PLACED, PLACED + 2_500, PLACED + 4_999];
+        for lease_id in PLACED..PLACED + 5_000 {
+            place(&fx.chain, lease_id, OTHER);
+        }
+        for lease_id in ours {
+            place(&fx.chain, lease_id, fx.account);
+        }
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!((outcome.scheduled_seen, outcome.behind), (3, false));
+        assert_eq!(open_leases(&fx.watcher), ours);
+        assert_eq!(records_read(&fx.chain).len(), 5_000);
+        let requests = fx
+            .chain
+            .grouped_reads
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            requests,
+            5_000usize.div_ceil(256) + ours.len(),
+            "256 leases a request, and one request for each of ours"
+        );
+
+        next_block(&fx.chain);
+        fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(records_read(&fx.chain).len(), 3, "only ours are read again");
+
+        let watcher = restarted(&fx);
+        place(&fx.chain, PLACED + 5_000, OTHER);
+        place(&fx.chain, PLACED + 5_001, fx.account);
+        next_block(&fx.chain);
+        let outcome = watcher.scan_once().await.expect("scan");
+        assert_eq!(outcome.scheduled_seen, 4);
+        assert_eq!(
+            records_read(&fx.chain).len(),
+            5,
+            "ours and the two new ones, not the list"
+        );
+    }
+
+    /// The lease numbers never stop at a lease whose records are gone, but they do stop at one that is
+    /// not there yet at the head that was read.
+    #[tokio::test]
+    async fn a_released_lease_is_passed_over_and_one_not_there_yet_is_waited_for() {
+        let fx = fixture(0x32);
+        for lease_id in [LEASE_7, LEASE_8, LEASE_42] {
+            place(&fx.chain, lease_id, fx.account);
+        }
+        // Cancelled by its customer: the scheduling record is gone, and the lease stays with its
+        // end at that block.
+        fx.chain.abandon_lands(LEASE_7);
+        let mut cancelled = active_lease(fx.account);
+        (cancelled.state, cancelled.end) = (LeaseState::Created, 95);
+        fx.chain.with_lease(LEASE_7, &cancelled);
+        // An older head: the next number is known, this lease isn't.
+        let hidden: Vec<_> = [
+            codec::scheduled_leases_storage_key(LEASE_8),
+            codec::leases_storage_key(LEASE_8),
+        ]
+        .into_iter()
+        .map(|key| {
+            let value = fx.chain.storage.lock().unwrap().remove(&key);
+            (key, value.expect("stored"))
+        })
+        .collect();
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert!(outcome.behind);
+        assert_eq!(outcome.scheduled_seen, 0);
+
+        // The same finalized head number: a pass that is behind goes on without a new block.
+        fx.chain.storage.lock().unwrap().extend(hidden);
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert!(!outcome.behind);
+        assert_eq!(open_leases(&fx.watcher), [LEASE_8, LEASE_42]);
+    }
+
+    /// The scheduling record was read at an older head than the lease: the lease still runs, so it is
+    /// neither passed over nor dropped.
+    #[tokio::test]
+    async fn a_running_lease_whose_record_is_not_seen_yet_is_kept() {
+        let fx = fixture(0x39);
+        place(&fx.chain, LEASE_7, fx.account);
+        let key = codec::scheduled_leases_storage_key(LEASE_7);
+        let record = fx.chain.storage.lock().unwrap().remove(&key);
+        fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(open_leases(&fx.watcher), [LEASE_7]);
+
+        fx.chain
+            .storage
+            .lock()
+            .unwrap()
+            .insert(key, record.expect("stored"));
+        next_block(&fx.chain);
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(outcome.scheduled_seen, 1);
+        assert_eq!(open_leases(&fx.watcher), [LEASE_7]);
+    }
+
+    /// Fewer leases than were read: the chain started over, so everything is read again.
+    #[tokio::test]
+    async fn a_chain_that_started_over_is_read_from_its_first_lease() {
+        let fx = fixture(0x33);
+        place(&fx.chain, LEASE_42, fx.account);
+        fx.watcher.scan_once().await.expect("scan");
+        fx.chain.storage.lock().unwrap().clear();
+        place(&fx.chain, LEASE_7, fx.account);
+        next_block(&fx.chain);
+        fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(open_leases(&fx.watcher), [LEASE_7]);
+    }
+
+    /// A lease is read as long as something can still be done for it, and no longer.
+    #[tokio::test]
+    async fn an_open_lease_is_dropped_only_once_nothing_is_left_to_do() {
+        for (state, end, confirmed, kept) in [
+            (LeaseState::Active, 5_000, true, true),
+            (LeaseState::Disputed, 5_000, true, true),
+            (LeaseState::Completed, 5_000, true, false),
+            (LeaseState::Expired, 100, true, false),
+            // Past its end: a confirmed one can't be abandoned, an unconfirmed one can.
+            (LeaseState::Active, 100, true, false),
+            (LeaseState::Created, 100, false, true),
+        ] {
+            let fx = fixture(0x34);
+            place(&fx.chain, LEASE_7, fx.account);
+            let mut lease = active_lease(fx.account);
+            (lease.state, lease.end) = (state, end);
+            fx.chain.with_lease(LEASE_7, &lease);
+            if confirmed {
+                fx.chain.with_confirmation(LEASE_7, 95);
+            }
+            fx.watcher.scan_once().await.expect("scan");
+            assert_eq!(
+                !open_leases(&fx.watcher).is_empty(),
+                kept,
+                "{state:?} ending at {end}, confirmed: {confirmed}"
+            );
+        }
+    }
+
+    /// One record that can't be decoded hides neither the next leases nor the open ones.
+    #[tokio::test]
+    async fn a_lease_that_cannot_be_read_does_not_stop_the_others() {
+        let fx = fixture(0x35);
+        for lease_id in [LEASE_7, LEASE_8] {
+            place(&fx.chain, lease_id, fx.account);
+        }
+        fx.chain
+            .storage
+            .lock()
+            .unwrap()
+            .insert(codec::scheduled_leases_storage_key(LEASE_7), vec![1, 2, 3]);
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!((outcome.scheduled_seen, outcome.behind), (1, true));
+        assert_eq!(open_leases(&fx.watcher), [LEASE_7, LEASE_8]);
+    }
+
+    /// On a chain with many placed leases, the walk goes through the map in slices, and still reads
+    /// each key once per turn.
+    #[tokio::test]
+    async fn a_large_lease_map_is_walked_in_slices() {
+        let map = codec::leases_map_prefix().to_vec();
+        for (placed, bytes) in [(0, 0), (4_096, 0), (4_097, 1), (100_000, 1), (2_000_000, 2)] {
+            assert_eq!(map_slice(None, placed).len(), map.len() + bytes, "{placed}");
+        }
+        let after = |bytes: &[u8]| slice_after([&map, bytes].concat());
+        assert_eq!(after(&[]), None);
+        assert_eq!(after(&[4]), Some([&map[..], &[5]].concat()));
+        assert_eq!(after(&[4, 255]), Some([&map[..], &[5]].concat()));
+        assert_eq!(after(&[255, 255]), None);
+
+        let fx = fixture(0x3a);
+        for lease_id in 1..=600 {
+            fx.chain.with_lease(lease_id, &active_lease(OTHER));
+        }
+        for lease_id in [601, 602] {
+            fx.chain.with_lease(lease_id, &active_lease(fx.account));
+        }
+        let mut index = LeaseIndex {
+            next_unread: PLACED + 100_000,
+            ..LeaseIndex::default()
+        };
+        let mut outcome = ScanOutcome::default();
+        for step in 1..=256 {
+            fx.watcher
+                .walk_lease_map(&mut index, 100, &mut outcome)
+                .await
+                .expect("walk");
+            assert_eq!(index.map_cursor.is_none(), step == 256, "step {step}");
+        }
+        assert_eq!(outcome.leases_seen, 2);
+        assert_eq!(fx.chain.reads.lock().unwrap().len(), 602);
+    }
+
+    /// Never answers, and records what it was asked.
+    #[derive(Default)]
+    struct HangingResolver(Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl crate::delivery::HostResolver for HangingResolver {
+        async fn resolve(&self, host: &str, _port: u16) -> Result<Vec<std::net::IpAddr>, String> {
+            self.0.lock().unwrap().push(host.to_string());
+            std::future::pending().await
+        }
+    }
+
+    /// Eight new leases whose mailboxes never answer.
+    fn with_hanging_mailboxes(fx: &mut Fixture) -> Arc<HangingResolver> {
+        for lease_id in PLACED..PLACED + 8 {
+            place(&fx.chain, lease_id, fx.account);
+            let mut value = codec::compact_encode(1);
+            let mut locator = [0u8; 128];
+            let url = format!("http://m{}.example", lease_id - PLACED);
+            locator[..url.len()].copy_from_slice(url.as_bytes());
+            value.extend_from_slice(&locator);
+            let key = codec::delivery_locators_storage_key(lease_id);
+            fx.chain.storage.lock().unwrap().insert(key, value);
+        }
+        let resolver = Arc::new(HangingResolver::default());
+        let delivery = SpecDelivery::with_options(
+            Arc::clone(&fx.chain) as Arc<dyn ChainVerifier>,
+            crate::hybridkem::PrivateKey::from_seed(&[0x36; 32]).expect("test seed"),
+            Vec::new(),
+            Arc::new(KeptHandler {
+                kept: Mutex::new(Vec::new()),
+                abandoned: Mutex::new(Vec::new()),
+            }),
+            crate::delivery::DeliveryOptions {
+                resolver: Some(Arc::clone(&resolver) as Arc<dyn crate::delivery::HostResolver>),
+                ..Default::default()
+            },
+        );
+        fx.watcher.delivery = Some(Arc::new(delivery.expect("delivery")));
+        resolver
+    }
+
+    /// A pass ends after its time limit, and the next one starts at the first lease it had no time for.
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_has_a_time_limit_and_every_lease_gets_its_turn() {
+        let mut fx = fixture(0x36);
+        let resolver = with_hanging_mailboxes(&mut fx);
+        let attempt = crate::delivery::DELIVERY_ATTEMPT_TIMEOUT;
+        for pass in 1..=4 {
+            let started = tokio::time::Instant::now();
+            let outcome = fx.watcher.scan_once().await.expect("scan");
+            assert!(started.elapsed() < OPEN_LEASES_LIMIT + attempt);
+            assert!(outcome.behind, "the next pass comes without a new block");
+            assert_eq!(resolver.0.lock().unwrap().len(), 2 * pass);
+        }
+        let asked: HashSet<String> = resolver.0.lock().unwrap().drain(..).collect();
+        assert_eq!(asked.len(), 8, "each lease was asked for once: {asked:?}");
+    }
+
+    /// While a scan waits for mailboxes, a finished workload is still stopped.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_scan_delays_no_stop() {
+        let mut fx = fixture(0x37);
+        with_hanging_mailboxes(&mut fx);
+        reserve_local(&fx.local_state, "w-42", 42);
+        let mut ended = active_lease(fx.account);
+        ended.state = LeaseState::Completed;
+        fx.chain.with_lease(42, &ended);
+        let stop = Arc::new(RecordingStop::default());
+        fx.watcher.actions = Some(Arc::clone(&stop) as Arc<dyn LeaseActions>);
+        let run = tokio::spawn(Arc::new(fx.watcher).run());
+        tokio::time::sleep(WATCH_POLL_INTERVAL + Duration::from_secs(1)).await;
+        run.abort();
+        assert_eq!(*stop.stopped.lock().unwrap(), ["w-42"]);
+    }
+
+    /// Leases created without the chain's placement: the walk reads one page per pass, goes on after
+    /// a restart, and starts over at the end of the map.
+    #[tokio::test]
+    async fn the_lease_map_is_walked_page_by_page_across_a_restart() {
+        let fx = fixture(0x38);
+        for lease_id in 1..=600 {
+            let provider = if lease_id % 100 == 0 {
+                fx.account
+            } else {
+                OTHER
+            };
+            fx.chain.with_lease(lease_id, &active_lease(provider));
+        }
+        let page = SCAN_PAGE_COUNT as usize;
+        let lease_reads = || {
+            let reads = std::mem::take(&mut *fx.chain.reads.lock().unwrap());
+            reads
+                .iter()
+                .filter(|key| key.starts_with(&codec::leases_map_prefix()))
+                .count()
+        };
+        let mut ours = fx.watcher.scan_once().await.expect("scan").leases_seen;
+        assert_eq!(lease_reads(), page);
+        let watcher = restarted(&fx);
+        for expected in [page, 600 - 2 * page] {
+            next_block(&fx.chain);
+            ours += watcher.scan_once().await.expect("scan").leases_seen;
+            assert_eq!(lease_reads(), expected);
+        }
+        assert_eq!(ours, 6, "all of ours were seen in one turn");
+        // The next turn reads again only what was not settled: here, what the first process read.
+        next_block(&fx.chain);
+        watcher.scan_once().await.expect("scan");
+        assert_eq!(lease_reads(), page);
+        for _ in 0..3 {
+            next_block(&fx.chain);
+            watcher.scan_once().await.expect("scan");
+        }
+        assert!(
+            lease_reads() < 10,
+            "another provider's lease is not read again"
+        );
     }
 
     // --- ADR-045 §4 delivery (issue #229 slice 2) --------------------------
@@ -2545,7 +3196,8 @@ mod tests {
         DeliveryFixture,
         Vec<tokio::sync::watch::Sender<MailboxMode>>,
     ) {
-        let (fx, mut senders) = delivery_fixture_for_leases(seed_byte, vec![(7, modes)]).await;
+        let (fx, mut senders) =
+            delivery_fixture_for_leases(seed_byte, vec![(LEASE_7, modes)]).await;
         (fx, senders.remove(0))
     }
 
@@ -2753,7 +3405,7 @@ mod tests {
         let envelope = {
             // Seal BEFORE the fixture exists: the fixture's seed is 0x11.
             let private = crate::hybridkem::PrivateKey::from_seed(&[0x11; 32]).expect("test seed");
-            let info = crate::hybridkem::envelope_info(&[0xaa; 32], 7);
+            let info = crate::hybridkem::envelope_info(&[0xaa; 32], LEASE_7);
             crate::hybridkem::seal(&private.public_key(), &info, &spec).expect("seal")
         };
         let (fx, _senders) = delivery_fixture(0x11, vec![MailboxMode::Envelope(envelope)]).await;
@@ -2770,10 +3422,10 @@ mod tests {
             "a delivered lease is never abandoned"
         );
 
-        until_settled(&fx.watcher, 7).await;
+        until_settled(&fx.watcher, LEASE_7).await;
         let specs = fx.handler.specs.lock().unwrap();
         assert_eq!(specs.len(), 1);
-        assert_eq!(specs[0].lease_id, 7);
+        assert_eq!(specs[0].lease_id, LEASE_7);
         assert_eq!(
             specs[0].spec_bytes, spec,
             "the hook receives the exact committed bytes"
@@ -2794,7 +3446,7 @@ mod tests {
     async fn an_order_waits_while_the_account_cannot_pay_to_end_it() {
         let envelope = {
             let private = crate::hybridkem::PrivateKey::from_seed(&[0x44; 32]).expect("test seed");
-            let info = crate::hybridkem::envelope_info(&[0xaa; 32], 7);
+            let info = crate::hybridkem::envelope_info(&[0xaa; 32], LEASE_7);
             crate::hybridkem::seal(&private.public_key(), &info, &delivery_spec_bytes())
                 .expect("seal")
         };
@@ -2813,7 +3465,7 @@ mod tests {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let outcome = fx.watcher.scan_once().await.expect("scan");
         assert_eq!(outcome.specs_delivered, 1, "taken once funded");
-        until_settled(&fx.watcher, 7).await;
+        until_settled(&fx.watcher, LEASE_7).await;
 
         let (fx, _senders) = delivery_fixture(0x44, vec![MailboxMode::NotFound]).await;
         fx.watcher
@@ -2837,7 +3489,7 @@ mod tests {
         // remains the fail-closed path's owner.
         let wrong_spec = b"a spec that does not match the commitment".to_vec();
         let private = crate::hybridkem::PrivateKey::from_seed(&[0x22; 32]).expect("test seed");
-        let info = crate::hybridkem::envelope_info(&[0xaa; 32], 7);
+        let info = crate::hybridkem::envelope_info(&[0xaa; 32], LEASE_7);
         let envelope =
             crate::hybridkem::seal(&private.public_key(), &info, &wrong_spec).expect("seal");
         let (fx, _senders) = delivery_fixture(0x22, vec![MailboxMode::Envelope(envelope)]).await;
@@ -2898,7 +3550,7 @@ mod tests {
         // the next locator (none), and nothing deploys.
         let spec = delivery_spec_bytes();
         let private = crate::hybridkem::PrivateKey::from_seed(&[0x44; 32]).expect("test seed");
-        let wrong_info = crate::hybridkem::envelope_info(&[0xaa; 32], 8); // lease 8, not 7
+        let wrong_info = crate::hybridkem::envelope_info(&[0xaa; 32], LEASE_8); // lease 8, not 7
         let envelope =
             crate::hybridkem::seal(&private.public_key(), &wrong_info, &spec).expect("seal");
         let (fx, _senders) = delivery_fixture(0x44, vec![MailboxMode::Envelope(envelope)]).await;
@@ -2919,7 +3571,7 @@ mod tests {
         // the timeout remains the fail-closed path's owner.
         let spec = delivery_spec_bytes();
         let private = crate::hybridkem::PrivateKey::from_seed(&[0x55; 32]).expect("test seed");
-        let info = crate::hybridkem::envelope_info(&[0xaa; 32], 7);
+        let info = crate::hybridkem::envelope_info(&[0xaa; 32], LEASE_7);
         let envelope = crate::hybridkem::seal(&private.public_key(), &info, &spec).expect("seal");
         let (fx, _senders) = delivery_fixture(0x55, vec![MailboxMode::Envelope(envelope)]).await;
         fx.handler
@@ -2929,7 +3581,7 @@ mod tests {
         // PQ4: the spec is handed to the deploy task; the refusal is the task's, logged there.
         let outcome = fx.watcher.scan_once().await.expect("scan");
         assert_eq!(outcome.specs_delivered, 1, "handed to the hook");
-        until_settled(&fx.watcher, 7).await;
+        until_settled(&fx.watcher, LEASE_7).await;
         assert!(fx.handler.specs.lock().unwrap().is_empty());
 
         // The hook recovering makes the next cycle deliver (the refusal is
@@ -2952,7 +3604,7 @@ mod tests {
             .store(102, std::sync::atomic::Ordering::SeqCst);
         let outcome = fx.watcher.scan_once().await.expect("scan");
         assert_eq!(outcome.specs_delivered, 1, "the next cycle delivers");
-        until_settled(&fx.watcher, 7).await;
+        until_settled(&fx.watcher, LEASE_7).await;
         assert_eq!(fx.handler.specs.lock().unwrap().len(), 1);
     }
 
@@ -2962,7 +3614,7 @@ mod tests {
     async fn a_come_back_soon_refusal_waits_five_seconds_then_longer() {
         let spec = delivery_spec_bytes();
         let private = crate::hybridkem::PrivateKey::from_seed(&[0x88; 32]).expect("test seed");
-        let info = crate::hybridkem::envelope_info(&[0xaa; 32], 7);
+        let info = crate::hybridkem::envelope_info(&[0xaa; 32], LEASE_7);
         let envelope = crate::hybridkem::seal(&private.public_key(), &info, &spec).expect("seal");
         let (fx, _senders) = delivery_fixture(0x88, vec![MailboxMode::Envelope(envelope)]).await;
         let short = crate::delivery::RETRY_FIRST + Duration::from_millis(200);
@@ -2975,7 +3627,7 @@ mod tests {
             .store(101, std::sync::atomic::Ordering::SeqCst);
         let outcome = fx.watcher.scan_once().await.expect("scan");
         assert_eq!(outcome.specs_delivered, 1, "handed to the hook");
-        until_settled(&fx.watcher, 7).await;
+        until_settled(&fx.watcher, LEASE_7).await;
 
         // The first "come back soon" waits 5 s.
         fx.chain
@@ -2993,7 +3645,7 @@ mod tests {
             .store(103, std::sync::atomic::Ordering::SeqCst);
         let outcome = fx.watcher.scan_once().await.expect("scan");
         assert_eq!(outcome.specs_delivered, 1, "the second try comes after 5 s");
-        until_settled(&fx.watcher, 7).await;
+        until_settled(&fx.watcher, LEASE_7).await;
 
         // The second "come back soon" waits longer: 5 s later it is still waiting.
         tokio::time::sleep(short).await;
@@ -3024,8 +3676,8 @@ mod tests {
         let (fx, senders) = delivery_fixture_for_leases(
             0x99,
             vec![
-                (7, vec![MailboxMode::Envelope(seal_for(7))]),
-                (8, vec![MailboxMode::NotFound]),
+                (LEASE_7, vec![MailboxMode::Envelope(seal_for(LEASE_7))]),
+                (LEASE_8, vec![MailboxMode::NotFound]),
             ],
         )
         .await;
@@ -3039,10 +3691,10 @@ mod tests {
             .store(101, std::sync::atomic::Ordering::SeqCst);
         let outcome = fx.watcher.scan_once().await.expect("scan");
         assert_eq!(outcome.specs_delivered, 1, "pass 1 hands off lease 7 only");
-        until_settled(&fx.watcher, 7).await;
+        until_settled(&fx.watcher, LEASE_7).await;
         assert_eq!(
             fx.watcher.lock_state().last_scheduled_served,
-            Some(7),
+            Some(LEASE_7),
             "pass 1 ends at its last hand-off, not at the last lease it read"
         );
 
@@ -3052,18 +3704,18 @@ mod tests {
             .later
             .store(false, std::sync::atomic::Ordering::SeqCst);
         senders[1][0]
-            .send(MailboxMode::Envelope(seal_for(8)))
+            .send(MailboxMode::Envelope(seal_for(LEASE_8)))
             .expect("mailbox mode channel live");
         fx.chain
             .finalized_number
             .store(102, std::sync::atomic::Ordering::SeqCst);
         let outcome = fx.watcher.scan_once().await.expect("scan");
         assert_eq!(outcome.specs_delivered, 2, "pass 2 hands off both leases");
-        until_settled(&fx.watcher, 7).await;
-        until_settled(&fx.watcher, 8).await;
+        until_settled(&fx.watcher, LEASE_7).await;
+        until_settled(&fx.watcher, LEASE_8).await;
         assert_eq!(
             fx.watcher.lock_state().last_scheduled_served,
-            Some(7),
+            Some(LEASE_7),
             "pass 2 began after lease 7, so lease 8 went first and lease 7 was handed off last"
         );
     }
@@ -3107,11 +3759,11 @@ mod tests {
         // spec. Locator 2 (senders[1]): the tenant's correct envelope.
         let attacker_private =
             crate::hybridkem::PrivateKey::from_seed(&[0x77; 32]).expect("test seed parses");
-        let info = crate::hybridkem::envelope_info(&[0xaa; 32], 7);
+        let info = crate::hybridkem::envelope_info(&[0xaa; 32], LEASE_7);
         let attacker_envelope =
             crate::hybridkem::seal(&attacker_private.public_key(), &info, &attacker_spec)
                 .expect("attacker seal");
-        let correct_envelope = seal_for_fixture(&fx, 7, &spec);
+        let correct_envelope = seal_for_fixture(&fx, LEASE_7, &spec);
         senders[0]
             .send(MailboxMode::Envelope(attacker_envelope))
             .expect("mailbox 1 mode channel live");
@@ -3129,7 +3781,7 @@ mod tests {
             outcome.delivery_refused, 0,
             "a mismatch at one candidate is not a refusal"
         );
-        until_settled(&fx.watcher, 7).await;
+        until_settled(&fx.watcher, LEASE_7).await;
         let specs = fx.handler.specs.lock().unwrap();
         assert_eq!(specs.len(), 1);
         assert_eq!(
@@ -3147,7 +3799,7 @@ mod tests {
         let spec = delivery_spec_bytes();
         let (fx, senders) =
             delivery_fixture(0x88, vec![MailboxMode::Gone, MailboxMode::NotFound]).await;
-        let correct_envelope = seal_for_fixture(&fx, 7, &spec);
+        let correct_envelope = seal_for_fixture(&fx, LEASE_7, &spec);
         senders[1]
             .send(MailboxMode::Envelope(correct_envelope))
             .expect("mailbox 2 mode channel live");
@@ -3158,7 +3810,7 @@ mod tests {
             outcome.specs_delivered, 1,
             "the 410 at mailbox 1 must not suppress mailbox 2's correct envelope"
         );
-        until_settled(&fx.watcher, 7).await;
+        until_settled(&fx.watcher, LEASE_7).await;
         let specs = fx.handler.specs.lock().unwrap();
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].spec_bytes, spec);
@@ -3177,7 +3829,7 @@ mod tests {
             delivery_fixture(0x99, vec![MailboxMode::NotFound, MailboxMode::NotFound]).await;
         let attacker_private =
             crate::hybridkem::PrivateKey::from_seed(&[0x99; 32]).expect("test seed parses");
-        let info = crate::hybridkem::envelope_info(&[0xaa; 32], 7);
+        let info = crate::hybridkem::envelope_info(&[0xaa; 32], LEASE_7);
         let attacker_envelope = crate::hybridkem::seal(
             &attacker_private.public_key(),
             &info,
@@ -3215,6 +3867,65 @@ mod tests {
         assert_eq!(outcome.abandon_enqueued, 1, "the timeout still abandons");
     }
 
+    /// Panics on one name, refuses the others, and records what it was asked.
+    struct PanickingResolver(Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl crate::delivery::HostResolver for PanickingResolver {
+        async fn resolve(&self, host: &str, _port: u16) -> Result<Vec<std::net::IpAddr>, String> {
+            self.0.lock().unwrap().push(host.to_string());
+            assert_ne!(host, "panics.example", "the panic of this test");
+            Err("no such host".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panic_in_one_lease_stops_neither_the_watcher_nor_the_other_leases() {
+        let mut fx = fixture(0x18);
+        for (lease_id, host) in [(LEASE_7, "panics.example"), (LEASE_8, "other.example")] {
+            let mut lease = active_lease(fx.account);
+            lease.state = LeaseState::Created;
+            fx.chain.with_lease(lease_id, &lease);
+            fx.chain
+                .with_scheduled(lease_id, &scheduled_record(fx.account, 90));
+            let mut value = codec::compact_encode(1);
+            let mut locator = [0u8; 128];
+            let url = format!("http://{host}");
+            locator[..url.len()].copy_from_slice(url.as_bytes());
+            value.extend_from_slice(&locator);
+            fx.chain
+                .storage
+                .lock()
+                .unwrap()
+                .insert(codec::delivery_locators_storage_key(lease_id), value);
+        }
+        let resolver = Arc::new(PanickingResolver(Mutex::new(Vec::new())));
+        let delivery = crate::delivery::SpecDelivery::with_options(
+            Arc::clone(&fx.chain) as Arc<dyn ChainVerifier>,
+            crate::hybridkem::PrivateKey::from_seed(&[0x18; 32]).expect("test seed"),
+            Vec::new(),
+            Arc::new(KeptHandler {
+                kept: Mutex::new(Vec::new()),
+                abandoned: Mutex::new(Vec::new()),
+            }),
+            crate::delivery::DeliveryOptions {
+                resolver: Some(Arc::clone(&resolver) as Arc<dyn crate::delivery::HostResolver>),
+                ..Default::default()
+            },
+        )
+        .expect("delivery");
+        fx.watcher.delivery = Some(Arc::new(delivery));
+        tokio::time::pause();
+        let run = tokio::spawn(Arc::new(fx.watcher).run());
+        tokio::time::sleep(WATCH_POLL_INTERVAL * 5).await;
+        assert!(!run.is_finished(), "the watcher ended");
+        run.abort();
+        let asked = resolver.0.lock().unwrap().clone();
+        let count = |name: &str| asked.iter().filter(|host| *host == name).count();
+        assert_eq!(count("panics.example"), 1, "{asked:?}");
+        assert!(count("other.example") >= 1, "{asked:?}");
+    }
+
     /// IL7b: records what the sweep reports and what the delivery gives back.
     struct KeptHandler {
         kept: Mutex<Vec<u64>>,
@@ -3244,8 +3955,14 @@ mod tests {
     async fn il7b_a_kept_lease_that_ended_by_another_way_gives_its_layers_back() {
         let mut fx = fixture(0x17);
         fx.chain.with_lease(10, &active_lease(fx.account));
+        // Ended by its customer before it started: it stays Created, and its end is that block.
+        let mut cancelled = active_lease(fx.account);
+        (cancelled.state, cancelled.end) = (LeaseState::Created, 50);
+        fx.chain.with_lease(11, &cancelled);
+        cancelled.end = 51;
+        fx.chain.with_lease(12, &cancelled);
         let handler = Arc::new(KeptHandler {
-            kept: Mutex::new(vec![9, 10]),
+            kept: Mutex::new(vec![9, 10, 11, 12]),
             abandoned: Mutex::new(Vec::new()),
         });
         let private = crate::hybridkem::PrivateKey::from_seed(&[0x17; 32]).expect("test seed");
@@ -3260,14 +3977,16 @@ mod tests {
             .expect("delivery"),
         );
         fx.watcher.delivery = Some(delivery);
-        fx.watcher.sweep_kept_layers().await;
+        fx.watcher.sweep_kept_layers(50).await;
         // The release is spawned; give it a moment to run.
         for _ in 0..50 {
-            if !handler.abandoned.lock().unwrap().is_empty() {
+            if handler.abandoned.lock().unwrap().len() >= 2 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(*handler.abandoned.lock().unwrap(), vec![9]);
+        let mut released = handler.abandoned.lock().unwrap().clone();
+        released.sort_unstable();
+        assert_eq!(released, vec![9, 11]);
     }
 }

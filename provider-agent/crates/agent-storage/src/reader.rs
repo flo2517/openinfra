@@ -1416,4 +1416,16 @@ mod tests {
         assert!(defaults.idle < READ_STALL_LIMIT);
         assert!(defaults.handshake <= defaults.before_leaf);
     }
+
+    #[test]
+    fn no_holders_means_no_sources_and_no_division_by_zero() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let sources = holder_sources(
+            vec![],
+            IMAGE_READ_BUDGET,
+            short_timeouts(),
+            runtime.handle().clone(),
+        );
+        assert!(sources.is_empty());
+    }
 }

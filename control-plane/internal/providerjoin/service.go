@@ -70,6 +70,10 @@ var (
 	// ErrProviderRevoked: REVOKED is final. No join or chain reconciliation
 	// moves a provider out of it (ADR-027 §4).
 	ErrProviderRevoked = errors.New("provider is revoked")
+	// ErrTooManyNeverActive: MaxNeverActiveProviders providers have joined and never been active. A new
+	// provider must then be registered on the chain first; a repeat join is not refused. The Agent matches
+	// "own register_provider" in the text: it registers by itself, then retries the join.
+	ErrTooManyNeverActive = errors.New("too many providers have joined and not yet become active: a new one needs the provider's own register_provider first; the Agent submits it, then retry")
 	// ErrKeyHeldElsewhere: the key is already the key in force of another provider.
 	ErrKeyHeldElsewhere = errors.New("public_key is already the key in force of another provider")
 	// ErrKeyChangedAtCounter: the stored key in force differs from the chain's at the same counter.
@@ -113,6 +117,9 @@ type Completion struct {
 	// ChainBlock and ChainRotations are the finalized head CompleteJoin read, stored with the key in force.
 	ChainBlock     uint64
 	ChainRotations uint64
+	// ChainRegistered: that head shows the account registered as a provider. Such a provider joins even when the
+	// places for providers that were never active are all taken.
+	ChainRegistered bool
 }
 
 type ChainFinalization struct {
@@ -421,6 +428,11 @@ const maxPendingChallenges = 1024
 
 // maxChainReadsPerChallenge caps the chain reads one challenge may cause.
 const maxChainReadsPerChallenge = 3
+
+// MaxNeverActiveProviders bounds the providers that have joined and never become active, so joins cannot
+// fill the providers table. A provider that has been active once is not counted. Keys cost nothing, so anyone can
+// take every place: a provider already registered on the chain, which costs a fee, joins whatever the count.
+const MaxNeverActiveProviders = 256
 
 func (s *Service) BeginJoin(ctx context.Context, request *controlplanev1.BeginJoinRequest) (*controlplanev1.BeginJoinResponse, error) {
 	if request != nil && request.JoinVersion != joinVersion {
@@ -839,6 +851,8 @@ func (s *Service) CompleteJoin(ctx context.Context, request *controlplanev1.Comp
 		Status:         sharedv1.NodeStatus_NODE_STATUS_PENDING,
 		ChainBlock:     state.Block,
 		ChainRotations: challenge.Rotations,
+
+		ChainRegistered: state.Registered,
 	})
 	if err != nil {
 		return nil, repositoryError(err)
@@ -1321,6 +1335,8 @@ func repositoryError(err error) error {
 		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, ErrChainReadStale):
 		return status.Error(codes.Unavailable, err.Error())
+	case errors.Is(err, ErrTooManyNeverActive):
+		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, ErrKeyNotInForce), errors.Is(err, ErrKeyReadStale):
 		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, ErrChallengeNotFound):

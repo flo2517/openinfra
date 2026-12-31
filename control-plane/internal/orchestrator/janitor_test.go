@@ -15,6 +15,9 @@ type fakeOpenLeases struct {
 	checked  []string
 	listErr  error
 	markErr  error
+	orders   []workloadapi.UnresolvedOrder
+	late     []workloadapi.OpenLease
+	expiries []uint64
 }
 
 func (f *fakeOpenLeases) ListOpenLeases(context.Context, int) ([]workloadapi.OpenLease, error) {
@@ -31,14 +34,34 @@ func (f *fakeOpenLeases) MarkLeaseReleased(_ context.Context, workloadID string)
 	return f.markErr
 }
 
+func (f *fakeOpenLeases) ListUnresolvedOrders(context.Context, int) ([]workloadapi.UnresolvedOrder, error) {
+	return f.orders, nil
+}
+
+func (f *fakeOpenLeases) RecordLateLease(_ context.Context, workloadID, _ string, leaseID uint64, _ [32]byte) error {
+	f.late = append(f.late, workloadapi.OpenLease{WorkloadID: workloadID, LeaseID: leaseID})
+	return nil
+}
+
+func (f *fakeOpenLeases) MarkOrderExpiry(_ context.Context, _ string, block uint64) error {
+	f.expiries = append(f.expiries, block)
+	return nil
+}
+
+func (s *scriptedReleaser) LookupOrder(context.Context, [32]byte) (blockchainbridge.OrderLookup, error) {
+	return s.lookup, s.lookupErr
+}
+
 type scriptedReleaser struct {
-	results map[uint64]blockchainbridge.ReleaseResult
-	errs    map[uint64]error
-	called  []uint64
-	endErr  error
-	ended   []uint64
-	end     blockchainbridge.LeaseEnd
-	kept    []bool
+	lookup    blockchainbridge.OrderLookup
+	lookupErr error
+	results   map[uint64]blockchainbridge.ReleaseResult
+	errs      map[uint64]error
+	called    []uint64
+	endErr    error
+	ended     []uint64
+	end       blockchainbridge.LeaseEnd
+	kept      []bool
 }
 
 func (s *scriptedReleaser) EndStoppedLease(_ context.Context, leaseID uint64, _ [32]byte, keepToTerm bool) (blockchainbridge.LeaseEnd, error) {
