@@ -573,3 +573,16 @@ BEGIN;
 DROP TABLE IF EXISTS final_statement_windows;
 COMMIT;
 ```
+
+## 000049_cinder_create_keys.sql
+
+Rolling back forgets the idempotency keys of volume creates. Volumes already made stay as they are. A client that
+repeats a keyed create after the rollback gets a new volume instead of the first answer, so a rollback during a
+retry storm can create a second volume. Roll the Control Plane back to a version from before this table in the same
+step: the later one reads the table on every keyed create.
+
+```sql
+BEGIN;
+DROP TABLE IF EXISTS cinder_create_keys;
+COMMIT;
+```
