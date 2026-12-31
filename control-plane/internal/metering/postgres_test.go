@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -606,6 +607,70 @@ func TestPostgresCollectableWorkloadsFollowTheFinalStatement(t *testing.T) {
 	}
 	if len(found) != 0 {
 		t.Fatalf("a workload with its final statement must not be looked up, got %v", found)
+	}
+}
+
+// Two Control Planes on one database count at the same moment. Each takes the
+// rows in the order of their ids: one that waits for the lowest id holds none of
+// the others, so the two can never wait for each other.
+func TestPostgresFinalStatementWindowsAreTakenInOneOrder(t *testing.T) {
+	ctx, f := newPostgresFixture(t)
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := f.pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`UPDATE workloads SET state='STOPPED', updated_at=now() WHERE workload_id=$1`, f.workloadID)
+	ids := []string{f.workloadID}
+	for range 20 {
+		id := uuid.NewString()
+		exec(`INSERT INTO workloads SELECT (jsonb_populate_record(w, jsonb_build_object('workload_id', $2::text, 'request_id', $3::text, 'lease_id', null))).*
+			FROM workloads w WHERE w.workload_id=$1`, f.workloadID, id, uuid.NewString())
+		ids = append(ids, id)
+	}
+	t.Cleanup(func() {
+		_, _ = f.pool.Exec(context.Background(), `DELETE FROM workloads WHERE workload_id = ANY($1::uuid[])`, ids[1:])
+	})
+	repository := NewPostgresRepository(f.pool)
+	if err := repository.CountFinalStatementWindows(ctx, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(ids)
+
+	holder, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holder.Rollback(context.Background()) }()
+	if _, err := holder.Exec(ctx, `SELECT 1 FROM final_statement_windows WHERE workload_id=$1 FOR UPDATE`, ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	counted := make(chan error, 1)
+	go func() { counted <- repository.CountFinalStatementWindows(ctx, time.Minute) }()
+	deadline := time.Now().Add(10 * time.Second)
+	for waiting := false; !waiting; time.Sleep(20 * time.Millisecond) {
+		if err := f.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+			WHERE wait_event_type='Lock' AND query LIKE '%INSERT INTO final_statement_windows%' AND pid <> pg_backend_pid())`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the count never waited for the held row")
+		}
+	}
+	var free int
+	if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM (SELECT 1 FROM final_statement_windows
+		WHERE workload_id = ANY($1::uuid[]) FOR UPDATE SKIP LOCKED) free`, ids).Scan(&free); err != nil {
+		t.Fatal(err)
+	}
+	if free != len(ids)-1 {
+		t.Fatalf("the waiting count holds %d other rows", len(ids)-1-free)
+	}
+	if err := holder.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-counted; err != nil {
+		t.Fatal(err)
 	}
 }
 

@@ -26,6 +26,13 @@
 //! kernel: until then, and if they cannot be installed, it keeps the workload
 //! closed.
 //!
+//! **Connections of an earlier workload.** A connection record outlives its
+//! workload, and Docker gives the address to the next one, so the replies of the
+//! first would reach the second. The first installation on an interface is
+//! therefore closed, without replies or rules; then every record that names the
+//! address is deleted, and only then are the rules put. If a step fails, the
+//! interface stays closed and the next application starts again.
+//!
 //! **Teardown.** A bridge chain does not go with its interface. It matches by
 //! name, so it does nothing afterwards; each application of rules removes the
 //! chains of interfaces that are gone.
@@ -107,11 +114,40 @@ impl Side {
     }
 }
 
+/// Removes every connection record that names `ip`: as its source, its destination, or the
+/// source of a reply. `conntrack` says "0 flow entries have been deleted" and exits 1 when there
+/// is none, which is not an error.
+fn forget_connections(runner: &dyn CommandRunner, ip: &str) -> Result<(), ExecutorError> {
+    for flag in ["-s", "-d", "-r"] {
+        let args = ["-D".to_string(), flag.to_string(), ip.to_string()];
+        let output = runner.run("conntrack", &args).map_err(|error| {
+            ExecutorError::Engine(format!("run conntrack: {error} (install conntrack-tools)"))
+        })?;
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if !output.status.success() && !text.contains(": 0 flow entries have been deleted") {
+            return Err(ExecutorError::Engine(format!(
+                "conntrack could not forget the connections of {ip}: {}",
+                text.trim()
+            )));
+        }
+    }
+    Ok(())
+}
+
 const REPLIES: &str = "ether type ip ct state established,related accept";
 
 /// Everything `iface` needs, as one nft transaction: all of it is installed or
-/// none, and a second application replaces the first.
-fn install_script(iface: &str, address: &WorkloadAddress, rules: &[SecurityGroupRule]) -> String {
+/// none, and a second application replaces the first. Without `rules` the
+/// interface is closed: ARP only, no replies either.
+fn install_script(
+    iface: &str,
+    address: &WorkloadAddress,
+    rules: Option<&[SecurityGroupRule]>,
+) -> String {
     let WorkloadAddress { mac, ip } = address;
     let mut script = format!("add table bridge {TABLE_NAME}\n");
     for side in Side::BOTH {
@@ -132,13 +168,15 @@ fn install_script(iface: &str, address: &WorkloadAddress, rules: &[SecurityGroup
                 "ether type arp accept".to_string(),
             ],
         };
-        lines.push(REPLIES.to_string());
-        lines.extend(
-            rules
-                .iter()
-                .filter(|rule| rule.direction == side.direction())
-                .map(rule_text),
-        );
+        if let Some(rules) = rules {
+            lines.push(REPLIES.to_string());
+            lines.extend(
+                rules
+                    .iter()
+                    .filter(|rule| rule.direction == side.direction())
+                    .map(rule_text),
+            );
+        }
         lines.push("drop".to_string());
         for line in lines {
             script += &format!("add rule bridge {chain} {line}\n");
@@ -200,9 +238,17 @@ impl SecurityGroupEnforcer {
         Self { runner }
     }
 
-    /// Refuses a host whose kernel cannot follow connections on a bridge.
-    /// Changes nothing.
+    /// Refuses a host whose kernel cannot follow connections on a bridge, or
+    /// that has no `conntrack` command. Changes nothing.
     pub fn check_host(&self) -> Result<(), ExecutorError> {
+        self.runner
+            .run("conntrack", &["--version".to_string()])
+            .map_err(|error| {
+                ExecutorError::Engine(format!(
+                    "security groups are refused on this host: the conntrack command, which they \
+                     need, did not run (package conntrack or conntrack-tools): {error}"
+                ))
+            })?;
         self.nft(&["--check", &probe_script()])
             .map(|_| ())
             .map_err(|error| {
@@ -217,7 +263,7 @@ impl SecurityGroupEnforcer {
 
     /// Resolves `container_pid`'s host-side veth (via
     /// `bandwidth::resolve_veth_name`) and applies `rules` to it. Idempotent. On
-    /// an error, whatever was enforced before still is.
+    /// an error, whatever was enforced before still is, or the interface is closed.
     pub fn apply(
         &self,
         sys_root: &Path,
@@ -234,7 +280,13 @@ impl SecurityGroupEnforcer {
             )));
         }
         self.check_host()?;
-        self.run(&[&install_script(&veth, address, rules)])?;
+        // Chains that let replies through were installed below, after the records were
+        // forgotten. Forgetting them again would cut the workload's live connections.
+        if !self.lets_replies_through(&veth) {
+            self.run(&[&install_script(&veth, address, None)])?;
+            forget_connections(self.runner.as_ref(), &address.ip.to_string())?;
+        }
+        self.run(&[&install_script(&veth, address, Some(rules))])?;
 
         // Only now: until the new rules are in, the old ones keep it closed.
         let old = self.chains("netdev");
@@ -271,26 +323,38 @@ impl SecurityGroupEnforcer {
         Ok(())
     }
 
-    /// Whether both of the workload's chains are in the host kernel with their
-    /// final drop, and none of an earlier Agent's, which would cut its network. A
+    fn chain_has(&self, veth: &str, side: Side, found: impl Fn(&str) -> bool) -> bool {
+        let chain = format!("{}{veth}", side.prefix());
+        self.run(&["list", "chain", "bridge", TABLE_NAME, &chain])
+            .is_ok_and(|text| text.lines().any(|line| found(line.trim())))
+    }
+
+    /// Whether both of the workload's chains have the rule for replies: they are
+    /// whole, not flushed and not only closed.
+    fn lets_replies_through(&self, veth: &str) -> bool {
+        Side::BOTH
+            .iter()
+            .all(|side| self.chain_has(veth, *side, |line| line.contains("established")))
+    }
+
+    /// Whether both of the workload's chains are in the host kernel with the rule
+    /// for replies and the final drop, and none of an earlier Agent's, which would cut its network. A
     /// flush of the host firewall removes the chains, and a flush of the table
     /// leaves them empty, which lets everything through. A failed `nft` counts as
     /// absent: applying the rules again is idempotent, and it reports the real
     /// error.
     pub fn is_in_place(&self, sys_root: &Path, container_pid: i64) -> Result<bool, ExecutorError> {
         let veth = resolve_veth_name(sys_root, container_pid)?;
-        let listed = |family: &str, prefix: &str| {
+        let old = |prefix: &&str| {
             let chain = format!("{prefix}{veth}");
-            self.run(&["list", "chain", family, TABLE_NAME, &chain])
+            self.run(&["list", "chain", "netdev", TABLE_NAME, &chain])
+                .is_ok()
         };
-        let closed = |side: &Side| {
-            listed("bridge", side.prefix())
-                .is_ok_and(|text| text.lines().any(|line| line.trim() == "drop"))
-        };
-        Ok(Side::BOTH.iter().all(closed)
-            && !OLD_CHAINS
+        Ok(self.lets_replies_through(&veth)
+            && Side::BOTH
                 .iter()
-                .any(|prefix| listed("netdev", prefix).is_ok()))
+                .all(|side| self.chain_has(&veth, *side, |line| line == "drop"))
+            && !OLD_CHAINS.iter().any(old))
     }
 
     /// The chains of the table in `family`; none when nft cannot list it, which
@@ -342,10 +406,15 @@ mod tests {
         calls: StdMutex<Vec<String>>,
         /// "family chain" of each chain there is.
         chains: StdMutex<Vec<String>>,
+        /// Those of them that are closed: no replies.
+        closed: StdMutex<Vec<String>>,
         /// The chains have no rules left.
         flushed: bool,
         /// A call that contains the first text fails with the second.
         refuses: Option<(&'static str, &'static str)>,
+        /// `conntrack` fails with this text: `None` deletes something.
+        conntrack_fails: StdMutex<Option<&'static str>>,
+        no_conntrack: bool,
     }
 
     impl FakeNft {
@@ -363,10 +432,47 @@ mod tests {
         fn chains(&self) -> Vec<String> {
             self.chains.lock().expect("chains").clone()
         }
+
+        /// What was done to the host, in order: "closed", "open" or a conntrack command.
+        fn steps(&self) -> Vec<String> {
+            self.calls()
+                .iter()
+                .filter_map(|call| match call {
+                    call if call.starts_with("conntrack -D") => Some(call.clone()),
+                    call if !call.starts_with("add table") => None,
+                    call if call.contains("established") => Some("open".to_string()),
+                    _ => Some("closed".to_string()),
+                })
+                .collect()
+        }
     }
 
     impl CommandRunner for FakeNft {
         fn run(&self, program: &str, args: &[String]) -> std::io::Result<Output> {
+            if program == "conntrack" {
+                if self.no_conntrack {
+                    return Err(std::io::ErrorKind::NotFound.into());
+                }
+                if args[0] == "--version" {
+                    return Ok(Output {
+                        status: ExitStatus::from_raw(0),
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    });
+                }
+                let call = format!("conntrack {}", args.join(" "));
+                self.calls.lock().expect("calls").push(call);
+                let error = self
+                    .conntrack_fails
+                    .lock()
+                    .expect("conntrack")
+                    .unwrap_or("");
+                return Ok(Output {
+                    status: ExitStatus::from_raw(i32::from(!error.is_empty()) << 8),
+                    stdout: Vec::new(),
+                    stderr: error.as_bytes().to_vec(),
+                });
+            }
             assert_eq!(program, "nft");
             let call = args.join(" ");
             self.calls.lock().expect("calls").push(call.clone());
@@ -393,7 +499,14 @@ mod tests {
                 let mut text = format!("table {} {TABLE_NAME} {{\n", args[2]);
                 for chain in chains.iter().filter(of_family) {
                     let name = chain.split(' ').nth(1).expect("a name");
-                    let rules = if self.flushed { "" } else { "\t\tdrop\n" };
+                    let closed = self.closed.lock().expect("closed").contains(chain);
+                    let rules = match (self.flushed, closed) {
+                        (true, _) => "",
+                        (false, true) => "\t\tdrop\n",
+                        (false, false) => {
+                            "\t\tether type ip ct state established,related accept\n\t\tdrop\n"
+                        }
+                    };
                     text += &format!("\tchain {name} {{\n{rules}\t}}\n");
                 }
                 return answer(0, text + "}\n", "");
@@ -406,7 +519,16 @@ mod tests {
                     }
                     let chain = format!("{} {}", words[2], words[4]);
                     match words[0] {
-                        "add" if !chains.contains(&chain) => chains.push(chain),
+                        "add" => {
+                            let mut closed = self.closed.lock().expect("closed");
+                            closed.retain(|kept| *kept != chain);
+                            if !args[0].contains("established") {
+                                closed.push(chain.clone());
+                            }
+                            if !chains.contains(&chain) {
+                                chains.push(chain);
+                            }
+                        }
                         "delete" => chains.retain(|kept| *kept != chain),
                         _ => {}
                     }
@@ -464,7 +586,7 @@ mod tests {
 
     #[test]
     fn no_rules_leave_arp_and_replies_and_drop_the_rest() {
-        let script = install_script(VETH, &address(), &[]);
+        let script = install_script(VETH, &address(), Some(&[]));
 
         assert!(script.starts_with("add table bridge openinfra_sg\n"));
         for chain in [
@@ -507,7 +629,7 @@ mod tests {
             rule(Ingress, Udp, Some((53, 53)), "10.0.0.0/8"),
         ];
 
-        let script = install_script(VETH, &address(), &rules);
+        let script = install_script(VETH, &address(), Some(&rules));
 
         let from = rules_in(&script, "from_vethab12");
         assert_eq!(
@@ -532,7 +654,7 @@ mod tests {
 
     #[test]
     fn each_chain_is_flushed_before_its_rules_so_none_is_added_twice() {
-        let script = install_script(VETH, &address(), &[]);
+        let script = install_script(VETH, &address(), Some(&[]));
 
         for chain in ["from_vethab12", "to_vethab12"] {
             let at = |text: String| script.find(&text).expect("in the script");
@@ -583,6 +705,96 @@ mod tests {
         let error = apply(&nft, &[]).expect_err("the workload is still cut off");
 
         assert!(error.to_string().contains("busy"));
+    }
+
+    const FORGET: [&str; 3] = [
+        "conntrack -D -s 172.17.0.2",
+        "conntrack -D -d 172.17.0.2",
+        "conntrack -D -r 172.17.0.2",
+    ];
+
+    /// The interface is closed while the records go, so none is made again meanwhile.
+    #[test]
+    fn the_first_installation_forgets_the_address_between_closed_and_open() {
+        let nft = Arc::new(FakeNft::default());
+
+        apply(&nft, &[]).expect("apply");
+
+        let mut steps = vec!["closed"];
+        steps.extend(FORGET);
+        steps.push("open");
+        assert_eq!(nft.steps(), steps);
+        assert_eq!(nft.chains(), ["bridge from_vethab12", "bridge to_vethab12"]);
+    }
+
+    #[test]
+    fn a_re_application_forgets_nothing_so_live_connections_are_kept() {
+        let nft = Arc::new(FakeNft::with(&[
+            "bridge from_vethab12",
+            "bridge to_vethab12",
+        ]));
+
+        apply(&nft, &[]).expect("apply");
+
+        assert_eq!(nft.steps(), ["open"]);
+    }
+
+    /// While the rules were gone anybody could open a connection.
+    #[test]
+    fn rules_that_were_flushed_are_put_back_as_a_first_installation() {
+        let nft = Arc::new(FakeNft {
+            flushed: true,
+            ..FakeNft::with(&["bridge from_vethab12", "bridge to_vethab12"])
+        });
+
+        apply(&nft, &[]).expect("apply");
+
+        assert_eq!(nft.steps().len(), 5);
+    }
+
+    #[test]
+    fn no_records_to_forget_is_not_an_error() {
+        let nft = Arc::new(FakeNft::default());
+        *nft.conntrack_fails.lock().expect("conntrack") =
+            Some("conntrack v1.4.8 (conntrack-tools): 0 flow entries have been deleted.");
+
+        apply(&nft, &[]).expect("apply");
+
+        assert_eq!(nft.steps().last().map(String::as_str), Some("open"));
+    }
+
+    /// A workload that already runs (its rules were flushed, say) is closed until the records are
+    /// gone, is reported as not in place, and opens at the next application that succeeds.
+    #[test]
+    fn a_failed_forget_leaves_the_interface_closed_until_it_succeeds() {
+        let nft = Arc::new(FakeNft::default());
+        *nft.conntrack_fails.lock().expect("conntrack") =
+            Some("conntrack v1.4.8 (conntrack-tools): Operation not permitted");
+
+        let error = apply(&nft, &[]).expect_err("refused").to_string();
+
+        assert!(error.contains("could not forget the connections of 172.17.0.2"));
+        assert_eq!(nft.steps(), ["closed", FORGET[0]]);
+        let enforcer = SecurityGroupEnforcer::new(nft.clone());
+        assert!(!enforcer.is_in_place(host().path(), 42).expect("an answer"));
+
+        *nft.conntrack_fails.lock().expect("conntrack") = None;
+        apply(&nft, &[]).expect("apply");
+        assert_eq!(nft.steps().last().map(String::as_str), Some("open"));
+        assert!(enforcer.is_in_place(host().path(), 42).expect("an answer"));
+    }
+
+    #[test]
+    fn a_host_without_the_conntrack_command_is_refused_and_nothing_changes() {
+        let nft = Arc::new(FakeNft {
+            no_conntrack: true,
+            ..Default::default()
+        });
+
+        let error = apply(&nft, &[]).expect_err("refused").to_string();
+
+        assert!(error.contains("package conntrack"), "{error}");
+        assert!(nft.calls().is_empty());
     }
 
     #[test]

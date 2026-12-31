@@ -625,7 +625,9 @@ var (
 // CountFinalStatementWindows implements CollectableWorkloadLister. A provider is
 // refused here exactly when keyinforce.CheckInForce refuses it: the chain was
 // not read recently enough, or a rotation of its key is not settled. An Agent
-// that does not answer is not refused, so its time counts.
+// that does not answer is not refused, so its time counts. Every Control Plane
+// on this database takes the rows in the same order, so two never wait for each
+// other.
 func (r *PostgresRepository) CountFinalStatementWindows(ctx context.Context, maxStep time.Duration) error {
 	if _, err := r.pool.Exec(ctx, `DELETE FROM final_statement_windows WHERE stopped_at < now() - interval '2 days'`); err != nil {
 		return err
@@ -644,6 +646,7 @@ func (r *PostgresRepository) CountFinalStatementWindows(ctx context.Context, max
 		JOIN providers p ON p.provider_id = w.provider_id
 		`+joinWindow+`
 		WHERE `+awaitsFinalStatement+`
+		ORDER BY w.workload_id
 		ON CONFLICT (workload_id) DO UPDATE
 		SET stopped_at = EXCLUDED.stopped_at, open_seconds = EXCLUDED.open_seconds, counted_at = EXCLUDED.counted_at`,
 		keyinforce.MaxAge().Seconds(), maxStep.Seconds())

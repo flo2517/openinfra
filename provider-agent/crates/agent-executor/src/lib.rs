@@ -1284,6 +1284,18 @@ impl BollardEngine {
         }
     }
 
+    /// Whether this process sees the volume's files, so that ending the volume really overwrites them. A
+    /// volume that is gone has none left to see.
+    pub async fn sees_volume_files(&self, name: &str) -> Result<bool, ExecutorError> {
+        match self.docker.inspect_volume(name).await {
+            Ok(volume) => Ok(std::fs::read_dir(&volume.mountpoint).is_ok()),
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => Ok(true),
+            Err(error) => Err(ExecutorError::Engine(error.to_string())),
+        }
+    }
+
     /// The names of the volumes that carry this label.
     async fn workload_volumes(&self, label: &str) -> Result<Vec<String>, ExecutorError> {
         let filters = HashMap::from([("label".to_string(), vec![label.to_string()])]);
@@ -5716,6 +5728,7 @@ impl DockerExecutor {
             || settings.max_memory_mb <= 0
             || settings.pids_limit <= 0
             || settings.max_egress_mbps <= 0
+            || settings.default_egress_mbps <= 0
             || settings.max_container_disk_mb <= 0
             || settings.max_volume_disk_mb <= 0
         {
@@ -5970,6 +5983,9 @@ impl DockerExecutor {
                 "egress_mbps must not be negative and must be within policy".to_string(),
             ));
         }
+        // An order that declares no outgoing limit is held to the provider's default, never to
+        // no limit at all. The record and the container both carry the limit it is given.
+        let egress_mbps = self.settings.egress_limit(limits.egress_mbps);
         // ADR-028 §3: required, not optional -- without a known lease_end
         // the Agent has no local basis to bound how long it stays
         // authorized to run this workload if it becomes disconnected from
@@ -6089,7 +6105,7 @@ impl DockerExecutor {
                 vm_handle: None,
                 runtime: agent_core::local_state::WorkloadRuntime::Container,
                 phase: WorkloadPhase::Provisioning,
-                egress_mbps: limits.egress_mbps,
+                egress_mbps,
                 rate_limited: false,
                 lease_end: Some(lease_end_unix),
                 first_lease_end: None,
@@ -6108,7 +6124,7 @@ impl DockerExecutor {
                 memory_bytes,
                 nano_cpus,
                 pids_limit: self.settings.pids_limit,
-                egress_mbps: limits.egress_mbps,
+                egress_mbps,
                 volume_mounts,
                 security_group_rules,
                 secrets_dir: None,
@@ -8650,6 +8666,10 @@ impl DockerExecutor {
             let _ = self.save_workload(&record);
             return Err(error.to_string());
         }
+        // A managed database's container gets its outgoing limit at every start too, as a
+        // workload's does; before, only its security groups were applied.
+        self.apply_rate_limit_if_needed(&mut record, container_id)
+            .await;
         record.phase = WorkloadPhase::Running;
         self.save_workload(&record)
             .map_err(|error| error.to_string())
@@ -8677,7 +8697,9 @@ impl DockerExecutor {
                 record.phase
             ));
         }
+        // A start gives the container a new interface: the limit and the groups are owed again.
         record.phase = WorkloadPhase::Starting;
+        record.rate_limited = false;
         record.security_groups_applied = false;
         self.save_workload(&record)
             .map_err(|error| error.to_string())?;
@@ -9435,6 +9457,21 @@ fn passwd_ids(archive: &[u8], user: &str) -> Result<Option<(u32, u32)>, String> 
 
 #[cfg(test)]
 mod tests {
+    /// The provider's default outgoing limit must be set, or the Agent refuses to start with it. A
+    /// provider whose maximum is below the default starts, and its maximum is the limit.
+    #[test]
+    fn a_default_outgoing_limit_must_be_set_and_is_capped_by_the_maximum() {
+        let mut settings = ExecutorSettings::default();
+        assert!(DockerExecutor::validate_settings(&settings).is_ok());
+        settings.default_egress_mbps = 0;
+        assert!(DockerExecutor::validate_settings(&settings).is_err());
+        settings.default_egress_mbps = 100;
+        settings.max_egress_mbps = 50;
+        assert!(DockerExecutor::validate_settings(&settings).is_ok());
+        assert_eq!(settings.egress_limit(0), 50);
+        assert_eq!(settings.egress_limit(20), 20);
+    }
+
     #[test]
     fn every_customer_container_has_forwarding_off() {
         let sysctls = super::forwarding_sysctls();
@@ -18691,22 +18728,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deploy_skips_rate_limit_when_no_bandwidth_is_reserved() {
+    async fn deploy_holds_an_order_with_no_declared_limit_to_the_providers_default() {
+        // request()'s default egress_mbps is 0, "no bandwidth requirement declared". It is not
+        // "no limit": the provider's default applies, so the order gets a ceiling of that size.
         let directory = tempfile::tempdir().expect("directory");
         let engine = Arc::new(FakeEngine::default());
         let executor = executor(engine.clone(), directory.path(), 1);
-        // request()'s default egress_mbps is 0 -- "no bandwidth
-        // requirement declared" must mean "no tc rule applied", not "a
-        // zero-rate ceiling".
+        let default = executor.settings.default_egress_mbps;
         let request = request(Uuid::new_v4(), Uuid::new_v4());
 
         executor.deploy(request).await.expect("deploy");
 
-        assert!(engine
+        let calls = engine
             .rate_limit_calls
             .lock()
-            .expect("rate limit calls lock")
-            .is_empty());
+            .expect("rate limit calls lock");
+        assert_eq!(calls.len(), 1, "one ceiling, from the default: {calls:?}");
+        assert_eq!(calls[0].1, default);
     }
 
     #[tokio::test]
@@ -19323,6 +19361,11 @@ mod tests {
             .await
             .expect("groups applied");
         assert_eq!(calls(), 2, "the groups are applied again on the start");
+        assert_eq!(
+            engine.rate_limit_calls.lock().expect("calls").len(),
+            2,
+            "the outgoing limit is applied again too: the interface is a new one"
+        );
         let record = executor.state.workload(&workload_id).expect("record");
         assert_eq!(record.phase, WorkloadPhase::Running);
 
@@ -21413,6 +21456,250 @@ mod tests {
     /// each connection. Needs root, nft, `nf_conntrack_bridge` and
     /// `OPENINFRA_TEST_DOCKER_IMAGE`. Without them it says why and returns;
     /// `OPENINFRA_REQUIRE_NETNS_TESTS=1` turns that skip into a failure.
+    /// SG197: a removed workload's connection record must not carry a reply to the next workload that gets
+    /// the same address. The control: before the next workload's rules are installed, the record is present
+    /// and the reply arrives. After the first installation the record is forgotten and the reply does not.
+    #[tokio::test]
+    async fn docker_integration_security_groups_do_not_pass_a_removed_workloads_replies() {
+        let skip = |reason: &str| {
+            assert!(
+                std::env::var_os("OPENINFRA_REQUIRE_NETNS_TESTS").is_none(),
+                "this test must run here, but: {reason}"
+            );
+            eprintln!("skipped: forgotten connections were not tried: {reason}");
+        };
+        let Ok(image) = std::env::var("OPENINFRA_TEST_DOCKER_IMAGE") else {
+            return skip("OPENINFRA_TEST_DOCKER_IMAGE is not set");
+        };
+        // SAFETY: no arguments, cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            return skip("not root");
+        }
+        let enforcer = SecurityGroupEnforcer::new(Arc::new(SystemCommandRunner));
+        if let Err(error) = enforcer.check_host() {
+            return skip(&error.to_string());
+        }
+
+        fn run(program: &str, args: &[&str]) -> (bool, String) {
+            let output = std::process::Command::new(program)
+                .args(args)
+                .output()
+                .expect("run");
+            let text = [output.stdout, output.stderr].concat();
+            (
+                output.status.success(),
+                String::from_utf8_lossy(&text).trim().to_string(),
+            )
+        }
+        fn must(program: &str, args: &[&str]) -> String {
+            let (done, text) = run(program, args);
+            assert!(done, "{program} {args:?}: {text}");
+            text
+        }
+        struct Cleanup(String, Vec<String>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for container in &self.1 {
+                    run("docker", &["rm", "-f", container]);
+                }
+                run("docker", &["network", "rm", &self.0]);
+            }
+        }
+
+        let network = format!("openinfra-test-{}", Uuid::new_v4());
+        let mut cleanup = Cleanup(network.clone(), Vec::new());
+        must("docker", &["network", "create", &network]);
+        let start = |cleanup: &mut Cleanup, script: &str| {
+            let id = must(
+                "docker",
+                &[
+                    "run",
+                    "-d",
+                    "--init",
+                    "--cap-add",
+                    "NET_ADMIN",
+                    "--network",
+                    &network,
+                    &image,
+                    "sh",
+                    "-c",
+                    script,
+                ],
+            );
+            cleanup.1.push(id.clone());
+            id
+        };
+        let address_of = |container: &str| {
+            let format = "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{.MacAddress}}{{end}}";
+            let text = must("docker", &["inspect", "-f", format, container]);
+            let mut words = text.split_whitespace();
+            let ip = words.next().expect("ip").to_string();
+            let mac = words.next().expect("mac").to_string();
+            (ip, mac)
+        };
+        let pid_of = |container: &str| {
+            must("docker", &["inspect", "-f", "{{.State.Pid}}", container])
+                .parse::<i64>()
+                .expect("pid")
+        };
+        let udp_egress = |port: u16| SecurityGroupRule {
+            direction: SecurityGroupDirection::Egress,
+            protocol: SecurityGroupProtocol::Udp,
+            port_range_min: Some(port),
+            port_range_max: Some(port),
+            remote_ip_prefix: "0.0.0.0/0".to_string(),
+        };
+
+        // The peer receives on its UDP port 7777 and keeps what arrives in /tmp/in.
+        let peer = start(
+            &mut cleanup,
+            "while true; do nc -u -l -p 7777 >> /tmp/in; done",
+        );
+        let (peer_ip, _) = address_of(&peer);
+
+        // The first workload sends from UDP 5353 to the peer, after the rules are in.
+        let first = start(
+            &mut cleanup,
+            &format!("sleep 4; echo hello | nc -u -p 5353 -w 1 {peer_ip} 7777; sleep 3600"),
+        );
+        let (first_ip, first_mac) = address_of(&first);
+        let first_addr =
+            security_group::WorkloadAddress::parse(&first_mac, &first_ip).expect("address");
+        enforcer
+            .apply(
+                std::path::Path::new("/"),
+                pid_of(&first),
+                &first_addr,
+                &[udp_egress(7777)],
+            )
+            .expect("first workload rules");
+        std::thread::sleep(Duration::from_secs(8));
+        assert!(
+            must("docker", &["exec", &peer, "cat", "/tmp/in"]).contains("hello"),
+            "the first workload's datagram did not reach the peer"
+        );
+        let record = run("conntrack", &["-L", "-p", "udp", "-s", &first_ip]).1;
+        println!("record while the first workload lives: {record}");
+
+        // The first workload is removed. Its address goes to the next one.
+        must("docker", &["rm", "-f", &first]);
+        let second = start(
+            &mut cleanup,
+            "while true; do nc -u -l -p 5353 >> /tmp/got; done",
+        );
+        let (second_ip, second_mac) = address_of(&second);
+        assert_eq!(
+            second_ip, first_ip,
+            "the next workload did not get the same address: this row proves nothing"
+        );
+        let second_addr =
+            security_group::WorkloadAddress::parse(&second_mac, &second_ip).expect("address");
+
+        // Docker clears the records of an address when its container leaves the network. The first
+        // workload's record is put back as it was, so what the Agent clears is really there.
+        let put_back = || {
+            must(
+                "conntrack",
+                &[
+                    "-I",
+                    "-p",
+                    "udp",
+                    "-s",
+                    &first_ip,
+                    "-d",
+                    &peer_ip,
+                    "--sport",
+                    "5353",
+                    "--dport",
+                    "7777",
+                    "--timeout",
+                    "120",
+                ],
+            )
+        };
+        put_back();
+
+        // The control: the record is present, and the peer's reply arrives before any rule.
+        let kept = run("conntrack", &["-L", "-p", "udp", "-s", &second_ip]).1;
+        println!("record before the next workload's rules: {kept}");
+        assert!(
+            kept.contains(&peer_ip),
+            "the first workload's connection record is not there, so the next check proves nothing: {kept}"
+        );
+        must(
+            "docker",
+            &[
+                "exec",
+                &peer,
+                "sh",
+                "-c",
+                &format!("echo control | nc -u -p 7777 -w 1 {second_ip} 5353"),
+            ],
+        );
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(
+            must("docker", &["exec", &second, "cat", "/tmp/got"]).contains("control"),
+            "control: the reply does not reach the next workload while its record is kept"
+        );
+        must("docker", &["exec", &second, "sh", "-c", ": > /tmp/got"]);
+
+        // The next workload's rules: the first installation forgets the records of its address.
+        enforcer
+            .apply(
+                std::path::Path::new("/"),
+                pid_of(&second),
+                &second_addr,
+                &[],
+            )
+            .expect("next workload rules");
+        let after = run("conntrack", &["-L", "-p", "udp", "-s", &second_ip]).1;
+        println!("record after the next workload's first installation: {after}");
+        assert!(
+            !after.contains(&peer_ip),
+            "the record is still there: {after}"
+        );
+        must(
+            "docker",
+            &[
+                "exec",
+                &peer,
+                "sh",
+                "-c",
+                &format!("echo late | nc -u -p 7777 -w 1 {second_ip} 5353"),
+            ],
+        );
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(
+            !must("docker", &["exec", &second, "cat", "/tmp/got"]).contains("late"),
+            "a reply of the removed workload's connection reached the next workload"
+        );
+
+        // With the record back, the same datagram passes: its absence is what stopped the last one.
+        run(
+            "conntrack",
+            &["-D", "-p", "udp", "-s", &peer_ip, "-d", &second_ip],
+        );
+        put_back();
+        must(
+            "docker",
+            &[
+                "exec",
+                &peer,
+                "sh",
+                "-c",
+                &format!("echo again | nc -u -p 7777 -w 1 {second_ip} 5353"),
+            ],
+        );
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(
+            must("docker", &["exec", &second, "cat", "/tmp/got"]).contains("again"),
+            "the datagram is stopped even with the record, so the last check proves nothing"
+        );
+        println!(
+            "forgotten: a reply of a removed workload's connection does not reach the next one"
+        );
+    }
+
     #[tokio::test]
     async fn docker_integration_security_groups_pass_replies_and_nothing_else() {
         use std::io::{Read, Write};

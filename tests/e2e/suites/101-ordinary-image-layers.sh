@@ -79,7 +79,7 @@ for name in storage; do
 done
 tenant_key="$("$tenantctl" object key --key "$work/storage.key" 2>/dev/null)"
 [[ "$tenant_key" =~ ^[0-9a-f]{64}$ ]] || fail "no storage public key"
-"$tenantctl" secrets init --root "$work/root.seed" >/dev/null
+head -c 32 /dev/urandom >"$work/root.seed" && chmod 600 "$work/root.seed" # a plain 32-byte root: secrets init now seals it under a passphrase, which these suites do not use
 tenant_account="$("$tenantctl" account --wallet "$tenant_seed")" || fail "tenantctl account failed"
 [[ "$tenant_account" =~ ^[0-9a-f]{64}$ ]] || fail "no tenant account"
 tenant_fund_output="$(SUBSTRATE_RPC_URL="$chain_rpc" \

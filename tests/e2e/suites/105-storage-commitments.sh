@@ -70,7 +70,7 @@ for name in storage wallet; do
   (umask 077 && head -c 32 /dev/urandom >"$work/$name.key")
 done
 tenant_key="$("$tenantctl" object key --key "$work/storage.key" 2>/dev/null)"
-"$tenantctl" secrets init --root "$work/root.seed" >/dev/null
+head -c 32 /dev/urandom >"$work/root.seed" && chmod 600 "$work/root.seed" # a plain 32-byte root: secrets init now seals it under a passphrase, which these suites do not use
 wallet="$("$tenantctl" account --wallet "$work/wallet.key")"
 [[ "$tenant_key" =~ ^[0-9a-f]{64}$ && "$wallet" =~ ^[0-9a-f]{64}$ ]] || fail "no tenant keys"
 SUBSTRATE_RPC_URL="$chain" "$repo_root/deployments/scripts/fund-dev-providers.sh" "$wallet:suite105-tenant" \
