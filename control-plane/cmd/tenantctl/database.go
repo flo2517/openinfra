@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -114,21 +113,38 @@ func databaseSameProviderNotice() string {
 		"with several providers, yours may land on another one, where it is billed and cannot connect."
 }
 
-// connectProviderNotice is the connecting container's notice, read before it is paid for. When the database's
-// lease is readable from its directory and the chain, it names the database's provider. The container's own
-// provider is chosen by the chain, so it may be another one: then it cannot reach the database.
-func connectProviderNotice(client *tenantclient.Client, dir string) string {
-	same := databaseSameProviderNotice()
+// databaseLeaseProvider reads the database's provider before anything is paid for or ordered. A database whose
+// lease cannot be read, is not on the chain, or has ended refuses the connecting container here, before its
+// scheduling call.
+func databaseLeaseProvider(ctx context.Context, client *tenantclient.Client, dir string) ([32]byte, error) {
 	leaseID, _, err := readDatabaseLease(dir)
 	if err != nil {
-		return same + " The database's provider is not shown: its lease is not recorded in this directory."
+		return [32]byte{}, fmt.Errorf("the database's lease is not recorded in its directory, so nothing is ordered: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	lease, found, err := client.Lease(ctx, leaseID)
-	if err != nil || !found {
-		return same + " The database's provider is not shown: the chain could not give its lease just now, so today's notice stands."
+	if err != nil {
+		return [32]byte{}, fmt.Errorf("the chain could not give the database's lease %d, so nothing is ordered: %w", leaseID, err)
 	}
-	return same + fmt.Sprintf(" The database runs on provider %s. If this container lands on another provider, it cannot reach the database: "+
-		"stop it with `tenantctl stop` and then run `tenantctl abandon` to get back what the chain allows.", hex.EncodeToString(lease.Provider[:]))
+	if !found {
+		return [32]byte{}, fmt.Errorf("the database's lease %d is not on the chain, so nothing is ordered", leaseID)
+	}
+	if lease.State == tenantclient.LeaseStateCompleted || lease.State == 3 || lease.State == 4 {
+		return [32]byte{}, fmt.Errorf("the database's lease %d (state %d) has ended, so nothing is ordered", leaseID, lease.State)
+	}
+	return lease.Provider, nil
+}
+
+// connectNotice is the connecting container's notice, printed before payment once the database's provider is known.
+func connectNotice(provider [32]byte) string {
+	return databaseSameProviderNotice() + fmt.Sprintf(" The database runs on provider %x. A container the chain places on another "+
+		"provider cannot reach it: tenantctl then stops before delivery and says not to fund the escrow. The scheduling "+
+		"deposit comes back with `tenantctl stop`, from the end of the cancellation fee window; the transaction fees do not.", provider)
+}
+
+// containerElsewhere is the error when a connecting container lands on another provider than its database.
+func containerElsewhere(database, container [32]byte) error {
+	return fmt.Errorf("the container is on provider %x, but its database is on provider %x, so the two cannot reach each other: "+
+		"nothing is delivered. Do not fund the escrow. Get the scheduling deposit back with `tenantctl stop`", container, database)
 }
