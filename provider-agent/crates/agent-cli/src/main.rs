@@ -5808,11 +5808,18 @@ fn map_workload_phase(
 
 /// ADR-075 Amendment 1: the disk the kept database volumes hold, in whole GB (rounded up). A kept volume
 /// counts against the capacity until it is wiped, so the storage offered and reported free leaves it out.
+/// The named volumes kept after their leases are over leave it out the same way (ADR-034 Amendment 1).
 /// When it can't be read, all the storage counts as held: nothing new is sold, and the heartbeat goes on,
 /// since the workloads that run still need it.
 fn retained_storage_gb(state: &LocalState) -> i64 {
     const GIB: i64 = 1024 * 1024 * 1024;
-    match state.retained_volume_bytes() {
+    // A named volume kept after its leases, whose size was never recorded, counts as all the storage.
+    let bytes = state.retained_volume_bytes().and_then(|db| {
+        state
+            .kept_named_volume_bytes(i64::MAX)
+            .map(|named| db.saturating_add(named))
+    });
+    match bytes {
         Ok(bytes) => bytes.saturating_add(GIB - 1) / GIB,
         Err(error) => {
             warn!(%error, "the kept database volumes can't be read: no storage is offered or reported free");
