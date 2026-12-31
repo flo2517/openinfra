@@ -512,12 +512,15 @@ mod tests {
             .order_sequence
     }
 
-    /// A pass whose sequence is the number of passes run so far, and which can be made to fail or to
-    /// return a manifest too big to fit inline.
+    /// A pass whose sequence is the number of passes run so far, and which can be made to fail, to
+    /// return a manifest too big to fit inline, to report a volume that does not fit, or to return
+    /// another lease's output.
     struct Fake {
         runs: AtomicUsize,
         fail: AtomicBool,
         manifest_len: AtomicUsize,
+        fits: AtomicBool,
+        wrong_lease: AtomicBool,
     }
 
     impl Fake {
@@ -526,13 +529,15 @@ mod tests {
                 runs: AtomicUsize::new(0),
                 fail: AtomicBool::new(false),
                 manifest_len: AtomicUsize::new(40),
+                fits: AtomicBool::new(true),
+                wrong_lease: AtomicBool::new(false),
             }
         }
     }
 
     impl PassRunner for Fake {
         fn fits_inline(&self, _lease_id: u64) -> bool {
-            true
+            self.fits.load(Ordering::SeqCst)
         }
 
         fn run(&self, lease_id: u64) -> Result<ReturnedPass, String> {
@@ -540,10 +545,15 @@ mod tests {
             if self.fail.load(Ordering::SeqCst) {
                 return Err("the pass failed".into());
             }
+            let returned = if self.wrong_lease.load(Ordering::SeqCst) {
+                lease_id + 99
+            } else {
+                lease_id
+            };
             Ok(ReturnedPass {
                 identity: Identity {
                     chain_genesis: GENESIS,
-                    lease_id,
+                    lease_id: returned,
                     snapshot_id: SNAP,
                     order_sequence: run,
                 },
@@ -556,10 +566,11 @@ mod tests {
     /// Each sent copy by (lease, sequence): the head it was sent at, and its bytes.
     type SentCopies = BTreeMap<(u64, u64), (u64, Vec<u8>)>;
 
-    /// The spool of sent copies, in memory.
+    /// The spool of sent copies, in memory. A copy listed in `broken` is listed but cannot be read.
     #[derive(Default)]
     struct MemSpool {
         sent: Mutex<SentCopies>,
+        broken: Mutex<Vec<(u64, u64)>>,
     }
 
     impl ReturnSpool for MemSpool {
@@ -574,6 +585,9 @@ mod tests {
         }
 
         fn load_sent(&self, lease_id: u64, sequence: u64) -> Result<Option<Vec<u8>>, String> {
+            if self.broken.lock().unwrap().contains(&(lease_id, sequence)) {
+                return Err("the sent copy cannot be read".into());
+            }
             Ok(self
                 .sent
                 .lock()
@@ -743,6 +757,37 @@ mod tests {
     }
 
     const LEASE: u64 = 4;
+
+    #[test]
+    fn a_refused_start_runs_no_pass_and_sends_nothing() {
+        let spool = MemSpool::default();
+        let runner = Fake::ok();
+        let key = key();
+        let m = Arc::new(Mailbox::default());
+        let off = Driver::start(
+            false,
+            dispatch_for(named(&[("m", &m)])),
+            &spool,
+            &runner,
+            &key,
+            settings(Duration::ZERO),
+            1024,
+        );
+        assert!(matches!(off, Err(StartError::Disabled)));
+        let none = Driver::start(
+            true,
+            None,
+            &spool,
+            &runner,
+            &key,
+            settings(Duration::ZERO),
+            1024,
+        );
+        assert!(matches!(none, Err(StartError::NoDispatch)));
+        assert_eq!(runner.runs.load(Ordering::SeqCst), 0, "no pass ran");
+        assert!(m.attempts().is_empty(), "nothing was sent");
+        assert!(spool.sent().unwrap().is_empty());
+    }
 
     #[test]
     fn the_loop_refuses_to_start_when_it_is_off_or_has_no_dispatch() {
@@ -1339,5 +1384,247 @@ mod tests {
         }
         assert_eq!(m.attempts(), before, "no send for the forgotten lease");
         assert!(m.taken().is_empty());
+    }
+
+    #[test]
+    fn a_volume_that_cannot_fit_inline_spends_no_pass_and_no_interval() {
+        let m = Arc::new(Mailbox::default());
+        let spool = MemSpool::default();
+        let runner = Fake::ok();
+        let key = key();
+        let t0 = Instant::now();
+        let mut d = driver(
+            &spool,
+            &runner,
+            &key,
+            dispatch_for(named(&[("m", &m)])),
+            Duration::from_secs(3600),
+            t0,
+        );
+        runner.fits.store(false, Ordering::SeqCst);
+        assert_eq!(tick(&mut d, 10, t0, &[(TENANT_A, LEASE)]), None);
+        assert_eq!(runner.runs.load(Ordering::SeqCst), 0, "no pass ran");
+        // The same instant, once the volume fits: the lease is served, so no interval was spent.
+        runner.fits.store(true, Ordering::SeqCst);
+        assert_eq!(
+            tick(&mut d, 10, t0, &[(TENANT_A, LEASE)]),
+            Some(LEASE),
+            "the lease is served as soon as its volume fits"
+        );
+        assert_eq!(runner.runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_pass_for_another_lease_is_refused_when_it_is_sealed() {
+        let m = Arc::new(Mailbox::default());
+        let spool = MemSpool::default();
+        let runner = Fake::ok();
+        runner.wrong_lease.store(true, Ordering::SeqCst);
+        let key = key();
+        let t0 = Instant::now();
+        let mut d = driver(
+            &spool,
+            &runner,
+            &key,
+            dispatch_for(named(&[("m", &m)])),
+            Duration::ZERO,
+            t0,
+        );
+        let err = d
+            .round(&[(TENANT_A, LEASE)], &end_far, t0)
+            .expect_err("a pass for another lease is an error");
+        assert!(err.contains("nothing is sent"), "{err}");
+        assert!(spool.sent().unwrap().is_empty(), "nothing is kept");
+    }
+
+    #[test]
+    fn a_wrong_lease_pass_puts_nothing_to_any_mailbox() {
+        let m = Arc::new(Mailbox::default());
+        let spool = MemSpool::default();
+        let runner = Fake::ok();
+        runner.wrong_lease.store(true, Ordering::SeqCst);
+        let key = key();
+        let t0 = Instant::now();
+        let mut d = driver(
+            &spool,
+            &runner,
+            &key,
+            dispatch_for(named(&[("m", &m)])),
+            Duration::ZERO,
+            t0,
+        );
+        assert!(d.round(&[(TENANT_A, LEASE)], &end_far, t0).is_err());
+        assert!(m.attempts().is_empty(), "the wrong pass reached no mailbox");
+        // The next pass for the lease is the first thing a mailbox sees.
+        runner.wrong_lease.store(false, Ordering::SeqCst);
+        assert_eq!(
+            tick(
+                &mut d,
+                11,
+                t0 + Duration::from_secs(60),
+                &[(TENANT_A, LEASE)]
+            ),
+            Some(LEASE)
+        );
+        assert_eq!(m.attempts(), vec![2]);
+    }
+
+    #[test]
+    fn an_unreadable_sent_copy_is_skipped_and_the_round_goes_on() {
+        let m = Arc::new(Mailbox::default());
+        let spool = MemSpool::default();
+        let runner = Fake::ok();
+        let key = key();
+        let t0 = Instant::now();
+        let mut d = driver(
+            &spool,
+            &runner,
+            &key,
+            dispatch_for(named(&[("m", &m)])),
+            Duration::ZERO,
+            t0,
+        );
+        let ready = [(TENANT_A, LEASE)];
+        assert_eq!(tick(&mut d, 10, t0, &ready), Some(LEASE));
+        assert_eq!(
+            tick(&mut d, 11, t0 + Duration::from_secs(60), &ready),
+            Some(LEASE)
+        );
+        spool.broken.lock().unwrap().push((LEASE, 1));
+        assert_eq!(
+            tick(&mut d, 12, t0 + Duration::from_secs(120), &ready),
+            Some(LEASE),
+            "the lease is served although its first copy cannot be read"
+        );
+        assert_eq!(m.taken(), vec![1, 2, 3]);
+        assert!(spool.sent().unwrap().iter().any(|&(_, s, _)| s == 3));
+    }
+
+    #[test]
+    fn a_copy_of_an_ended_lease_inside_its_retention_window_is_still_checked() {
+        let m = Arc::new(Mailbox::default());
+        let spool = MemSpool::default();
+        let runner = Fake::ok();
+        let key = key();
+        let t0 = Instant::now();
+        let mut d = driver(
+            &spool,
+            &runner,
+            &key,
+            dispatch_for(named(&[("m", &m)])),
+            Duration::ZERO,
+            t0,
+        );
+        let ends_at_100 = |_: u64| Some(100u64);
+        assert_eq!(
+            d.round(&[(TENANT_A, LEASE)], &ends_at_100, t0).unwrap(),
+            Some(LEASE)
+        );
+        assert_eq!(m.taken(), vec![1]);
+        m.restart();
+        // The lease ended at block 100, and its window runs well past block 101.
+        let later = t0 + Duration::from_secs(60);
+        d.observe_head(101, later);
+        assert_eq!(d.round(&[], &ends_at_100, later).unwrap(), None);
+        assert_eq!(
+            m.taken(),
+            vec![1],
+            "the mailbox that lost the ended lease's copy is sent it again"
+        );
+    }
+
+    #[test]
+    fn a_lease_whose_end_is_unknown_gets_no_new_pass_and_its_copy_is_kept_unchecked() {
+        let m = Arc::new(Mailbox::default());
+        let spool = MemSpool::default();
+        let runner = Fake::ok();
+        let key = key();
+        let t0 = Instant::now();
+        let mut d = driver(
+            &spool,
+            &runner,
+            &key,
+            dispatch_for(named(&[("m", &m)])),
+            Duration::ZERO,
+            t0,
+        );
+        assert_eq!(tick(&mut d, 10, t0, &[(TENANT_A, LEASE)]), Some(LEASE));
+        m.restart();
+        let unknown = |_: u64| None;
+        let later = t0 + Duration::from_secs(60);
+        d.observe_head(12, later);
+        assert_eq!(
+            d.round(&[(TENANT_A, LEASE)], &unknown, later).unwrap(),
+            None
+        );
+        assert_eq!(runner.runs.load(Ordering::SeqCst), 1, "no new pass");
+        assert_eq!(spool.sent().unwrap().len(), 1, "the copy is kept");
+        assert!(m.taken().is_empty(), "and it is not checked, so not resent");
+        // Once the bound on an unknown end has passed, the copy is forgotten.
+        let bound = t0 + Duration::from_secs(120);
+        d.observe_head(10 + UNREADABLE_END_BLOCKS, bound);
+        d.round(&[], &unknown, bound).unwrap();
+        assert!(spool.sent().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_silent_mailbox_on_check_is_not_sent_the_copy() {
+        let m = Arc::new(Mailbox::default());
+        let spool = MemSpool::default();
+        let runner = Fake::ok();
+        let key = key();
+        let t0 = Instant::now();
+        let mut d = driver(
+            &spool,
+            &runner,
+            &key,
+            dispatch_for(named(&[("m", &m)])),
+            Duration::ZERO,
+            t0,
+        );
+        assert_eq!(tick(&mut d, 10, t0, &[(TENANT_A, LEASE)]), Some(LEASE));
+        m.set_off(true);
+        assert_eq!(tick(&mut d, 11, t0 + Duration::from_secs(60), &[]), None);
+        assert_eq!(
+            m.attempts(),
+            vec![1],
+            "a check that gets no answer sends nothing"
+        );
+        assert_eq!(spool.sent().unwrap().len(), 1, "the copy is kept");
+    }
+
+    #[test]
+    fn a_lease_sent_copies_are_checked_at_most_once_per_interval() {
+        let m = Arc::new(Mailbox::default());
+        let spool = MemSpool::default();
+        let runner = Fake::ok();
+        let key = key();
+        let t0 = Instant::now();
+        let mut d = driver(
+            &spool,
+            &runner,
+            &key,
+            dispatch_for(named(&[("m", &m)])),
+            Duration::ZERO,
+            t0,
+        );
+        assert_eq!(tick(&mut d, 10, t0, &[(TENANT_A, LEASE)]), Some(LEASE));
+        // The first check, a minute later, finds the copy missing and sends it again.
+        m.restart();
+        tick(&mut d, 11, t0 + Duration::from_secs(60), &[]);
+        assert_eq!(m.taken(), vec![1]);
+        // The next check is not before the interval (600 s after the first) has passed.
+        m.restart();
+        tick(&mut d, 12, t0 + Duration::from_secs(659), &[]);
+        assert!(
+            m.taken().is_empty(),
+            "not checked again before the interval"
+        );
+        tick(&mut d, 13, t0 + Duration::from_secs(660), &[]);
+        assert_eq!(
+            m.taken(),
+            vec![1],
+            "checked again once the interval has passed"
+        );
     }
 }

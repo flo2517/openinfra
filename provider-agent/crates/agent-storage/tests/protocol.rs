@@ -1758,6 +1758,47 @@ async fn a_write_grant_holds_only_within_its_terms() {
 }
 
 #[tokio::test]
+async fn a_node_takes_a_small_provider_key_statement_and_refuses_a_large_one() {
+    let (tenant, composite) = granting_tenant(41);
+    let agent = Tenant::new();
+    let node = writing_node(&tenant, &composite, writable(&agent)).await;
+    let grant = write_grant(
+        &composite,
+        node.public_key,
+        agent.public_key(),
+        (100 * C, 100 * C, 9_000),
+    );
+    let mut writer = connect(&node, Some(identity(&agent.key))).await.unwrap();
+    let name = |height: u64| {
+        format!(
+            "observation/1/provider-key/{height:020}-{}.statement",
+            "ab".repeat(32)
+        )
+    };
+    let most = vec![7; write::MAX_STATEMENT_BYTES as usize];
+    put_granted(&mut writer, &grant, &name(1), &most)
+        .await
+        .unwrap();
+    let over = [most.as_slice(), b"x"].concat();
+    let status = put_granted(&mut writer, &grant, &name(2), &over)
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::PermissionDenied);
+    // The writer is honest or not, but the name never stops the node.
+    let odd = format!(
+        "observation/1/provider-key/0000000000000000000é{}.statement",
+        "a".repeat(64)
+    );
+    let status = put_granted(&mut writer, &grant, &odd, b"x")
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::PermissionDenied);
+    put_granted(&mut writer, &grant, &batch(1), b"still served")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn a_grant_no_listed_tenant_signed_for_this_node_is_refused() {
     let (tenant, composite) = granting_tenant(45);
     let (_, unlisted) = granting_tenant(47);

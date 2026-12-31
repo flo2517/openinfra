@@ -479,6 +479,11 @@ fn payment_status(config: Option<&AgentConfig>) -> String {
         None => "UNKNOWN (no readable config.yaml)".to_string(),
         Some(config) => match unpaid_notice(config.chain.chain_mode) {
             Some(notice) => format!("NOT PAID (chain_mode off). {notice}"),
+            None if !asks_a_price(config.chain.payment.as_ref()) => {
+                "NOT CHECKED (chain.payment is not set, or every price in it is zero): only a \
+                 development chain may run like this, elsewhere the Agent refuses to start"
+                    .to_string()
+            }
             None => format!(
                 "OK (chain_mode {})",
                 format!("{:?}", config.chain.chain_mode).to_lowercase()
@@ -522,6 +527,45 @@ async fn handle_doctor() -> Result<()> {
     println!("Network isolation: {}", isolation_status().await);
     println!("Disk quota: {}", disk_quota_status().await);
     Ok(())
+}
+
+/// Whether the provider asks anything of an escrow. Without `chain.payment` nothing is checked, and
+/// with every minimum price at zero an escrow that pays nothing is accepted.
+fn asks_a_price(payment: Option<&agent_core::PaymentSettings>) -> bool {
+    payment.is_some_and(|terms| {
+        [
+            terms.min_price_cpu_core_second,
+            terms.min_price_ram_mb_second,
+            terms.min_price_storage_gb_second,
+            terms.min_price_network_mb,
+        ]
+        .iter()
+        .any(|price| *price > 0)
+    })
+}
+
+/// Why the Agent refuses to start with these payment terms, if it does. `development` is the chain
+/// spec's own flag (`chainType` Development or Local); `None` means no spec is configured. Only a
+/// development chain may run without a price.
+fn missing_payment_refusal(
+    payment: Option<&agent_core::PaymentSettings>,
+    development: Option<bool>,
+) -> Option<String> {
+    if asks_a_price(payment) || development == Some(true) {
+        return None;
+    }
+    let network = match development {
+        Some(_) => "this is not a development chain",
+        None => {
+            "no chain spec is configured, so the Agent cannot tell a development chain from a \
+             real one (chain.chain_spec_path)"
+        }
+    };
+    Some(format!(
+        "chain.payment is not set, or every price in it is zero: the Agent would run workloads \
+         that nobody pays for, and {network}. In config.yaml, under chain, set payment with at \
+         least one price above zero, for example min_price_cpu_core_second: 1, then start again."
+    ))
 }
 
 /// Only the mesh is reported so far (ADR-065 §6).
@@ -1949,6 +1993,15 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     if config.chain.payment.is_some() && chain_verifier.is_none() {
         anyhow::bail!("chain.payment needs a chain source: set chain_mode to verify or pull");
     }
+    // Without a price the Agent starts any lease, paid for or not. On a real network that is
+    // refused at start: a provider must say what it asks before it runs a tenant's workload.
+    if chain_verifier.is_some() && !asks_a_price(config.chain.payment.as_ref()) {
+        let development =
+            agent_chain::configured_chain_spec(&config.chain)?.map(|spec| spec.development);
+        if let Some(message) = missing_payment_refusal(config.chain.payment.as_ref(), development) {
+            anyhow::bail!(message);
+        }
+    }
     // ADR-077: the loopback OCI mirror starts only when the owner turns it on.
     let image_layers_dir = config
         .executor
@@ -2143,33 +2196,6 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     identity_manager.clone(),
                     account,
                 ));
-                // design §4.4 / ADR-044 required test 7: the restart rescan
-                // resumes confirmations not yet recorded on chain -- an
-                // Agent killed between local RUNNING and the extrinsic
-                // confirms exactly once after restart (the chain, not a
-                // local flag, is the source of truth). A not-yet-synced
-                // light client refuses with NotSynced until it can answer:
-                // retry on a bounded cadence, never give up silently.
-                let rescan_submitter = Arc::clone(&submitter);
-                let rescan_state = Arc::clone(&local_state);
-                tokio::spawn(async move {
-                    loop {
-                        match rescan_submitter.rescan(&rescan_state).await {
-                            Ok(enqueued) => {
-                                info!(
-                                    enqueued,
-                                    "restart rescan complete: unconfirmed on-chain \
-                                     deployments resumed"
-                                );
-                                break;
-                            }
-                            Err(error) => {
-                                warn!(%error, "restart rescan failed; retrying in 30s");
-                                tokio::time::sleep(Duration::from_secs(30)).await;
-                            }
-                        }
-                    }
-                });
                 Some(submitter)
             }
             _ => None,
@@ -2296,7 +2322,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     Arc::clone(verifier),
                     identity_manager.clone(),
                     account,
-                    offer_reader(&config, &inventory),
+                    offer_reader(&config, &inventory, Arc::clone(&local_state)),
                     Arc::clone(&local_state),
                     config.executor.state_path.clone(),
                     probe_image::spawn_until_present(config.executor.isolation_probe_image.clone()),
@@ -2642,6 +2668,35 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         }
         Arc::new(executor)
     };
+    // design §4.4 / ADR-044 required test 7: the restart rescan resumes the
+    // confirmations not yet recorded on chain -- an Agent killed between local
+    // RUNNING and the extrinsic confirms exactly once after restart (the chain,
+    // not a local flag, is the source of truth). It starts only here, once the
+    // executor has compared every record with its container: before that, a record
+    // may name a workload that never ran. A not-yet-synced light client refuses
+    // with NotSynced until it can answer: retry on a bounded cadence, never give
+    // up silently.
+    if let Some(submitter) = confirmation_submitter.as_ref() {
+        let rescan_submitter = Arc::clone(submitter);
+        let rescan_state = Arc::clone(&local_state);
+        tokio::spawn(async move {
+            loop {
+                match rescan_submitter.rescan(&rescan_state).await {
+                    Ok(enqueued) => {
+                        info!(
+                            enqueued,
+                            "restart rescan complete: unconfirmed on-chain deployments resumed"
+                        );
+                        break;
+                    }
+                    Err(error) => {
+                        warn!(%error, "restart rescan failed; retrying in 30s");
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
+                }
+            }
+        });
+    }
     // IL63: with the layers on and Docker's root not read at start (Docker not ready yet), the root
     // is read again every 10 seconds until it answers. Until then every layer deploy is refused.
     if image_layers.is_some() && !docker_executor.publish_docker_root().await {
@@ -4198,6 +4253,8 @@ async fn join_with_state(
     // predates ADR-050 ignores the two extra fields (dual-accept).
     let composite_identity = identity.composite_identity()?;
     let inventory = storage::host_inventory(&InventoryManager::new(), &config)?;
+    let retained_gb =
+        retained_gb_at_join(open_state, &bond_access, config.executor.max_volume_disk_mb);
 
     // ADR-027 §2/§6 migration: TLS_CERT_FILE configured means this Agent
     // is deliberately still on the pre-ADR-027 static-cert deployment
@@ -4410,7 +4467,7 @@ async fn join_with_state(
             challenge_signature: signature,
             composite_signature,
             tls_channel_binding,
-            capabilities: Some(resource_capability(&config, &inventory)),
+            capabilities: Some(resource_capability(&config, &inventory, retained_gb)),
             tls_public_key: join_tls_key.to_vec(),
         });
         // Registration may span multiple manually sealed blocks before finality.
@@ -4733,7 +4790,7 @@ async fn join_with_state(
     } else if !bond_verifier_unavailable {
         ensure_join_verifier(&config, &mut bond_verifier, &mut bond_verifier_unavailable).await;
         if let Some(verifier) = bond_verifier.as_ref() {
-            let desired = inventory_offer(&config, &inventory);
+            let desired = inventory_offer(&config, &inventory, retained_gb);
             if let Err(error) = publish_offer(&**verifier, &identity, &account, &desired).await {
                 warn!(
                     %error,
@@ -4928,26 +4985,35 @@ fn is_activation_bond_precondition(status: &tonic::Status) -> bool {
 fn offer_reader(
     config: &AgentConfig,
     inventory: &agent_inventory::SystemResources,
+    state: Arc<LocalState>,
 ) -> impl Fn() -> agent_chain::offer::DesiredOffer + Send + 'static {
-    // Everything but the VM backend's state is fixed for the Agent's life.
-    let base = inventory_offer(config, inventory);
+    // Everything but the VM backend's state and the retained volumes is fixed for the Agent's life.
+    let base = inventory_offer(config, inventory, 0);
     let vm_capable = inventory.virtualization_capable && config.executor.vm_enabled;
+    let volume_limit_mb = config.executor.max_volume_disk_mb;
     move || {
         let mut offer = base.clone();
         offer.virtualization_capable =
             vm_capable && VM_BACKEND_UP.load(std::sync::atomic::Ordering::SeqCst);
+        // ADR-075 Amendment 1: read at each pass, so a volume kept after its lease leaves the offer
+        // and returns to it once it is wiped.
+        let retained_gb = retained_storage_gb(&state, volume_limit_mb);
+        offer.storage_gb = offer.storage_gb.saturating_sub(retained_gb as u64);
         offer
     }
 }
 
+/// What this Agent offers on chain for storage (ADR-049 §2). `retained_gb` is the disk the kept
+/// database volumes hold (ADR-075 Amendment 1): it counts against the capacity, so it comes off the total.
 fn inventory_offer(
     config: &AgentConfig,
     inventory: &agent_inventory::SystemResources,
+    retained_gb: i64,
 ) -> agent_chain::offer::DesiredOffer {
     let offer = agent_chain::offer::DesiredOffer::from_inventory(
         inventory.cpu_cores,
         inventory.total_memory_mb,
-        inventory.total_storage_gb,
+        (inventory.total_storage_gb - retained_gb).max(0),
         &config.agent.zone,
         // a VM-capable offer needs the VM option too; the KVM probe alone is not that.
         inventory.virtualization_capable
@@ -5442,7 +5508,11 @@ async fn report_heartbeat_with_state(
             seconds: observed_at.as_secs().try_into()?,
             nanos: observed_at.subsec_nanos().try_into()?,
         }),
-        capabilities: Some(resource_capability(config, &inventory)),
+        capabilities: Some(resource_capability(
+            config,
+            &inventory,
+            retained_storage_gb(state, config.executor.max_volume_disk_mb),
+        )),
         workload_bandwidth,
         workload_status,
     };
@@ -5646,6 +5716,13 @@ async fn attempt_renewal(
         .as_ref()
         .map(|timestamp| timestamp.seconds)
         .ok_or_else(|| anyhow::anyhow!("renewed certificate response has no expiry"))?;
+    // As at the join: a certificate this Agent could not use never replaces the one that works.
+    pki::check_leaf_identity(
+        &response.certificate_pem,
+        &new_keypair.public_key_raw,
+        &provider_id,
+    )
+    .context("the renewed certificate is not this Agent's: nothing was stored")?;
     state.store_leaf_certificate_of(
         config.control_plane.sole_portal(),
         &LeafCertificate {
@@ -5793,15 +5870,56 @@ fn map_workload_phase(
     }
 }
 
+/// ADR-075 Amendment 1: the disk the kept database volumes hold, in whole GB (rounded up). A kept volume
+/// counts against the capacity until it is wiped, so the storage offered and reported free leaves it out.
+/// The named volumes kept after their leases are over leave it out the same way (ADR-034 Amendment 1).
+/// When it can't be read, all the storage counts as held: nothing new is sold, and the heartbeat goes on,
+/// since the workloads that run still need it.
+fn retained_storage_gb(state: &LocalState, volume_limit_mb: i64) -> i64 {
+    const GIB: i64 = 1024 * 1024 * 1024;
+    // A named volume made before sizes were recorded counts for the limit each volume has now, as it does
+    // when the Agent decides whether it has room for one more.
+    let volume_limit = volume_limit_mb.saturating_mul(1024 * 1024);
+    let bytes = state.retained_volume_bytes().and_then(|db| {
+        state
+            .kept_named_volume_bytes(volume_limit)
+            .map(|named| db.saturating_add(named))
+    });
+    match bytes {
+        Ok(bytes) => bytes.saturating_add(GIB - 1) / GIB,
+        Err(error) => {
+            warn!(%error, "the kept volumes can't be read: no storage is offered or reported free");
+            i64::MAX
+        }
+    }
+}
+
+/// The same for a join, on the handle this process already has: a second one is refused, and it would fail
+/// the join. When a running Agent holds the state, the kept volumes are not read here: its own heartbeat and
+/// offer loop take them off at their next turn.
+fn retained_gb_at_join(
+    open_state: Option<&LocalState>,
+    bond_access: &BondStateAccess,
+    volume_limit_mb: i64,
+) -> i64 {
+    match (open_state, bond_access) {
+        (Some(state), _) => retained_storage_gb(state, volume_limit_mb),
+        (None, BondStateAccess::Writer(state)) => retained_storage_gb(state, volume_limit_mb),
+        (None, _) => 0,
+    }
+}
+
 /// Builds the ResourceCapability reported on both CompleteJoin and every
 /// ReportHeartbeat, so the two call sites can't drift out of sync with
 /// each other. cpu/ram/storage come from InventoryManager's live OS
 /// reads; bandwidth is the operator-declared config value (see
 /// AgentSettings::bandwidth_ingress_mbps's doc comment for why bandwidth
-/// isn't auto-detected the same way).
+/// isn't auto-detected the same way). `retained_gb` is the disk the kept database volumes hold
+/// (see `retained_storage_gb`); it comes off the free storage.
 fn resource_capability(
     config: &AgentConfig,
     inventory: &agent_inventory::SystemResources,
+    retained_gb: i64,
 ) -> sharedv1::ResourceCapability {
     let bandwidth =
         if config.agent.bandwidth_ingress_mbps > 0 || config.agent.bandwidth_egress_mbps > 0 {
@@ -5833,7 +5951,7 @@ fn resource_capability(
         storage_available_gb: if paused {
             0
         } else {
-            inventory.available_storage_gb
+            (inventory.available_storage_gb - retained_gb).max(0)
         },
         bandwidth,
         zone: config.agent.zone.clone(),
@@ -6932,7 +7050,7 @@ mod tests {
         let mut config = AgentConfig::default();
         assert!(payment_status(Some(&config)).starts_with("NOT PAID"));
         config.chain.chain_mode = agent_core::ChainMode::Pull;
-        assert_eq!(payment_status(Some(&config)), "OK (chain_mode pull)");
+        assert!(payment_status(Some(&config)).starts_with("NOT CHECKED"));
         assert!(payment_status(None).starts_with("UNKNOWN"));
     }
 
@@ -7367,6 +7485,121 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_database_volume_comes_off_the_storage_offered_and_reported_free() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut config = AgentConfig::default();
+        config.executor.state_path = dir.path().join("state");
+        config.chain.chain_mode = agent_core::ChainMode::Pull;
+        let inventory = agent_inventory::SystemResources {
+            cpu_cores: 8.0,
+            total_memory_mb: 16_000,
+            available_memory_mb: 12_000,
+            total_storage_gb: 100,
+            available_storage_gb: 40,
+            virtualization_capable: false,
+            gpu: Default::default(),
+        };
+        assert_eq!(inventory_offer(&config, &inventory, 0).storage_gb, 100);
+        assert_eq!(inventory_offer(&config, &inventory, 30).storage_gb, 70);
+        assert_eq!(inventory_offer(&config, &inventory, 500).storage_gb, 0);
+        let reported = resource_capability(&config, &inventory, 30);
+        assert_eq!(
+            (reported.storage_total_gb, reported.storage_available_gb),
+            (100, 10),
+            "the total stays the host's; the free storage leaves the kept volumes out"
+        );
+        assert_eq!(
+            resource_capability(&config, &inventory, 500).storage_available_gb,
+            0,
+            "the free storage never goes negative"
+        );
+    }
+
+    #[test]
+    fn only_kept_volumes_count_and_they_round_up_to_whole_gb() {
+        const GIB: i64 = 1024 * 1024 * 1024;
+        const LIMIT_MB: i64 = 3 * 1024;
+        let dir = tempfile::tempdir().expect("dir");
+        let state = LocalState::open(dir.path().join("state")).expect("state");
+        let entry = |name: &str, retained_until: Option<i64>, volume_bytes: i64| {
+            agent_core::local_state::VolumeRetention {
+                tenant: [1; 32],
+                volume_name: name.to_string(),
+                retained_until,
+                volume_bytes,
+                chain_period_secs: 0,
+                chain_until: None,
+            }
+        };
+        assert_eq!(retained_storage_gb(&state, LIMIT_MB), 0);
+        state
+            .begin_volume_retention("db-kept", &entry("v-kept", Some(1_000), GIB + 1))
+            .expect("kept");
+        state
+            .begin_volume_retention("db-pending", &entry("v-pending", None, 5 * GIB))
+            .expect("pending");
+        assert_eq!(
+            retained_storage_gb(&state, LIMIT_MB),
+            2,
+            "a pending volume is a live placement, already in the lease's commitment; a kept one rounds up"
+        );
+        // A customer's named volume, kept after its lease and made before sizes were recorded, counts for the
+        // limit of one volume: the rest of the disk stays on offer.
+        let name = "openinfra-volume-old";
+        state.note_volume_lease(name, "7").expect("lease");
+        assert_eq!(retained_storage_gb(&state, LIMIT_MB), 2, "still leased");
+        let seen = state.volume_lifetime(name).expect("read");
+        let mut idle = seen.clone();
+        idle.idle = Some(agent_core::local_state::VolumeDeadline {
+            chain_until: 100,
+            wall_until: 100,
+        });
+        assert!(state
+            .replace_volume_lifetime(name, &seen, &idle)
+            .expect("idle"));
+        assert_eq!(retained_storage_gb(&state, LIMIT_MB), 5);
+        state.forget_volume(name).expect("deleted");
+        // The join reads them on the handle it already holds, and goes on when a running Agent has it.
+        assert_eq!(
+            retained_gb_at_join(Some(&state), &BondStateAccess::HeldByAgent, LIMIT_MB),
+            2
+        );
+        let access = BondStateAccess::Writer(Box::new(state));
+        assert_eq!(retained_gb_at_join(None, &access, LIMIT_MB), 2);
+        assert_eq!(
+            retained_gb_at_join(None, &BondStateAccess::HeldByAgent, LIMIT_MB),
+            0
+        );
+    }
+
+    #[test]
+    fn kept_volumes_that_cannot_be_read_leave_nothing_to_sell_and_do_not_stop_the_heartbeat() {
+        let dir = tempfile::tempdir().expect("dir");
+        let state = LocalState::open(dir.path().join("state")).expect("state");
+        state.drop_tree_for_tests("database-volume-retention-v1");
+        let retained = retained_storage_gb(&state, 10 * 1024);
+        assert_eq!(retained, i64::MAX);
+        let mut config = AgentConfig::default();
+        config.executor.state_path = dir.path().join("state");
+        config.chain.chain_mode = agent_core::ChainMode::Pull;
+        let inventory = agent_inventory::SystemResources {
+            cpu_cores: 8.0,
+            total_memory_mb: 16_000,
+            available_memory_mb: 12_000,
+            total_storage_gb: 100,
+            available_storage_gb: 40,
+            virtualization_capable: false,
+            gpu: Default::default(),
+        };
+        assert_eq!(inventory_offer(&config, &inventory, retained).storage_gb, 0);
+        let reported = resource_capability(&config, &inventory, retained);
+        assert_eq!(
+            (reported.storage_total_gb, reported.storage_available_gb),
+            (100, 0)
+        );
+    }
+
+    #[test]
     fn an_agent_paused_or_in_off_reports_nothing_free_and_keeps_its_totals() {
         let dir = tempfile::tempdir().expect("dir");
         let mut config = AgentConfig::default();
@@ -7382,7 +7615,7 @@ mod tests {
             gpu: Default::default(),
         };
         let free = |config: &AgentConfig| {
-            let reported = resource_capability(config, &inventory);
+            let reported = resource_capability(config, &inventory, 0);
             assert_eq!(
                 (
                     reported.cpu_total,
@@ -7530,7 +7763,7 @@ mod tests {
     /// fake-node idiom submit.rs's tests use), shaped for the bond flow:
     /// genesis binding, finalized head, runtime version, the three storage
     /// reads rule 2 makes (registration present, bond absent, funded
-    /// balance), a monotonic nonce, and an `author_submitExtrinsic` that
+    /// balance), its nonce, and an `author_submitExtrinsic` that
     /// captures the extrinsic and simulates inclusion by writing the
     /// ProviderBonds record.
     struct FakeBondNode {
@@ -7549,11 +7782,9 @@ mod tests {
             let finalized = [0xccu8; 32];
             let submissions: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
             let bond: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
-            let nonce: Arc<Mutex<u64>> = Arc::new(Mutex::new(3));
 
             let submissions_sink = Arc::clone(&submissions);
             let bond_sink = Arc::clone(&bond);
-            let nonce_sink = Arc::clone(&nonce);
             let account_sink = account;
             tokio::spawn(async move {
                 // The Providers[account] record the fake chain carries:
@@ -7628,11 +7859,15 @@ mod tests {
                         r#"{"jsonrpc":"2.0","id":8,"result":{"number":"0x64","hash":"0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","parentHash":"0x00","stateRoot":"0x00","extrinsicsRoot":"0x00"}}"#
                             .to_string()
                     } else if body.contains("state_getRuntimeVersion") {
-                        r#"{"jsonrpc":"2.0","id":3,"result":{"specVersion":14,"transactionVersion":7}}"#.to_string()
+                        // The runtime this build knows: the Agent signs for no other.
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":3,"result":{{"specVersion":{},"transactionVersion":{}}}}}"#,
+                            agent_chain::verifier::EXPECTED_SPEC_VERSION,
+                            agent_chain::verifier::EXPECTED_TRANSACTION_VERSION,
+                        )
                     } else if body.contains("system_accountNextIndex") {
-                        let mut nonce = nonce_sink.lock().unwrap();
-                        *nonce += 1;
-                        format!(r#"{{"jsonrpc":"2.0","id":4,"result":{nonce}}}"#)
+                        // The finalized nonce of the account: no transaction is on its way.
+                        r#"{"jsonrpc":"2.0","id":4,"result":0}"#.to_string()
                     } else if body.contains("state_getStorage") {
                         // Which key the read targets: the request carries it
                         // as its first params string (the three keys are
@@ -8841,6 +9076,61 @@ mod database_hold_tests {
             .end_database_retention(id, Some([7; 32]), true, 1_000_000)
             .expect("the retention is recorded");
         assert!(database_records_held(&state));
+    }
+}
+
+#[cfg(test)]
+mod missing_payment_tests {
+    use super::{missing_payment_refusal, payment_status, AgentConfig};
+
+    fn terms(ram: u64) -> agent_core::PaymentSettings {
+        agent_core::PaymentSettings {
+            min_price_cpu_core_second: 0,
+            min_price_ram_mb_second: ram,
+            min_price_storage_gb_second: 0,
+            min_price_network_mb: 0,
+            min_funded_secs: 3_600,
+            metering_schema_version: 1,
+        }
+    }
+
+    #[test]
+    fn a_development_chain_may_run_without_a_price() {
+        assert_eq!(missing_payment_refusal(None, Some(true)), None);
+        assert_eq!(missing_payment_refusal(Some(&terms(0)), Some(true)), None);
+    }
+
+    #[test]
+    fn a_real_network_refuses_to_start_without_a_price() {
+        for payment in [None, Some(&terms(0))] {
+            let message = missing_payment_refusal(payment, Some(false)).expect("refused");
+            assert!(
+                message.contains("this is not a development chain"),
+                "{message}"
+            );
+            assert!(message.contains("min_price_cpu_core_second"), "{message}");
+        }
+        assert_eq!(missing_payment_refusal(Some(&terms(1)), Some(false)), None);
+    }
+
+    #[test]
+    fn without_a_chain_spec_it_is_refused_too() {
+        let message = missing_payment_refusal(None, None).expect("refused");
+        assert!(message.contains("chain.chain_spec_path"), "{message}");
+        assert_eq!(missing_payment_refusal(Some(&terms(1)), None), None);
+    }
+
+    #[test]
+    fn doctor_does_not_say_ok_without_a_price() {
+        let mut config = AgentConfig::default();
+        config.chain.chain_mode = agent_core::ChainMode::Pull;
+        for payment in [None, Some(terms(0))] {
+            config.chain.payment = payment;
+            let line = payment_status(Some(&config));
+            assert!(line.starts_with("NOT CHECKED"), "{line}");
+        }
+        config.chain.payment = Some(terms(1));
+        assert_eq!(payment_status(Some(&config)), "OK (chain_mode pull)");
     }
 }
 

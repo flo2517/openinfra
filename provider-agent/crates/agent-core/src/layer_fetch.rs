@@ -1569,6 +1569,51 @@ fn effective_name(block: &[u8], long_name: Option<Vec<u8>>, pax_path: Option<Vec
     name
 }
 
+/// The longest path Linux takes. A longer name could not be written.
+const MAX_ENTRY_PATH: usize = 4096;
+
+/// The folders of one layer that are counted already, by the hash of their path (a random key for
+/// each layer, so a layer cannot choose two paths with the same hash).
+#[derive(Default)]
+struct CountedFolders {
+    hasher: std::collections::hash_map::RandomState,
+    seen: std::collections::HashSet<u64>,
+}
+
+impl CountedFolders {
+    /// Counts the folders that unpacking `name` makes although no entry names them. A folder with an
+    /// entry of its own is counted by that entry.
+    fn implied_by(&mut self, name: &[u8], is_folder: bool) -> Result<u64, CountError> {
+        use std::hash::BuildHasher;
+        if name.len() > MAX_ENTRY_PATH {
+            return Err(CountError::Refused("a tar entry has too long a path"));
+        }
+        let mut path = name;
+        while let Some(rest) = path
+            .strip_prefix(b"./".as_slice())
+            .or_else(|| path.strip_prefix(b"/".as_slice()))
+        {
+            path = rest;
+        }
+        while let Some(rest) = path.strip_suffix(b"/".as_slice()) {
+            path = rest;
+        }
+        if is_folder {
+            self.seen.insert(self.hasher.hash_one(path));
+        }
+        let mut added = 0;
+        while let Some(slash) = path.iter().rposition(|byte| *byte == b'/') {
+            path = &path[..slash];
+            // Its own parents were counted with it.
+            if !self.seen.insert(self.hasher.hash_one(path)) {
+                break;
+            }
+            added += 1;
+        }
+        Ok(added)
+    }
+}
+
 /// The zero bytes that round a tar entry up to a whole block.
 fn padding(size: u64) -> u64 {
     (512 - size % 512) % 512
@@ -1589,6 +1634,7 @@ fn walk_tar(
     // A GNU long name or a PAX path applies to the next real entry only.
     let mut long_name: Option<Vec<u8>> = None;
     let mut pax_path: Option<Vec<u8>> = None;
+    let mut folders = CountedFolders::default();
     loop {
         let got = stream.fill(&mut block)?;
         if got == 0 {
@@ -1627,6 +1673,19 @@ fn walk_tar(
         }
         // The size comes from this header only. A PAX size record is refused below.
         let size = tar_entry_size(&block)?;
+        // The folders above an entry are made by the unpacking, each with an inode and a block.
+        if matches!(block[156], b'0' | b'1' | b'2' | b'5') {
+            let name = effective_name(&block, long_name.clone(), pax_path.clone());
+            let implied = folders.implied_by(&name, block[156] == b'5')?;
+            entries = entries.saturating_add(implied);
+            if entries > max_entries {
+                return Err(CountError::Refused("the image has too many tar entries"));
+            }
+            written = written.saturating_add(implied.saturating_mul(MIN_ENTRY_BYTES));
+            if written > budget {
+                return Err(CountError::UnpackedLimit);
+            }
+        }
         match block[156] {
             b'0' => {
                 let name = effective_name(&block, long_name.take(), pax_path.take());
@@ -4506,6 +4565,38 @@ mod layer_deploy_tests {
             unpacked_bytes_of(&layer, MIB, &cancel, None, 5),
             Ok(5 * MIN_ENTRY_BYTES)
         );
+    }
+
+    /// Unpacking makes the folders above an entry, so they count as entries of their own, once each.
+    #[test]
+    fn folders_that_no_entry_names_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+        let count = |name: &str, entries: &[Vec<u8>], limit| {
+            let layer = write_layer(&dir, name, &archive(entries));
+            unpacked_bytes_of(&layer, MIB, &cancel, None, limit)
+        };
+        let deep = tar_file(b"a/b/c/d/file", &[]);
+        assert!(matches!(
+            count("deep", std::slice::from_ref(&deep), 4),
+            Err(CountError::Refused(_))
+        ));
+        assert_eq!(
+            count("deep-fits", std::slice::from_ref(&deep), 5),
+            Ok(5 * MIN_ENTRY_BYTES)
+        );
+        // The second file is in the same folders, and one more: only that one is new.
+        assert_eq!(
+            count("shared", &[deep, tar_file(b"./a/b/c/e/file", &[])], 7),
+            Ok(7 * MIN_ENTRY_BYTES)
+        );
+        // Folders with an entry of their own are counted by it.
+        let named = [
+            tar_header_named(b"a/", 0, b'5').to_vec(),
+            tar_header_named(b"a/b/", 0, b'5').to_vec(),
+            tar_file(b"a/b/file", &[]),
+        ];
+        assert_eq!(count("named", &named, 3), Ok(3 * MIN_ENTRY_BYTES));
     }
 
     /// GNU long names and ordinary directories, links and PAX names and times are allowed: they are

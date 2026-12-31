@@ -23,6 +23,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strconv"
+	"sync"
 	"time"
 )
 
@@ -165,7 +167,9 @@ func (r *Registrar) ReleaseUnstartedLease(ctx context.Context, leaseID uint64) (
 	if err := r.lock(ctx); err != nil {
 		return ReleaseResult{}, err
 	}
-	defer r.mu.Unlock()
+	// The lock covers the submission only: the finality wait below runs without it.
+	unlock := sync.OnceFunc(r.mu.Unlock)
+	defer unlock()
 
 	record, found, confirmed, head, err := r.finalizedReleaseState(ctx, leaseID)
 	if err != nil {
@@ -196,30 +200,17 @@ func (r *Registrar) ReleaseUnstartedLease(ctx context.Context, leaseID uint64) (
 		return ReleaseResult{Outcome: ReleaseNotYetDue, BlocksRemaining: due - head}, nil
 	}
 
-	version, err := r.rpc.RuntimeVersion(ctx)
-	if err != nil {
-		return ReleaseResult{}, err
-	}
-	if version.SpecVersion != supportedSpecVersion || version.TransactionVersion != supportedTransactionVersion {
-		return ReleaseResult{}, fmt.Errorf("unsupported runtime version spec=%d transaction=%d", version.SpecVersion, version.TransactionVersion)
-	}
-	genesisHex, err := r.rpc.BlockHash(ctx, 0)
-	if err != nil {
-		return ReleaseResult{}, err
-	}
-	genesis, err := fixedHash(genesisHex)
-	if err != nil {
-		return ReleaseResult{}, fmt.Errorf("decode genesis hash: %w", err)
-	}
-	nonce, err := r.pendingAccountNonce(ctx)
+	version, genesis, err := r.signingChain(ctx)
 	if err != nil {
 		return ReleaseResult{}, err
 	}
 	call := []byte{schedulingPalletIndex, callIndex}
 	call = binary.LittleEndian.AppendUint64(call, leaseID)
-	if _, err := r.submitSigned(ctx, call, nonce, version, genesis); err != nil {
+	// A sweep that repeats while its earlier transaction can still be included waits for that one.
+	if _, err := r.submitOnce(ctx, "release:"+strconv.FormatUint(leaseID, 10), call, version, genesis); err != nil {
 		return ReleaseResult{}, fmt.Errorf("submit %s: %w", unstartedCallName(callIndex), err)
 	}
+	unlock()
 
 	for {
 		_, stillThere, confirmedNow, _, err := r.finalizedReleaseState(ctx, leaseID)

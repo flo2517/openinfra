@@ -26,6 +26,7 @@ import (
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/gateway"
 	"github.com/openinfra/network/internal/ownname"
+	"github.com/openinfra/network/internal/privatefile"
 )
 
 type multi []string
@@ -109,7 +110,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	seedHex, err := os.ReadFile(*transportKey)
+	seedHex, err := privatefile.Read(*transportKey)
 	if err != nil {
 		return err
 	}

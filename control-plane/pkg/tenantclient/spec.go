@@ -188,6 +188,10 @@ func ValidateDatabase(d DatabaseInputs) error {
 	if d.StorageBytes == 0 || d.MemoryBytes <= 0 || d.NanoCPUs <= 0 || d.PidsLimit <= 0 {
 		return fmt.Errorf("tenantclient: the database limits must be positive")
 	}
+	// The bounds every Agent holds an order to, so that none is paid for and then refused.
+	if d.StorageBytes < 1<<30 || d.NanoCPUs < 10_000_000 || d.PidsLimit > 512 {
+		return fmt.Errorf("tenantclient: a database takes at least 1 GiB of storage and 0.01 core, and 512 processes at most")
+	}
 	return nil
 }
 

@@ -20,6 +20,7 @@
 #          Agent logs the end, and only once.
 #   row 9  the Agent is restarted in the middle of the period. It does not start a new period, the leases stay
 #          Active, and the end stays at the first sighting plus TEST_PERIOD_SECONDS (not a fresh period).
+#   row 10 a second customer changes its key as soon as its first workload runs, and stops it with the new key.
 #
 # Not covered here, and not claimed: the 28,800-block limit of the period (the test override shortens only the
 # seconds; the block limit is a unit test), and the public address name moving to the new key on the stack. That
@@ -178,6 +179,13 @@ if place_order "$old_seed" "$workload_a" && wait_deployed "$lease_out"; then
 else
   row_fail "row 1: the order with the old key was not deployed"
   lease_a=""
+fi
+
+# The key change period (rows 8 and 9) starts from the key the Agent read before the change, and its pass over the
+# leases runs every 30 s: the change waits until the Agent has written that key down.
+if [[ -n "$lease_a" ]]; then
+  wait_until 120 2 "the Agent to record the account's present key" test -s "$agent_dir/key-changes/$account.json" \
+    || fail "the Agent never recorded the account's key before the change"
 fi
 
 # --- row 2: the key changes ------------------------------------------------------------------------
@@ -339,6 +347,40 @@ else
     else
       row_fail "row 8: the key change period never ended in the Agent's log"
     fi
+  fi
+fi
+
+# --- row 10: a customer who changes its key at once keeps control of the workload -------------------
+# A second customer, whose key changes as soon as its first workload runs, with no wait for the Agent's pass.
+early_old="$test_dir/early-old.key"
+early_new="$test_dir/early-new.key"
+head -c 32 /dev/urandom >"$early_old"
+head -c 32 /dev/urandom >"$early_new"
+chmod 600 "$early_old" "$early_new"
+early_account="$("$tenantctl" account --wallet "$early_old")" || fail "tenantctl account failed for the second customer"
+SUBSTRATE_RPC_URL="$chain_rpc" "$repo_root/deployments/scripts/fund-dev-providers.sh" "$early_account:suite117-early" >/dev/null 2>&1 \
+  || fail "fund-dev-providers.sh failed for the second customer"
+workload_c="$(uuidgen)"
+running_of() { docker ps -q --filter "label=openinfra.workload_id=$1"; }
+if ! place_order "$early_old" "$workload_c" || ! wait_deployed "$lease_out" || [[ -z "$(running_of "$workload_c")" ]]; then
+  row_fail "row 10: the second customer's order was not deployed"
+elif ! "$tenantctl" keys rotate --wallet "$early_old" --new-keystore "$early_new" --chain "$chain_rpc" --yes \
+    >"$test_dir/rotate-early.out" 2>&1; then
+  cat "$test_dir/rotate-early.out" >&2
+  row_fail "row 10: the second customer's key change did not finish"
+else
+  known="had not read"
+  [[ -s "$agent_dir/key-changes/$early_account.json" ]] && known="had already read"
+  if "$tenantctl" stop --wallet "$early_old" --chain "$chain_rpc" --lease-id "$lease_out" >"$test_dir/stop-old.out" 2>&1; then
+    row_fail "row 10: the replaced key stopped the lease"
+  elif ! "$tenantctl" stop --wallet "$early_new" --chain "$chain_rpc" --lease-id "$lease_out" >"$test_dir/stop-new.out" 2>&1; then
+    cat "$test_dir/stop-new.out" >&2
+    row_fail "row 10: the new key could not stop the lease that the old key ordered"
+  elif ! wait_until 120 3 "the container of lease $lease_out to stop" \
+      bash -c "[[ -z \"\$(docker ps -q --filter label=openinfra.workload_id=$workload_c)\" ]]"; then
+    row_fail "row 10: lease $lease_out is stopped on the chain, but its container still runs"
+  else
+    log "row 10 PASS: right after the change (the Agent $known a key of this customer), the new key stopped lease $lease_out and its container ended; the replaced key could not"
   fi
 fi
 

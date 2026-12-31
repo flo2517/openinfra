@@ -490,26 +490,20 @@ jobs:
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent
         # The eight tests are #[ignore]d so a normal run shows them as ignored. Seven run here, with their images named;
-        # the disk-quota test runs in the last step of this job. A missing image fails them.
-        # Built as this user, run as root: nft and tc need it.
+        # the disk-quota test runs in the last step of this job. A missing image fails them. Built as this user, run as root: nft and tc need it.
         run: |
           set -euo pipefail
           nginx=nginxinc/nginx-unprivileged:1.27-alpine
-          # The quota image is an official image with sh, dd, a non-root user, a declared VOLUME, and a command that
-          # keeps running. It starts under the Agent's posture (no setgroups): checked by security, see #1921.
-          alertmanager=prom/alertmanager:v0.27.0@sha256:e13b6ed5cb929eeaee733479dce55e10eb3bc2e9c4586c705a4e8da41e5eacf5
           busybox=busybox:1.36
           docker pull -q "$nginx"
-          docker pull -q "$alertmanager"
           docker pull -q "$busybox"
           digest() { docker image inspect --format '{{index .RepoDigests 0}}' "$1"; }
           export OPENINFRA_TEST_DOCKER_IMAGE="$(digest "$nginx")"
-          export OPENINFRA_TEST_QUOTA_IMAGE="$(digest "$alertmanager")"
           export OPENINFRA_TEST_SERVER_IMAGE="$OPENINFRA_TEST_DOCKER_IMAGE"
           export OPENINFRA_TEST_ISOLATION_PROBE_IMAGE="$(digest "$busybox")"
           export OPENINFRA_TEST_DOCKER_NETWORK_TOOLS_IMAGE="$(digest "$busybox")"
-          # The runner's own Docker has no XFS pquota, so it cannot enforce a disk quota. The quota test runs in
-          # the last step of this job, on its own daemon.
+          # The runner's own Docker has no XFS pquota, so it cannot enforce a disk quota. The quota test gets a second
+          # daemon: its data directory is a 4 GB XFS file system mounted with pquota, on its own socket.
           export OPENINFRA_TEST_DISK_QUOTA=unenforced
           cargo build --locked -p agent-cli
           sudo ./target/debug/agent-cli network-policy apply
@@ -525,6 +519,27 @@ jobs:
               cargo test --locked -p agent-executor --lib -- --ignored --exact "tests::$test" --nocapture | tee -a security-real.log
           done
           test "$(grep -c 'test result: ok. 1 passed; 0 failed' security-real.log)" -eq 7
+      - name: Lost network isolation stops workloads and starts them again, and a Docker restart stops nothing (ADR-079 amendment 3)
+        if: steps.guard.outputs.run == 'true'
+        working-directory: provider-agent
+        # Built as this user, run as root: nft and systemctl need it. The policy is loaded again between the rows.
+        run: |
+          set -euo pipefail
+          image=nginxinc/nginx-unprivileged:1.27-alpine
+          docker pull -q "$image"
+          OPENINFRA_TEST_DOCKER_IMAGE="$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")"
+          export OPENINFRA_TEST_DOCKER_IMAGE
+          cargo build --locked -p agent-cli
+          sudo ./target/debug/agent-cli network-policy apply
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' \
+            cargo test --locked -p agent-executor --lib \
+            docker_integration_lost_isolation_stops_keeps_data_and_starts_again -- --nocapture | tee lost.log
+          grep -q '^lost: ' lost.log
+          sudo ./target/debug/agent-cli network-policy apply
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' \
+            cargo test --locked -p agent-executor --lib \
+            docker_integration_a_docker_restart_while_isolation_holds_stops_nothing -- --nocapture | tee restart.log
+          grep -q '^restart: ' restart.log
       - name: Measure the egress limit of a workload in a network namespace (ADR-025)
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent
@@ -570,6 +585,48 @@ jobs:
           sudo env OPENINFRA_MESH_TEST_LINK=kernel OPENINFRA_MESH_TEST_IMAGE=alpine:3.20 \
             "$bin" --ignored
 
+      - name: Owners of volumes (ADR-034 owner change), on a Docker with XFS pquota
+        if: steps.guard.outputs.run == 'true'
+        working-directory: provider-agent
+        # The three rows need a named non-root image and a daemon that enforces the disk quota: the
+        # daemon is a second one, on its own socket, with a 4 GB XFS data directory (as the quota step does).
+        run: |
+          set -euo pipefail
+          nginx=nginxinc/nginx-unprivileged:1.27-alpine
+          busybox=busybox:1.36
+          docker pull -q "$nginx"
+          docker pull -q "$busybox"
+          digest() { docker image inspect --format '{{index .RepoDigests 0}}' "$1"; }
+          export OPENINFRA_TEST_QUOTA_IMAGE="$(digest "$nginx")"
+          export OPENINFRA_TEST_ISOLATION_PROBE_IMAGE="$(digest "$busybox")"
+          cargo build --locked -p agent-cli
+          sudo ./target/debug/agent-cli network-policy apply
+          sudo apt-get install -y -q xfsprogs >/dev/null
+          sudo truncate -s 4G /var/quota-docker.img
+          sudo mkfs.xfs -q /var/quota-docker.img
+          sudo mkdir -p /mnt/quota-docker
+          sudo mount -o loop,pquota /var/quota-docker.img /mnt/quota-docker
+          quota_docker=unix:///run/quota-docker.sock
+          sudo dockerd --host "$quota_docker" --data-root /mnt/quota-docker/data --exec-root /run/quota-docker-exec \
+            --pidfile /run/quota-docker.pid --bridge=none --iptables=false --ip-masq=false > quota-dockerd.log 2>&1 &
+          for _ in $(seq 60); do sudo docker -H "$quota_docker" info >/dev/null 2>&1 && break; sleep 1; done
+          # Refuse to run the quota test unless its daemon really enforces quotas.
+          grep -qE ' /mnt/quota-docker xfs .*(pquota|prjquota)' /proc/mounts \
+            || { echo "::error::/mnt/quota-docker is not an XFS mount with pquota"; exit 1; }
+          backing="$(sudo docker -H "$quota_docker" info --format '{{.Driver}} {{json .DriverStatus}}')"
+          case "$backing" in overlay2*'"Backing Filesystem"'*xfs*) ;; *)
+            echo "::error::the quota daemon does not run overlay2 on XFS: $backing"; exit 1 ;;
+          esac
+          sudo docker -H "$quota_docker" pull -q "$nginx"
+          for test in \
+            docker_integration_a_non_root_image_owns_its_new_volume \
+            docker_integration_a_pending_volume_is_given_to_the_image_user_after_a_crash \
+            docker_integration_a_volume_without_a_pending_mark_keeps_its_owner; do
+            DOCKER_HOST="$quota_docker" CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' \
+              cargo test --locked -p agent-executor --lib -- --ignored --exact "tests::$test" --nocapture | tee -a owners.log
+          done
+          sudo kill "$(cat /run/quota-docker.pid)" || true
+          test "$(grep -c 'test result: ok. 1 passed; 0 failed' owners.log)" -eq 3
       - name: Real-Docker disk-quota test on its own daemon (last, so it cannot break the other Docker tests)
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent

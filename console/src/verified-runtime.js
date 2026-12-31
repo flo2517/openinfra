@@ -1,6 +1,6 @@
 // The runtime versions the console's decoders were checked against (ADR-063 §5).
-// The layout check in CI (sdk/metadata/storage-layout.json, from the runtime
-// metadata and source) must list the same spec_version; a test enforces that.
+// The runtime version the repo declares (sdk/metadata/runtime-version.json, checked by CI
+// against the runtime source) must be in this list; console/test/runtime-spec.test.js enforces that.
 // The page shows no amount, count or lease field unless the chain's spec_version
 // is in this list, and says so instead.
 // Spec 38 (ADR-054) added the GPU fields to an offer and to schedule_workload. The

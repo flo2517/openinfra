@@ -218,7 +218,7 @@ pub const FINISH_POLL: std::time::Duration = std::time::Duration::from_secs(5);
 ///
 /// The chain is read head first, then the present key, so the deadline is judged at a head no later than
 /// the key shown. A rotation the chain shows is finished. While this Agent's own key is shown and the
-/// deadline has not passed, the call polls until the key lands or the deadline passes. Once it has passed,
+/// deadline has not passed, or while the chain source has not caught up yet, the call polls until the key lands or the deadline passes. Once it has passed,
 /// nothing signed with the next key can land, and the files stay (rotate-key makes a new key). A chain that
 /// shows neither key is refused.
 pub async fn finish_unfinished<V: ChainVerifier + ?Sized>(
@@ -236,9 +236,22 @@ pub async fn finish_unfinished<V: ChainVerifier + ?Sized>(
             finish_adopted(identity, key_path, encryption_key_path)?;
             return Ok(true);
         };
-        let head = verifier.finalized_head().await?;
         let account = identity.account().await?;
-        let present = present_key(verifier, &account).await?;
+        let read = async {
+            let head = verifier.finalized_head().await?;
+            Ok::<_, ChainError>((head, present_key(verifier, &account).await?))
+        };
+        let (head, present) = match read.await {
+            Ok(read) => read,
+            // A light client that is still syncing: which key is in force is not known yet. Giving up here
+            // would start a new client from nothing at each try.
+            Err(error @ (ChainError::NotSynced(_) | ChainError::Timeout)) => {
+                tracing::warn!(%error, "a key rotation was stopped part way: waiting for the chain to be readable");
+                tokio::time::sleep(poll).await;
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
         if present == next.public_key() {
             adopt(identity, key_path, encryption_key_path)?;
             return Ok(true);
@@ -636,6 +649,39 @@ mod tests {
         assert!(marker_exists(&key_path));
         clear_marker(&key_path).expect("the marker is cleared");
         assert!(!marker_exists(&key_path));
+    }
+
+    /// A chain source that has not caught up yet is waited for: giving up would start a new one from nothing.
+    #[tokio::test]
+    async fn a_stopped_rotation_waits_for_a_chain_that_is_not_readable_yet() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key_path = dir.path().join("identity.key");
+        let identity = Ed25519IdentityManager::generate(key_path.clone()).expect("generate");
+        let account = identity.account().await.expect("account");
+        let next = identity.generate_next_key(300).expect("the next key");
+        let chain = std::sync::Arc::new(TestChain::new());
+        chain.storage.lock().unwrap().insert(
+            map_storage_key("Keys", "CurrentKey", &account),
+            next.public_key().to_vec(),
+        );
+        chain
+            .fail_reads
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let caught_up = std::sync::Arc::clone(&chain);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            caught_up
+                .fail_reads
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert!(finish_unfinished(
+            chain.as_ref(),
+            &key_path,
+            &dir.path().join("encryption.key"),
+            std::time::Duration::from_millis(5)
+        )
+        .await
+        .expect("finished once the chain is readable"));
     }
 
     /// An operator stuck between two keys: the chain shows the new key, the key file still holds the old one,

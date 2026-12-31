@@ -5,10 +5,14 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"math/rand"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -324,16 +328,28 @@ func TestARemovalStopsTheRouteAndTheSameListRecreatesNothing(t *testing.T) {
 }
 
 // freeLoopbackPorts returns n loopback addresses with explicit ports that nothing is using now.
+//
+// The ports are taken from below the kernel's default ephemeral range (32768 and up). The tests' own
+// outgoing connections take their source ports from that range, so a port taken from it could be
+// grabbed by such a connection between this check and the intake's bind, which then fails with
+// "address already in use".
 func freeLoopbackPorts(t *testing.T, n int) []string {
 	t.Helper()
 	out := make([]string, 0, n)
-	for i := 0; i < n; i++ {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
+	for attempt := 0; len(out) < n; attempt++ {
+		if attempt > 1000 {
+			t.Fatal("no free loopback port below the ephemeral range")
 		}
-		out = append(out, ln.Addr().String())
+		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(20000+rand.Intn(12000)))
+		if slices.Contains(out, addr) {
+			continue
+		}
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			continue
+		}
 		_ = ln.Close()
+		out = append(out, addr)
 	}
 	return out
 }
@@ -371,19 +387,25 @@ func servedBy(t *testing.T, l *gateway.SNIListener, name string, backends []net.
 		_ = tls.Client(conn, &tls.Config{ServerName: name, MinVersion: tls.VersionTLS12, CurvePreferences: pki.CurvePreferences()}).Handshake()
 	}()
 	reached := make(chan int, len(backends))
+	var accepting sync.WaitGroup
 	for i, b := range backends {
 		_ = b.(*net.TCPListener).SetDeadline(time.Now().Add(2 * time.Second))
+		accepting.Add(1)
 		go func() {
+			defer accepting.Done()
 			if c, err := b.Accept(); err == nil {
 				_ = c.Close()
 				reached <- i
 			}
 		}()
 	}
+	// Every accept ends before the probe returns. Otherwise an accept left over from this probe could
+	// take the connection of the next probe, which would then look like a name that reaches no backend.
 	defer func() {
 		for _, b := range backends {
 			_ = b.(*net.TCPListener).SetDeadline(time.Now())
 		}
+		accepting.Wait()
 	}()
 	select {
 	case i := <-reached:

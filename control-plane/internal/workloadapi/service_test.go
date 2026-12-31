@@ -802,3 +802,33 @@ func (r *memoryRepository) DeployingLease(_ context.Context, workloadID, provide
 type alwaysActive struct{}
 
 func (alwaysActive) LeaseIsActive(context.Context, uint64) (bool, error) { return true, nil }
+
+// A container id of an invalid form is never stored: a RUNNING report with one
+// is refused, and the end of a workload is recorded without it.
+func TestReconcileNeverStoresAContainerIDOfAnInvalidForm(t *testing.T) {
+	for _, tc := range []struct {
+		phase       controlplanev1.AgentWorkloadPhase
+		from, want  string
+		wantRefused bool
+	}{
+		{controlplanev1.AgentWorkloadPhase_AGENT_WORKLOAD_PHASE_RUNNING, "DEPLOYING", "DEPLOYING", true},
+		{controlplanev1.AgentWorkloadPhase_AGENT_WORKLOAD_PHASE_STOPPED, "RUNNING", "STOPPED", false},
+		{controlplanev1.AgentWorkloadPhase_AGENT_WORKLOAD_PHASE_FAILED, "DEPLOYING", "FAILED", false},
+	} {
+		repository := newMemoryRepository()
+		service := NewService(repository).WithLeaseActiveChecker(alwaysActive{})
+		workloadID := uuid.NewString()
+		seedWorkload(t, repository, workloadID, "provider-1", tc.from)
+		before := repository.byID[workloadID].ContainerID
+		err := service.ReconcileWorkloadStatus(context.Background(), "provider-1", []*controlplanev1.WorkloadStatusSummary{
+			{WorkloadId: workloadID, Phase: tc.phase, ContainerId: "<script>\n"},
+		})
+		if (err != nil) != tc.wantRefused {
+			t.Fatalf("%s: err = %v, refused should be %v", tc.phase, err, tc.wantRefused)
+		}
+		got := repository.byID[workloadID]
+		if got.State != tc.want || got.ContainerID != before {
+			t.Fatalf("%s: state = %s container = %q, want %s and %q", tc.phase, got.State, got.ContainerID, tc.want, before)
+		}
+	}
+}
