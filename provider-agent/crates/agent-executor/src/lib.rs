@@ -9973,6 +9973,13 @@ fn passwd_ids(archive: &[u8], user: &str) -> Result<Option<(u32, u32)>, String> 
 
 #[cfg(test)]
 mod tests {
+
+    /// The value of a variable that a real-Docker test needs. A missing one fails the test: a run that
+    /// names no image must not pass.
+    fn docker_env(name: &str) -> String {
+        std::env::var(name)
+            .unwrap_or_else(|_| panic!("{name} must name the image for this real-Docker test"))
+    }
     /// The provider's default outgoing limit must be set, or the Agent refuses to start with it. A
     /// provider whose maximum is below the default starts, and its maximum is the limit.
     #[test]
@@ -23477,11 +23484,9 @@ mod tests {
     /// From a container on the host's real Docker, whatever its version, to the
     /// usage a statement charges for.
     #[tokio::test]
+    #[ignore = "real Docker: CI's real-Docker step runs it with its images named"]
     async fn docker_integration_measures_a_running_workload() {
-        let image = match std::env::var("OPENINFRA_TEST_DOCKER_IMAGE") {
-            Ok(image) => image,
-            Err(_) => return,
-        };
+        let image = docker_env("OPENINFRA_TEST_DOCKER_IMAGE");
         let engine = BollardEngine::connect().expect("connect Docker");
         engine.report_version().await;
         let docker = engine.docker.clone();
@@ -23820,11 +23825,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "real Docker: CI's real-Docker step runs it with its images named"]
     async fn docker_integration_applies_mandatory_controls() {
-        let image = match std::env::var("OPENINFRA_TEST_DOCKER_IMAGE") {
-            Ok(image) => image,
-            Err(_) => return,
-        };
+        let image = docker_env("OPENINFRA_TEST_DOCKER_IMAGE");
         let directory = tempfile::tempdir().expect("directory");
         let settings = ExecutorSettings {
             max_workloads: 1,
@@ -23932,11 +23935,9 @@ mod tests {
     ///     ICC-disabled network `BollardEngine::create` now uses for
     ///     every workload.
     #[tokio::test]
+    #[ignore = "real Docker: CI's real-Docker step runs it with its images named"]
     async fn docker_integration_isolates_workload_containers_from_each_other() {
-        let image = match std::env::var("OPENINFRA_TEST_DOCKER_NETWORK_TOOLS_IMAGE") {
-            Ok(image) => image,
-            Err(_) => return,
-        };
+        let image = docker_env("OPENINFRA_TEST_DOCKER_NETWORK_TOOLS_IMAGE");
         let docker = Docker::connect_with_local_defaults().expect("Docker client");
         BollardEngine::ensure_workload_network(&docker)
             .await
@@ -24124,11 +24125,9 @@ mod tests {
     /// way `resolve_veth_name` does -- the exact algorithm, a
     /// permission-compatible source for its input.
     #[tokio::test]
+    #[ignore = "real Docker: CI's real-Docker step runs it with its images named"]
     async fn docker_integration_veth_resolution_survives_the_isolated_network() {
-        let image = match std::env::var("OPENINFRA_TEST_DOCKER_IMAGE") {
-            Ok(image) => image,
-            Err(_) => return,
-        };
+        let image = docker_env("OPENINFRA_TEST_DOCKER_IMAGE");
         let directory = tempfile::tempdir().expect("directory");
         let settings = ExecutorSettings {
             max_workloads: 1,
@@ -24292,13 +24291,10 @@ mod tests {
     /// Docker daemon, the probe image variable below, and
     /// `OPENINFRA_TEST_DISK_QUOTA` set to `enforced` or `unenforced`.
     #[tokio::test]
+    #[ignore = "real Docker: CI's real-Docker step runs it with its images named"]
     async fn docker_integration_the_disk_probe_matches_the_host() {
-        let (Ok(image), Ok(expected)) = (
-            std::env::var("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE"),
-            std::env::var("OPENINFRA_TEST_DISK_QUOTA"),
-        ) else {
-            return;
-        };
+        let image = docker_env("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE");
+        let expected = docker_env("OPENINFRA_TEST_DISK_QUOTA");
         let engine = BollardEngine::connect()
             .expect("connect Docker")
             .with_probe_image(image);
@@ -24307,25 +24303,100 @@ mod tests {
         assert_eq!(outcome.is_ok(), expected == "enforced");
     }
 
+    /// Runs a shell script in a container, as `user` or else as the image's own user, and returns its
+    /// exit code and output.
+    async fn run_in(
+        docker: &Docker,
+        container: &str,
+        user: Option<&str>,
+        script: &str,
+    ) -> (Option<i64>, String) {
+        let exec = docker
+            .create_exec(
+                container,
+                bollard::exec::CreateExecOptions {
+                    cmd: Some(vec!["sh".to_string(), "-c".to_string(), script.to_string()]),
+                    user: user.map(str::to_string),
+                    attach_stdout: Some(true),
+                    attach_stderr: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create exec");
+        let mut collected = String::new();
+        if let bollard::exec::StartExecResults::Attached { mut output, .. } =
+            docker.start_exec(&exec.id, None).await.expect("start exec")
+        {
+            while let Some(chunk) = output.next().await {
+                collected.push_str(&chunk.expect("exec output chunk").to_string());
+            }
+        }
+        let code = docker
+            .inspect_exec(&exec.id)
+            .await
+            .expect("inspect exec")
+            .exit_code;
+        (code, collected)
+    }
+
+    /// Prints a container's state and last log lines when the test that holds it panics. Kept for the
+    /// real-Docker quota test, so a failure says whether the container was killed (OOMKilled) or exited.
+    struct ContainerStateOnFailure(String);
+
+    impl Drop for ContainerStateOnFailure {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                return;
+            }
+            let state = std::process::Command::new("docker")
+                .args([
+                    "inspect",
+                    "--format",
+                    "status={{.State.Status}} oomkilled={{.State.OOMKilled}} exitcode={{.State.ExitCode}}",
+                    &self.0,
+                ])
+                .output();
+            match state {
+                Ok(output) => eprintln!(
+                    "container {} state: {}",
+                    self.0,
+                    String::from_utf8_lossy(&output.stdout).trim()
+                ),
+                Err(error) => eprintln!("container {} state unavailable: {error}", self.0),
+            }
+            if let Ok(output) = std::process::Command::new("docker")
+                .args(["logs", "--tail", "20", &self.0])
+                .output()
+            {
+                eprintln!(
+                    "container {} last log lines:\n{}{}",
+                    self.0,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+    }
+
     /// ADR-079 §4, on a host that enforces quotas: a deployed workload is
     /// stopped at its limit in its own filesystem, in a tenant volume and in
     /// the volume its image declares, and leaves no anonymous volume behind.
     /// Opt-in: `OPENINFRA_TEST_QUOTA_IMAGE` names, by digest, an image with `sh`
-    /// and `dd`, a command that keeps running and `VOLUME /cache`. Needs the
+    /// and `dd`, a command that keeps running and `VOLUME /var/lib/rabbitmq`. Needs the
     /// network policy loaded and the probe image variable below.
     #[tokio::test]
+    #[ignore = "real Docker, not yet in CI: its image needs setgroups, which the Agent's posture drops; see issue #1921"]
     async fn docker_integration_a_deployed_workload_cannot_write_past_its_quota() {
-        let (Ok(image), Ok(probe_image)) = (
-            std::env::var("OPENINFRA_TEST_QUOTA_IMAGE"),
-            std::env::var("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE"),
-        ) else {
-            return;
-        };
+        let image = docker_env("OPENINFRA_TEST_QUOTA_IMAGE");
+        let probe_image = docker_env("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE");
         let directory = tempfile::tempdir().expect("directory");
         let settings = ExecutorSettings {
             max_workloads: 1,
             max_cpu_cores: 1.0,
-            max_memory_mb: 256,
+            // 512 MiB for this test only, as a precaution for RabbitMQ (not a proven cause): its Erlang VM
+            // is close to the 256 MiB every other test uses. The disk quota is unchanged.
+            max_memory_mb: 512,
             max_container_disk_mb: 16,
             max_volume_disk_mb: 16,
             isolation_probe_image: probe_image,
@@ -24353,41 +24424,59 @@ mod tests {
         request.image = image;
         request.limits = Some(ResourceLimits {
             cpu_cores: 0.5,
-            memory_mb: 192,
+            memory_mb: 512,
             egress_mbps: 0,
             gpu_count: 0,
         });
         let container_id = executor.deploy(request.clone()).await.expect("deploy");
+        // On any failure below, the container's state and last log lines are printed (OOMKilled, exit code).
+        let _state = ContainerStateOnFailure(container_id.clone());
 
-        for directory in ["", "/data", "/cache"] {
+        // The image's own user (not root: a tenant's workload is not root) writes to a folder on the
+        // container's own layer. /tmp is writable by every user and is on the container's own layer. The check below
+        // proves that it is writable and on the overlay, not on a tmpfs or a volume.
+        let (code, output) = run_in(
+            &docker,
+            &container_id,
+            None,
+            "test -w /tmp && df -T /tmp | tail -n 1",
+        )
+        .await;
+        assert_eq!(
+            code,
+            Some(0),
+            "the image's user cannot write /tmp: {output}"
+        );
+        assert!(
+            output.contains("overlay"),
+            "/tmp is not on the container's own layer: {output}"
+        );
+        // The volume rows run as root. A volume the Agent creates belongs to root, and nothing gives it to the
+        // image's user yet, so these rows prove the quota only, not a tenant's access. That access is
+        // proven in its own change.
+        let rows = [
+            ("/tmp", None),
+            ("/data", Some("0")),
+            ("/var/lib/rabbitmq", Some("0")),
+        ];
+        for (directory, user) in rows {
             for (megabytes, fits) in [(1, true), (64, false)] {
-                let exec = docker
-                    .create_exec(
-                        &container_id,
-                        bollard::exec::CreateExecOptions {
-                            cmd: Some(vec![
-                                "sh".to_string(),
-                                "-c".to_string(),
-                                format!(
-                                    "dd if=/dev/zero of={directory}/blob bs=1M count={megabytes}"
-                                ),
-                            ]),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .expect("create exec");
-                docker.start_exec(&exec.id, None).await.expect("start exec");
-                let code = loop {
-                    let state = docker.inspect_exec(&exec.id).await.expect("inspect exec");
-                    if state.running != Some(true) {
-                        if let Some(code) = state.exit_code {
-                            break code;
-                        }
-                    }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                };
-                assert_eq!(code == 0, fits, "{megabytes} MiB in {directory}/");
+                let (code, output) = run_in(
+                    &docker,
+                    &container_id,
+                    user,
+                    &format!("dd if=/dev/zero of={directory}/blob bs=1M count={megabytes} 2>&1"),
+                )
+                .await;
+                let code = code.expect("exit code");
+                assert_eq!(code == 0, fits, "{megabytes} MiB in {directory}/: {output}");
+                if !fits {
+                    assert!(
+                        output.contains("No space left on device")
+                            || output.contains("Disk quota exceeded"),
+                        "{megabytes} MiB in {directory}/ was refused for another reason: {output}"
+                    );
+                }
             }
         }
         // Docker mounts these three from its own data directory, where neither
@@ -24500,13 +24589,10 @@ mod tests {
     /// and the probe image variable below. Two tenants with two workloads
     /// each, and one workload with no verified tenant.
     #[tokio::test]
+    #[ignore = "real Docker: CI's real-Docker step runs it with its images named"]
     async fn docker_integration_only_a_tenants_own_workloads_reach_each_other() {
-        let (Ok(image), Ok(probe_image)) = (
-            std::env::var("OPENINFRA_TEST_SERVER_IMAGE"),
-            std::env::var("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE"),
-        ) else {
-            return;
-        };
+        let image = docker_env("OPENINFRA_TEST_SERVER_IMAGE");
+        let probe_image = docker_env("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE");
         let directory = tempfile::tempdir().expect("directory");
         let settings = ExecutorSettings {
             max_workloads: 8,
@@ -24616,10 +24702,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "real Docker: CI's real-Docker step runs it with its images named"]
     async fn docker_integration_the_probe_passes_only_with_the_policy() {
-        let Ok(image) = std::env::var("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE") else {
-            return;
-        };
+        let image = docker_env("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE");
         let engine = BollardEngine::connect()
             .expect("connect Docker")
             .with_probe_image(image);
