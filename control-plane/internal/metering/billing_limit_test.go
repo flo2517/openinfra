@@ -167,9 +167,10 @@ func TestRunsFollowTheLifecycleEntries(t *testing.T) {
 		state   string
 		want    []Run
 	}{
-		"nothing recorded, running": {nil, "RUNNING", []Run{{From: created}}},
-		"nothing recorded, stopped": {nil, "STOPPED", []Run{{From: created, To: at(900)}}},
-		"failed before it ran":      {entries("DEPLOYING", 10, "FAILED", 20), "FAILED", []Run{{From: created, To: at(20)}}},
+		"nothing recorded, running":         {nil, "RUNNING", []Run{{From: created}}},
+		"nothing recorded, stopped":         {nil, "STOPPED", []Run{{From: created, To: at(900)}}},
+		"failed before it ran":              {entries("DEPLOYING", 10, "FAILED", 20), "FAILED", []Run{}},
+		"failed after waiting in the queue": {entries("FAILED", 20), "FAILED", []Run{}},
 		"opens at the last deploy": {entries("DEPLOYING", 10, "DEPLOYING", 30, "RUNNING", 500), "RUNNING",
 			[]Run{{From: at(30)}}},
 		"two runs": {entries("DEPLOYING", 10, "RUNNING", 20, "FAILED", 30, "RUNNING", 700, "STOPPED", 800), "STOPPED",

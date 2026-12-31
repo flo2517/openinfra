@@ -24,9 +24,11 @@ type lifecycleEntry struct {
 // The first opens at the last DEPLOYING before it, which is written before the
 // Agent is asked to start, so never after the start.
 //
-// Where the log does not say, the row does: with no RUNNING entry the workload
-// counts from its creation, and one that is stopped or failed with a run still
-// open left running when its row last changed.
+// A workload whose log has entries but no RUNNING one never ran: it counts for
+// nothing, whether it failed while deploying or waited in the queue first. Only
+// a workload with no entries at all falls back to the row: it counts from its
+// creation, and one that is stopped or failed with a run still open left
+// running when its row last changed.
 func runsFrom(entries []lifecycleEntry, createdAt time.Time, state string, updatedAt time.Time) []Run {
 	var runs []Run
 	var deployingAt, from, firstEnd time.Time
@@ -58,6 +60,10 @@ func runsFrom(entries []lifecycleEntry, createdAt time.Time, state string, updat
 	}
 	ended := state == "STOPPED" || state == "FAILED"
 	switch {
+	case !ran && len(entries) > 0:
+		// Non-nil: an empty list, not nil, so billingBound does not fall back
+		// to the creation time.
+		return []Run{}
 	case !ran:
 		run := Run{From: createdAt}
 		if ended {

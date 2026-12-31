@@ -149,7 +149,8 @@ func (w WorkloadRef) billingBound(received time.Time) BillingBound {
 		until = stop
 	}
 	runs := w.Runs
-	if len(runs) == 0 {
+	if runs == nil {
+		// No lifecycle record was read at all: the row is all there is.
 		runs = []Run{{From: w.CreatedAt}}
 	}
 	bound := BillingBound{Reservation: w.Reservation}
