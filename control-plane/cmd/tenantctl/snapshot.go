@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -232,7 +233,7 @@ func snapshotRun(command string, args []string, stdout, stderr io.Writer) error 
 	switch command {
 	case "create":
 		anchor, err := snapshotCreate(ctx, snapshotCreateArgs{
-			snapshotKey: snapshotKey, vault: vault, put: put, stream: stream, chainGenesis: chainGenesis,
+			snapshotKey: snapshotKey, vault: vault, put: put, remove: remove, stream: stream, chainGenesis: chainGenesis,
 		})
 		if err != nil {
 			return err
@@ -270,7 +271,7 @@ func snapshotRun(command string, args []string, stdout, stderr io.Writer) error 
 					return "", nil, err
 				}
 				anchor, err := snapshotCreate(ctx, snapshotCreateArgs{
-					snapshotKey: snapshotKey, vault: vault, put: put, stream: stream, chainGenesis: chainGenesis,
+					snapshotKey: snapshotKey, vault: vault, put: put, remove: remove, stream: stream, chainGenesis: chainGenesis,
 				})
 				if err != nil {
 					return "", nil, err
@@ -358,6 +359,7 @@ type snapshotCreateArgs struct {
 	snapshotKey  string
 	vault        *tenantsnapshot.KeyVault
 	put          tenantsnapshot.ObjectPut
+	remove       func(context.Context, string) error
 	stream       any
 	chainGenesis func(context.Context) ([32]byte, error)
 }
@@ -398,7 +400,7 @@ func snapshotCreate(ctx context.Context, a snapshotCreateArgs) (snapshotAnchor, 
 	}
 	m, err := tenantsnapshot.Create(ctx, a.vault, a.put, params, stream)
 	if err != nil {
-		return snapshotAnchor{}, err
+		return snapshotAnchor{}, forgetFailedCreate(ctx, a, err)
 	}
 	return snapshotAnchor{
 		SnapshotID:   hex.EncodeToString(params.SnapshotID[:]),
@@ -407,6 +409,26 @@ func snapshotCreate(ctx context.Context, a snapshotCreateArgs) (snapshotAnchor, 
 		ChainGenesis: hex.EncodeToString(genesis[:]),
 		Chunks:       uint32(len(m.Chunks)),
 	}, nil
+}
+
+// forgetFailedCreate erases the key of a snapshot whose upload failed and
+// removes the objects that upload may have stored, so their storage deposits
+// are released. It returns the error to report, naming what is still left.
+func forgetFailedCreate(ctx context.Context, a snapshotCreateArgs, err error) error {
+	var failed *tenantsnapshot.CreateFailed
+	if !errors.As(err, &failed) {
+		return err
+	}
+	id := hex.EncodeToString(failed.SnapshotID[:])
+	rep, ferr := tenantsnapshot.Forget(ctx, a.vault, a.remove, failed.SnapshotID, failed.Chunks)
+	if ferr != nil {
+		return fmt.Errorf("%w; erasing snapshot %s also failed: %v", err, id, ferr)
+	}
+	if len(rep.ObjectsFailed) > 0 {
+		return fmt.Errorf("%w; snapshot %s: its key is erased, and these objects could not be removed or were never stored: %s",
+			err, id, strings.Join(rep.ObjectsFailed, ", "))
+	}
+	return fmt.Errorf("%w; snapshot %s: its key is erased and the objects it stored are removed", err, id)
 }
 
 func writeAnchor(path string, anchor snapshotAnchor) error {
