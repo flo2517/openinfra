@@ -109,6 +109,30 @@ Rules:
 
 1. Build the chain from the same tree as the Control Plane. The node and the Control Plane
    must come from one commit.
+
+**Two source folders, never mixed.** The programs and the scripts come from different commits:
+
+- `/home/openinfra/src-f69b109a` holds the programs: the node image, `controlplane-admin`, the
+  Agent and `tenantctl`. They come from the image's commit, `f69b109a4c3ed6283a5cd1c606a792e9d40bdbba`.
+
+  ```bash
+  git clone https://github.com/flo2517/openinfra /home/openinfra/src-f69b109a
+  git -C /home/openinfra/src-f69b109a checkout --detach f69b109a4c3ed6283a5cd1c606a792e9d40bdbba
+  ```
+
+- `/home/openinfra/scripts-main` holds the scripts in `deployments/testnet/` (the wipe, the known-key
+  check, the spec export, the governance tools). They come from `<SCRIPTS_COMMIT>`, the first commit
+  on `main` that contains `rehearsal-wipe.sh` and `check-no-known-keys.py`. The operator writes
+  that hash here once it is known; until then, no script of this plan runs.
+
+  ```bash
+  git clone https://github.com/flo2517/openinfra /home/openinfra/scripts-main
+  git -C /home/openinfra/scripts-main checkout --detach <SCRIPTS_COMMIT>
+  test -f /home/openinfra/scripts-main/deployments/testnet/vm/rehearsal-wipe.sh
+  ```
+
+Before using either folder, check `git -C <folder> rev-parse HEAD` (the hash above) and
+`git -C <folder> status --porcelain` (empty).
 2. Read the boot node's peer id from its key (`openinfra-node key inspect-node-key --file
    material/bootnode.key`), then write the chain spec with
    `deployments/testnet/scripts/export-spec.sh` (README step 2). The files of keys hold bare
