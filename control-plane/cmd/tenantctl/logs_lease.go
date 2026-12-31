@@ -244,6 +244,9 @@ func runLogsLease(args []string) error {
 		return err
 	}
 	reasons := append(append([]string(nil), contents.incompleteReasons()...), incomplete...)
+	if sig.absent {
+		reasons = append(reasons, fmt.Sprintf("the chain has no lease %d: the record was read alone", sig.leaseID))
+	}
 	if union.Incomplete {
 		reasons = append([]string{"a node did not answer"}, reasons...)
 	}
