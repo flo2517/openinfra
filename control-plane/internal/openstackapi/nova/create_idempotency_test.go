@@ -131,3 +131,45 @@ func TestCreateServerWithoutAKeyMakesEachTime(t *testing.T) {
 		t.Fatalf("workloads = %d, want 2 for two unkeyed creates", n)
 	}
 }
+
+// A create that was cut short after its workload was recorded, and before its server record, is finished by a
+// repeat with the same key.
+func TestCreateServerRepeatFinishesACreateThatWasCutShort(t *testing.T) {
+	ctx, s := newTestServer(t)
+	actor := newProjectActor(t, ctx, s, "keyed-cut", projects.RoleMember)
+	imageID := registerGlanceImage(t, ctx, s, actor.projectID, testImageSourceRef, testImageDigest, glance.VisibilityPrivate)
+	key := uuid.NewString()
+	first := doKeyedServerCreate(s, actor.projectID, actor.token, key, "srv", imageID)
+	if first.Code != http.StatusAccepted {
+		t.Fatalf("first status = %d, body=%s", first.Code, first.Body.String())
+	}
+	if _, err := s.pool.Exec(ctx, `DELETE FROM nova_server_metadata WHERE workload_id IN (SELECT workload_id FROM workloads WHERE project_id = $1)`, actor.projectID); err != nil {
+		t.Fatal(err)
+	}
+	repeat := doKeyedServerCreate(s, actor.projectID, actor.token, key, "srv", imageID)
+	if repeat.Code != http.StatusAccepted || repeat.Body.String() != first.Body.String() {
+		t.Fatalf("repeat status = %d, body=%s, want the first answer %s", repeat.Code, repeat.Body.String(), first.Body.String())
+	}
+	if n := countProjectWorkloads(t, s, actor.projectID); n != 1 {
+		t.Fatalf("workloads = %d, want 1", n)
+	}
+	if other := doKeyedServerCreate(s, actor.projectID, actor.token, key, "other", imageID); other.Code != http.StatusConflict {
+		t.Fatalf("another create with the key: status = %d, want 409", other.Code)
+	}
+}
+
+// One key in two projects names two servers.
+func TestCreateServerSameKeyInAnotherProjectIsAnotherServer(t *testing.T) {
+	ctx, s := newTestServer(t)
+	key := uuid.NewString()
+	for _, name := range []string{"keyed-one", "keyed-two"} {
+		actor := newProjectActor(t, ctx, s, name, projects.RoleMember)
+		imageID := registerGlanceImage(t, ctx, s, actor.projectID, testImageSourceRef, testImageDigest, glance.VisibilityPrivate)
+		if r := doKeyedServerCreate(s, actor.projectID, actor.token, key, "srv", imageID); r.Code != http.StatusAccepted {
+			t.Fatalf("%s: status = %d, body=%s", name, r.Code, r.Body.String())
+		}
+		if n := countProjectWorkloads(t, s, actor.projectID); n != 1 {
+			t.Fatalf("%s: workloads = %d, want 1", name, n)
+		}
+	}
+}

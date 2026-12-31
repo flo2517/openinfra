@@ -159,7 +159,11 @@ func (r *PostgresRepository) CreateVolumeWithKey(ctx context.Context, volume Vol
 		if storedHash != requestHash {
 			return Volume{}, false, ErrIdempotencyConflict
 		}
-		existing, err := scanVolume(tx.QueryRow(ctx, selectVolume+` WHERE volume_id = $1`, storedVolumeID))
+		// A volume that is deleted, or being deleted, is not an answer to a create.
+		existing, err := scanVolume(tx.QueryRow(ctx, selectVolume+` WHERE volume_id = $1 AND deleted_at IS NULL AND state <> 'deleting'`, storedVolumeID))
+		if errors.Is(err, ErrNotFound) {
+			return Volume{}, false, ErrIdempotencyKeySpent
+		}
 		if err != nil {
 			return Volume{}, false, err
 		}

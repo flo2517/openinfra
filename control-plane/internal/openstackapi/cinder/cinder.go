@@ -71,6 +71,9 @@ var ErrNotAvailable = errors.New("volume is not in the available state")
 // ErrIdempotencyConflict is returned when an Idempotency-Key comes with a request other than the one it first named.
 var ErrIdempotencyConflict = errors.New("idempotency key was used for another request")
 
+// ErrIdempotencyKeySpent is returned when the volume an Idempotency-Key made has been deleted since.
+var ErrIdempotencyKeySpent = errors.New("the volume made with this idempotency key was deleted")
+
 // ErrProviderMismatch is AttachVolume's failure when the volume is
 // already permanently bound (ADR-034 §1/§2: first attach binds a
 // volume's provider_id for its whole life) to a provider other than the
@@ -115,7 +118,8 @@ type Repository interface {
 	CreateVolume(ctx context.Context, volume Volume) (Volume, error)
 	// CreateVolumeWithKey is CreateVolume with an Idempotency-Key: the first call with a key creates the volume,
 	// and a repeat with the same key and the same request returns that volume (replayed true) without a second
-	// quota charge. The same key with another request returns ErrIdempotencyConflict.
+	// quota charge. The same key with another request returns ErrIdempotencyConflict, and a repeat after the
+	// volume was deleted returns ErrIdempotencyKeySpent.
 	CreateVolumeWithKey(ctx context.Context, volume Volume, key string, requestHash string) (Volume, bool, error)
 	// ListAttachedForWorkload returns every live, 'in-use' volume
 	// currently attached to workloadID -- see
@@ -319,6 +323,10 @@ func (s *Server) createVolume(w http.ResponseWriter, r *http.Request) {
 		volume, _, err = s.repository.CreateVolumeWithKey(ctx, want, parsed.String(), hex.EncodeToString(sum[:]))
 		if errors.Is(err, ErrIdempotencyConflict) {
 			writeCinderError(w, http.StatusConflict, "conflict", "Idempotency-Key was already used for another volume; send a new key for a changed request")
+			return
+		}
+		if errors.Is(err, ErrIdempotencyKeySpent) {
+			writeCinderError(w, http.StatusConflict, "conflict", "the volume made with this Idempotency-Key was deleted; send a new key for a new volume")
 			return
 		}
 	} else {

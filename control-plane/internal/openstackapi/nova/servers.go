@@ -237,32 +237,37 @@ func (s *Server) createServer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// An Idempotency-Key (a UUID) makes a repeat of the same create return the server the first call made. Its
-	// request id and workload id are derived from the owner's project and the key, so the same key names the same
-	// workload, and SubmitWorkload refuses the same key with another order as a conflict. Without a key, every call
+	// request id and workload id are both derived from the owner, the project and the key (a request id is unique
+	// over all owners), so the same key names the same workload here and nothing in another project, and
+	// SubmitWorkload refuses the same key with another order as a conflict. Without a key, every call
 	// is a new server, as before.
 	requestID := uuid.NewString()
 	workloadID := uuid.NewString()
-	replayed := false
+	keyed, replayed := false, false
 	if key := strings.TrimSpace(r.Header.Get("Idempotency-Key")); key != "" {
 		parsed, err := uuid.Parse(key)
 		if err != nil {
 			writeNovaError(w, http.StatusBadRequest, "badRequest", "Idempotency-Key must be a UUID")
 			return
 		}
-		requestID = parsed.String()
-		workloadID = uuid.NewSHA1(uuid.NameSpaceURL, []byte("openinfra/openstack-create-server/"+identity.UserID+"/"+projectID+"/"+requestID)).String()
+		keyed = true
+		scope := identity.UserID + "/" + projectID + "/" + parsed.String()
+		requestID = uuid.NewSHA1(uuid.NameSpaceURL, []byte("openinfra/openstack-create-server-request/"+scope)).String()
+		workloadID = uuid.NewSHA1(uuid.NameSpaceURL, []byte("openinfra/openstack-create-server/"+scope)).String()
 		// A repeat of a create that already made its server is not a new server: it takes no new quota. The
 		// workload layer compares only the deploy order, so the server's name, flavor and metadata are compared
-		// here: another create with the same key is refused rather than answered with the first server.
+		// here: another create with the same key is refused rather than answered with the first server. A workload
+		// with no server record yet is a create that was cut short, or that another call is finishing: this call
+		// finishes it.
 		if _, err := s.store.GetByProject(r.Context(), workloadID, projectID); err == nil {
-			same, sameErr := s.sameServerCreate(r.Context(), workloadID, name, flavor.ID, body.Server.Metadata)
+			recorded, same, sameErr := s.sameServerCreate(r.Context(), workloadID, name, flavor.ID, body.Server.Metadata)
 			if sameErr != nil {
 				slog.Error("nova: keyed create could not be compared", "workload_id", workloadID, "error", sameErr)
 				writeNovaError(w, http.StatusServiceUnavailable, "computeFault", "server creation unavailable")
 				return
 			}
-			if !same {
-				writeNovaError(w, http.StatusConflict, "conflictingRequest", "Idempotency-Key was already used for another server create; send a new key for a changed request")
+			if recorded && !same {
+				writeNovaError(w, http.StatusConflict, "conflictingRequest", keyReusedMessage)
 				return
 			}
 			replayed = true
@@ -334,6 +339,20 @@ func (s *Server) createServer(w http.ResponseWriter, r *http.Request) {
 		VALUES ($1,$2,$3,$4) ON CONFLICT (workload_id) DO NOTHING`,
 		response.WorkloadId, name, flavor.ID, metadataJSON); insertErr != nil {
 		slog.Error("nova: server metadata could not be recorded", "workload_id", response.WorkloadId, "error", insertErr)
+	}
+	if keyed {
+		// Two different creates sent at once with one key can both pass the check above. The record that was
+		// written first is the server; the other call is refused. With no record, the client repeats the call.
+		recorded, same, sameErr := s.sameServerCreate(r.Context(), response.WorkloadId, name, flavor.ID, body.Server.Metadata)
+		if sameErr != nil || !recorded {
+			slog.Error("nova: keyed create could not be compared", "workload_id", response.WorkloadId, "error", sameErr)
+			writeNovaError(w, http.StatusServiceUnavailable, "computeFault", "server creation could not be confirmed; repeat it with the same Idempotency-Key")
+			return
+		}
+		if !same {
+			writeNovaError(w, http.StatusConflict, "conflictingRequest", keyReusedMessage)
+			return
+		}
 	}
 
 	writeJSON(w, http.StatusAccepted, map[string]any{"server": map[string]any{
@@ -489,25 +508,28 @@ func (s *Server) serverMetadata(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"metadata": metadata})
 }
 
-// sameServerCreate reports whether the server already recorded for workloadID has this create's name, flavor and
-// metadata. A workload with no recorded server row is not the same create.
-func (s *Server) sameServerCreate(ctx context.Context, workloadID, name, flavorID string, metadata map[string]string) (bool, error) {
+// keyReusedMessage is the refusal of an Idempotency-Key that already named another create.
+const keyReusedMessage = "Idempotency-Key was already used for another server create; send a new key for a changed request"
+
+// sameServerCreate reports whether a server is recorded for workloadID, and whether it has this create's name,
+// flavor and metadata.
+func (s *Server) sameServerCreate(ctx context.Context, workloadID, name, flavorID string, metadata map[string]string) (recorded, same bool, err error) {
 	var storedName, storedFlavor string
 	var storedMetadata []byte
-	err := s.pool.QueryRow(ctx, `SELECT name, flavor_id, metadata FROM nova_server_metadata WHERE workload_id = $1`, workloadID).
+	err = s.pool.QueryRow(ctx, `SELECT name, flavor_id, metadata FROM nova_server_metadata WHERE workload_id = $1`, workloadID).
 		Scan(&storedName, &storedFlavor, &storedMetadata)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
+		return false, false, nil
 	}
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	var stored map[string]string
 	if err := json.Unmarshal(storedMetadata, &stored); err != nil {
-		return false, err
+		return false, false, err
 	}
 	if metadata == nil {
 		metadata = map[string]string{}
 	}
-	return storedName == name && storedFlavor == flavorID && reflect.DeepEqual(stored, metadata), nil
+	return true, storedName == name && storedFlavor == flavorID && reflect.DeepEqual(stored, metadata), nil
 }

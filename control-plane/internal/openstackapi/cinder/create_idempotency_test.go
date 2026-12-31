@@ -150,3 +150,19 @@ func TestCreateVolumeRejectsAKeyThatIsNotAUUID(t *testing.T) {
 		t.Fatalf("volumes = %d, want 0", len(volumes))
 	}
 }
+
+// A repeat after the volume was deleted is refused: a deleted volume is not an answer to a create.
+func TestCreateVolumeRepeatAfterTheVolumeWasDeletedIsRefused(t *testing.T) {
+	ctx, s := newTestServer(t)
+	actor := newProjectActor(t, ctx, s, "alpha")
+	key := uuid.NewString()
+	if r := doKeyedCreate(t, s, actor.projectID, actor.token, key, "vol", 1); r.Code != http.StatusAccepted {
+		t.Fatalf("first create status = %d, body=%s", r.Code, r.Body.String())
+	}
+	if _, err := s.pool.Exec(ctx, `UPDATE cinder_volumes SET state = 'deleting', deleted_at = now() WHERE project_id = $1`, actor.projectID); err != nil {
+		t.Fatal(err)
+	}
+	if r := doKeyedCreate(t, s, actor.projectID, actor.token, key, "vol", 1); r.Code != http.StatusConflict {
+		t.Fatalf("repeat after a delete: status = %d, want 409; body=%s", r.Code, r.Body.String())
+	}
+}

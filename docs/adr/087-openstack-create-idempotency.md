@@ -31,7 +31,8 @@ form (`request_id`, the dashboard change merged as #1815).
 ## How long a key is kept
 
 A key is kept for as long as the resource it named exists, with no time limit: a repeat after a long delay still
-returns the first answer. Volume keys are rows in `cinder_create_keys`; server keys are the derived workload and its
+returns the first answer. A repeat after the volume was deleted is refused with 409: a deleted volume is not an answer
+to a create. Volume keys are rows in `cinder_create_keys`; server keys are the derived workload and its
 server record. Neither is removed by this change. Removing a key with its resource (after the owner's erase of that
 resource) is not implemented yet; until it is, the table only grows with creates, and no key expires.
 
