@@ -832,6 +832,9 @@ pub struct VolumeLifetime {
     /// The same time, once the volume is erased.
     #[serde(default)]
     pub erased: Option<i64>,
+    /// The size limit the volume was created with; none for one made before this was recorded.
+    #[serde(default)]
+    pub bytes: Option<i64>,
 }
 
 /// A lease that mounted a volume. A lease number says nothing without its chain.
@@ -2059,6 +2062,36 @@ impl LocalState {
         }
         lifetime.idle = None;
         self.store_volume_lifetime(volume_name, &lifetime)
+    }
+
+    /// Records the size limit a volume is created with. Only the first size is kept: a volume that
+    /// exists keeps the size it was made with.
+    pub fn note_volume_size(&self, volume_name: &str, bytes: i64) -> Result<(), LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let mut lifetime = self.volume_lifetime(volume_name)?;
+        if lifetime.bytes.is_none() {
+            lifetime.bytes = Some(bytes);
+            self.store_volume_lifetime(volume_name, &lifetime)?;
+        }
+        Ok(())
+    }
+
+    /// The disk the named volumes hold after their leases are over and until each is erased (ADR-034
+    /// Amendment 1: seven days). A volume whose size was never recorded counts as `unknown_bytes`.
+    pub fn kept_named_volume_bytes(&self, unknown_bytes: i64) -> Result<i64, LocalStateError> {
+        let mut total: i64 = 0;
+        for entry in self.volume_lifetimes.iter() {
+            let (_, value) = entry?;
+            let lifetime: VolumeLifetime = serde_json::from_slice(&value)?;
+            if lifetime.idle.is_some() && lifetime.erased.is_none() {
+                let bytes = lifetime.bytes.unwrap_or(unknown_bytes).max(0);
+                total = total.saturating_add(bytes);
+            }
+        }
+        Ok(total)
     }
 
     /// Stores `next` only when nothing changed since `seen` was read. Returns whether it did.
@@ -5330,6 +5363,60 @@ mod setup_record_tests {
         assert!(st.note_setup_started(id, &g, 9).is_err());
         st.forget_setup_record(id).unwrap();
         assert!(st.setup_record(id).unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod kept_named_volume_tests {
+    use super::*;
+
+    #[test]
+    fn a_named_volume_is_kept_only_after_its_leases_are_over_and_until_it_is_erased() {
+        const GIB: i64 = 1024 * 1024 * 1024;
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let state = LocalState::open(directory.path()).expect("open state");
+        let idle = VolumeDeadline {
+            chain_until: 100,
+            wall_until: 100,
+        };
+        let set_idle = |name: &str| {
+            let seen = state.volume_lifetime(name).expect("read");
+            let mut next = seen.clone();
+            next.idle = Some(idle);
+            assert!(state
+                .replace_volume_lifetime(name, &seen, &next)
+                .expect("set"));
+        };
+        state
+            .note_volume_lease("openinfra-volume-a", "lease-1")
+            .expect("lease");
+        state
+            .note_volume_size("openinfra-volume-a", 2 * GIB)
+            .expect("size");
+        state
+            .note_volume_size("openinfra-volume-a", 9 * GIB)
+            .expect("a second size is ignored");
+        // While its lease runs, the volume is held by that lease, not kept.
+        assert_eq!(state.kept_named_volume_bytes(i64::MAX).expect("kept"), 0);
+        set_idle("openinfra-volume-a");
+        assert_eq!(
+            state.kept_named_volume_bytes(i64::MAX).expect("kept"),
+            2 * GIB
+        );
+        // A volume whose size was never recorded counts as the bytes given for it.
+        state
+            .note_volume_lease("openinfra-volume-b", "lease-2")
+            .expect("lease b");
+        set_idle("openinfra-volume-b");
+        assert_eq!(state.kept_named_volume_bytes(GIB).expect("kept"), 3 * GIB);
+        // Once erased, it is no longer kept.
+        let seen = state.volume_lifetime("openinfra-volume-a").expect("read");
+        let mut erased = seen.clone();
+        erased.erased = Some(101);
+        assert!(state
+            .replace_volume_lifetime("openinfra-volume-a", &seen, &erased)
+            .expect("erase"));
+        assert_eq!(state.kept_named_volume_bytes(GIB).expect("kept"), GIB);
     }
 }
 
