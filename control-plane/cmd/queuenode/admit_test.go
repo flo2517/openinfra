@@ -37,7 +37,7 @@ func (c *movingChain) ownerBundle(t *testing.T) (path string, queueID []byte, id
 	owner := [32]byte(key.PublicKey()[:32])
 	pol := tenantclient.QueuePolicy{ReplicationFactor: 5, WriteQuorum: 3, RetentionDays: 14, MaxReceives: 3, MaxBytes: 2 << 20,
 		Owner: owner, Producers: [][]byte{key.PublicKey()}, Consumers: [][32]byte{{2}}}
-	b, err := queueregistry.NewBundle(key, [32]byte{7}, 1, pol, [32]byte{9})
+	b, err := queueregistry.NewBundle(key, [32]byte(key.PublicKey()[:32]), [32]byte{7}, 1, pol, [32]byte{9})
 	if err != nil {
 		t.Fatal(err)
 	}

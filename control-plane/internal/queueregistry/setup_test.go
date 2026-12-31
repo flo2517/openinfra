@@ -49,7 +49,7 @@ func newSetupFixture(t *testing.T, version uint32) *setupFixture {
 		tenantclient.QueueIDHash(acct, f.queueID): {Found: true, Version: version,
 			Commitment: tenantclient.QueueCommitment(f.queueID, acct, f.replicas, ph)},
 	}}
-	f.bundle, err = NewBundle(owner, f.nonce, version, f.policy, f.replicas)
+	f.bundle, err = NewBundle(owner, ownerKeyOf(f), f.nonce, version, f.policy, f.replicas)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +77,7 @@ func TestInstallIsIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	again, err := NewBundle(f.owner, f.nonce, 1, f.policy, f.replicas) // new signature, same content
+	again, err := NewBundle(f.owner, ownerKeyOf(f), f.nonce, 1, f.policy, f.replicas) // new signature, same content
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,14 +94,14 @@ func TestInstallIsIdempotent(t *testing.T) {
 func TestInstallRefusesAnotherVersionThanTheChain(t *testing.T) {
 	f := newSetupFixture(t, 3)
 	s := NewStore()
-	older, err := NewBundle(f.owner, f.nonce, 2, f.policy, f.replicas)
+	older, err := NewBundle(f.owner, ownerKeyOf(f), f.nonce, 2, f.policy, f.replicas)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Install(f.chain, older); !errors.Is(err, ErrPolicyVersion) {
 		t.Fatalf("an older policy than the chain's must be refused, got %v", err)
 	}
-	newer, err := NewBundle(f.owner, f.nonce, 4, f.policy, f.replicas)
+	newer, err := NewBundle(f.owner, ownerKeyOf(f), f.nonce, 4, f.policy, f.replicas)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func TestStoreRefusesAnOlderInstalledVersion(t *testing.T) {
 	rec := f.chain.records[id]
 	rec.Version = 1
 	f.chain.records[id] = rec
-	older, err := NewBundle(f.owner, f.nonce, 1, f.policy, f.replicas)
+	older, err := NewBundle(f.owner, ownerKeyOf(f), f.nonce, 1, f.policy, f.replicas)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +151,7 @@ func TestTamperedPolicyFailsTheSignature(t *testing.T) {
 func TestBundleFromAnotherAccountFails(t *testing.T) {
 	f := newSetupFixture(t, 1)
 	stranger, _ := compositesig.GenerateKey(compositesig.Composite65)
-	if _, err := NewBundle(stranger, f.nonce, 1, f.policy, f.replicas); err == nil {
+	if _, err := NewBundle(stranger, ownerKeyOf(f), f.nonce, 1, f.policy, f.replicas); err == nil {
 		t.Fatal("a wallet that is not the owner must not sign a bundle")
 	}
 	b := *f.bundle
@@ -232,7 +232,7 @@ func TestAnotherOwnersOwnQueueInstallsBesideTheFirst(t *testing.T) {
 	for id, rec := range other.chain.records {
 		f.chain.records[id] = rec
 	}
-	b, err := NewBundle(other.owner, other.nonce, 1, other.policy, other.replicas)
+	b, err := NewBundle(other.owner, ownerKeyOf(other), other.nonce, 1, other.policy, other.replicas)
 	if err != nil {
 		t.Fatal(err)
 	}

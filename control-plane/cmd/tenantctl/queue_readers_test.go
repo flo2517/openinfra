@@ -165,6 +165,7 @@ type readersRun struct {
 	readErr                  error
 	submitted                int
 	onSubmit                 func()
+	storage                  map[string]string // the chain's storage, by key; empty until an account changes its key
 }
 
 func newReadersRun(t *testing.T) *readersRun {
@@ -177,8 +178,9 @@ func newReadersRun(t *testing.T) *readersRun {
 	r.record = queueregistry.Record{Found: true, Version: 1, Commitment: bundleCommitment(r.load(t, r.bundle))}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		var body struct {
-			ID     json.RawMessage `json:"id"`
-			Method string          `json:"method"`
+			ID     json.RawMessage   `json:"id"`
+			Method string            `json:"method"`
+			Params []json.RawMessage `json:"params"`
 		}
 		_ = json.NewDecoder(req.Body).Decode(&body)
 		var result any
@@ -188,7 +190,13 @@ func newReadersRun(t *testing.T) *readersRun {
 		case "system_accountNextIndex":
 			result = 0
 		case "state_getStorage":
-			result = nil // no rotation on this chain: the key in force is the wallet's own
+			var key string
+			if len(body.Params) > 0 {
+				_ = json.Unmarshal(body.Params[0], &key)
+			}
+			if value, ok := r.storage[key]; ok {
+				result = value
+			}
 		case "chain_getHeader":
 			zero := "0x" + strings.Repeat("07", 32)
 			result = map[string]any{"parentHash": zero, "number": "0x64", "stateRoot": zero, "extrinsicsRoot": zero}
@@ -222,7 +230,7 @@ func (r *readersRun) load(t *testing.T, path string) *queueregistry.Bundle {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Verify(b.Policy.Owner); err != nil {
+	if err := b.Verify([32]byte(b.OwnerKey[:32])); err != nil {
 		t.Fatal(err)
 	}
 	return b

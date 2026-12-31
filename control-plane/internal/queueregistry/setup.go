@@ -26,7 +26,7 @@ type Bundle struct {
 	QueueID    []byte
 	Nonce      [32]byte
 	Version    uint32
-	OwnerKey   []byte // the owner's composite public key; its Ed25519 part is the owner account
+	OwnerKey   []byte // the composite public key that signed the file: the owner account's key in force when it was signed
 	Policy     tenantclient.QueuePolicy
 	ReplicaSet [32]byte
 	// Replicas is the replica list the commitment was made from. It is not
@@ -56,13 +56,13 @@ func appendU32LenPrefixed(dst, v []byte) []byte {
 	return append(dst, v...)
 }
 
-// NewBundle signs a setup bundle with the owner's key. The key's account must
-// be the policy's owner. The queue id is derived from the owner and the nonce.
-func NewBundle(owner *compositesig.PrivateKey, nonce [32]byte, version uint32,
+// NewBundle signs a setup bundle with the key in force of the policy's owner, which the caller reads at a finalized
+// head and names. The queue id is derived from the owner, which stays the same when its key changes, and the nonce.
+func NewBundle(signer *compositesig.PrivateKey, keyInForce, nonce [32]byte, version uint32,
 	policy tenantclient.QueuePolicy, replicaSet [32]byte) (*Bundle, error) {
-	pub := owner.PublicKey()
-	if !bytes.Equal(pub[:32], policy.Owner[:]) {
-		return nil, errors.New("the wallet's account is not the policy's owner")
+	pub := signer.PublicKey()
+	if !bytes.Equal(pub[:32], keyInForce[:]) {
+		return nil, errors.New("the wallet's key is not the key in force of the policy's owner")
 	}
 	id := tenantclient.QueueIDFromNonce(policy.Owner, nonce)
 	queueID := id[:]
@@ -70,7 +70,7 @@ func NewBundle(owner *compositesig.PrivateKey, nonce [32]byte, version uint32,
 	if err != nil {
 		return nil, err
 	}
-	sig, err := owner.Sign(SetupContext, core)
+	sig, err := signer.Sign(SetupContext, core)
 	if err != nil {
 		return nil, err
 	}

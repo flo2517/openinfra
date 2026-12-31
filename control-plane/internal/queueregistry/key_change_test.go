@@ -22,18 +22,12 @@ func successorBundle(t *testing.T, f *setupFixture) (*Bundle, [32]byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	core, err := bundleCore(f.queueID, 1, f.policy, f.replicas, f.nonce)
+	key := [32]byte(successor.PublicKey()[:32])
+	b, err := NewBundle(successor, key, f.nonce, 1, f.policy, f.replicas)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sig, err := successor.Sign(SetupContext, core)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var key [32]byte
-	copy(key[:], successor.PublicKey()[:32])
-	return &Bundle{QueueID: f.queueID, Nonce: f.nonce, Version: 1, OwnerKey: successor.PublicKey(),
-		Policy: f.policy, ReplicaSet: f.replicas, Signature: sig}, key
+	return b, key
 }
 
 // A version the chain holds, signed by the account's key in force after a change, installs: a queue node that
