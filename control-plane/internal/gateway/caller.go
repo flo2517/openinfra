@@ -33,6 +33,9 @@ type Decision struct {
 	// this call. The old route closes even when the new declaration is then
 	// refused, so a withdrawal cannot be stopped by a refusal (GR6).
 	Recorded bool
+	// Consumer is the lease's consumer, set on an opening, so the join can close every open
+	// entry of a consumer that is taken out of the served set.
+	Consumer [32]byte
 }
 
 // ErrIngressDecision is returned when a declaration cannot be decided, for
@@ -161,5 +164,5 @@ func (c *IngressCaller) Decide(ctx context.Context, d IngressDeclaration, head u
 	// The port is not compared here: the endpoint is in the lease's signed record, which
 	// only the join sees, at the same finalized head (ADR-069 Amendment 3). The join
 	// opens the route only when the record's port is this one.
-	return Decision{Open: true, Port: d.Port, Recorded: recorded}, nil
+	return Decision{Open: true, Port: d.Port, Recorded: recorded, Consumer: facts.Consumer}, nil
 }
