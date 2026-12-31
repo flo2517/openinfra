@@ -188,6 +188,8 @@ func (s *SnapshotOrderStore) PutFor(leaseID uint64, consumer, signer [32]byte, s
 	// A sequence above the highest raises the durable record. It is written and
 	// synced before anything changes, so a failed write takes nothing.
 	if !ok || sequence > lease.highest {
+		// A broken record is rewritten from memory first (once every few seconds), so a failed write heals.
+		s.highest.retry(s.leases)
 		if err := s.highest.record(leaseID, consumer, sequence); err != nil {
 			return false, ErrOrderHighestNotRecorded
 		}
