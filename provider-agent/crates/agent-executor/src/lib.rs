@@ -16844,15 +16844,43 @@ mod tests {
                     let veth = bandwidth::resolve_veth_name(std::path::Path::new("/"), pid)
                         .expect("interface");
                     eprintln!("DIAG container {id} pid {pid} egress {egress} resolved veth {veth}");
-                    eprintln!("DIAG host link: {}", run("ip", &["-o", "link", "show", "dev", &veth]));
+                    eprintln!(
+                        "DIAG host link: {}",
+                        run("ip", &["-o", "link", "show", "dev", &veth])
+                    );
                     eprintln!(
                         "DIAG container eth0: {}",
-                        run("sudo", &["nsenter", "-t", &pid.to_string(), "-n", "ip", "-o", "link", "show", "eth0"])
+                        run(
+                            "sudo",
+                            &[
+                                "nsenter",
+                                "-t",
+                                &pid.to_string(),
+                                "-n",
+                                "ip",
+                                "-o",
+                                "link",
+                                "show",
+                                "eth0"
+                            ]
+                        )
                     );
-                    eprintln!("DIAG veths now: {}", run("ip", &["-o", "link", "show", "type", "veth"]));
+                    eprintln!(
+                        "DIAG veths now: {}",
+                        run("ip", &["-o", "link", "show", "type", "veth"])
+                    );
                     let snapshot = |label: &str| {
-                        eprintln!("DIAG {label} filters: {}", run("tc", &["-s", "filter", "show", "dev", &veth, "parent", "ffff:"]));
-                        eprintln!("DIAG {label} qdiscs: {}", run("tc", &["-s", "qdisc", "show", "dev", &veth]));
+                        eprintln!(
+                            "DIAG {label} filters: {}",
+                            run(
+                                "tc",
+                                &["-s", "filter", "show", "dev", &veth, "parent", "ffff:"]
+                            )
+                        );
+                        eprintln!(
+                            "DIAG {label} qdiscs: {}",
+                            run("tc", &["-s", "qdisc", "show", "dev", &veth])
+                        );
                     };
                     snapshot("at-once");
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
