@@ -44,6 +44,7 @@ fn leaf_key(portal: Option<[u8; 32]>) -> Vec<u8> {
 const BOND_SATISFIED_KEY_PREFIX: &[u8] = b"bond_satisfied_observed/genesis/";
 // Pre-#331 unkeyed key. Read only by legacy_bond_satisfied_marker_present (#355).
 const LEGACY_BOND_SATISFIED_KEY: &[u8] = b"bond_satisfied_observed";
+const LEASE_INDEX_KEY_PREFIX: &[u8] = b"lease_index/genesis/";
 const WORKLOAD_TREE: &str = "workloads-v1";
 const EVENT_HEAD_TREE: &str = "event_heads";
 const PENDING_ATTESTATION_TREE: &str = "pending_attestations";
@@ -3092,6 +3093,33 @@ impl LocalState {
         Ok(serde_json::from_slice(&encoded)?)
     }
 
+    /// Marks a workload stopped if its record still says that it runs or stops. Nothing
+    /// else of the record changes, and a phase that whoever stopped it wrote stays. A
+    /// database keeps its volume for its retention, so its phase is `Retained`.
+    pub fn note_stopped(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let mut record = self.workload(workload_id)?;
+        if !matches!(
+            record.phase,
+            WorkloadPhase::Running | WorkloadPhase::Stopping
+        ) {
+            return Ok(());
+        }
+        record.phase = if is_database_record_id(workload_id) {
+            WorkloadPhase::Retained
+        } else {
+            WorkloadPhase::Stopped
+        };
+        self.note_running(&record)?;
+        self.workloads
+            .insert(workload_id.as_bytes(), serde_json::to_vec(&record)?)?;
+        self.workloads.flush()?;
+        Ok(())
+    }
+
     pub fn store_workload(&self, record: &WorkloadRecord) -> Result<(), LocalStateError> {
         let _guard = self
             .workload_lock
@@ -3346,6 +3374,47 @@ impl LocalState {
     ) -> Result<(), LocalStateError> {
         self.database
             .insert(bond_satisfied_key(genesis_hash), &[1u8])?;
+        self.database.flush()?;
+        Ok(())
+    }
+}
+
+/// What the pull watcher has read of one chain's leases, so that it reads each
+/// of them once (ADR-044 Amendment 12). Only a saving: without it, everything is
+/// read again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LeaseIndex {
+    /// The lowest lease number placed by the chain that is not read yet.
+    pub next_unread: u64,
+    /// This Agent's leases below it that may still need something.
+    pub open: std::collections::BTreeSet<u64>,
+    /// Where the walk of the `Leases` map goes on, exclusive; `None` starts it over.
+    pub map_cursor: Option<Vec<u8>>,
+}
+
+impl LocalState {
+    /// What was read of this chain's leases, if anything was saved.
+    pub fn lease_index(
+        &self,
+        genesis_hash: &[u8; 32],
+    ) -> Result<Option<LeaseIndex>, LocalStateError> {
+        let stored = self
+            .database
+            .get([LEASE_INDEX_KEY_PREFIX, genesis_hash].concat())?;
+        Ok(stored
+            .map(|bytes| serde_json::from_slice(&bytes))
+            .transpose()?)
+    }
+
+    pub fn store_lease_index(
+        &self,
+        genesis_hash: &[u8; 32],
+        index: &LeaseIndex,
+    ) -> Result<(), LocalStateError> {
+        self.database.insert(
+            [LEASE_INDEX_KEY_PREFIX, genesis_hash].concat(),
+            serde_json::to_vec(index)?,
+        )?;
         self.database.flush()?;
         Ok(())
     }
@@ -4679,6 +4748,33 @@ mod event_head_tests {
         }
     }
 
+    /// Only a record that still says that it runs changes, and only its phase.
+    #[test]
+    fn noting_a_stop_changes_the_phase_alone_and_keeps_one_already_written() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let state = LocalState::open(directory.path()).expect("open");
+        for (id, before, after) in [
+            ("w1", WorkloadPhase::Running, WorkloadPhase::Stopped),
+            ("w2", WorkloadPhase::Stopping, WorkloadPhase::Stopped),
+            ("w3", WorkloadPhase::Failed, WorkloadPhase::Failed),
+            ("pgdb-1", WorkloadPhase::Running, WorkloadPhase::Retained),
+            ("pgdb-2", WorkloadPhase::Retained, WorkloadPhase::Retained),
+        ] {
+            assert_eq!(id.starts_with("pgdb-"), is_database_record_id(id));
+            let mut record = leased(id, "7");
+            state.reserve_workload(&record, 8).expect("reserve");
+            record.phase = before;
+            state.store_workload(&record).expect("store");
+            state.note_stopped(id).expect("note");
+            record.phase = after;
+            assert_eq!(state.workload(id).expect("record"), record, "{id}");
+        }
+        assert!(matches!(
+            state.note_stopped("unknown"),
+            Err(LocalStateError::WorkloadNotFound(_))
+        ));
+    }
+
     fn function(lease_id: u64) -> StoredFunction {
         StoredFunction {
             lease_id,
@@ -5322,5 +5418,89 @@ mod kept_named_volume_tests {
             .replace_volume_lifetime("openinfra-volume-a", &seen, &erased)
             .expect("erase"));
         assert_eq!(state.kept_named_volume_bytes(GIB).expect("kept"), GIB);
+    }
+}
+
+#[cfg(test)]
+mod retained_volume_capacity_tests {
+    use super::*;
+
+    #[test]
+    fn a_retained_volume_takes_no_workload_slot() {
+        // A retained database holds only its disk: every phase that runs or can run again takes a slot,
+        // and the phases that are over do not.
+        for phase in [
+            WorkloadPhase::Provisioning,
+            WorkloadPhase::Starting,
+            WorkloadPhase::Running,
+            WorkloadPhase::Stopping,
+            WorkloadPhase::Fenced,
+        ] {
+            assert!(phase.consumes_capacity(), "{phase:?} takes a slot");
+        }
+        for phase in [
+            WorkloadPhase::Stopped,
+            WorkloadPhase::Failed,
+            WorkloadPhase::Lost,
+            WorkloadPhase::Retained,
+        ] {
+            assert!(!phase.consumes_capacity(), "{phase:?} takes no slot");
+        }
+    }
+
+    #[test]
+    fn retained_bytes_count_only_volumes_that_reached_a_deadline() {
+        const GIB: i64 = 1024 * 1024 * 1024;
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let state = LocalState::open(directory.path()).expect("open state");
+        let volume = |name: &str, retained_until: Option<i64>, volume_bytes: i64| VolumeRetention {
+            tenant: [9; 32],
+            volume_name: name.to_string(),
+            retained_until,
+            volume_bytes,
+            chain_period_secs: 0,
+            chain_until: None,
+        };
+        state
+            .begin_volume_retention("pending-db", &volume("vol-pending", None, GIB))
+            .expect("pending retention");
+        state
+            .begin_volume_retention("kept-db", &volume("vol-kept", Some(42), 2 * GIB))
+            .expect("kept retention");
+
+        assert_eq!(
+            state.retained_volume_bytes().expect("retained bytes"),
+            2 * GIB
+        );
+        assert_eq!(
+            state.database_volume_bytes_held().expect("held bytes"),
+            3 * GIB,
+            "a pending placement is promised its bytes, though not yet retained"
+        );
+        state.end_volume_retention("kept-db").expect("wiped");
+        assert_eq!(state.retained_volume_bytes().expect("retained bytes"), 0);
+    }
+}
+
+#[cfg(test)]
+mod lease_index_tests {
+    use super::*;
+
+    #[test]
+    fn a_lease_index_is_kept_for_its_own_chain_across_a_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let index = LeaseIndex {
+            next_unread: 12,
+            open: [3, 11].into(),
+            map_cursor: Some(vec![7; 56]),
+        };
+        {
+            let state = LocalState::open(dir.path()).expect("open");
+            assert_eq!(state.lease_index(&[1; 32]).expect("read"), None);
+            state.store_lease_index(&[1; 32], &index).expect("store");
+        }
+        let state = LocalState::open(dir.path()).expect("reopen");
+        assert_eq!(state.lease_index(&[1; 32]).expect("read"), Some(index));
+        assert_eq!(state.lease_index(&[2; 32]).expect("read"), None);
     }
 }

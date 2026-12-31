@@ -479,6 +479,11 @@ fn payment_status(config: Option<&AgentConfig>) -> String {
         None => "UNKNOWN (no readable config.yaml)".to_string(),
         Some(config) => match unpaid_notice(config.chain.chain_mode) {
             Some(notice) => format!("NOT PAID (chain_mode off). {notice}"),
+            None if !asks_a_price(config.chain.payment.as_ref()) => {
+                "NOT CHECKED (chain.payment is not set, or every price in it is zero): only a \
+                 development chain may run like this, elsewhere the Agent refuses to start"
+                    .to_string()
+            }
             None => format!(
                 "OK (chain_mode {})",
                 format!("{:?}", config.chain.chain_mode).to_lowercase()
@@ -522,6 +527,45 @@ async fn handle_doctor() -> Result<()> {
     println!("Network isolation: {}", isolation_status().await);
     println!("Disk quota: {}", disk_quota_status().await);
     Ok(())
+}
+
+/// Whether the provider asks anything of an escrow. Without `chain.payment` nothing is checked, and
+/// with every minimum price at zero an escrow that pays nothing is accepted.
+fn asks_a_price(payment: Option<&agent_core::PaymentSettings>) -> bool {
+    payment.is_some_and(|terms| {
+        [
+            terms.min_price_cpu_core_second,
+            terms.min_price_ram_mb_second,
+            terms.min_price_storage_gb_second,
+            terms.min_price_network_mb,
+        ]
+        .iter()
+        .any(|price| *price > 0)
+    })
+}
+
+/// Why the Agent refuses to start with these payment terms, if it does. `development` is the chain
+/// spec's own flag (`chainType` Development or Local); `None` means no spec is configured. Only a
+/// development chain may run without a price.
+fn missing_payment_refusal(
+    payment: Option<&agent_core::PaymentSettings>,
+    development: Option<bool>,
+) -> Option<String> {
+    if asks_a_price(payment) || development == Some(true) {
+        return None;
+    }
+    let network = match development {
+        Some(_) => "this is not a development chain",
+        None => {
+            "no chain spec is configured, so the Agent cannot tell a development chain from a \
+             real one (chain.chain_spec_path)"
+        }
+    };
+    Some(format!(
+        "chain.payment is not set, or every price in it is zero: the Agent would run workloads \
+         that nobody pays for, and {network}. In config.yaml, under chain, set payment with at \
+         least one price above zero, for example min_price_cpu_core_second: 1, then start again."
+    ))
 }
 
 /// Only the mesh is reported so far (ADR-065 §6).
@@ -1948,6 +1992,15 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     // be refused, so say so at start instead.
     if config.chain.payment.is_some() && chain_verifier.is_none() {
         anyhow::bail!("chain.payment needs a chain source: set chain_mode to verify or pull");
+    }
+    // Without a price the Agent starts any lease, paid for or not. On a real network that is
+    // refused at start: a provider must say what it asks before it runs a tenant's workload.
+    if chain_verifier.is_some() && !asks_a_price(config.chain.payment.as_ref()) {
+        let development =
+            agent_chain::configured_chain_spec(&config.chain)?.map(|spec| spec.development);
+        if let Some(message) = missing_payment_refusal(config.chain.payment.as_ref(), development) {
+            anyhow::bail!(message);
+        }
     }
     // ADR-077: the loopback OCI mirror starts only when the owner turns it on.
     let image_layers_dir = config
@@ -6980,7 +7033,7 @@ mod tests {
         let mut config = AgentConfig::default();
         assert!(payment_status(Some(&config)).starts_with("NOT PAID"));
         config.chain.chain_mode = agent_core::ChainMode::Pull;
-        assert_eq!(payment_status(Some(&config)), "OK (chain_mode pull)");
+        assert!(payment_status(Some(&config)).starts_with("NOT CHECKED"));
         assert!(payment_status(None).starts_with("UNKNOWN"));
     }
 
@@ -7673,7 +7726,7 @@ mod tests {
     /// fake-node idiom submit.rs's tests use), shaped for the bond flow:
     /// genesis binding, finalized head, runtime version, the three storage
     /// reads rule 2 makes (registration present, bond absent, funded
-    /// balance), a monotonic nonce, and an `author_submitExtrinsic` that
+    /// balance), its nonce, and an `author_submitExtrinsic` that
     /// captures the extrinsic and simulates inclusion by writing the
     /// ProviderBonds record.
     struct FakeBondNode {
@@ -7692,11 +7745,9 @@ mod tests {
             let finalized = [0xccu8; 32];
             let submissions: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
             let bond: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
-            let nonce: Arc<Mutex<u64>> = Arc::new(Mutex::new(3));
 
             let submissions_sink = Arc::clone(&submissions);
             let bond_sink = Arc::clone(&bond);
-            let nonce_sink = Arc::clone(&nonce);
             let account_sink = account;
             tokio::spawn(async move {
                 // The Providers[account] record the fake chain carries:
@@ -7771,11 +7822,15 @@ mod tests {
                         r#"{"jsonrpc":"2.0","id":8,"result":{"number":"0x64","hash":"0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","parentHash":"0x00","stateRoot":"0x00","extrinsicsRoot":"0x00"}}"#
                             .to_string()
                     } else if body.contains("state_getRuntimeVersion") {
-                        r#"{"jsonrpc":"2.0","id":3,"result":{"specVersion":14,"transactionVersion":7}}"#.to_string()
+                        // The runtime this build knows: the Agent signs for no other.
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":3,"result":{{"specVersion":{},"transactionVersion":{}}}}}"#,
+                            agent_chain::verifier::EXPECTED_SPEC_VERSION,
+                            agent_chain::verifier::EXPECTED_TRANSACTION_VERSION,
+                        )
                     } else if body.contains("system_accountNextIndex") {
-                        let mut nonce = nonce_sink.lock().unwrap();
-                        *nonce += 1;
-                        format!(r#"{{"jsonrpc":"2.0","id":4,"result":{nonce}}}"#)
+                        // The finalized nonce of the account: no transaction is on its way.
+                        r#"{"jsonrpc":"2.0","id":4,"result":0}"#.to_string()
                     } else if body.contains("state_getStorage") {
                         // Which key the read targets: the request carries it
                         // as its first params string (the three keys are
@@ -8984,6 +9039,61 @@ mod database_hold_tests {
             .end_database_retention(id, Some([7; 32]), true, 1_000_000)
             .expect("the retention is recorded");
         assert!(database_records_held(&state));
+    }
+}
+
+#[cfg(test)]
+mod missing_payment_tests {
+    use super::{missing_payment_refusal, payment_status, AgentConfig};
+
+    fn terms(ram: u64) -> agent_core::PaymentSettings {
+        agent_core::PaymentSettings {
+            min_price_cpu_core_second: 0,
+            min_price_ram_mb_second: ram,
+            min_price_storage_gb_second: 0,
+            min_price_network_mb: 0,
+            min_funded_secs: 3_600,
+            metering_schema_version: 1,
+        }
+    }
+
+    #[test]
+    fn a_development_chain_may_run_without_a_price() {
+        assert_eq!(missing_payment_refusal(None, Some(true)), None);
+        assert_eq!(missing_payment_refusal(Some(&terms(0)), Some(true)), None);
+    }
+
+    #[test]
+    fn a_real_network_refuses_to_start_without_a_price() {
+        for payment in [None, Some(&terms(0))] {
+            let message = missing_payment_refusal(payment, Some(false)).expect("refused");
+            assert!(
+                message.contains("this is not a development chain"),
+                "{message}"
+            );
+            assert!(message.contains("min_price_cpu_core_second"), "{message}");
+        }
+        assert_eq!(missing_payment_refusal(Some(&terms(1)), Some(false)), None);
+    }
+
+    #[test]
+    fn without_a_chain_spec_it_is_refused_too() {
+        let message = missing_payment_refusal(None, None).expect("refused");
+        assert!(message.contains("chain.chain_spec_path"), "{message}");
+        assert_eq!(missing_payment_refusal(Some(&terms(1)), None), None);
+    }
+
+    #[test]
+    fn doctor_does_not_say_ok_without_a_price() {
+        let mut config = AgentConfig::default();
+        config.chain.chain_mode = agent_core::ChainMode::Pull;
+        for payment in [None, Some(terms(0))] {
+            config.chain.payment = payment;
+            let line = payment_status(Some(&config));
+            assert!(line.starts_with("NOT CHECKED"), "{line}");
+        }
+        config.chain.payment = Some(terms(1));
+        assert_eq!(payment_status(Some(&config)), "OK (chain_mode pull)");
     }
 }
 

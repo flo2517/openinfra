@@ -37,7 +37,7 @@ use agent_core::observation::{GapRecord, Record, Stream};
 use tracing::{info, warn};
 
 use crate::observation_chain::{write_atomic, BatchStore, BatchWriter, ChainError};
-use crate::observation_seal::BatchHeader;
+use crate::observation_seal::{BatchHeader, MAX_GAPS, MAX_PLAINTEXT_BYTES, MAX_RECORDS};
 
 /// The object a provider's key statement is published under, in the store's root.
 /// The Go reader fetches this name, so it is fixed here.
@@ -52,6 +52,13 @@ pub const STATEMENT_ATTEMPTS: u32 = 5;
 /// The largest record the pipeline accepts (OW4). A larger record is dropped and counted,
 /// and its sequence is declared lost in a later range like any other drop.
 pub const MAX_RECORD_BYTES: usize = 64 * 1024;
+
+/// The most an encoded record adds to its payload, the most an encoded gap takes, and the most the
+/// batch's own fields take. A batch is written before these could pass what the sealer takes
+/// ([`MAX_PLAINTEXT_BYTES`]): one it refuses would never get through, and the stream behind it neither.
+const RECORD_OVERHEAD: usize = 32;
+const GAP_BYTES: usize = 64;
+const HEADER_BYTES: usize = 256;
 
 /// Pipelines one Agent process may run at once (OW4).
 pub const MAX_PIPELINES: usize = 64;
@@ -365,6 +372,8 @@ struct Pending {
     /// The Docker time and container of each record, in the same order (SG52).
     stamps: Vec<Option<LineStamp>>,
     gaps: Vec<GapRecord>,
+    /// At least what the records and gaps take once encoded.
+    bytes: usize,
     /// True once a write of this batch was attempted. Its bytes are then fixed: they are
     /// retried as they are, and records arriving meanwhile are counted as dropped.
     frozen: bool,
@@ -376,6 +385,20 @@ struct Pending {
 impl Pending {
     fn is_empty(&self) -> bool {
         self.first.is_none()
+    }
+
+    fn push_gap(&mut self, gap: GapRecord) {
+        self.first.get_or_insert(gap.first_sequence);
+        self.last = gap.last_sequence;
+        self.bytes += GAP_BYTES;
+        self.gaps.push(gap);
+    }
+
+    /// Whether `payload` more bytes and two more gaps still make a batch the sealer takes.
+    fn has_room(&self, payload: usize) -> bool {
+        self.bytes + payload + RECORD_OVERHEAD + 2 * GAP_BYTES + HEADER_BYTES <= MAX_PLAINTEXT_BYTES
+            && self.records.len() < MAX_RECORDS
+            && self.gaps.len() + 2 <= MAX_GAPS
     }
 }
 
@@ -405,9 +428,7 @@ impl Worker {
         expected = resume.start;
         let mut pending = Pending::default();
         if let Some(gap) = resume.gap {
-            pending.first = Some(gap.first_sequence);
-            pending.last = gap.last_sequence;
-            pending.gaps.push(gap);
+            pending.push_gap(gap);
         }
 
         let mut stopping = false;
@@ -474,6 +495,11 @@ impl Worker {
         writer: &mut BatchWriter<S>,
         retry_at: &mut Option<Instant>,
     ) {
+        // A head says that the log is alive up to its height. While a batch can't get through, or the
+        // stream has stopped, it isn't: the head's age is what shows the reader.
+        if self.drops.frozen.load(Ordering::SeqCst) || self.drops.diverged.load(Ordering::SeqCst) {
+            return;
+        }
         if !head_attempt_due(*retry_at, Instant::now()) {
             return;
         }
@@ -499,6 +525,9 @@ impl Worker {
         let queued = match item {
             Queue::Line(queued) => queued,
             Queue::UnknownGap { first, last } => {
+                if !pending.has_room(0) {
+                    self.flush(writer, pending);
+                }
                 self.accept_unknown_gap(pending, expected, first, last);
                 return;
             }
@@ -507,6 +536,9 @@ impl Worker {
         if record.sequence < *expected {
             // Already covered by a recorded batch, or a repeat: nothing new.
             return;
+        }
+        if !pending.has_room(record.payload.len()) {
+            self.flush(writer, pending);
         }
         if pending.frozen || self.drops.diverged.load(Ordering::SeqCst) {
             // The attempted batch's bytes are fixed, or the stream stopped sealing. This record is counted as dropped; the
@@ -517,42 +549,45 @@ impl Worker {
                 .fetch_add(record.payload.len() as u64, Ordering::Relaxed);
             return;
         }
-        if record.sequence > *expected {
-            // The hole is exactly the records the queue dropped for this stream, unless a gap of
-            // unknown count was refused in it: then the whole hole has an unknown count (SG61).
-            let dropped_records = record.sequence - *expected;
-            let dropped_bytes = self.drops.bytes.swap(0, Ordering::Relaxed);
-            let _ = self
-                .drops
-                .records
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                    Some(n.saturating_sub(dropped_records))
-                });
-            pending.first.get_or_insert(*expected);
-            if self.drops.unknown_refused.swap(false, Ordering::SeqCst) {
-                pending.gaps.push(GapRecord::unknown(
-                    self.stream,
-                    *expected,
-                    record.sequence - 1,
-                ));
-            } else {
-                pending.gaps.push(GapRecord {
-                    stream: self.stream,
-                    first_sequence: *expected,
-                    last_sequence: record.sequence - 1,
-                    dropped_records,
-                    dropped_bytes,
-                });
-            }
-        }
+        self.declare_hole(pending, *expected, record.sequence);
         pending.first.get_or_insert(record.sequence);
         pending.last = record.sequence;
         *expected = record.sequence + 1;
+        pending.bytes += record.payload.len() + RECORD_OVERHEAD;
         pending.records.push(record);
         pending.stamps.push(stamp);
         if pending.records.len() >= self.config.batch_records {
             self.flush(writer, pending);
         }
+    }
+
+    /// Declares the numbers from `expected` up to `next`, when there are any: exactly the records the
+    /// queue dropped for this stream, unless a gap of unknown count was refused among them. Then the
+    /// whole hole has an unknown count.
+    fn declare_hole(&self, pending: &mut Pending, expected: u64, next: u64) {
+        if next <= expected {
+            return;
+        }
+        let dropped_records = next - expected;
+        let dropped_bytes = self.drops.bytes.swap(0, Ordering::Relaxed);
+        let _ = self
+            .drops
+            .records
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Some(n.saturating_sub(dropped_records))
+            });
+        let gap = if self.drops.unknown_refused.swap(false, Ordering::SeqCst) {
+            GapRecord::unknown(self.stream, expected, next - 1)
+        } else {
+            GapRecord {
+                stream: self.stream,
+                first_sequence: expected,
+                last_sequence: next - 1,
+                dropped_records,
+                dropped_bytes,
+            }
+        };
+        pending.push_gap(gap);
     }
 
     /// Declares a gap of unknown size over `first..=last` (SG52), after any hole before it.
@@ -571,11 +606,8 @@ impl Worker {
             return;
         }
         let first = first.max(*expected);
-        pending.first.get_or_insert(first);
-        pending.last = last;
-        pending
-            .gaps
-            .push(GapRecord::unknown(self.stream, first, last));
+        self.declare_hole(pending, *expected, first);
+        pending.push_gap(GapRecord::unknown(self.stream, first, last));
         *expected = last + 1;
     }
 
@@ -1017,6 +1049,124 @@ mod tests {
         assert_eq!(gaps.len(), 1, "one gap, and no exact hole beside it");
         assert!(gaps[0].is_unknown());
         assert_eq!((gaps[0].first_sequence, gaps[0].last_sequence), (2, 2));
+    }
+
+    /// Records the queue dropped just before a gap of unknown size are declared too, with their count.
+    #[test]
+    fn a_hole_before_an_unknown_gap_is_declared() {
+        let f = fixture();
+        let store = Arc::new(MemoryStore::new());
+        let running = spawn(
+            writer(&f, Arc::clone(&store)),
+            marker(&f),
+            LEASE,
+            Stream::Stdout,
+            config(64),
+            &slots(),
+        )
+        .unwrap();
+        assert_eq!(running.sender.offer(record(0)), Offer::Queued);
+        // 1 and 2 were dropped by a full queue.
+        assert_eq!(running.sender.offer_unknown_gap(3, 3), Offer::Queued);
+        assert_eq!(running.sender.offer(record(4)), Offer::Queued);
+        running.finish();
+        let names = in_sequence_order(&f, &store, &store.names());
+        let gaps: Vec<_> = names
+            .iter()
+            .flat_map(|name| opened(&f, &store, name).gaps)
+            .collect();
+        assert_eq!(gaps.len(), 2);
+        assert_eq!((gaps[0].first_sequence, gaps[0].last_sequence), (1, 2));
+        assert_eq!(gaps[0].dropped_records, 2);
+        assert!(gaps[1].is_unknown());
+        assert_no_silent_gap(&f, &store, &names, 4);
+    }
+
+    /// Long lines, or gaps alone, never make a batch that the sealer refuses.
+    #[test]
+    fn a_batch_is_written_before_it_is_too_big_to_seal() {
+        let f = fixture();
+        let store = Arc::new(MemoryStore::new());
+        let running = spawn(
+            writer(&f, Arc::clone(&store)),
+            marker(&f),
+            LEASE,
+            Stream::Stdout,
+            PipelineConfig {
+                queue_capacity: 5_000,
+                batch_records: 256,
+                flush_interval: Duration::from_secs(3600),
+            },
+            &slots(),
+        )
+        .unwrap();
+        for sequence in 0..40 {
+            let mut long = record(sequence);
+            long.payload = vec![b'x'; MAX_RECORD_BYTES];
+            assert_eq!(running.sender.offer(long), Offer::Queued);
+        }
+        for sequence in 40..4_200 {
+            assert_eq!(
+                running.sender.offer_unknown_gap(sequence, sequence),
+                Offer::Queued
+            );
+        }
+        let sender = running.sender.clone();
+        let writer = running.finish();
+        assert_eq!(sender.health().refusals, 0);
+        assert_eq!(writer.recorded().map(|(last, _)| last), Some(4_199));
+        let names = in_sequence_order(&f, &store, &store.names());
+        assert_no_silent_gap(&f, &store, &names, 4_199);
+    }
+
+    /// While a batch can't get through, no head says that the log is alive.
+    #[test]
+    fn no_head_is_written_while_a_batch_is_frozen() {
+        let f = fixture();
+        let store = Arc::new(FlakyStore {
+            inner: MemoryStore::new(),
+            failures: AtomicU32::new(0),
+        });
+        let height = Arc::new(AtomicU64::new(1_000));
+        let source = Arc::clone(&height);
+        let running = spawn_with_heads(
+            writer(&f, Arc::clone(&store)),
+            marker(&f),
+            LEASE,
+            Stream::Stdout,
+            PipelineConfig {
+                flush_interval: Duration::from_millis(400),
+                ..config(1)
+            },
+            &slots(),
+            Arc::new(move || Some((source.load(Ordering::SeqCst), [0x77; 32]))),
+        )
+        .unwrap();
+        let heads = || {
+            let names = store.inner.names();
+            names.iter().filter(|name| name.ends_with(".head")).count()
+        };
+        let until = |done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < deadline, "waited too long");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        running.sender.offer(record(0));
+        until(&|| heads() == 1);
+        // One refused put: the batch is frozen until its retry, 400 ms later.
+        store.failures.store(1, Ordering::SeqCst);
+        running.sender.offer(record(1));
+        until(&|| running.sender.health().frozen);
+        height.store(1_000_000, Ordering::SeqCst);
+        running.sender.offer(record(2));
+        thread::sleep(Duration::from_millis(100));
+        assert!(running.sender.health().frozen);
+        assert_eq!(heads(), 1, "no head while the batch waits");
+        until(&|| heads() == 2);
+        assert!(!running.sender.health().frozen);
+        running.finish();
     }
 
     /// A refused unknown gap while the stream is frozen is not understated (SG61). The next hole has

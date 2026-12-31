@@ -18,6 +18,11 @@ package orchestrator
 // is the lease of a workload that failed, unless the tenant asked for its stop:
 // ending it would delete the tenant's volumes.
 //
+// An order can also get its lease after its workload ended: a stop that arrives
+// while the order is under way, or the last retry. The sweep first looks these
+// orders up on the chain and records the lease it finds, which is then given
+// back like the others.
+//
 // Releasing is not privileged -- any account can call abandon -- so the
 // janitor is a convenience of this Control Plane, not an authority; a third
 // party (or the provider's own Agent, ADR-044) releasing first just makes
@@ -40,12 +45,18 @@ type OpenLeaseStore interface {
 	// MarkLeaseChecked records that a sweep looked at the lease without finishing with it, so the
 	// next sweep starts with the leases checked longest ago.
 	MarkLeaseChecked(ctx context.Context, workloadID string) error
+	// ListUnresolvedOrders lists ended workloads whose order was sent to the chain and has no
+	// lease recorded. RecordLateLease and MarkOrderExpiry write what the chain says of one.
+	ListUnresolvedOrders(ctx context.Context, limit int) ([]workloadapi.UnresolvedOrder, error)
+	RecordLateLease(ctx context.Context, workloadID, providerID string, leaseID uint64, resourceHash [32]byte) error
+	MarkOrderExpiry(ctx context.Context, workloadID string, block uint64) error
 }
 
 // LeaseReleaser is the janitor's view of the bridge.
 type LeaseReleaser interface {
 	ReleaseUnstartedLease(ctx context.Context, leaseID uint64) (blockchainbridge.ReleaseResult, error)
 	EndStoppedLease(ctx context.Context, leaseID uint64, resourceHash [32]byte, keepToTerm bool) (blockchainbridge.LeaseEnd, error)
+	LookupOrder(ctx context.Context, workloadIDHash [32]byte) (blockchainbridge.OrderLookup, error)
 }
 
 const (
@@ -55,6 +66,9 @@ const (
 	janitorBatch = 20
 	// janitorReleaseTimeout bounds one release (submit + finalization).
 	janitorReleaseTimeout = 45 * time.Second
+	// orderSendLimit is longer than a scheduling step can still be signing: the step stops at
+	// onChainScheduleTimeout.
+	orderSendLimit = onChainScheduleTimeout + 15*time.Second
 	// DefaultJanitorInterval is the sweep cadence. The deployment timeout is
 	// hours, so a minute is generous and keeps a freshly due lease from
 	// waiting long.
@@ -104,6 +118,9 @@ func (j *LeaseJanitor) markChecked(ctx context.Context, workloadID string) {
 // (released, already gone, deployment confirmed) marks the workload done.
 // One lease's failure never blocks the rest of the batch.
 func (j *LeaseJanitor) Sweep(ctx context.Context) error {
+	if err := j.resolveOrders(ctx); err != nil {
+		return err
+	}
 	leases, err := j.store.ListOpenLeases(ctx, janitorBatch)
 	if err != nil {
 		return err
@@ -128,6 +145,54 @@ func (j *LeaseJanitor) Sweep(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// resolveOrders finds out what became of the orders whose workload ended before their lease was recorded.
+func (j *LeaseJanitor) resolveOrders(ctx context.Context) error {
+	orders, err := j.store.ListUnresolvedOrders(ctx, janitorBatch)
+	if err != nil {
+		return err
+	}
+	for _, order := range orders {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err := j.resolveOrder(ctx, order); err != nil {
+			slog.Warn("an order's lease could not be looked up; will retry on a later sweep", "workload_id", order.WorkloadID, "error", err)
+			j.markChecked(ctx, order.WorkloadID)
+		}
+	}
+	return nil
+}
+
+func (j *LeaseJanitor) resolveOrder(ctx context.Context, order workloadapi.UnresolvedOrder) error {
+	hash := canonicalResourceHash(order.Definition, order.Image)
+	lookupCtx, cancel := context.WithTimeout(ctx, janitorReleaseTimeout)
+	defer cancel()
+	found, err := j.releaser.LookupOrder(lookupCtx, hash)
+	if err != nil {
+		return err
+	}
+	switch {
+	case found.Found:
+		slog.Info("an ended workload's order has a lease; it will be given back", "workload_id", order.WorkloadID, "lease_id", found.LeaseID)
+		return j.store.RecordLateLease(ctx, order.WorkloadID, providerIDFromAccount(found.Provider), found.LeaseID, hash)
+	case order.SentFor < orderSendLimit:
+		// Its step may still be signing.
+		j.markChecked(ctx, order.WorkloadID)
+		return nil
+	case order.ExpiresAfter == nil:
+		// Nothing more is signed for this order, so every transaction that carries it was signed at
+		// this finalized block or an earlier one. Its life is counted in blocks: a chain that stands
+		// still does not end it.
+		return j.store.MarkOrderExpiry(ctx, order.WorkloadID, found.FinalizedBlock)
+	case found.FinalizedBlock <= *order.ExpiresAfter+blockchainbridge.OrderLifeBlocks:
+		j.markChecked(ctx, order.WorkloadID)
+		return nil
+	default:
+		slog.Info("an ended workload's order got no lease and can no longer get one", "workload_id", order.WorkloadID)
+		return j.store.MarkLeaseReleased(ctx, order.WorkloadID)
+	}
 }
 
 // close does what one lease still needs. Only a lease the chain itself

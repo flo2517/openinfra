@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -201,5 +202,19 @@ func TestStopMyWorkloadReturns404ForAnAbsentWorkload(t *testing.T) {
 	recorder := doAuthedPost(t, server.Handler(), "/api/v1/my/workloads/"+uuid.NewString()+"/stop", aliceKey)
 	if recorder.Code != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404", recorder.Code)
+	}
+}
+
+// A client that leaves once the action is done doesn't keep it out of the log.
+func TestRecordAuditOutlivesTheRequest(t *testing.T) {
+	ctx, server, pool := newAuthTestServer(t)
+	aliceID, _ := issueSessionKeyForUser(t, server, userauth.RoleTenant)
+	gone, cancel := context.WithCancel(ctx)
+	cancel()
+	server.recordAudit(gone, userauth.User{UserID: aliceID, Role: userauth.RoleTenant},
+		auditActionWorkloadStop, auditTargetWorkload, uuid.NewString(), auditOutcomeSuccess)
+	var rows int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_events`).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("audit rows = %d, %v; want 1", rows, err)
 	}
 }

@@ -784,6 +784,13 @@ start_provider_agent() {
     sed -i "s|^  chain_spec_path: .*|  chain_spec_path: ${E2E_AGENT_CHAIN_SPEC}|" "$work_dir/config.yaml"
     grep -q "^  chain_spec_path: ${E2E_AGENT_CHAIN_SPEC}$" "$work_dir/config.yaml" \
       || { log "config.yaml: chain_spec_path was not set"; return 1; }
+  elif [[ -n "${E2E_AGENT_CHAIN_MODE:-}" && -z "${E2E_AGENT_PAYMENT:-}" ]]; then
+    # An Agent that reads the chain and asks no price starts on a development chain only, and the
+    # chain spec is what says so. The chain itself is read from the operator node, not from this file.
+    printf '%s\n' '{"name": "E2E", "id": "openinfra-dev", "chainType": "Development", "bootNodes": [], "genesis": {"raw": {}}}' >"$work_dir/chain-spec-type.json"
+    sed -i "s|^  chain_spec_path: .*|  chain_spec_path: ${work_dir}/chain-spec-type.json|" "$work_dir/config.yaml"
+    grep -q "^  chain_spec_path: ${work_dir}/chain-spec-type.json$" "$work_dir/config.yaml" \
+      || { log "config.yaml: chain_spec_path was not set"; return 1; }
   fi
 
   # A suite whose Agent pulls its work from a mailbox names it here (ADR-045 section 4), as

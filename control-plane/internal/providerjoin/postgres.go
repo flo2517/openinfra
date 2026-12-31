@@ -6,10 +6,12 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/openinfra/network/internal/keyinforce"
 	sharedv1 "github.com/openinfra/network/protocol/generated/go/shared/v1"
@@ -237,6 +239,13 @@ func (r *PostgresRepository) CompleteJoin(ctx context.Context, completion Comple
 	).Scan(&registeredStatus)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return Completion{}, err
+	}
+	if errors.Is(err, pgx.ErrNoRows) && !completion.ChainRegistered {
+		// A new provider has never been active, so it takes one of the places for such providers. A repeat
+		// join of a provider already stored, or one the chain already shows as registered, needs none.
+		if err = reserveNeverActiveSlot(ctx, tx); err != nil {
+			return Completion{}, err
+		}
 	}
 	if sharedv1.NodeStatus(registeredStatus) == sharedv1.NodeStatus_NODE_STATUS_REVOKED {
 		return Completion{}, ErrProviderRevoked
@@ -676,4 +685,135 @@ func (r *PostgresRepository) HighestKeyBlock(ctx context.Context) (uint64, error
 		return 0, nil
 	}
 	return uint64(*block), nil
+}
+
+// neverActiveLockName keys the advisory lock that serialises the count of never-active providers.
+const neverActiveLockName = "providerjoin.never-active"
+
+// reserveNeverActiveSlot refuses a new provider while MaxNeverActiveProviders providers that are not
+// revoked have never been active. The lock is held to the end of the transaction, so the count and the
+// insert it guards cannot be overtaken by another join that also takes the last place.
+func reserveNeverActiveSlot(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, neverActiveLockName); err != nil {
+		return err
+	}
+	var never int
+	if err := tx.QueryRow(ctx, `
+		SELECT count(*) FROM providers WHERE activated_at IS NULL AND status <> $1`,
+		int16(sharedv1.NodeStatus_NODE_STATUS_REVOKED),
+	).Scan(&never); err != nil {
+		return err
+	}
+	if never >= MaxNeverActiveProviders {
+		return ErrTooManyNeverActive
+	}
+	return nil
+}
+
+// PruneNeverActive removes up to 100 providers that joined, have never been active, have no finalized chain
+// registration, and joined more than maxAge before now. Each one goes with its outbox row and its join
+// records, in its own transaction under the never-active lock. A provider still referenced elsewhere is kept:
+// its delete is refused by a foreign key, and a later run tries again. It returns how many were removed.
+func (r *PostgresRepository) PruneNeverActive(ctx context.Context, now time.Time, maxAge time.Duration) (int, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT p.provider_id FROM providers p
+		WHERE p.activated_at IS NULL AND p.status <> $1 AND p.registered_at < $2
+		  AND NOT EXISTS (SELECT 1 FROM provider_chain_registrations c
+		                  WHERE c.provider_id = p.provider_id AND c.state = 'FINALIZED')
+		ORDER BY p.registered_at
+		LIMIT 100`, int16(sharedv1.NodeStatus_NODE_STATUS_REVOKED), now.Add(-maxAge))
+	if err != nil {
+		return 0, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	removed := 0
+	for _, id := range ids {
+		ok, err := r.removeNeverActive(ctx, id, now.Add(-maxAge))
+		if err != nil {
+			return removed, err
+		}
+		if ok {
+			removed++
+		}
+	}
+	return removed, nil
+}
+
+// removeNeverActive removes one never-active provider, if it still qualifies under the lock.
+func (r *PostgresRepository) removeNeverActive(ctx context.Context, providerID string, before time.Time) (bool, error) {
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, neverActiveLockName); err != nil {
+		return false, err
+	}
+	var one int
+	err = tx.QueryRow(ctx, `
+		SELECT 1 FROM providers
+		WHERE provider_id = $1 AND activated_at IS NULL AND status <> $2 AND registered_at < $3
+		  AND NOT EXISTS (SELECT 1 FROM provider_chain_registrations c
+		                  WHERE c.provider_id = providers.provider_id AND c.state = 'FINALIZED')
+		FOR UPDATE`, providerID, int16(sharedv1.NodeStatus_NODE_STATUS_REVOKED), before,
+	).Scan(&one)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	steps := []string{
+		`DELETE FROM provider_chain_registrations WHERE provider_id = $1`,
+		`UPDATE provider_join_challenges SET provider_id = NULL WHERE provider_id = $1`,
+		`DELETE FROM provider_join_completions WHERE provider_id = $1`,
+		`DELETE FROM providers WHERE provider_id = $1`,
+	}
+	for _, step := range steps {
+		if _, err := tx.Exec(ctx, step, providerID); err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23503" {
+				return false, nil // still referenced elsewhere: kept
+			}
+			return false, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// RunNeverActivePruning removes never-active providers older than maxAge, every interval, until ctx ends.
+// A failed run is logged and the loop goes on.
+func RunNeverActivePruning(ctx context.Context, repo *PostgresRepository, every, maxAge time.Duration) {
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+		n, err := repo.PruneNeverActive(ctx, time.Now(), maxAge)
+		if err != nil && ctx.Err() == nil {
+			log.Printf("providerjoin: pruning never-active providers failed after %d: %v", n, err)
+			continue
+		}
+		if n > 0 {
+			log.Printf("providerjoin: %d never-active provider(s) older than %s removed", n, maxAge)
+		}
+	}
 }

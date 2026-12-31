@@ -233,6 +233,20 @@ pub fn scheduled_leases_map_prefix() -> [u8; 32] {
     prefix
 }
 
+/// `pallet_scheduling`'s `LEASE_ID_SPACE_BASE`: the chain numbers the leases it
+/// places from here on, one by one. A lease created without it has a lower number.
+pub const LEASE_ID_SPACE_BASE: u64 = 1 << 32;
+
+/// `pallet_scheduling::NextLeaseId`: the number after the last placed lease, 0
+/// before the first one. A StorageValue, so the key has no map tail.
+pub fn next_lease_id_storage_key() -> Vec<u8> {
+    [
+        twox128(SCHEDULING_PALLET_NAME.as_bytes()),
+        twox128(b"NextLeaseId"),
+    ]
+    .concat()
+}
+
 /// Extracts the `u64` lease id from a `Blake2_128Concat` map key over a
 /// u64 SCALE key (both lease maps): the key is
 /// `twox128(pallet) ++ twox128(item) ++ blake2_128(lease_id LE) ++ lease_id LE`,
