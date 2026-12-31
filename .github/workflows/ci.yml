@@ -499,10 +499,15 @@ jobs:
           export OPENINFRA_TEST_DOCKER_IMAGE="$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")"
           sudo ./target/debug/agent-cli network-policy apply || true
           for i in $(seq 1 40); do
+            # Every container start and exit with its exit code, during this repetition only.
+            docker events --filter type=container --format '{{json .}}' > events-$i.log 2>&1 &
+            events_pid=$!
             if ! CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' cargo test --locked -p agent-executor --lib \
               docker_integration_an_order_without_a_declared_limit_gets_the_default -- --nocapture > rep-$i.log 2>&1 \
               || ! grep -q '^limit: ' rep-$i.log; then
+              kill $events_pid 2>/dev/null || true
               echo "FAILED at repetition $i"
+              echo "== container events during the repetition"; cat events-$i.log || true
               sed -n '/panicked/,/test result/p' rep-$i.log | head -80
               for dev in $(ip -o link show type veth | awk -F': ' '{print $2}' | cut -d@ -f1); do
                 echo "== veth $dev"; sudo ip -d link show "$dev" || true
@@ -518,6 +523,7 @@ jobs:
               sudo dmesg 2>/dev/null | tail -150 || sudo journalctl -k --no-pager | tail -150 || true
               exit 1
             fi
+            kill $events_pid 2>/dev/null || true
             echo "pass $i"
           done
           echo "40 repetitions passed"
