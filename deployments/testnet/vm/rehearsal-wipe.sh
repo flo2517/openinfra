@@ -19,6 +19,9 @@
 set -euo pipefail
 cd /
 
+# The whole script is one function, read before it starts: the wipe also overwrites this file, and
+# bash reads a script again from the disk while it runs.
+main() {
 VM_ADDRESS=192.168.250.10
 OPERATOR_HOME=/home/openinfra
 DOCKER_ROOT=/srv/docker/data
@@ -126,3 +129,6 @@ echo "images kept:"
 docker image ls --format '  {{.Repository}}:{{.Tag}} {{.ID}}'
 echo "still in place: the XFS volume and its quota, Docker's configuration, the firewall, sshd"
 echo "restart the VM now: it clears the Agent's network rules and what memory still holds"
+exit 0
+}
+main "$@"

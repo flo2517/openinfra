@@ -110,29 +110,38 @@ Rules:
 1. Build the chain from the same tree as the Control Plane. The node and the Control Plane
    must come from one commit.
 
-**Two source folders, never mixed.** The programs and the scripts come from different commits:
+   **Two source folders, never mixed.** The programs and three tools come from different commits:
 
-- `/home/openinfra/src-f69b109a` holds the programs: the node image, `controlplane-admin`, the
-  Agent and `tenantctl`. They come from the image's commit, `f69b109a4c3ed6283a5cd1c606a792e9d40bdbba`.
+   - `/home/openinfra/src-f69b109a`, the image's commit
+     (`f69b109a4c3ed6283a5cd1c606a792e9d40bdbba`): the node image, the Control Plane,
+     `controlplane-admin`, the Agent and `tenantctl`. The compose files, `make-material.sh`,
+     `export-spec.sh` and the governance scripts are used from here too, and `material/` and
+     `.env` live here: the compose files build from the folder they are in, so from the other
+     folder `--build` would build the programs of `main`.
 
-  ```bash
-  git clone https://github.com/flo2517/openinfra /home/openinfra/src-f69b109a
-  git -C /home/openinfra/src-f69b109a checkout --detach f69b109a4c3ed6283a5cd1c606a792e9d40bdbba
-  ```
+     ```bash
+     git clone https://github.com/flo2517/openinfra /home/openinfra/src-f69b109a
+     git -C /home/openinfra/src-f69b109a checkout --detach f69b109a4c3ed6283a5cd1c606a792e9d40bdbba
+     ```
 
-- `/home/openinfra/scripts-main` holds the scripts in `deployments/testnet/` (the wipe, the known-key
-  check, the spec export, the governance tools). They come from `<SCRIPTS_COMMIT>`, the first commit
-  on `main` that contains `rehearsal-wipe.sh` and `check-no-known-keys.py`. The operator writes
-  that hash here once it is known; until then, no script of this plan runs.
+   - `/home/openinfra/scripts-main`: only the known-key check
+     (`scripts/check-no-known-keys.py`) and the files of `deployments/testnet/vm/`, which the
+     image's commit does not have or has in an older version. They come from `<SCRIPTS_COMMIT>`, a
+     commit of `main` whose wipe also removes the Agent's folder. The operator writes that hash
+     here. Until then, neither the wipe nor the check runs.
 
-  ```bash
-  git clone https://github.com/flo2517/openinfra /home/openinfra/scripts-main
-  git -C /home/openinfra/scripts-main checkout --detach <SCRIPTS_COMMIT>
-  test -f /home/openinfra/scripts-main/deployments/testnet/vm/rehearsal-wipe.sh
-  ```
+     ```bash
+     git clone https://github.com/flo2517/openinfra /home/openinfra/scripts-main
+     git -C /home/openinfra/scripts-main checkout --detach <SCRIPTS_COMMIT>
+     cd /home/openinfra/scripts-main/deployments/testnet
+     test -f scripts/check-no-known-keys.py && grep -q '^main "\$@"$' vm/rehearsal-wipe.sh && echo 'right scripts'
+     ```
 
-Before using either folder, check `git -C <folder> rev-parse HEAD` (the hash above) and
-`git -C <folder> status --porcelain` (empty).
+     It must print `right scripts`.
+
+   Before using either folder, check `git -C <folder> rev-parse HEAD` (the hash above) and
+   `git -C <folder> status --porcelain` (empty). The wipe of a rehearsal removes both folders:
+   clone them again afterwards.
 2. Read the boot node's peer id from its key (`openinfra-node key inspect-node-key --file
    material/bootnode.key`), then write the chain spec with
    `deployments/testnet/scripts/export-spec.sh` (README step 2). The files of keys hold bare
@@ -140,8 +149,8 @@ Before using either folder, check `git -C <folder> rev-parse HEAD` (the hash abo
    check that no key everyone knows (the development accounts, the all-zero key) is in them:
 
    ```bash
-   cd deployments/testnet/material
-   python3 ../scripts/check-no-known-keys.py chain-spec.json authorities.txt \
+   cd /home/openinfra/src-f69b109a/deployments/testnet/material
+   python3 /home/openinfra/scripts-main/deployments/testnet/scripts/check-no-known-keys.py chain-spec.json authorities.txt \
      governance-members.txt allocation.txt "$TREASURY"
    ```
 
@@ -313,8 +322,8 @@ and the data services in Docker. Findings, in the order a new operator meets the
    client starts but never gets a finalized head. Found and fixed in the rehearsal.
    `export-spec.sh` refuses a list that is not WebSocket.
 4b. **The provider's account must be funded** before its registration, with
-   `controlplane-admin fund-account <account-hex> <amount>` (this binary is built from the same
-   commit as the scripts: `fund-account` and `set-escrow-pause` are in `controlplane-admin`, not in
+   `controlplane-admin fund-account <account-hex> <amount>` (this binary is built from the
+   image's commit: `fund-account` and `set-escrow-pause` are in `controlplane-admin`, not in
    the node image, and they take no `--expect-genesis` flag until a later commit adds it; when
    it does, the plan adds the flag with that build). Every binary built from the repository for
    the installation (`controlplane-admin`, the Agent, `tenantctl`) comes from the image's commit,
