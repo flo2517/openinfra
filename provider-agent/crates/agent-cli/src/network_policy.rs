@@ -5,6 +5,7 @@
 use agent_executor::isolation::{self, Cidr};
 use anyhow::{bail, Context, Result};
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -198,7 +199,49 @@ fn script(allow: &[Cidr]) -> Result<String> {
     ))
 }
 
+/// Hands bridged packets to the firewall. At 0 the policy does not see one container of a bridge reach another.
+const BRIDGE_SETTING: &str = "/proc/sys/net/bridge/bridge-nf-call-iptables";
+
+/// Reads the setting and puts it back to 1. A host without it has no bridge that needs it yet: the kernel part
+/// that brings it is loaded by Docker with the workload network, and the next pass reads it.
+fn bridge_setting_on(path: &Path) -> Result<()> {
+    let read = || std::fs::read_to_string(path).map(|value| value.trim().to_string());
+    match read() {
+        Ok(value) if value == "1" => return Ok(()),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    }
+    std::fs::write(path, "1\n").with_context(|| format!("set {} to 1", path.display()))?;
+    let value = read().with_context(|| format!("read {}", path.display()))?;
+    if value != "1" {
+        bail!("{} reads {value:?} after it was set to 1", path.display());
+    }
+    tracing::warn!(path = %path.display(), "a setting that workload isolation needs was off; it is back on");
+    Ok(())
+}
+
+/// Loads the policy. The rule for the shared bridge and the setting do the same work, and one of the two is
+/// enough. With neither, the policy is loaded all the same, in the form that lets no new workload start.
 fn load(allow: &[Cidr]) -> Result<()> {
+    let setting = bridge_setting_on(Path::new(BRIDGE_SETTING));
+    let rule = nft_run(&isolation::shared_bridge_script());
+    let apart = match (setting, rule) {
+        (Ok(()), _) | (_, Ok(())) => Ok(()),
+        (Err(setting), Err(rule)) => Err(setting.context(format!(
+            "two workloads of the shared network may reach each other, so no new workload starts here: set {BRIDGE_SETTING} to 1 on the host ({rule:#})"
+        ))),
+    };
+    let script = script(allow)?;
+    nft_run(&if apart.is_ok() {
+        script
+    } else {
+        isolation::unconfirmed(&script)
+    })?;
+    apart
+}
+
+fn nft_run(script: &str) -> Result<()> {
     let mut child = Command::new("nft")
         .args(["-f", "-"])
         .stdin(Stdio::piped())
@@ -209,7 +252,7 @@ fn load(allow: &[Cidr]) -> Result<()> {
         .stdin
         .take()
         .context("open nft's input")?
-        .write_all(script(allow)?.as_bytes())?;
+        .write_all(script.as_bytes())?;
     let output = child.wait_with_output()?;
     if !output.status.success() {
         bail!(
@@ -266,13 +309,19 @@ pub async fn run(command: NetworkPolicyCommand) -> Result<()> {
         }
         NetworkPolicyCommand::Apply { allow, watch } => {
             let allow = allowed(allow, env)?;
-            load(&allow)?;
-            println!("Workload network policy loaded ({} opened)", allow.len());
+            match load(&allow) {
+                Ok(()) => println!("Workload network policy loaded ({} opened)", allow.len()),
+                // A service that ended here would leave the host with no one to load it again.
+                Err(error) if watch.is_some() => {
+                    tracing::error!(error = %format!("{error:#}"), "the workload network policy is not in place; trying again")
+                }
+                Err(error) => return Err(error),
+            }
             if let Some(seconds) = watch {
                 loop {
                     tokio::time::sleep(Duration::from_secs(seconds)).await;
                     if let Err(error) = load(&allow) {
-                        tracing::error!(%error, "failed to load the workload network policy");
+                        tracing::error!(error = %format!("{error:#}"), "the workload network policy is not in place; trying again");
                     }
                 }
             }
@@ -284,6 +333,33 @@ pub async fn run(command: NetworkPolicyCommand) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bridge_setting_that_is_off_is_put_back() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("setting");
+        bridge_setting_on(&path).expect("no bridge needs it yet");
+        assert!(!path.exists(), "nothing is written");
+        for value in ["0\n", "1\n"] {
+            std::fs::write(&path, value).expect("write");
+            bridge_setting_on(&path).expect("on");
+            assert_eq!(std::fs::read_to_string(&path).expect("read").trim(), "1");
+        }
+    }
+
+    #[test]
+    fn the_policy_that_lets_nothing_start_differs_by_its_first_canary_only() {
+        let rules = isolation::ruleset(&[], &[]);
+        let silent = isolation::unconfirmed(&rules);
+        let changed: Vec<_> = rules
+            .lines()
+            .zip(silent.lines())
+            .filter(|(a, b)| a != b)
+            .collect();
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].1.trim(), "ip daddr 192.0.2.1 drop");
+        assert_eq!(rules.lines().count(), silent.lines().count());
+    }
 
     // The printout without the right to list the tables: the rules, and the note that says what was not checked.
     #[test]
