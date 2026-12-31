@@ -296,10 +296,11 @@ func readManifest(path string) (frontendrelease.Manifest, error) {
 // service, or -- as tests/e2e/suites/40-content-addressed-frontend.sh
 // does -- a kubo daemon running in a different container this process
 // has no local `ipfs` binary path to). Does not run config.json
-// generation, CSP rewriting, or the secret scan (those are `build`'s job,
-// applied to the source tree *before* it gets pinned) -- this only
-// re-derives the manifest for a tree that already reflects a real,
-// already-pinned CID.
+// generation or CSP rewriting (those are `build`'s job, applied to the
+// source tree *before* it gets pinned). It does run the same secret scan as
+// `build` and refuses a directory that holds a key, so no manifest is made
+// over a secret. This only re-derives the manifest for a tree that already
+// reflects a real, already-pinned CID.
 func runManifest(args []string) error {
 	fs := flag.NewFlagSet("manifest", flag.ContinueOnError)
 	dir := fs.String("dir", "", "directory to hash (already pinned as -cid, out of band)")
