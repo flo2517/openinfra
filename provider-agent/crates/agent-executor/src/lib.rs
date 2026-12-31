@@ -22632,6 +22632,23 @@ mod tests {
         )
     }
 
+    /// One round as the watch loop takes it: a check, then the count that decides whether the stop is reached.
+    /// Panics if the stop would be reached while the policy holds.
+    async fn watch_round(real: &DockerExecutor, proofs: u32, round: u32) -> u32 {
+        let check = classify_isolation(&real.check_isolation_while_running().await);
+        assert_ne!(
+            check,
+            IsolationCheck::Gone,
+            "round {round}: the policy holds, so there is no proof"
+        );
+        let (next, stop) = next_proof_count(proofs, check);
+        assert!(
+            !stop,
+            "round {round}: the stop would be reached while the policy holds"
+        );
+        next
+    }
+
     /// The Docker daemon, a real one, with a deployed workload on the policy and its data written to it.
     /// Returns the executor, the workload and its container.
     async fn deployed_on_the_real_daemon(image: String) -> (DockerExecutor, String, String) {
@@ -22754,11 +22771,12 @@ mod tests {
             return;
         };
         let (real, workload_id, container) = deployed_on_the_real_daemon(image).await;
-        assert_eq!(
-            classify_isolation(&real.check_isolation_while_running().await),
-            IsolationCheck::Held
-        );
 
+        // Two rounds before the restart and two after it, each the step the watch loop takes.
+        let mut proofs = 0;
+        for round in 1..=2 {
+            proofs = watch_round(&real, proofs, round).await;
+        }
         let restart = std::process::Command::new("systemctl")
             .args(["restart", "docker"])
             .status()
@@ -22773,20 +22791,31 @@ mod tests {
             std::thread::sleep(Duration::from_secs(1));
         }
         assert!(answered, "Docker did not answer after its restart");
+        for round in 3..=4 {
+            proofs = watch_round(&real, proofs, round).await;
+        }
+        assert_eq!(proofs, 0, "held checks never count as proofs");
 
-        // A restart may end the container, since it has no restart policy; that is Docker's act, not isolation.
-        let check = classify_isolation(&real.check_isolation_while_running().await);
-        assert_ne!(check, IsolationCheck::Gone, "the policy holds, so no proof");
-        real.stop_for_lost_isolation()
-            .await
-            .expect("nothing to stop");
+        // The stop was never reached: the record is not failed and not marked as stopped for isolation.
         let record = real.state.workload(&workload_id).expect("record");
         assert_ne!(
             record.phase,
             WorkloadPhase::Failed,
-            "isolation did not stop it"
+            "nothing stopped the workload"
         );
         assert!(!real.state.is_isolation_stop(&workload_id).expect("mark"));
+
+        // Docker has no restart policy for workloads, so the restart may have ended the container. Docker starts
+        // it again here, with its data; the Agent did not stop it.
+        if !runs(&container) {
+            let started = docker_cli(&["start", &container]);
+            assert!(
+                started.status.success(),
+                "start the container again: {started:?}"
+            );
+        }
+        assert!(runs(&container), "the container runs at the end");
+        assert!(data_is_kept(&container), "its data is kept");
 
         let _ = docker_cli(&["rm", "-f", &container]);
         println!("restart: a Docker restart while isolation holds stopped nothing");
