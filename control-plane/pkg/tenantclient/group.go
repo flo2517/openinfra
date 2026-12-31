@@ -268,6 +268,11 @@ func SubmitGroup(ctx context.Context, c *Client, opts GroupSubmitOptions) (Group
 		return result, err
 	}
 	if !placed {
+		// RequiredGroupBalance is 0 for a size the chain has no fee for, so the balance check would pass
+		// and the order would be signed: refuse the size here, before anything is signed.
+		if n < 1 || n > len(groupFeesAtSigning) {
+			return result, fmt.Errorf("a replica group needs 1 to %d replicas, got %d", len(groupFeesAtSigning), n)
+		}
 		if err := c.checkOrderBalance(ctx, RequiredGroupBalance(n, len(opts.Params.DeliveryLocators))); err != nil {
 			return result, err
 		}
