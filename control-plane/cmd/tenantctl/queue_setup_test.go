@@ -58,7 +58,7 @@ func TestSetupWritesAVerifiedBundleAndIsIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Verify(); err != nil || b.Version != 1 {
+	if err := b.Verify(b.Policy.Owner); err != nil || b.Version != 1 {
 		t.Fatalf("bundle must verify at version 1: %v", err)
 	}
 	// Same policy, same version: nothing is rewritten.

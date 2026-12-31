@@ -225,7 +225,7 @@ func TestQueueRepairAcrossRealProcesses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := queueregistry.NewBundle(owner, [32]byte{9}, 1, pol, rs)
+	b, err := queueregistry.NewBundle(owner, [32]byte(owner.PublicKey()[:32]), [32]byte{9}, 1, pol, rs)
 	if err != nil {
 		t.Fatal(err)
 	}

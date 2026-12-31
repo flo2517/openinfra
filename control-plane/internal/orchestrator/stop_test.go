@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -163,5 +164,44 @@ func TestStopBeforeSchedulingFinishesAndDoesNotHoldTheQueue(t *testing.T) {
 		if got.State != want {
 			t.Fatalf("workload state = %q, want %q", got.State, want)
 		}
+	}
+}
+
+// A confirmed stop whose lease is absent from the chain is complete, but only at the last try.
+func TestAConfirmedStopWithNoChainLeaseIsStoppedOnlyAtItsLastTry(t *testing.T) {
+	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052"}}
+	for count, action := range map[int]string{0: "retry", 9: "mark-stopped"} {
+		store := &recordingStore{item: workloadapi.Workload{WorkloadID: "workload", State: "STOPPING", ProviderID: "provider", LeaseID: "4294967301", AttemptCount: count}}
+		worker := NewWorker(store, staticDirectory{provider}, absentLease{}, successfulDispatcher{}, testRanker())
+		if err := worker.processOne(context.Background()); count == 0 && err == nil {
+			t.Fatal("expected the lease error below the cap")
+		}
+		if store.action != action {
+			t.Fatalf("after %d attempts: action = %q, want %q", count, store.action, action)
+		}
+	}
+}
+
+// silentAgentDispatcher is an Agent that never answers the stop.
+type silentAgentDispatcher struct{ successfulDispatcher }
+
+func (silentAgentDispatcher) StopAndConfirm(context.Context, agentmanager.RegisteredProvider, string, string) error {
+	return errors.New("the Agent did not answer")
+}
+
+// A stop that fails at its last try ends FAILED, and the message says what
+// happens next, so the tenant is not left thinking the container is stopped.
+func TestAStopThatFailsAtItsCapEndsFailedWithItsNextStep(t *testing.T) {
+	provider := agentmanager.SchedulableProvider{RegisteredProvider: agentmanager.RegisteredProvider{ProviderID: "provider", AgentEndpoint: "https://agent:50052"}}
+	store := &recordingStore{item: workloadapi.Workload{WorkloadID: "workload", State: "STOPPING", ProviderID: "provider", LeaseID: "4294967301", AttemptCount: 9}}
+	worker := NewWorker(store, staticDirectory{provider}, successfulLeases{}, silentAgentDispatcher{}, testRanker())
+	if err := worker.processOne(context.Background()); err == nil {
+		t.Fatal("expected the stop error")
+	}
+	if store.action != "mark-failed" {
+		t.Fatalf("action = %q, want mark-failed", store.action)
+	}
+	if !strings.Contains(store.failedMessage, "the container may still run") {
+		t.Fatalf("message = %q, want the next step", store.failedMessage)
 	}
 }
