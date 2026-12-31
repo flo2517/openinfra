@@ -23050,6 +23050,45 @@ mod tests {
         (code, collected)
     }
 
+    /// Prints a container's state and last log lines when the test that holds it panics. Kept for the
+    /// real-Docker quota test, so a failure says whether the container was killed (OOMKilled) or exited.
+    struct ContainerStateOnFailure(String);
+
+    impl Drop for ContainerStateOnFailure {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                return;
+            }
+            let state = std::process::Command::new("docker")
+                .args([
+                    "inspect",
+                    "--format",
+                    "status={{.State.Status}} oomkilled={{.State.OOMKilled}} exitcode={{.State.ExitCode}}",
+                    &self.0,
+                ])
+                .output();
+            match state {
+                Ok(output) => eprintln!(
+                    "container {} state: {}",
+                    self.0,
+                    String::from_utf8_lossy(&output.stdout).trim()
+                ),
+                Err(error) => eprintln!("container {} state unavailable: {error}", self.0),
+            }
+            if let Ok(output) = std::process::Command::new("docker")
+                .args(["logs", "--tail", "20", &self.0])
+                .output()
+            {
+                eprintln!(
+                    "container {} last log lines:\n{}{}",
+                    self.0,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+    }
+
     /// ADR-079 §4, on a host that enforces quotas: a deployed workload is
     /// stopped at its limit in its own filesystem, in a tenant volume and in
     /// the volume its image declares, and leaves no anonymous volume behind.
@@ -23065,7 +23104,9 @@ mod tests {
         let settings = ExecutorSettings {
             max_workloads: 1,
             max_cpu_cores: 1.0,
-            max_memory_mb: 256,
+            // 512 MiB for this test only, as a precaution for RabbitMQ (not a proven cause): its Erlang VM
+            // is close to the 256 MiB every other test uses. The disk quota is unchanged.
+            max_memory_mb: 512,
             max_container_disk_mb: 16,
             max_volume_disk_mb: 16,
             isolation_probe_image: probe_image,
@@ -23093,11 +23134,13 @@ mod tests {
         request.image = image;
         request.limits = Some(ResourceLimits {
             cpu_cores: 0.5,
-            memory_mb: 192,
+            memory_mb: 512,
             egress_mbps: 0,
             gpu_count: 0,
         });
         let container_id = executor.deploy(request.clone()).await.expect("deploy");
+        // On any failure below, the container's state and last log lines are printed (OOMKilled, exit code).
+        let _state = ContainerStateOnFailure(container_id.clone());
 
         // The image's own user (not root: a tenant's workload is not root) writes to a folder on the
         // container's own layer. /tmp is writable by every user and is on the container's own layer. The check below
