@@ -26,6 +26,10 @@ mdb_quota_docker_start() {
     return 1
   fi
   sudo -n mkdir -p "$mnt/data"
+  local save
+  for save in iptables-save ip6tables-save; do
+    sudo -n "$save" >"$dir/$save.before" 2>/dev/null || : >"$dir/$save.before"
+  done
   sudo -n dockerd --data-root "$mnt/data" --exec-root "$dir/exec" \
     --pidfile "$dir/dockerd.pid" --host "unix://$sock" >"$dir/dockerd.log" 2>&1 &
   local i
@@ -39,8 +43,37 @@ mdb_quota_docker_start() {
     echo "[quota-docker] the separate daemon did not start; see $dir/dockerd.log" >&2
     return 1
   fi
+  if ! mdb_quota_docker_keep_rules; then
+    echo "[quota-docker] the first daemon's firewall rules could not be put back" >&2
+    return 1
+  fi
   export DOCKER_HOST="unix://$sock"
   echo "[quota-docker] separate daemon on $DOCKER_HOST, data root on XFS with pquota"
+}
+
+# mdb_quota_docker_lost_rules <before> <after>: an iptables-restore file with the rules of Docker's own
+# chains, and of nat POSTROUTING, that <before> has and <after> lacks, in their first order.
+mdb_quota_docker_lost_rules() {
+  awk '
+    NR == FNR { if (/^\*/) table = $0; else if (/^-A /) kept[table, $0] = 1; next }
+    /^\*/ { table = $0; print; next }
+    /^COMMIT/ { print; next }
+    (/^-A DOCKER/ || (table == "*nat" && /^-A POSTROUTING /)) && !((table, $0) in kept) { print }
+  ' "$2" "$1"
+}
+
+# A Docker daemon empties the chains named DOCKER* when it starts, and the two daemons share them. Without
+# this, the stack's containers lose each other as soon as bridged traffic passes the firewall, which Docker
+# turns on with the first network that forbids traffic between its containers. Each rule names its own
+# bridge, so the first daemon's rules can stand after the second one's.
+mdb_quota_docker_keep_rules() {
+  local dir="$MDB_QUOTA_DIR" tool
+  for tool in iptables ip6tables; do
+    [ -s "$dir/$tool-save.before" ] || continue
+    sudo -n "$tool-save" >"$dir/$tool-save.after" || return 1
+    mdb_quota_docker_lost_rules "$dir/$tool-save.before" "$dir/$tool-save.after" >"$dir/$tool.lost"
+    sudo -n "$tool-restore" --noflush <"$dir/$tool.lost" || return 1
+  done
 }
 
 mdb_quota_docker_stop() {
