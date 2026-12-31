@@ -26,7 +26,6 @@ import (
 	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/envelopesig"
 	"github.com/openinfra/network/internal/hybridkem"
-	"github.com/openinfra/network/internal/tenantsecrets"
 	"github.com/openinfra/network/pkg/imagelayers"
 	"github.com/openinfra/network/pkg/tenantclient"
 	"github.com/openinfra/network/pkg/tenantobjects"
@@ -228,7 +227,7 @@ func runPublishPart(args []string, stdout, stderr io.Writer) error {
 	defer grantKey.Wipe()
 
 	config := tenantobjects.Config{IndexPath: index, Key: storageKey, Keys: tenantobjects.Registry{RPC: rpc}}
-	config.Root, err = tenantsecrets.LoadRoot(root)
+	config.Root, err = loadTenantRoot(root)
 	if err != nil {
 		return err
 	}
