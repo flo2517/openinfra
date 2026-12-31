@@ -246,6 +246,12 @@ wait_until_reporting 180 5 "the VM host's on-chain resource offer" --fatal 3 -- 
   "$E2E_BIN_DIR/chainverify" offer --rpc "$chain_rpc" --account "$agent_account" --require-vm \
   || fail "row 1: the on-chain resource offer with the VM capability never landed (account $agent_account)"
 log "row 1: the offer of account $agent_account is on chain"
+# log_fees <when>: the Agent's own account of its fees (ADR-044 Amendment 11): what is free, what it keeps to end
+# its open orders, and from how much it takes a new one. The Agent writes it once a minute.
+log_fees() {
+  log "fees $1: $(sudo -n cat "$agent_dir/.openinfra-state-fees.json" 2>/dev/null || echo "not written yet")"
+}
+log_fees "after the join"
 
 dump_isolation "before row 2"
 # --- row 2: the plain VM start through the tenant's signed lease --------------------------------
@@ -413,6 +419,7 @@ charged_now="$("$E2E_BIN_DIR/killchain" escrow-charged -rpc "$chain_rpc" -lease 
 # lag; the high bound allows 10% and 10 units of slack. Too much is a fault too.
 expected="$(awk -v cpu="$cpu_at_check" -v age="$age_at_check" 'BEGIN { printf "%.0f", cpu + 512 * age }')"
 log "row 2c plausibility: charged=$charged_now expected=$expected host_cpu_s=$cpu_at_check age_s=$age_at_check memory_mb=512"
+log_fees "after row 2c"
 awk -v c="$charged_now" -v e="$expected" -v lag="$((512 * (2 * 60 + 30)))" \
   'BEGIN { lo = e - lag - 0; hi = e * 1.1 + 10; exit !(c >= lo && c <= hi) }' \
   || { host_settler_lines; fail "row 2c: the charge $charged_now is not within the expected $expected for 512 MB and one core over $age_at_check s"; }
@@ -512,6 +519,7 @@ wait_until 300 10 "no VMM is left after lease $lease" no_vmm \
 wait_until 300 10 "the escrow of lease $lease is closed after the stop" escrow_closed "$lease" \
   || { echo "row 3: escrow as read: $("$E2E_BIN_DIR/killchain" escrow-charged -rpc "$chain_rpc" -lease "$lease" 2>&1)" >&2; host_settler_lines; fail "row 3: the escrow of lease $lease is not closed after the stop"; }
 log "row 3: the stop completed, no VMM is left and the escrow of lease $lease is closed"
+log_fees "after row 3"
 log "suite 108 first run: rows 0 to 3 passed"
 
 # --- row 3b (VH84 case A): the watcher is late at startup; a VM is refused, then started by the retry --
@@ -565,6 +573,7 @@ capped_600() {
 wait_until 300 10 "lease $lease2 is capped at 600 and Degraded" capped_600 \
   || { echo "row 3b: escrow as read: $("$E2E_BIN_DIR/killchain" escrow-charged -rpc "$chain_rpc" -lease "$lease2" 2>&1)" >&2; host_settler_lines; fail "row 3b: lease $lease2 was not capped at 600 in Degraded state"; }
 log "row 3b: lease $lease2 is Degraded with 600 charged, the capped case"
+log_fees "after row 3b"
 set +e
 "$E2E_BIN_DIR/tenantctl" stop --wallet "$tenant_seed" --chain "$chain_rpc" --lease-id "$lease2" --wait-secs 300 >"$test_dir/tenant-stop-3b.out" 2>&1
 stop3b_rc=$?
@@ -638,6 +647,13 @@ awk -v c="$disk_charged" -v v="$vsize_bytes" -v g="$GIB_BYTES" -v w="$disk_windo
    }' \
   || fail "row 2e: the disk charge $disk_charged is not the virtual size times the window (order $order_gb GiB)"
 log "row 2e: the disk is billed at the virtual size, not at the order"
+log_fees "after the last order"
+# Every order was closed, so the Agent must still be able to take one, and doctor must say so.
+doctor_out="$(sudo -n sh -c 'cd "$1" && "$2" doctor' sh "$agent_dir" "$E2E_BIN_DIR/agent-cli" 2>&1)" \
+  || { echo "$doctor_out" >&2; fail "row 2e: agent-cli doctor failed on the host Agent"; }
+grep -q '^Fees: OK (' <<<"$doctor_out" \
+  || { echo "$doctor_out" >&2; fail "row 2e: doctor does not say that the Agent can pay for a new order"; }
+log "row 2e: doctor says $(grep '^Fees: ' <<<"$doctor_out")"
 
 row4_vms_off
 

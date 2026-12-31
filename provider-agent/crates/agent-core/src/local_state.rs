@@ -176,6 +176,8 @@ pub enum LocalStateError {
          operator runs `agent-cli confirm-chain`"
     )]
     ChainUnconfirmed,
+    #[error("this Agent takes no new order until its account is funded: {0}")]
+    NotEnoughForFees(crate::fees::FeeStatus),
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -892,6 +894,7 @@ pub struct LocalState {
     gate_stops: sled::Tree,
     group_claims: sled::Tree,
     workload_lock: Mutex<()>,
+    fees: crate::fees::FeeReserve,
 }
 
 fn commitment_key(record: &WorkloadRecord) -> String {
@@ -982,6 +985,7 @@ impl LocalState {
             gate_stops,
             group_claims,
             workload_lock: Mutex::new(()),
+            fees: crate::fees::FeeReserve::default(),
         })
     }
 
@@ -1155,6 +1159,47 @@ impl LocalState {
             Some(_) => Err(LocalStateError::ChainUnconfirmed),
             None => Ok(()),
         }
+    }
+
+    /// A new order: none before a change of chain is confirmed, and none the
+    /// account can't pay to the end beside those it holds
+    /// ([`crate::fees`]). A lease that has a workload here is not new.
+    pub fn check_new_order(&self, lease_id: &str) -> Result<(), LocalStateError> {
+        self.check_new_work()?;
+        if lease_id.parse::<u64>().is_err() || !self.workloads_for_lease(lease_id)?.is_empty() {
+            return Ok(());
+        }
+        match self.fee_status()? {
+            Some(status) if !status.takes_orders => Err(LocalStateError::NotEnoughForFees(status)),
+            _ => Ok(()),
+        }
+    }
+
+    /// The account against the open orders. `None` until the chain was read.
+    pub fn fee_status(&self) -> Result<Option<crate::fees::FeeStatus>, LocalStateError> {
+        match self.chain_leases() {
+            Ok(leases) => Ok(self.fees.status(leases)),
+            Err(LocalStateError::ChainUnknown) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Records what the chain says: the free units, and what each lease still
+    /// needs. `true` when orders stop or start being taken.
+    pub fn record_fees(
+        &self,
+        free: u64,
+        owed: std::collections::BTreeMap<u64, u64>,
+    ) -> Result<(crate::fees::FeeStatus, bool), LocalStateError> {
+        Ok(self.fees.record(free, owed, self.chain_leases()?))
+    }
+
+    fn chain_leases(&self) -> Result<std::collections::BTreeSet<u64>, LocalStateError> {
+        Ok(self
+            .chain_workloads()?
+            .iter()
+            .filter_map(|record| record.lease_id.parse().ok())
+            .collect())
     }
 
     /// Until when the data of a stopped workload of another chain is kept.
@@ -2397,7 +2442,7 @@ impl LocalState {
             }
             return Ok(Reservation::Existing);
         }
-        self.check_new_work()?;
+        self.check_new_order(&candidate.lease_id)?;
         self.check_capacity(candidate.runtime, max_active)?;
         self.note_running(candidate)?;
         self.workloads.insert(
