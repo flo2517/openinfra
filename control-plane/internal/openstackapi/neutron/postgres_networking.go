@@ -301,13 +301,16 @@ func NewPostgresPortRepository(pool *pgxpool.Pool) *PostgresPortRepository {
 // of in one process's memory, since CreatePort must be safe across
 // multiple Control Plane replicas sharing one Postgres instance, not just
 // multiple goroutines in one process.
-func (r *PostgresPortRepository) CreatePort(ctx context.Context, port Port) (Port, error) {
+func (r *PostgresPortRepository) CreatePort(ctx context.Context, port Port, groupIDs []string) (Port, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return Port{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if err := createPortIn(ctx, tx, &port); err != nil {
+		return Port{}, err
+	}
+	if err := attachGroupsIn(ctx, tx, port.PortID, port.ProjectID, groupIDs); err != nil {
 		return Port{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -317,11 +320,14 @@ func (r *PostgresPortRepository) CreatePort(ctx context.Context, port Port) (Por
 }
 
 // CreatePortWithKey creates a port under an Idempotency-Key (ADR-087, see createkey).
-func (r *PostgresPortRepository) CreatePortWithKey(ctx context.Context, port Port, key, requestHash string) (Port, bool, error) {
+func (r *PostgresPortRepository) CreatePortWithKey(ctx context.Context, port Port, groupIDs []string, key, requestHash string) (Port, bool, error) {
 	id, replayed, err := createkey.Run(ctx, r.pool, "neutron.port", port.ProjectID, key, requestHash, uuid.NewString,
 		func(ctx context.Context, q createkey.Querier, id string) error {
 			port.PortID = id
-			return createPortIn(ctx, q, &port)
+			if err := createPortIn(ctx, q, &port); err != nil {
+				return err
+			}
+			return attachGroupsIn(ctx, q, id, port.ProjectID, groupIDs)
 		})
 	if err != nil {
 		return Port{}, false, err
@@ -331,6 +337,27 @@ func (r *PostgresPortRepository) CreatePortWithKey(ctx context.Context, port Por
 		return createkey.Stored(stored, err, ErrPortNotFound)
 	}
 	return port, false, nil
+}
+
+// attachGroupsIn attaches the named security groups to a port in the querier it is given. Every group must be a live
+// group of the port's project; the caller's transaction makes a refusal leave the port uncreated. Attaching a group
+// twice is a no-op.
+func attachGroupsIn(ctx context.Context, q createkey.Querier, portID, projectID string, groupIDs []string) error {
+	for _, groupID := range groupIDs {
+		var exists bool
+		if err := q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM neutron_security_groups WHERE security_group_id=$1 AND project_id=$2 AND deleted_at IS NULL)`, groupID, projectID).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			return ErrSecurityGroupNotFound
+		}
+	}
+	for _, groupID := range groupIDs {
+		if _, err := q.Exec(ctx, `INSERT INTO neutron_port_security_groups (port_id, security_group_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, portID, groupID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // createPortIn allocates a fixed IP under the subnet's advisory lock and inserts the port, in the querier it is given.
