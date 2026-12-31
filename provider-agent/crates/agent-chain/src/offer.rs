@@ -633,12 +633,18 @@ pub fn spawn_offer_loop_live(
                 false
             });
             // Short of fees, the offer goes too: it would draw orders that this
-            // Agent refuses. Not with the units that close its open orders.
-            let fees = local_state
-                .fee_status()
-                .ok()
-                .flatten()
-                .filter(|fees| !fees.takes_orders);
+            // Agent refuses. Not with the units that close its open orders. A pause
+            // withdraws it in every case (ADR-044 Amendment 11); the check below only
+            // gates publishing. A fee status that cannot be read publishes nothing.
+            let fee_read = local_state.fee_status();
+            if let Err(error) = &fee_read {
+                if !paused {
+                    warn!(%error, "cannot read this Agent's fees: no offer is published");
+                    tokio::time::sleep(OFFER_RETRY_INTERVAL).await;
+                    continue;
+                }
+            }
+            let fees = fee_read.ok().flatten().filter(|fees| !fees.takes_orders);
             let can_withdraw = fees.is_some_and(|fees| {
                 fees.free
                     >= fees
@@ -1228,6 +1234,48 @@ mod tests {
         let sent = chain.submitted_extrinsics();
         assert!(sent.len() > 1);
         assert!(sent[1].ends_with(&announce_offer_call(&desired())));
+    }
+
+    /// Fees that can't be read say nothing: no offer is published on them, and one that stands stays. A
+    /// pause withdraws it all the same (ADR-044 Amendment 11).
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_that_cannot_read_its_fees_offers_nothing_and_still_withdraws_on_a_pause() {
+        for paused in [false, true] {
+            let (identity, account, dir) = test_identity();
+            let state_path = dir.path().join("state");
+            let state = Arc::new(LocalState::open(&state_path).unwrap());
+            // The fees are counted over the workloads.
+            state.drop_tree_for_tests("workloads-v1");
+            assert!(state.fee_status().is_err());
+            assert!(state.check_new_work().is_ok(), "only the fees stop it");
+            if paused {
+                agent_core::pause::pause(&state_path).unwrap();
+            }
+            let chain = Arc::new(TestChain::new());
+            set_status(&chain, &account, 2);
+            if paused {
+                chain.storage.lock().unwrap().insert(
+                    offers_storage_key(&account),
+                    offer_bytes(&desired(), "eu", true),
+                );
+                lands_the_removal(&chain, account, 1);
+            }
+            spawn_offer_loop(
+                Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+                identity,
+                account,
+                desired(),
+                state,
+                state_path,
+                watch::channel(true).1,
+            );
+            tokio::time::sleep(10 * OFFER_CHECK_INTERVAL).await;
+            let sent = chain.submitted_extrinsics();
+            assert_eq!(sent.len(), usize::from(paused), "paused: {paused}");
+            if paused {
+                assert!(sent[0].ends_with(&remove_offer_call()));
+            }
+        }
     }
 
     fn pallet_source() -> String {
