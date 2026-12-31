@@ -173,6 +173,9 @@ async function submitWorkload(event) {
     });
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) {
+      // A 409 says this request_id was used for another order: the next
+      // try must mint a new one, not repeat it.
+      if (response.status === 409) pendingSubmission = null;
       warn('tenant-submit-warning', payload.error || `Échec de la soumission (HTTP ${response.status}).`);
       return;
     }
