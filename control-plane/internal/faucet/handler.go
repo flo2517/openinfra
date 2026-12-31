@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"mime"
 	"net/http"
 )
 
@@ -19,15 +20,22 @@ type grantResponse struct {
 }
 
 // Handler serves POST with a JSON body {"address": "<64 hex digits>"}.
-// It answers 200 with a confirmed grant, 400 for a bad request, 429 when the
-// daily quota is used up, 502 when the transfer was not sent, 503 when an
-// earlier transfer is still running, and 504 when the transfer could not be
-// confirmed (the quota stays charged).
+// The body must be declared as application/json: another website can make a
+// visitor's browser post plain text here, but not JSON without this server's
+// consent, which it never gives.
+// It answers 200 with a confirmed grant, 400 for a bad request, 415 for a body
+// that is not declared as JSON, 429 when the daily quota is used up, 502 when
+// the transfer was not sent, 503 when an earlier transfer is still running, and
+// 504 when the transfer could not be confirmed (the quota stays charged).
 func Handler(f *Faucet) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			w.Header().Set("Allow", http.MethodPost)
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if kind, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || kind != "application/json" {
+			http.Error(w, "the Content-Type must be application/json", http.StatusUnsupportedMediaType)
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)

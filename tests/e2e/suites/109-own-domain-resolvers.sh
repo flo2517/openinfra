@@ -136,6 +136,7 @@ openssl genpkey -algorithm ed25519 -out "$gw9_dir/transport.pem" 2>/dev/null
 gw9_account="$(openssl pkey -in "$gw9_dir/gw-key.pem" -pubout -outform DER | tail -c 32 | od -An -tx1 -v | tr -d ' \n')"
 openssl pkey -in "$gw9_dir/transport.pem" -pubout -outform DER | tail -c 32 >"$gw9_dir/transport-public.bin"
 openssl pkey -in "$gw9_dir/transport.pem" -outform DER | tail -c 32 | od -An -tx1 -v | tr -d ' \n' >"$gw9_dir/transport.seed"
+chmod 600 "$gw9_dir/transport.seed"
 SUBSTRATE_RPC_URL="$chain_rpc" "$repo_root/deployments/scripts/fund-dev-providers.sh" "$gw9_account:suite109-gateway" >/dev/null 2>&1 \
   || fail "could not fund the own-domain gateway"
 "$stack_dir/gwtool" register "$chain_rpc" "$gw9_dir/gw-key.pem" "$gw9_dir/transport-public.bin" "127.0.0.1:$own_intake_port" \
@@ -426,6 +427,9 @@ elif ! "$stack_dir/tenantctl" escrow fund --wallet "$tenant_seed" --chain "$chai
     --schema 1 --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --network-mb-per-second 0 --yes >"$stack_dir/escrow3.out" 2>&1; then
   row_result 8 "suffix refusal" "FAIL: the tenant could not fund the escrow of lease $lease3 (see escrow3.out)"
 elif ! wait_until 300 5 "lease $lease3 to be Active" lease_is_active "$lease3"; then
+  # The Agent's own refusals and fee status since the order: a refused order is logged there, never on chain.
+  echo "=== Agent fee status and refusals (start.log) for lease $lease3 ===" >&2
+  grep -iE "units free|kept to|takes (new )?orders|refus|lease $lease3|$lease3" "$agent_dir/start.log" 2>/dev/null | tail -n 60 >&2 || true
   row_result 8 "suffix refusal" "FAIL: lease $lease3 never became Active"
 else
   r8_1="$(r8_declare)" && r8_rc1=0 || r8_rc1=$?

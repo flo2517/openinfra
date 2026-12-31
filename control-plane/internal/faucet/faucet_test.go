@@ -144,6 +144,31 @@ func TestParseAddress(t *testing.T) {
 	}
 }
 
+func jsonRequest(body string) *http.Request {
+	req := httptest.NewRequest(http.MethodPost, "/faucet", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	return req
+}
+
+// What another website's page can make a browser post without asking first.
+func TestHandlerRefusesABodyNotDeclaredAsJSON(t *testing.T) {
+	clock := &fakeClock{t: time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)}
+	funder := &fakeFunder{}
+	h := Handler(newFaucet(t, funder, clock))
+	for _, kind := range []string{"", "text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x"} {
+		req := jsonRequest(`{"address":"` + strings.Repeat("ab", 32) + `"}`)
+		req.Header.Set("Content-Type", kind)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnsupportedMediaType {
+			t.Fatalf("%q: status = %d, want 415", kind, rec.Code)
+		}
+	}
+	if len(funder.calls) != 0 {
+		t.Fatal("a refused request was paid")
+	}
+}
+
 func TestHandlerStatusCodes(t *testing.T) {
 	clock := &fakeClock{t: time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)}
 	h := Handler(newFaucet(t, &fakeFunder{}, clock))
@@ -163,6 +188,7 @@ func TestHandlerStatusCodes(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			req := httptest.NewRequest(c.method, "/faucet", strings.NewReader(c.body))
+			req.Header.Set("Content-Type", "application/json; charset=utf-8")
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
 			if rec.Code != c.want {
@@ -174,7 +200,7 @@ func TestHandlerStatusCodes(t *testing.T) {
 	// Second and third grants for the same address: 200 then 429.
 	req := func() *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/faucet", strings.NewReader(good)))
+		h.ServeHTTP(rec, jsonRequest(good))
 		return rec
 	}
 	req()

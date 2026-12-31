@@ -94,8 +94,8 @@ func parseExport(raw []byte) ([]*sharedv1.EventEnvelope, error) {
 func printReport(report Report, total int) {
 	fmt.Printf("provider %s: %d envelopes, %d workload chain(s) verified\n", report.ProviderID, total, len(report.Subjects))
 	for _, subject := range report.Subjects {
-		fmt.Printf("  %s: %d entries, anchored to lease %d at block %s\n",
-			subject.SubjectID, subject.Entries, subject.LeaseID, hex.EncodeToString(subject.Anchor[:]))
+		fmt.Printf("  %q: %d entries up to sequence %d, the last one anchored to lease %d at block %s\n",
+			subject.SubjectID, subject.Entries, subject.LastSequence, subject.LeaseID, hex.EncodeToString(subject.Anchor[:]))
 	}
-	fmt.Println("not checked offline: that each anchor block is finalized and canonical on chain")
+	fmt.Println("not checked offline: that each anchor block is finalized and canonical on chain, that no later event was left out of the export, and any second (post-quantum) signature")
 }

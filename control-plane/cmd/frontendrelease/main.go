@@ -117,9 +117,6 @@ func runKeygen(args []string) error {
 	if *out == "" {
 		return errors.New("usage: frontendrelease keygen -out <path>")
 	}
-	if _, err := os.Stat(*out); err == nil {
-		return fmt.Errorf("%s already exists -- refusing to overwrite a release-signing key", *out)
-	}
 	pub, priv, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		return err
@@ -129,8 +126,8 @@ func runKeygen(args []string) error {
 	// the Agent's own Ed25519 identity (ADR-037 §2: "reusing the pattern
 	// ... not the key itself").
 	seed := priv.Seed()
-	if err := os.WriteFile(*out, seed, 0o600); err != nil {
-		return fmt.Errorf("write private key: %w", err)
+	if err := writeNewKey(*out, seed); err != nil {
+		return err
 	}
 	pubPath := *out + ".pub.hex"
 	if err := os.WriteFile(pubPath, []byte(hex.EncodeToString(pub)+"\n"), 0o644); err != nil {
@@ -206,7 +203,30 @@ func loadCompositePublicKey(path string) ([]byte, error) {
 	return raw, nil
 }
 
+// writeNewKey creates the key file, and never opens one that is there already.
+func writeNewKey(path string, seed []byte) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("%s already exists -- refusing to overwrite a release-signing key", path)
+	}
+	if err != nil {
+		return fmt.Errorf("write private key: %w", err)
+	}
+	_, err = file.Write(seed)
+	if err == nil {
+		err = file.Sync()
+	}
+	if err := errors.Join(err, file.Close()); err != nil {
+		return fmt.Errorf("write private key: %w", err)
+	}
+	return nil
+}
+
 func loadPrivateKey(path string) (ed25519.PrivateKey, error) {
+	// As for the second key's seed: a key others can read is refused.
+	if info, err := os.Stat(path); err == nil && info.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("private key %s has mode %#o: it must not be accessible by group or others (chmod 600)", path, info.Mode().Perm())
+	}
 	seed, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read private key %s: %w", path, err)

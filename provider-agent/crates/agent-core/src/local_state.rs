@@ -48,6 +48,8 @@ const LEASE_INDEX_KEY_PREFIX: &[u8] = b"lease_index/genesis/";
 const WORKLOAD_TREE: &str = "workloads-v1";
 const EVENT_HEAD_TREE: &str = "event_heads";
 const PENDING_ATTESTATION_TREE: &str = "pending_attestations";
+/// A tenant volume the Agent has created and not yet given to its image's user (see `volume_owner`).
+const VOLUME_OWNER_PENDING_TREE: &str = "volume_owner_pending";
 /// ADR-039 Amendment 7: running workloads the Agent stopped at the end of their
 /// term, whose signed STOPPED entry is not queued yet. Workload id -> lease id.
 const TERM_END_TREE: &str = "term-ends-v2";
@@ -124,6 +126,9 @@ const UNOWNED_TREE: &str = "database-volume-unowned-v1";
 /// databases the write gate stopped (ADR-076). Key = workload id; the reason is kept apart
 /// from a tenant's own stop, which is never in this tree.
 const GATE_STOP_TREE: &str = "database-gate-stop-v1";
+/// Workloads the Agent stopped because the host had lost its network isolation (ADR-079 Amendment 3). Key =
+/// workload id. They are started again whatever status their container exited with.
+const ISOLATION_STOP_TREE: &str = "isolation-stop-v1";
 /// ADR-075 Amendment 2: which database holds a (tenant, group id) on this Agent. Key = tenant (32) ++
 /// group id (32); value = the database's workload id.
 const GROUP_CLAIM_TREE: &str = "database-group-claims-v1";
@@ -907,8 +912,12 @@ pub struct LocalState {
     database_setup: sled::Tree,
     unowned: sled::Tree,
     gate_stops: sled::Tree,
+    isolation_stops: sled::Tree,
     group_claims: sled::Tree,
+    volume_owner_pending: sled::Tree,
     workload_lock: Mutex<()>,
+    /// The workload each lease was last verified for, in this process.
+    expected: Mutex<std::collections::HashMap<String, String>>,
     fees: crate::fees::FeeReserve,
 }
 
@@ -960,7 +969,9 @@ impl LocalState {
         let database_setup = database.open_tree(DATABASE_SETUP_TREE)?;
         let unowned = database.open_tree(UNOWNED_TREE)?;
         let gate_stops = database.open_tree(GATE_STOP_TREE)?;
+        let isolation_stops = database.open_tree(ISOLATION_STOP_TREE)?;
         let group_claims = database.open_tree(GROUP_CLAIM_TREE)?;
+        let volume_owner_pending = database.open_tree(VOLUME_OWNER_PENDING_TREE)?;
         Ok(Self {
             database,
             workloads,
@@ -998,8 +1009,11 @@ impl LocalState {
             database_setup,
             unowned,
             gate_stops,
+            isolation_stops,
             group_claims,
+            volume_owner_pending,
             workload_lock: Mutex::new(()),
+            expected: Mutex::default(),
             fees: crate::fees::FeeReserve::default(),
         })
     }
@@ -1246,12 +1260,26 @@ impl LocalState {
 
     /// Keeps what a verified lease commits to, before its workload is deployed.
     /// A record that exists already is left as it is: it may be of another lease.
+    /// A lease is for one workload: a second one is refused, also while the first
+    /// has no record yet.
     pub fn expect_workload(
         &self,
         workload_id: &str,
         lease_id: &str,
         commitment: [u8; 32],
     ) -> Result<(), LocalStateError> {
+        {
+            let mut expected = self
+                .expected
+                .lock()
+                .map_err(|_| LocalStateError::LockPoisoned)?;
+            let first = expected
+                .entry(lease_id.to_string())
+                .or_insert_with(|| workload_id.to_string());
+            if first != workload_id {
+                return Err(LocalStateError::WorkloadConflict(workload_id.to_string()));
+            }
+        }
         match self.workload(workload_id) {
             Ok(record) if record.lease_id == lease_id => return Ok(()),
             Ok(_) | Err(LocalStateError::WorkloadNotFound(_)) => {}
@@ -2885,6 +2913,27 @@ impl LocalState {
         Ok(true)
     }
 
+    /// Records that `volume` was created and has not yet been given to its image's user. Written before
+    /// the volume's owner is set, so a crash in between leaves the mark for the next deploy.
+    pub fn mark_volume_owner_pending(&self, volume: &str) -> Result<(), LocalStateError> {
+        self.volume_owner_pending
+            .insert(volume.as_bytes(), &[1u8][..])?;
+        self.volume_owner_pending.flush()?;
+        Ok(())
+    }
+
+    /// Whether `volume` is still waiting for its owner to be set.
+    pub fn volume_owner_is_pending(&self, volume: &str) -> Result<bool, LocalStateError> {
+        Ok(self.volume_owner_pending.contains_key(volume.as_bytes())?)
+    }
+
+    /// Clears the mark once the volume's owner is set, or once a container has received the volume.
+    pub fn clear_volume_owner_pending(&self, volume: &str) -> Result<(), LocalStateError> {
+        self.volume_owner_pending.remove(volume.as_bytes())?;
+        self.volume_owner_pending.flush()?;
+        Ok(())
+    }
+
     /// ADR-075 Amendment 2: every (tenant, group id, database) this Agent holds, for the epoch timer.
     pub fn database_group_claims(&self) -> Result<Vec<GroupClaim>, LocalStateError> {
         let mut out = Vec::new();
@@ -2916,6 +2965,31 @@ impl LocalState {
         }
         self.group_claims.flush()?;
         Ok(())
+    }
+
+    /// Records that the Agent stopped this workload for lost isolation. Survives an Agent restart.
+    pub fn mark_isolation_stop(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        self.isolation_stops
+            .insert(workload_id.as_bytes(), &[1u8][..])?;
+        self.isolation_stops.flush()?;
+        Ok(())
+    }
+
+    /// Forgets that stop: the workload runs again, or its own stop was asked for.
+    pub fn clear_isolation_stop(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        if self
+            .isolation_stops
+            .remove(workload_id.as_bytes())?
+            .is_some()
+        {
+            self.isolation_stops.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Whether the Agent stopped this workload for lost isolation, and it has not run since.
+    pub fn is_isolation_stop(&self, workload_id: &str) -> Result<bool, LocalStateError> {
+        Ok(self.isolation_stops.contains_key(workload_id.as_bytes())?)
     }
 
     /// records that the write gate stopped this database. Survives an Agent restart.
@@ -3910,6 +3984,21 @@ mod tests {
             state.reserve_workload(&conflicting, 1),
             Err(LocalStateError::WorkloadConflict(_))
         ));
+    }
+
+    #[test]
+    fn a_lease_expects_one_workload_only() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let state = LocalState::open(directory.path()).expect("open state");
+        state.expect_workload("w1", "7", [1; 32]).expect("first");
+        state.expect_workload("w1", "7", [1; 32]).expect("a retry");
+        assert!(matches!(
+            state.expect_workload("w2", "7", [1; 32]),
+            Err(LocalStateError::WorkloadConflict(_))
+        ));
+        state
+            .expect_workload("w2", "8", [1; 32])
+            .expect("another lease");
     }
 
     #[test]

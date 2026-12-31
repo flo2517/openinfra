@@ -19,21 +19,23 @@ The OpenStack-compatible Networking API takes the groups and rules:
   `port_range_min` and `port_range_max`; `icmp` and `any` refuse them.
 - `DELETE /v2.0/security-group-rules/{id}` removes one rule.
 
-**Other fields are ignored, not refused.** A rule sent with `remote_group_id`, for example, is created without
-it, and then allows everything its `remote_ip_prefix` covers. Read the rule in the answer to check it.
+A rule sent with `remote_group_id`, `remote_address_group_id` or an `ethertype` other than `IPv4` is refused:
+without that field it would allow more than you asked. Any other unknown field is ignored.
 
 ## Attach the groups to the workload
 
-1. Create the port with `POST /v2.0/ports` (`network_id` and `subnet_id`). `security_groups` is ignored in
-   this call.
-2. Attach the groups with `PUT /v2.0/ports/{id}` and `security_groups`, the full list of group ids. Read the
-   list back in the answer.
-3. Bind the port with `PUT /v2.0/ports/{id}` and `device_id`, the workload's id.
+1. Create the port with `POST /v2.0/ports`: `network_id`, `subnet_id` and `security_groups`, the list of group
+   ids. `PUT /v2.0/ports/{id}` with `security_groups` replaces the whole list later.
+2. Bind the port with `PUT /v2.0/ports/{id}` and `device_id`, the workload's id. A port created with a
+   `device_id`, or a server created with `networks` or `security_groups`, is refused: those fields do nothing there.
 
-The rules are read when the workload is deployed. Bind the port right after you order the workload: one that
-is deployed before its port is bound runs with no rules. A rule, a group or a port that changes after the
-deploy does not change a running workload. If you are not sure that the port was bound in time, stop the
-workload and order it again.
+The rules are read once, when the workload is deployed. So bind the port right after you order the workload:
+
+- A bind that comes too late is refused (409), and **the workload then runs with no rules**. Stop it and order
+  it again.
+- While a workload may be running, its port, the port's groups and the rules of those groups can't change: the
+  API answers 409. Stop the workloads that use a group before you change its rules. What the API lists for a
+  running workload is what its provider was given.
 
 ## If the provider cannot enforce them
 

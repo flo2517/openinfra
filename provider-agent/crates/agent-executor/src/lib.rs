@@ -11,6 +11,7 @@ mod security_group;
 mod tenant_network;
 pub mod usage_meter;
 pub mod vm;
+pub mod volume_owner;
 
 use agent_api::proto::{get_workload_status_response::State, DeployRequest};
 use agent_api::{DeployFinish, Executor, UsageSample, WorkloadStatus};
@@ -254,6 +255,14 @@ pub struct ContainerCounters {
 
 /// See [`ContainerEngine::exits`].
 pub type ContainerExits = futures_util::stream::BoxStream<'static, Result<String, ExecutorError>>;
+
+/// The label of the helper that gives a new volume to its image's user, and where it mounts the volume.
+const VOLUME_OWNER_HELPER_LABEL: &str = "openinfra.helper=volume-owner";
+const VOLUME_OWNER_HELPER_NAME: &str = "openinfra-volume-owner-";
+const VOLUME_OWNER_MOUNT: &str = "/mnt";
+const VOLUME_OWNER_PIDS_LIMIT: i64 = 32;
+const VOLUME_OWNER_MEMORY_BYTES: i64 = 64 * 1024 * 1024;
+const VOLUME_OWNER_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[async_trait]
 pub trait ContainerEngine: Send + Sync {
@@ -519,6 +528,28 @@ pub trait ContainerEngine: Send + Sync {
         Err(ExecutorError::Engine(
             "this engine does not support Cinder volumes".to_string(),
         ))
+    }
+    /// The image's configured `User` (`uid`, `uid:gid` or a name), empty when it runs as root.
+    async fn image_configured_user(&self, _image: &str) -> Result<String, ExecutorError> {
+        Ok(String::new())
+    }
+    /// Gives a volume the Agent has just created to `owner`, through a short helper container
+    /// (see `volume_owner`). An engine that cannot do this answers an error, so a volume is never
+    /// taken for given.
+    async fn give_volume_to_owner(
+        &self,
+        _name: &str,
+        _owner: volume_owner::VolumeOwner,
+        _helper_image: &str,
+    ) -> Result<(), ExecutorError> {
+        Err(ExecutorError::Engine(
+            "this engine cannot set the owner of a volume".to_string(),
+        ))
+    }
+    /// Removes the helpers of `give_volume_to_owner` that a crash left. Such a helper names its
+    /// volume, which would then count as used and could not be deleted.
+    async fn remove_volume_owner_helpers(&self) -> Result<(), ExecutorError> {
+        Ok(())
     }
     /// ADR-034 §6: securely deletes the named Docker volume -- overwrites
     /// its backing directory's contents before removing it (see
@@ -1798,8 +1829,9 @@ impl BollardEngine {
             .await?
         {
             0 => Ok(()),
+            isolation::POLICY_GONE_EXIT => Err(ExecutorError::PolicyGone),
             code => Err(ExecutorError::Engine(format!(
-                "network isolation is not in place on the Docker host (probe exit {code}): \
+                "network isolation is not confirmed on the Docker host (probe exit {code}): \
                  load it with `openinfra-agent network-policy apply`"
             ))),
         }
@@ -2540,6 +2572,163 @@ impl ContainerEngine for BollardEngine {
             tokio::time::timeout(IMAGE_HELD_CHECK_TIMEOUT, self.docker.inspect_image(image)).await,
             Ok(Ok(_))
         )
+    }
+
+    async fn image_configured_user(&self, image: &str) -> Result<String, ExecutorError> {
+        let inspected = self
+            .docker
+            .inspect_image(image)
+            .await
+            .map_err(|error| ExecutorError::Engine(error.to_string()))?;
+        Ok(inspected
+            .config
+            .and_then(|config| config.user)
+            .unwrap_or_default())
+    }
+
+    async fn give_volume_to_owner(
+        &self,
+        name: &str,
+        owner: volume_owner::VolumeOwner,
+        helper_image: &str,
+    ) -> Result<(), ExecutorError> {
+        let engine_error = |error: bollard::errors::Error| ExecutorError::Engine(error.to_string());
+        if !volume_owner::within_bounds(owner) {
+            return Err(ExecutorError::InvalidRequest(
+                "the image's user id is out of bounds".to_string(),
+            ));
+        }
+        let options = CreateContainerOptions {
+            name: format!("{VOLUME_OWNER_HELPER_NAME}{}", uuid::Uuid::new_v4()),
+            platform: None,
+        };
+        // The helper runs chown and nothing else: root in the helper only, no network, a read-only root,
+        // every capability but CHOWN, no privilege gain, and a small memory and process cap.
+        let config = Config {
+            image: Some(helper_image.to_string()),
+            entrypoint: Some(vec!["chown".to_string()]),
+            cmd: Some(vec![
+                format!("{}:{}", owner.uid, owner.gid),
+                VOLUME_OWNER_MOUNT.to_string(),
+            ]),
+            user: Some("0".to_string()),
+            labels: Some(HashMap::from([(
+                "openinfra.helper".to_string(),
+                "volume-owner".to_string(),
+            )])),
+            host_config: Some(HostConfig {
+                mounts: Some(vec![bollard::models::Mount {
+                    target: Some(VOLUME_OWNER_MOUNT.to_string()),
+                    source: Some(name.to_string()),
+                    typ: Some(bollard::models::MountTypeEnum::VOLUME),
+                    read_only: Some(false),
+                    volume_options: Some(bollard::models::MountVolumeOptions {
+                        // The volume is empty and must stay so: no copy of the image's folder.
+                        no_copy: Some(true),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }]),
+                network_mode: Some("none".to_string()),
+                readonly_rootfs: Some(true),
+                cap_drop: Some(vec!["ALL".to_string()]),
+                cap_add: Some(vec!["CHOWN".to_string()]),
+                security_opt: Some(vec!["no-new-privileges:true".to_string()]),
+                pids_limit: Some(VOLUME_OWNER_PIDS_LIMIT),
+                memory: Some(VOLUME_OWNER_MEMORY_BYTES),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let id = match self
+            .create_checked(options.clone(), config.clone(), Writes::Nothing)
+            .await?
+        {
+            Ok(id) => id,
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => {
+                self.pull_image(helper_image).await?;
+                self.create_checked(options, config, Writes::Nothing)
+                    .await?
+                    .map_err(engine_error)?
+            }
+            Err(error) => return Err(engine_error(error)),
+        };
+        let outcome = async {
+            self.docker
+                .start_container::<String>(&id, None)
+                .await
+                .map_err(engine_error)?;
+            let mut waits = self.docker.wait_container::<String>(&id, None);
+            let status = tokio::time::timeout(VOLUME_OWNER_TIMEOUT, waits.next())
+                .await
+                .map_err(|_| {
+                    ExecutorError::Engine("the volume owner helper timed out".to_string())
+                })?;
+            match status {
+                Some(Ok(response)) if response.status_code == 0 => Ok(()),
+                Some(Ok(response)) => Err(ExecutorError::Engine(format!(
+                    "the volume owner helper exited with status {}",
+                    response.status_code
+                ))),
+                Some(Err(error)) => Err(engine_error(error)),
+                None => Err(ExecutorError::Engine(
+                    "the volume owner helper ended without a status".to_string(),
+                )),
+            }
+        }
+        .await;
+        if let Err(error) = self.remove_volume_owner_helpers().await {
+            warn!(container_id = %id, %error, "a volume owner helper is not removed yet");
+        }
+        outcome
+    }
+
+    async fn remove_volume_owner_helpers(&self) -> Result<(), ExecutorError> {
+        let engine_error = |error: bollard::errors::Error| ExecutorError::Engine(error.to_string());
+        let helpers = self
+            .docker
+            .list_containers(Some(bollard::container::ListContainersOptions::<String> {
+                all: true,
+                filters: HashMap::from([(
+                    "label".to_string(),
+                    vec![VOLUME_OWNER_HELPER_LABEL.to_string()],
+                )]),
+                ..Default::default()
+            }))
+            .await
+            .map_err(engine_error)?;
+        // An image can carry a label too: only a container with a helper's name is one.
+        for id in helpers
+            .into_iter()
+            .filter(|helper| {
+                helper.names.iter().flatten().any(|name| {
+                    name.trim_start_matches('/')
+                        .starts_with(VOLUME_OWNER_HELPER_NAME)
+                })
+            })
+            .filter_map(|helper| helper.id)
+        {
+            match self
+                .docker
+                .remove_container(
+                    &id,
+                    Some(RemoveContainerOptions {
+                        force: true,
+                        ..Default::default()
+                    }),
+                )
+                .await
+            {
+                Ok(())
+                | Err(bollard::errors::Error::DockerResponseServerError {
+                    status_code: 404, ..
+                }) => {}
+                Err(error) => return Err(engine_error(error)),
+            }
+        }
+        Ok(())
     }
 
     async fn image_user_uid(&self, image: &str, user: &str) -> Result<Option<u32>, ExecutorError> {
@@ -3653,6 +3842,9 @@ pub enum ExecutorError {
     InvalidRequest(String),
     #[error("container engine failed: {0}")]
     Engine(String),
+    /// ADR-079: the host answered the probe itself, which the policy never lets it do.
+    #[error("network isolation is not in place on the Docker host: load it with `openinfra-agent network-policy apply`")]
+    PolicyGone,
     /// CP16: an image pull made no progress for `silence`. Named for its deployment; one counted try of ten.
     #[error("{text}")]
     PullStalled { silence: String, text: String },
@@ -4001,6 +4193,46 @@ const MAX_PULL_OUTCOMES: usize = 64;
 const WATCH_TICK: Duration = Duration::from_secs(5);
 /// How often the default network isolation is checked while a workload runs.
 const ISOLATION_CHECK_EVERY: Duration = Duration::from_secs(60);
+/// How soon it is checked again after a proof that it is gone. The policy's own service loads it every 10 seconds.
+const ISOLATION_RECHECK_AFTER: Duration = Duration::from_secs(20);
+
+/// Three checks in a row that prove isolation is gone stop the running workloads (ADR-079, amendment 3).
+const PROOFS_TO_STOP: u32 = 3;
+
+/// What one check of default isolation found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IsolationCheck {
+    /// The probe was refused as the policy requires.
+    Held,
+    /// The host answered the probe: a proof that the policy is not loaded.
+    Gone,
+    /// Anything else (a timeout, a failed run, another firewall's silence): not a proof either way.
+    NoAnswer,
+}
+
+pub(crate) fn classify_isolation(result: &anyhow::Result<()>) -> IsolationCheck {
+    match result {
+        Ok(()) => IsolationCheck::Held,
+        Err(error) => match error.downcast_ref::<ExecutorError>() {
+            Some(ExecutorError::PolicyGone) => IsolationCheck::Gone,
+            _ => IsolationCheck::NoAnswer,
+        },
+    }
+}
+
+/// The proofs in a row after one more check, and whether the workloads stop now. A held check starts the
+/// count again; a check with no answer leaves it as it was.
+pub(crate) fn next_proof_count(count: u32, check: IsolationCheck) -> (u32, bool) {
+    match check {
+        IsolationCheck::Held => (0, false),
+        IsolationCheck::NoAnswer => (count, false),
+        IsolationCheck::Gone => {
+            let next = count.saturating_add(1);
+            (next, next >= PROOFS_TO_STOP)
+        }
+    }
+}
+
 const RATE_WINDOW: Duration = Duration::from_secs(30);
 const RATE_FLOOR_AGE: Duration = Duration::from_secs(60);
 const MIN_PULL_RATE: u64 = 256 * 1024;
@@ -4532,6 +4764,7 @@ impl DockerExecutor {
             }
             return Ok(());
         }
+        self.state.clear_isolation_stop(workload_id)?;
         // A stop is final: the Agent never starts this workload again on its
         // own (ADR-079), even if what follows fails.
         if record.verified_deploy.take().is_some() {
@@ -6182,6 +6415,9 @@ impl DockerExecutor {
     }
 
     async fn recover(&self) -> Result<(), ExecutorError> {
+        if let Err(error) = self.engine.remove_volume_owner_helpers().await {
+            warn!(%error, "a volume owner helper left by a crash is not removed yet");
+        }
         // the containers of managed databases. Their records are left to the database's start loop.
         let database_containers = self.database_container_ids()?;
         for mut record in self.state.workloads()? {
@@ -6406,13 +6642,71 @@ impl DockerExecutor {
 
     /// Reports, while a workload runs, a host whose default isolation cannot be confirmed any more. It
     /// repairs nothing: the policy is loaded by `network-policy apply --watch`, not by the Agent.
+    ///
+    /// After [`PROOFS_TO_STOP`] proofs in a row that the policy is gone, the running workloads are stopped with
+    /// their data kept (ADR-079 Amendment 3), at each further proof too, for one that could not be stopped.
     async fn watch_isolation(&self) {
+        let mut proofs = 0;
         loop {
-            tokio::time::sleep(ISOLATION_CHECK_EVERY).await;
-            if let Err(error) = self.check_isolation_while_running().await {
-                error!(%error, "default network isolation could not be confirmed while workloads run; check that `openinfra-agent network-policy apply --watch` runs on this host");
+            tokio::time::sleep(if proofs == 0 {
+                ISOLATION_CHECK_EVERY
+            } else {
+                ISOLATION_RECHECK_AFTER
+            })
+            .await;
+            let result = self.check_isolation_while_running().await;
+            let (next, stop) = next_proof_count(proofs, classify_isolation(&result));
+            proofs = next;
+            if let Err(error) = &result {
+                error!(%error, proofs, "default network isolation could not be confirmed while workloads run; check that `openinfra-agent network-policy apply --watch` runs on this host");
+            }
+            if stop {
+                error!("default network isolation is gone, {proofs} checks in a row: stopping the running workloads, their data kept; load the policy again and they start again");
+                if let Err(error) = self.stop_for_lost_isolation().await {
+                    error!(%error, "could not stop every workload after isolation was lost; trying again at the next check");
+                }
             }
         }
+    }
+
+    /// Stops the containers of the running workloads and leaves each as a failed one that may start again:
+    /// the pull watcher does it once the policy is back, since every start asks for it first. The lease, the
+    /// data and the secrets stay. Only what can start again is stopped: a workload with no verified deploy, and
+    /// a managed database, are reported and keep running. VMs have their own check.
+    async fn stop_for_lost_isolation(&self) -> Result<()> {
+        let database_containers = self.database_container_ids()?;
+        let mut failed = None;
+        for seen in self.state.workloads()? {
+            if watched_container(&seen).is_none() {
+                continue;
+            }
+            // Read again under the lock: a stop, or a new start, may have been under way.
+            let _guard = self.operation_lock.lock().await;
+            let mut record = match self.state.workload(&seen.workload_id) {
+                Ok(record) => record,
+                Err(LocalStateError::WorkloadNotFound(_)) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let Some(container) = watched_container(&record).map(str::to_owned) else {
+                continue;
+            };
+            if record.verified_deploy.is_none() || database_containers.contains(&container) {
+                error!(workload_id = %record.workload_id, "still runs without network isolation: it could not be started again after a stop, so it is not stopped");
+                continue;
+            }
+            // Before the stop: a container that handles it well exits with status 0, as one that is done.
+            self.state.mark_isolation_stop(&record.workload_id)?;
+            if let Err(error) = self.stop_and_leave(&container).await {
+                error!(workload_id = %record.workload_id, %error, "could not stop a workload after isolation was lost");
+                self.state.clear_isolation_stop(&record.workload_id)?;
+                failed = Some(error);
+                continue;
+            }
+            record.phase = WorkloadPhase::Failed;
+            self.save_workload(&record)?;
+            warn!(workload_id = %record.workload_id, "stopped a workload after isolation was lost; its data is kept");
+        }
+        failed.map_or(Ok(()), |error| Err(error.into()))
     }
 
     /// Probes the default isolation if a container workload runs. The policy is one table for every
@@ -7482,6 +7776,10 @@ impl DockerExecutor {
                         .note_volume_lease(&mount.volume_name, &record.lease_id)?;
                     let made = async {
                         // Recorded before the volume is made, so the disk it holds once kept is known.
+                        // A volume made here belongs to root until it is given to the image's user.
+                        if !self.engine.volume_exists(&mount.volume_name).await? {
+                            self.state.mark_volume_owner_pending(&mount.volume_name)?;
+                        }
                         if let Some(bytes) = volume_bytes {
                             if !self.engine.volume_exists(&mount.volume_name).await? {
                                 self.state.note_volume_size(&mount.volume_name, bytes)?;
@@ -7493,6 +7791,14 @@ impl DockerExecutor {
                     }
                     .await;
                     if let Err(error) = made {
+                        record.phase = WorkloadPhase::Failed;
+                        self.save_workload(&record)?;
+                        return Err(error.into());
+                    }
+                    if let Err(error) = self
+                        .settle_volume_owner(&request.image, &mount.volume_name)
+                        .await
+                    {
                         record.phase = WorkloadPhase::Failed;
                         self.save_workload(&record)?;
                         return Err(error.into());
@@ -7848,6 +8154,7 @@ impl DockerExecutor {
         }
         record.phase = WorkloadPhase::Running;
         self.save_workload(record)?;
+        self.state.clear_isolation_stop(&record.workload_id)?;
         // the first-start mark is not written here. Only the database path, once the setup is complete,
         // may write it; until that is wired, no database server is marked ready.
         info!(workload_id = %record.workload_id, %container_id, "Docker confirmed workload running");
@@ -7892,7 +8199,9 @@ impl DockerExecutor {
             Err(ExecutorError::NotFound(_)) => return Ok(false),
             Err(error) => return Err(error.into()),
         }
-        if self.engine.exited_cleanly(&container_id).await? {
+        if !self.state.is_isolation_stop(workload_id)?
+            && self.engine.exited_cleanly(&container_id).await?
+        {
             return Ok(false);
         }
         self.refuse_volumes_being_deleted(&record.volume_mounts)?;
@@ -8846,6 +9155,75 @@ impl DockerExecutor {
     }
 }
 
+impl DockerExecutor {
+    /// Gives a volume that this deploy created, or that a crash left without an owner, to the image's
+    /// own user before any container receives it. A volume that already existed is never marked, so a
+    /// kept volume or one restored from a snapshot is never changed. A root or unreadable owner leaves
+    /// the volume to root, with a message, and the deploy goes on.
+    async fn settle_volume_owner(&self, image: &str, volume: &str) -> Result<(), ExecutorError> {
+        if !self.state.volume_owner_is_pending(volume)? {
+            return Ok(());
+        }
+        // Deploys run one at a time, so any helper here was left by a crash. It holds the volume.
+        self.engine.remove_volume_owner_helpers().await?;
+        if self.engine.volume_in_use(volume).await? {
+            // A container got the volume first, so its owner is not changed now.
+            self.state.clear_volume_owner_pending(volume)?;
+            return Ok(());
+        }
+        if let Some(owner) = self.image_volume_owner(image).await? {
+            self.engine
+                .give_volume_to_owner(volume, owner, &self.settings.isolation_probe_image)
+                .await?;
+        }
+        self.state.clear_volume_owner_pending(volume)?;
+        Ok(())
+    }
+
+    /// The numeric owner the image's configured user gives a volume. `None` leaves the volume to root.
+    async fn image_volume_owner(
+        &self,
+        image: &str,
+    ) -> Result<Option<volume_owner::VolumeOwner>, ExecutorError> {
+        use volume_owner::{configured_user, ConfiguredUser, VolumeOwner};
+        let spec = self.engine.image_configured_user(image).await?;
+        let owner = match configured_user(&spec) {
+            ConfiguredUser::Unset => return Ok(None),
+            ConfiguredUser::Numeric { uid, gid } => VolumeOwner { uid, gid },
+            ConfiguredUser::Named { user } => {
+                let uid = self.engine.image_user_uid(image, user).await;
+                let gid = self.engine.image_user_gid(image, user).await;
+                match (uid, gid) {
+                    (Ok(Some(uid)), Ok(Some(gid))) => VolumeOwner { uid, gid },
+                    // A name or a passwd file this reader does not take is no reason to refuse an
+                    // image that Docker runs.
+                    (Err(error), _) | (_, Err(error)) => {
+                        warn!(%error, "the image's user cannot be read: its volume stays with root");
+                        return Ok(None);
+                    }
+                    _ => {
+                        warn!("the image's user is not in its passwd: its volume stays with root");
+                        return Ok(None);
+                    }
+                }
+            }
+            ConfiguredUser::Unsupported => {
+                warn!("the image's user names a group: its volume stays with root");
+                return Ok(None);
+            }
+        };
+        if !volume_owner::within_bounds(owner) {
+            warn!(
+                uid = owner.uid,
+                gid = owner.gid,
+                "the image's user id is root or out of range: its volume stays with root"
+            );
+            return Ok(None);
+        }
+        Ok(Some(owner))
+    }
+}
+
 #[async_trait]
 impl Executor for DockerExecutor {
     /// The place is taken under the lock here; the pull and the start are the returned future.
@@ -9627,6 +10005,11 @@ mod tests {
 
     #[derive(Default)]
     struct FakeEngine {
+        // The image's configured user, and the owners given to volumes, in order.
+        image_user: StdMutex<String>,
+        owners_given: StdMutex<Vec<(String, volume_owner::VolumeOwner)>>,
+        // A volume that a helper left by a crash still names.
+        left_helper: StdMutex<Option<String>>,
         // DP124: volumes whose only holder is a stopped database container of this Agent.
         stopped_database_holders: StdMutex<Vec<String>>,
         // The image pulls in order, and the images whose pull never answers.
@@ -10254,12 +10637,36 @@ mod tests {
         }
 
         async fn volume_in_use(&self, name: &str) -> Result<bool, ExecutorError> {
-            Ok(self
-                .volumes_in_use
+            let left = self.left_helper.lock().expect("left helper");
+            Ok(left.as_deref() == Some(name)
+                || self
+                    .volumes_in_use
+                    .lock()
+                    .expect("in use lock")
+                    .iter()
+                    .any(|used| used == name))
+        }
+
+        async fn image_configured_user(&self, _image: &str) -> Result<String, ExecutorError> {
+            Ok(self.image_user.lock().expect("image user").clone())
+        }
+
+        async fn give_volume_to_owner(
+            &self,
+            name: &str,
+            owner: volume_owner::VolumeOwner,
+            _helper_image: &str,
+        ) -> Result<(), ExecutorError> {
+            self.owners_given
                 .lock()
-                .expect("in use lock")
-                .iter()
-                .any(|used| used == name))
+                .expect("owners")
+                .push((name.to_string(), owner));
+            Ok(())
+        }
+
+        async fn remove_volume_owner_helpers(&self) -> Result<(), ExecutorError> {
+            *self.left_helper.lock().expect("left helper") = None;
+            Ok(())
         }
 
         async fn volume_blocked_for_erase(&self, name: &str) -> Result<bool, ExecutorError> {
@@ -13851,11 +14258,11 @@ mod tests {
         assert_eq!(
             found,
             vec![
-                // `create_checked`, which every path goes through.
+                // `create_checked`, which every started container goes through, and the two creates
+                // of the image user lookup (never started: network none, nothing of the image runs).
                 (engine.clone(), "create_container", 3),
-                // The probe, and `start`. The image user lookup creates two containers that are
-                // never started (network none, nothing of the image runs), so it adds creates only.
-                (engine, "start_container", 2),
+                // The probe, `start`, and the volume owner helper.
+                (engine, "start_container", 3),
             ]
         );
     }
@@ -14731,6 +15138,281 @@ mod tests {
         assert!(check_tenant_network(&ipv6, tenant(1)).is_err());
     }
 
+    /// Runs a shell script in a container, as `user` or else as the image's own user.
+    async fn run_script(
+        docker: &Docker,
+        container: &str,
+        user: Option<&str>,
+        script: &str,
+    ) -> (Option<i64>, String) {
+        let exec = docker
+            .create_exec(
+                container,
+                bollard::exec::CreateExecOptions {
+                    cmd: Some(vec!["sh".to_string(), "-c".to_string(), script.to_string()]),
+                    user: user.map(str::to_string),
+                    attach_stdout: Some(true),
+                    attach_stderr: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create exec");
+        let mut collected = String::new();
+        if let bollard::exec::StartExecResults::Attached { mut output, .. } =
+            docker.start_exec(&exec.id, None).await.expect("start exec")
+        {
+            while let Some(chunk) = output.next().await {
+                collected.push_str(&chunk.expect("exec output chunk").to_string());
+            }
+        }
+        let code = docker
+            .inspect_exec(&exec.id)
+            .await
+            .expect("inspect exec")
+            .exit_code;
+        (code, collected)
+    }
+
+    /// The owner rows need an image that runs as a named, non-root user, and a Docker that enforces
+    /// the disk quota. CI names both; locally these rows are skipped by their `#[ignore]`.
+    fn owner_test_images() -> (String, String) {
+        (
+            std::env::var("OPENINFRA_TEST_QUOTA_IMAGE").expect("OPENINFRA_TEST_QUOTA_IMAGE"),
+            std::env::var("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE")
+                .expect("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE"),
+        )
+    }
+
+    /// A volume's owner is the image's own user, checked from inside the container as that user.
+    const OWNED_BY_IMAGE_USER: &str = r#"test "$(stat -c %u /data)" = "$(id -u)""#;
+
+    /// ADR-034 §2 (owner change): a non-root image owns the new volume it is given, so its own
+    /// user writes its data, and the quota still stops that user at the volume's limit.
+    #[tokio::test]
+    #[ignore = "real Docker: CI's real-Docker step runs it with its images named"]
+    async fn docker_integration_a_non_root_image_owns_its_new_volume() {
+        let (image, probe_image) = owner_test_images();
+        let directory = tempfile::tempdir().expect("directory");
+        let state = Arc::new(LocalState::open(directory.path()).expect("state"));
+        let settings = ExecutorSettings {
+            max_workloads: 1,
+            max_cpu_cores: 1.0,
+            max_memory_mb: 256,
+            max_container_disk_mb: 16,
+            max_volume_disk_mb: 16,
+            isolation_probe_image: probe_image,
+            ..Default::default()
+        };
+        let executor = DockerExecutor::connect(state, settings)
+            .await
+            .expect("connect Docker");
+        let docker = Docker::connect_with_local_defaults().expect("Docker client");
+        let mut request = volume_request("/data");
+        request.image = image;
+        request.limits = Some(ResourceLimits {
+            cpu_cores: 0.5,
+            memory_mb: 192,
+            egress_mbps: 0,
+            gpu_count: 0,
+        });
+        let container_id = executor.deploy(request.clone()).await.expect("deploy");
+
+        let (code, output) = run_script(&docker, &container_id, None, OWNED_BY_IMAGE_USER).await;
+        assert_eq!(
+            code,
+            Some(0),
+            "the volume is not the image's user's: {output}"
+        );
+        let (code, output) = run_script(
+            &docker,
+            &container_id,
+            None,
+            "dd if=/dev/zero of=/data/blob bs=1M count=1 2>&1",
+        )
+        .await;
+        assert_eq!(
+            code,
+            Some(0),
+            "1 MiB in /data as the image's user: {output}"
+        );
+        let (code, output) = run_script(
+            &docker,
+            &container_id,
+            None,
+            "dd if=/dev/zero of=/data/blob bs=1M count=64 2>&1",
+        )
+        .await;
+        assert_ne!(code, Some(0), "64 MiB in /data was not refused: {output}");
+        assert!(
+            output.contains("No space left on device") || output.contains("Disk quota exceeded"),
+            "64 MiB in /data was refused for another reason: {output}"
+        );
+
+        Executor::stop(&executor, &request.workload_id)
+            .await
+            .expect("stop");
+        Executor::delete_volume(&executor, &request.volumes[0].volume_id)
+            .await
+            .expect("delete volume");
+    }
+
+    /// A volume left by a crash (made, marked pending, never given an owner, no container yet) is given
+    /// to the image's user by the next deploy, before its container starts.
+    #[tokio::test]
+    #[ignore = "real Docker: CI's real-Docker step runs it with its images named"]
+    async fn docker_integration_a_pending_volume_is_given_to_the_image_user_after_a_crash() {
+        let (image, probe_image) = owner_test_images();
+        let directory = tempfile::tempdir().expect("directory");
+        let state = Arc::new(LocalState::open(directory.path()).expect("state"));
+        let settings = ExecutorSettings {
+            max_workloads: 1,
+            max_cpu_cores: 1.0,
+            max_memory_mb: 256,
+            max_container_disk_mb: 16,
+            max_volume_disk_mb: 16,
+            isolation_probe_image: probe_image,
+            ..Default::default()
+        };
+        let executor = DockerExecutor::connect(state.clone(), settings)
+            .await
+            .expect("connect Docker");
+        let docker = Docker::connect_with_local_defaults().expect("Docker client");
+        let mut request = volume_request("/data");
+        request.image = image;
+        request.limits = Some(ResourceLimits {
+            cpu_cores: 0.5,
+            memory_mb: 192,
+            egress_mbps: 0,
+            gpu_count: 0,
+        });
+        let volume = agent_core::local_state::docker_volume_name(&request.volumes[0].volume_id);
+        // The crash: the volume exists and belongs to root, and the mark for its owner was written.
+        docker
+            .create_volume(bollard::volume::CreateVolumeOptions {
+                name: volume.clone(),
+                driver: "local".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("create the volume");
+        state
+            .mark_volume_owner_pending(&volume)
+            .expect("mark the volume");
+        // The helper that the crash left still names the volume.
+        docker
+            .create_container(
+                Some(CreateContainerOptions {
+                    name: format!("{VOLUME_OWNER_HELPER_NAME}{}", Uuid::new_v4()),
+                    platform: None,
+                }),
+                Config {
+                    image: Some(request.image.clone()),
+                    labels: Some(HashMap::from([(
+                        "openinfra.helper".to_string(),
+                        "volume-owner".to_string(),
+                    )])),
+                    host_config: Some(HostConfig {
+                        mounts: Some(vec![bollard::models::Mount {
+                            target: Some(VOLUME_OWNER_MOUNT.to_string()),
+                            source: Some(volume.clone()),
+                            typ: Some(bollard::models::MountTypeEnum::VOLUME),
+                            volume_options: Some(bollard::models::MountVolumeOptions {
+                                no_copy: Some(true),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create the helper");
+
+        let container_id = executor.deploy(request.clone()).await.expect("deploy");
+        let (code, output) = run_script(&docker, &container_id, None, OWNED_BY_IMAGE_USER).await;
+        assert_eq!(
+            code,
+            Some(0),
+            "the pending volume was not given to the image's user: {output}"
+        );
+        assert!(
+            !state
+                .volume_owner_is_pending(&volume)
+                .expect("read the mark"),
+            "the mark is cleared once the owner is set"
+        );
+
+        Executor::stop(&executor, &request.workload_id)
+            .await
+            .expect("stop");
+        Executor::delete_volume(&executor, &request.volumes[0].volume_id)
+            .await
+            .expect("delete volume");
+    }
+
+    /// A volume that already exists and has no mark (kept, or restored) keeps the owner it has.
+    #[tokio::test]
+    #[ignore = "real Docker: CI's real-Docker step runs it with its images named"]
+    async fn docker_integration_a_volume_without_a_pending_mark_keeps_its_owner() {
+        let (image, probe_image) = owner_test_images();
+        let directory = tempfile::tempdir().expect("directory");
+        let state = Arc::new(LocalState::open(directory.path()).expect("state"));
+        let settings = ExecutorSettings {
+            max_workloads: 1,
+            max_cpu_cores: 1.0,
+            max_memory_mb: 256,
+            max_container_disk_mb: 16,
+            max_volume_disk_mb: 16,
+            isolation_probe_image: probe_image,
+            ..Default::default()
+        };
+        let executor = DockerExecutor::connect(state, settings)
+            .await
+            .expect("connect Docker");
+        let docker = Docker::connect_with_local_defaults().expect("Docker client");
+        let mut request = volume_request("/data");
+        request.image = image;
+        request.limits = Some(ResourceLimits {
+            cpu_cores: 0.5,
+            memory_mb: 192,
+            egress_mbps: 0,
+            gpu_count: 0,
+        });
+        let volume = agent_core::local_state::docker_volume_name(&request.volumes[0].volume_id);
+        docker
+            .create_volume(bollard::volume::CreateVolumeOptions {
+                name: volume.clone(),
+                driver: "local".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("create the volume");
+
+        let container_id = executor.deploy(request.clone()).await.expect("deploy");
+        let (code, output) = run_script(
+            &docker,
+            &container_id,
+            None,
+            r#"test "$(stat -c %u /data)" = 0"#,
+        )
+        .await;
+        assert_eq!(
+            code,
+            Some(0),
+            "a volume without a mark was changed: {output}"
+        );
+
+        Executor::stop(&executor, &request.workload_id)
+            .await
+            .expect("stop");
+        Executor::delete_volume(&executor, &request.volumes[0].volume_id)
+            .await
+            .expect("delete volume");
+    }
+
     fn volume_request(mount_path: &str) -> DeployRequest {
         DeployRequest {
             volumes: vec![agent_api::proto::VolumeAttachment {
@@ -14768,6 +15450,152 @@ mod tests {
             .expect("stop");
         executor.deploy(first.clone()).await.expect("retry");
         assert_eq!(phase(&executor, &first.workload_id), WorkloadPhase::Running);
+    }
+
+    #[test]
+    fn three_proofs_in_a_row_stop_the_workloads() {
+        let mut count = 0;
+        let mut stops = Vec::new();
+        for _ in 0..3 {
+            let (next, stop) = next_proof_count(count, IsolationCheck::Gone);
+            count = next;
+            stops.push(stop);
+        }
+        assert_eq!(
+            stops,
+            vec![false, false, true],
+            "the third proof stops them"
+        );
+    }
+
+    #[test]
+    fn two_proofs_then_a_good_check_do_not_stop_them() {
+        let mut count = 0;
+        for check in [
+            IsolationCheck::Gone,
+            IsolationCheck::Gone,
+            IsolationCheck::Held,
+            IsolationCheck::Gone,
+            IsolationCheck::Gone,
+        ] {
+            let (next, stop) = next_proof_count(count, check);
+            count = next;
+            assert!(!stop, "a held check starts the count again");
+        }
+    }
+
+    #[test]
+    fn only_the_hosts_own_answer_is_a_proof() {
+        let failed = |error| classify_isolation(&Err(anyhow::Error::new(error)));
+        assert_eq!(failed(ExecutorError::PolicyGone), IsolationCheck::Gone);
+        assert_eq!(classify_isolation(&Ok(())), IsolationCheck::Held);
+        // What a probe that was too slow, killed, or never ran says.
+        let silent = failed(ExecutorError::Engine("(probe exit 1)".to_string()));
+        assert_eq!(silent, IsolationCheck::NoAnswer);
+        let mut count = 0;
+        for _ in 0..10 {
+            let (next, stop) = next_proof_count(count, silent);
+            count = next;
+            assert!(!stop, "no answer is not a proof");
+        }
+        assert_eq!(count, 0);
+    }
+
+    /// The real script, with a `nc` and an `ip` that answer what each case would.
+    /// As BusyBox's, this `nc` keeps a refusal to itself unless `-v` is there twice.
+    #[test]
+    fn the_probe_tells_a_host_that_answers_from_a_silent_one() {
+        let unreachable = "nc: x: Host is unreachable";
+        for (host, beyond, exit) in [
+            (unreachable, unreachable, 0),
+            (
+                "nc: 10.0.0.1 (10.0.0.1:9): Connection refused",
+                unreachable,
+                4,
+            ),
+            ("10.0.0.1 (10.0.0.1:9) open", unreachable, 4),
+            (
+                "nc: 10.0.0.1 (10.0.0.1:9): Connection timed out",
+                unreachable,
+                1,
+            ),
+            ("", unreachable, 1),
+            (unreachable, "nc: x: Connection refused", 1),
+            (unreachable, "nc: x: Connection timed out", 1),
+        ] {
+            let script = format!(
+                "ip() {{ echo 'default via 10.0.0.1 dev eth0'; }}; \
+                 nc() {{ case \"$5\" in 10.0.0.1) said='{host}' ;; *) said='{beyond}' ;; esac; \
+                 case \"$2 $said\" in '-v '*|*' open'|*timed*|*unreachable*) echo \"$said\" ;; esac; }}; {}",
+                isolation::probe_script()
+            );
+            let status = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .status()
+                .expect("sh");
+            assert_eq!(status.code(), Some(exit), "{host} / {beyond}");
+        }
+    }
+
+    #[tokio::test]
+    async fn workloads_stopped_for_lost_isolation_start_again_once_it_is_back() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 2);
+        let request = request(Uuid::new_v4(), Uuid::new_v4());
+        let workload_id = request.workload_id.clone();
+        executor.deploy(request).await.expect("deploy");
+        let before = executor.state.workload(&workload_id).expect("record");
+        let container = before.container_id.clone().expect("container");
+        let consumer = [7; 32];
+        executor
+            .state
+            .set_verified_deploy(&workload_id, &container, verified())
+            .expect("verified deploy");
+        let mut record = executor.state.workload(&workload_id).expect("record");
+        record.tenant = Some(consumer);
+        executor.state.store_workload(&record).expect("tenant");
+
+        // Nothing would start this one again: it is not stopped.
+        let other = self::request(Uuid::new_v4(), Uuid::new_v4());
+        let other_id = other.workload_id.clone();
+        executor.deploy(other).await.expect("deploy");
+
+        set(&engine.fail_isolation, true);
+        executor.stop_for_lost_isolation().await.expect("stop");
+        assert_eq!(
+            executor.state.workload(&other_id).expect("record").phase,
+            WorkloadPhase::Running
+        );
+        let stopped = executor.state.workload(&workload_id).expect("record");
+        assert_eq!(stopped.phase, WorkloadPhase::Failed);
+        assert_eq!(stopped.container_id, Some(container.clone()), "it is kept");
+        assert!(stopped.verified_deploy.is_some(), "it may start again");
+        assert!(!engine.inspect(&container).await.expect("inspect").running);
+        // The container ended well, as nginx does when it is asked to stop.
+        engine
+            .clean_exits
+            .lock()
+            .expect("lock")
+            .insert(container.clone());
+
+        executor
+            .restart_kept(&workload_id, consumer)
+            .await
+            .expect_err("nothing starts while the policy is gone");
+        set(&engine.fail_isolation, false);
+        assert!(executor
+            .restart_kept(&workload_id, consumer)
+            .await
+            .expect("restart"));
+        assert_eq!(
+            executor.state.workload(&workload_id).expect("record").phase,
+            WorkloadPhase::Running
+        );
+        assert!(!executor
+            .state
+            .is_isolation_stop(&workload_id)
+            .expect("mark"));
     }
 
     /// ADR-079: a host that does not enforce the network policy runs nothing.
@@ -17569,6 +18397,60 @@ mod tests {
     // not just `BollardEngine::create` in isolation, so this proves the
     // full `deployment()` -> `ContainerSpec.volume_mounts` ->
     // `WorkloadRecord.volume_mounts` path, not only one half of it.
+    #[tokio::test]
+    async fn only_a_new_volume_is_given_to_the_image_user() {
+        let owner = volume_owner::VolumeOwner { uid: 101, gid: 7 };
+        // (exists already, marked by a crash, helper left by the crash, image's user) -> given
+        for (exists, marked, helper, user, given) in [
+            (false, false, false, "101:7", true),
+            (true, false, false, "101:7", false),
+            (true, true, false, "101:7", true),
+            (true, true, true, "101:7", true),
+            (false, false, false, "", false),
+            (false, false, false, "0", false),
+            // The fake engine cannot read a name: the deploy goes on.
+            (false, false, false, "node.js", false),
+        ] {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            *engine.image_user.lock().expect("image user") = user.to_string();
+            let request = volume_request("/data");
+            let volume = docker_volume_name(&request.volumes[0].volume_id);
+            let executor = executor(engine.clone(), directory.path(), 1);
+            if exists {
+                engine
+                    .volumes
+                    .lock()
+                    .expect("volumes")
+                    .insert(volume.clone());
+            }
+            if marked {
+                executor
+                    .state
+                    .mark_volume_owner_pending(&volume)
+                    .expect("mark");
+            }
+            if helper {
+                *engine.left_helper.lock().expect("left helper") = Some(volume.clone());
+            }
+            executor.deploy(request).await.expect("deploy");
+            let expected = if given {
+                vec![(volume.clone(), owner)]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(
+                *engine.owners_given.lock().expect("owners"),
+                expected,
+                "{exists} {marked} {helper} {user:?}"
+            );
+            assert!(!executor
+                .state
+                .volume_owner_is_pending(&volume)
+                .expect("read the mark"));
+        }
+    }
+
     #[tokio::test]
     async fn deploy_creates_and_mounts_an_attached_volume() {
         let directory = tempfile::tempdir().expect("directory");
@@ -22714,6 +23596,228 @@ mod tests {
         assert!(third.ram_mb_seconds > 0, "no memory measured");
     }
 
+    /// The `docker` command line, for what the Agent's own API does not answer (a stopped container's data).
+    fn docker_cli(args: &[&str]) -> std::process::Output {
+        std::process::Command::new("docker")
+            .args(args)
+            .output()
+            .expect("run docker")
+    }
+
+    /// What the default gateway answers to the probe's own connection, as the probe script asks: the same
+    /// command, run from a container on the workload network. Printed only when a proof fails, so the row shows
+    /// whether the host refused, timed out or was unreachable. It changes neither the probe nor the proof rule.
+    fn gateway_answer(probe_image: &str) -> String {
+        let script = format!(
+            "gw=$(ip route | awk '/^default/{{print $3; exit}}'); nc -v -v -w 3 \"$gw\" {} </dev/null 2>&1; echo \"exit=$?\"",
+            isolation::PROBE_PORT
+        );
+        let out = docker_cli(&[
+            "run",
+            "--rm",
+            "--network",
+            WORKLOAD_NETWORK_NAME,
+            probe_image,
+            "sh",
+            "-c",
+            &script,
+        ]);
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    }
+
+    /// One round as the watch loop takes it: a check, then the count that decides whether the stop is reached.
+    /// Panics if the stop would be reached while the policy holds.
+    async fn watch_round(real: &DockerExecutor, proofs: u32, round: u32) -> u32 {
+        let check = classify_isolation(&real.check_isolation_while_running().await);
+        assert_ne!(
+            check,
+            IsolationCheck::Gone,
+            "round {round}: the policy holds, so there is no proof"
+        );
+        let (next, stop) = next_proof_count(proofs, check);
+        assert!(
+            !stop,
+            "round {round}: the stop would be reached while the policy holds"
+        );
+        next
+    }
+
+    /// The Docker daemon, a real one, with a deployed workload on the policy and its data written to it.
+    /// Returns the executor, the workload and its container.
+    async fn deployed_on_the_real_daemon(image: String) -> (DockerExecutor, String, String) {
+        let directory = tempfile::tempdir().expect("directory").keep();
+        // The runner's Docker has no XFS pquota, so it cannot enforce the disk quota: as in the egress row,
+        // the row runs with the development waiver.
+        let settings = ExecutorSettings {
+            max_workloads: 1,
+            allow_unenforced_disk_quota_dev: true,
+            ..Default::default()
+        };
+        let real = DockerExecutor::connect(open_local_state(&directory), settings)
+            .await
+            .expect("connect Docker");
+        let mut deploy = request(Uuid::new_v4(), Uuid::new_v4());
+        deploy.image = image;
+        let workload_id = deploy.workload_id.clone();
+        real.deploy(deploy).await.expect("deploy on the policy");
+        let record = real.state.workload(&workload_id).expect("record");
+        let container = record.container_id.clone().expect("container");
+        real.state
+            .set_verified_deploy(&workload_id, &container, verified())
+            .expect("verified deploy");
+        let mut record = real.state.workload(&workload_id).expect("record");
+        record.tenant = Some([7; 32]);
+        real.state.store_workload(&record).expect("tenant");
+        let written = docker_cli(&["exec", &container, "sh", "-c", "echo kept > /tmp/marker"]);
+        assert!(written.status.success(), "write the data: {written:?}");
+        (real, workload_id, container)
+    }
+
+    /// Whether the container's data is still there, read from the stopped container too.
+    fn data_is_kept(container: &str) -> bool {
+        let copied = docker_cli(&["cp", &format!("{container}:/tmp/marker"), "-"]);
+        copied.status.success() && String::from_utf8_lossy(&copied.stdout).contains("kept")
+    }
+
+    /// Whether the container runs, as Docker says.
+    fn runs(container: &str) -> bool {
+        let state = docker_cli(&["inspect", "-f", "{{.State.Running}}", container]);
+        String::from_utf8_lossy(&state.stdout).trim() == "true"
+    }
+
+    /// ADR-079 amendment 3 on the real daemon. The policy is taken away and three checks prove it: the running
+    /// workload stops with its data kept. Nothing starts while the policy is gone; once it is loaded again the
+    /// workload starts again with its data. Needs OPENINFRA_TEST_DOCKER_IMAGE (a digest) and the policy loaded.
+    #[tokio::test]
+    async fn docker_integration_lost_isolation_stops_keeps_data_and_starts_again() {
+        let Ok(image) = std::env::var("OPENINFRA_TEST_DOCKER_IMAGE") else {
+            return;
+        };
+        let (real, workload_id, container) = deployed_on_the_real_daemon(image).await;
+        let consumer = [7; 32];
+        let nft = |args: &[&str]| {
+            std::process::Command::new("nft")
+                .args(args)
+                .status()
+                .expect("run nft")
+        };
+        assert!(runs(&container));
+
+        assert!(nft(&["delete", "table", "inet", isolation::TABLE_NAME]).success());
+        let mut proofs = 0;
+        for round in 1..=PROOFS_TO_STOP {
+            let result = real.check_isolation_while_running().await;
+            let check = classify_isolation(&result);
+            if check != IsolationCheck::Gone {
+                println!("probe round {round}: {result:?}");
+                println!(
+                    "gateway round {round}: {}",
+                    gateway_answer(&agent_core::default_isolation_probe_image())
+                );
+            }
+            assert_eq!(
+                check,
+                IsolationCheck::Gone,
+                "round {round}: a removed policy is a proof"
+            );
+            let (next, stop) = next_proof_count(proofs, check);
+            proofs = next;
+            assert_eq!(stop, round == PROOFS_TO_STOP, "round {round}");
+        }
+        real.stop_for_lost_isolation()
+            .await
+            .expect("stop after three proofs");
+
+        let stopped = real.state.workload(&workload_id).expect("record");
+        assert_eq!(stopped.phase, WorkloadPhase::Failed);
+        assert!(!runs(&container), "the container must be stopped");
+        assert!(data_is_kept(&container), "the data must be kept");
+
+        real.restart_kept(&workload_id, consumer)
+            .await
+            .expect_err("nothing starts while the policy is gone");
+        assert!(!runs(&container));
+
+        let policy = tempfile::NamedTempFile::new().expect("file");
+        std::fs::write(policy.path(), isolation::ruleset(&[], &[])).expect("write");
+        assert!(nft(&["-f", policy.path().to_str().expect("path")]).success());
+        assert!(real
+            .restart_kept(&workload_id, consumer)
+            .await
+            .expect("restart once the policy is back"));
+        assert_eq!(
+            real.state.workload(&workload_id).expect("record").phase,
+            WorkloadPhase::Running
+        );
+        assert!(runs(&container), "the container must run again");
+        assert!(data_is_kept(&container), "the data must still be there");
+
+        let _ = docker_cli(&["rm", "-f", &container]);
+        println!("lost: stopped after three proofs with data kept, started again with its data");
+    }
+
+    /// A Docker daemon restart while the policy holds stops nothing: the Agent does not stop a workload because
+    /// Docker restarted. Needs OPENINFRA_TEST_DOCKER_IMAGE and the policy loaded, and root to restart Docker.
+    #[tokio::test]
+    async fn docker_integration_a_docker_restart_while_isolation_holds_stops_nothing() {
+        let Ok(image) = std::env::var("OPENINFRA_TEST_DOCKER_IMAGE") else {
+            return;
+        };
+        let (real, workload_id, container) = deployed_on_the_real_daemon(image).await;
+
+        // Two rounds before the restart and two after it, each the step the watch loop takes.
+        let mut proofs = 0;
+        for round in 1..=2 {
+            proofs = watch_round(&real, proofs, round).await;
+        }
+        let restart = std::process::Command::new("systemctl")
+            .args(["restart", "docker"])
+            .status()
+            .expect("run systemctl");
+        assert!(restart.success(), "restart Docker");
+        let mut answered = false;
+        for _ in 0..60 {
+            if docker_cli(&["info"]).status.success() {
+                answered = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        assert!(answered, "Docker did not answer after its restart");
+        for round in 3..=4 {
+            proofs = watch_round(&real, proofs, round).await;
+        }
+        assert_eq!(proofs, 0, "held checks never count as proofs");
+
+        // The stop was never reached: the record is not failed and not marked as stopped for isolation.
+        let record = real.state.workload(&workload_id).expect("record");
+        assert_ne!(
+            record.phase,
+            WorkloadPhase::Failed,
+            "nothing stopped the workload"
+        );
+        assert!(!real.state.is_isolation_stop(&workload_id).expect("mark"));
+
+        // Docker has no restart policy for workloads, so the restart may have ended the container. Docker starts
+        // it again here, with its data; the Agent did not stop it.
+        if !runs(&container) {
+            let started = docker_cli(&["start", &container]);
+            assert!(
+                started.status.success(),
+                "start the container again: {started:?}"
+            );
+        }
+        assert!(runs(&container), "the container runs at the end");
+        assert!(data_is_kept(&container), "its data is kept");
+
+        let _ = docker_cli(&["rm", "-f", &container]);
+        println!("restart: a Docker restart while isolation holds stopped nothing");
+    }
+
     /// a record's secrets are wiped when its lease ends, not only on an explicit stop. The
     /// lease-end sweep reaches a database's record the same way as a workload's, so this covers
     /// the database's wipe too.
@@ -23578,10 +24682,14 @@ mod tests {
                 .expect("run nft")
         };
         let _ = nft(&["delete", "table", "inet", isolation::TABLE_NAME]);
-        engine
+        let error = engine
             .verify_isolation()
             .await
             .expect_err("no policy: the probe must fail");
+        assert!(
+            matches!(error, ExecutorError::PolicyGone),
+            "the host answered: {error}"
+        );
 
         let policy = tempfile::NamedTempFile::new().expect("file");
         fs::write(policy.path(), isolation::ruleset(&[], &[])).expect("write");

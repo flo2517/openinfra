@@ -289,6 +289,10 @@ func run(args []string) error {
 		if *workloadID == "" || *saltHex == "" {
 			return errors.New("--logs needs --workload-id and --salt-hex: the record of the submit holds them, so a rerun is the same request")
 		}
+		// The id names the record's file, which is written before the order is.
+		if err := tenantclient.ValidateWorkloadID(*workloadID); err != nil {
+			return fmt.Errorf("--workload-id: %w", err)
+		}
 		if err := logsMailboxCheck(*mailboxesRaw, *allowHTTPMailboxes); err != nil {
 			return err
 		}

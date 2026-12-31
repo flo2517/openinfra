@@ -137,3 +137,15 @@ func TestDoTResolverAnswersOverTLS(t *testing.T) {
 		t.Fatal("a resolver with an untrusted certificate answered")
 	}
 }
+
+// A server failure or a refusal says nothing about the name: never "no CNAME".
+func TestAFailedCNAMEAnswerIsSilence(t *testing.T) {
+	for rcode, want := range map[byte]bool{0: true, 3: true, 2: false, 5: false} {
+		resolver := Secure{Send: func(_ context.Context, query []byte) ([]byte, error) {
+			return answerTo(query, typeCNAME, nil, true, rcode), nil
+		}}
+		if cname, answered := resolver.IsCNAME(context.Background(), "shop.example.com"); cname || answered != want {
+			t.Fatalf("rcode %d: cname %v, answered %v, want answered %v", rcode, cname, answered, want)
+		}
+	}
+}

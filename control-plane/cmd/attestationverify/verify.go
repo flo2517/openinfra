@@ -21,8 +21,10 @@ type Report struct {
 type SubjectReport struct {
 	SubjectID string
 	Entries   int
-	LeaseID   uint64
-	Anchor    [32]byte
+	// LastSequence is the last event the export holds.
+	LastSequence uint64
+	LeaseID      uint64
+	Anchor       [32]byte
 }
 
 // verifyExport checks a provider's exported attestation chains offline. It
@@ -35,6 +37,9 @@ func verifyExport(envelopes []*sharedv1.EventEnvelope, providerID string, pinned
 	report := Report{ProviderID: providerID}
 	if providerID == "" {
 		return report, errors.New("provider id is required")
+	}
+	if len(envelopes) == 0 {
+		return report, errors.New("the export holds no event: nothing was verified")
 	}
 	bySubject := map[string][]eventlog.Entry{}
 	for i, envelope := range envelopes {
@@ -83,8 +88,11 @@ func verifyExport(envelopes []*sharedv1.EventEnvelope, providerID string, pinned
 		report.Subjects = append(report.Subjects, SubjectReport{
 			SubjectID: subject,
 			Entries:   len(entries),
-			LeaseID:   last.ChainAnchor.LeaseID,
-			Anchor:    last.ChainAnchor.BlockHash,
+
+			LastSequence: last.Sequence,
+
+			LeaseID: last.ChainAnchor.LeaseID,
+			Anchor:  last.ChainAnchor.BlockHash,
 		})
 	}
 	return report, nil

@@ -104,7 +104,7 @@ func TestBindPortSetsDeviceIDAndUnbindClearsIt(t *testing.T) {
 		"port": map[string]any{"network_id": networkID, "subnet_id": subnetID},
 	})
 	portID := portBody["port"].(map[string]any)["id"].(string)
-	workloadID := insertOpenWorkload(t, ctx, server.pool, "provider-bind-1", projectID, "RUNNING", 0, 0)
+	workloadID := insertOpenWorkload(t, ctx, server.pool, "provider-bind-1", projectID, "LEASED", 0, 0)
 
 	status, body := doJSON(t, server.handler, "PUT", "/v2.0/ports/"+portID, token, map[string]any{
 		"port": map[string]any{"device_id": workloadID},
@@ -140,7 +140,7 @@ func TestBindPortRejectsASecondPortForAWorkloadAlreadyBoundElsewhere(t *testing.
 		"port": map[string]any{"network_id": networkID, "subnet_id": subnetID},
 	})
 	secondPortID := secondPortBody["port"].(map[string]any)["id"].(string)
-	workloadID := insertOpenWorkload(t, ctx, server.pool, "provider-bind-2", projectID, "RUNNING", 0, 0)
+	workloadID := insertOpenWorkload(t, ctx, server.pool, "provider-bind-2", projectID, "LEASED", 0, 0)
 
 	status, _ := doJSON(t, server.handler, "PUT", "/v2.0/ports/"+firstPortID, token, map[string]any{
 		"port": map[string]any{"device_id": workloadID},
@@ -179,7 +179,7 @@ func TestBindPortRejectsAWorkloadOwnedByAnotherProject(t *testing.T) {
 
 	// Project B's own workload -- project A must never be able to bind
 	// its port to this.
-	victimWorkloadID := insertOpenWorkload(t, ctx, server.pool, "provider-hijack-victim", projectB, "RUNNING", 0, 0)
+	victimWorkloadID := insertOpenWorkload(t, ctx, server.pool, "provider-hijack-victim", projectB, "LEASED", 0, 0)
 
 	status, body := doJSON(t, server.handler, "PUT", "/v2.0/ports/"+portID, tokenA, map[string]any{
 		"port": map[string]any{"device_id": victimWorkloadID},
@@ -221,7 +221,7 @@ func TestDeletePortFailsWhileBoundAndSucceedsAfterUnbind(t *testing.T) {
 		"port": map[string]any{"network_id": networkID, "subnet_id": subnetID},
 	})
 	portID := portBody["port"].(map[string]any)["id"].(string)
-	workloadID := insertOpenWorkload(t, ctx, server.pool, "provider-bind-3", projectID, "RUNNING", 0, 0)
+	workloadID := insertOpenWorkload(t, ctx, server.pool, "provider-bind-3", projectID, "LEASED", 0, 0)
 	doJSON(t, server.handler, "PUT", "/v2.0/ports/"+portID, token, map[string]any{"port": map[string]any{"device_id": workloadID}})
 
 	status, _ := doJSON(t, server.handler, "DELETE", "/v2.0/ports/"+portID, token, nil)

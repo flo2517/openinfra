@@ -5716,6 +5716,13 @@ async fn attempt_renewal(
         .as_ref()
         .map(|timestamp| timestamp.seconds)
         .ok_or_else(|| anyhow::anyhow!("renewed certificate response has no expiry"))?;
+    // As at the join: a certificate this Agent could not use never replaces the one that works.
+    pki::check_leaf_identity(
+        &response.certificate_pem,
+        &new_keypair.public_key_raw,
+        &provider_id,
+    )
+    .context("the renewed certificate is not this Agent's: nothing was stored")?;
     state.store_leaf_certificate_of(
         config.control_plane.sole_portal(),
         &LeafCertificate {

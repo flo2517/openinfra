@@ -61,6 +61,16 @@
 #          is proven by a full matrix run (tests/e2e/run.sh runs 00/10/20/30/
 #          40/50 unchanged against the rewired stack), reported as such.
 #
+#   row 6  a stop completes the lease on chain -- the Control Plane is the
+#          consumer of the leases it schedules, so it must end them. Read from
+#          finalized storage, never from the Control Plane's own record:
+#            6a  the workload is stopped while it runs: the worker completes
+#                the lease as part of the stop;
+#            6b  the workload has already failed when its tenant stops it: the
+#                lease janitor completes the lease. The chain is paused during
+#                the janitor's first try, which fails, and a later sweep must
+#                complete it.
+#
 # Fixture note (why the Compose provider-agent is stopped here): the suite
 # must control WHICH provider receives the lease, because the restart row
 # needs the deploy to land on an Agent this suite owns and can kill. The
@@ -94,6 +104,7 @@ export E2E_REPO_ROOT="$repo_root"
 require_stack_up postgres redis blockchain-node control-plane docker-socket-proxy provider-agent
 ensure_shared_binaries
 ensure_chainverify_tool
+go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/tenantctl" ./cmd/tenantctl
 
 test_dir="$(mktemp -d)"
 register_cleanup "rm -rf \"$test_dir\""
@@ -346,6 +357,12 @@ wait_until 90 1 "container $container_id removed after stop" \
   || fail "container $container_id still present after StopWorkload reported STOPPED"
 log "stop passed through the verify-mode Agent (exempt from chain checks, as designed)"
 
+# --- row 6a: the stop completed the lease on chain ---------------------------
+wait_until_reporting 60 3 "lease $lease_id of the stopped workload to be Completed on chain" -- \
+  lease_state_is "$lease_id" Completed \
+  || fail "the Control Plane reports workload $workload_id STOPPED, but its lease $lease_id is not Completed on the finalized chain"
+log "row 6a: the stop completed lease $lease_id on chain (finalized read)"
+
 # --- row 1b: a real lease of ANOTHER provider, pushed to this Agent ----------
 # Agent B: a second disposable verify Agent with its own identity (its own
 # on-chain account). The lease from the run above names agent A's account;
@@ -458,9 +475,47 @@ container_count_c="$(docker ps -a --filter "name=openinfra-${workload_id_c}" --f
   || fail "expected exactly 1 container for workload $workload_id_c (push+pull deployed once), found $container_count_c"
 log "row 3: push+pull deployed EXACTLY ONCE -- container $container_id_c RUNNING on $cp_provider_id_c, workload RUNNING in the Control Plane's view, watcher converged on lease $lease_id_c"
 
-# Best-effort teardown of this row's workload (the row's assertions are done;
-# cleanup removes the container regardless).
-OPENINFRA_API_KEY="$api_key" "$E2E_BIN_DIR/workloadctl" stop "$workload_id_c" >/dev/null 2>&1 || true
+# --- row 6b: the janitor completes the lease of a failed workload ------------
+# The container is removed, not killed: a pull-mode Agent starts a killed one
+# again. The Agent then reports the workload lost and it ends FAILED, which
+# keeps its lease until the tenant asks for the stop.
+docker rm -f "$container_id_c" >/dev/null || fail "could not remove container $container_id_c"
+wait_until 120 3 "workload $workload_id_c to be FAILED after its container was removed" \
+  workload_state_is "$workload_id_c" FAILED \
+  || fail "workload $workload_id_c is $(workload_state "$workload_id_c"), expected FAILED after its container was removed"
+state_before_stop="$(lease_state_on_chain "$lease_id_c")" || fail "cannot read lease $lease_id_c from the chain"
+[[ "$state_before_stop" == "Active" ]] \
+  || fail "lease $lease_id_c is $state_before_stop before the tenant's stop, expected Active: row 6b would prove nothing"
+
+chain_container="$(service_container_id blockchain-node)"
+register_cleanup "docker unpause $chain_container >/dev/null 2>&1 || true"
+docker pause "$chain_container" >/dev/null
+OPENINFRA_API_KEY="$api_key" "$E2E_BIN_DIR/workloadctl" stop "$workload_id_c" >/dev/null \
+  || fail "the tenant's stop of failed workload $workload_id_c was refused while the chain was paused"
+# A sweep reads the least recently checked lease first. This one goes first, so
+# that leases left by earlier suites, each waiting 45 s for the paused chain,
+# do not prolong the pause.
+psql_exec "UPDATE workloads SET lease_checked_at=NULL WHERE workload_id='$workload_id_c';" >/dev/null
+
+# janitor_logged <message> <text> -- the Control Plane logged <message> with
+# <text> for this workload.
+janitor_logged() {
+  docker logs "$cp_container" 2>&1 | grep -F "$1" | grep -F "$workload_id_c" | grep -F "$2" >/dev/null
+}
+wait_until 240 3 "the janitor's first try on lease $lease_id_c to fail" \
+  janitor_logged "on-chain lease release failed" "$lease_id_c" \
+  || fail "the lease janitor never reported a failed try on lease $lease_id_c while the chain was paused"
+docker unpause "$chain_container" >/dev/null
+wait_service_healthy blockchain-node 60 || fail "blockchain-node did not become healthy again after the pause"
+log "row 6b: the janitor's first try on lease $lease_id_c failed while the chain was paused; the chain runs again"
+
+wait_until_reporting 300 5 "the janitor to complete lease $lease_id_c on chain" -- \
+  lease_state_is "$lease_id_c" Completed \
+  || fail "the lease janitor did not complete lease $lease_id_c on the finalized chain within 300 s after its first try failed"
+wait_until 60 3 "the janitor to record the end of lease $lease_id_c" \
+  janitor_logged "on-chain lease handled" "outcome=ended" \
+  || fail "lease $lease_id_c is Completed on chain, but the janitor never logged that it ended it"
+log "row 6b: a later sweep completed lease $lease_id_c on chain (finalized read)"
 
 # --- the row-by-row report (ADR-043 §2) --------------------------------------
 echo
@@ -469,6 +524,7 @@ echo "row 1  forged/unfinalized lease refused:            PASS -- lease_provider
 echo "row 2  push-without-lease refused:                  PASS -- lease_absent, named check, FAILED_PRECONDITION (lease_id=$forged_lease_id)"
 echo "row 3  push+pull deployed once:                     PASS -- pull-mode Agent C watched the finalized lease (watcher convergence logged for lease $lease_id_c), the verified push deployed it, ONE deployment: container $container_id_c RUNNING on $cp_provider_id_c, workload RUNNING, exactly 1 container at the Docker layer. The pull path dispatched nothing itself: the spec-delivery channel is #229-gated (ADR-044 §4's named boundary) -- until it lands, the verified push remains the deploy trigger and the watcher's job is discovery + dedupe + fail-closed abandon"
 echo "row 4  restart resumes from chain state:            PASS -- literal SIGKILL between local RUNNING and the confirmation (marker 0 at kill, chain-read), restart, rescan resumed, confirmation landed EXACTLY ONCE (block $confirmation_block, stability-checked)"
+echo "row 6  a stop completes the lease on chain:         PASS -- 6a: lease $lease_id Completed with the stop of a running workload; 6b: lease $lease_id_c, whose workload had failed, Completed by the lease janitor after its first try failed (finalized reads)"
 echo "row 5  off-mode equivalence (00/10/20/40/50 unchanged): STRUCTURAL -- this suite modifies no existing suite; the dev-stack wiring is opt-in/default-off (chain_mode off until enable-agent-chain-verify.sh). Proven by a full matrix run (tests/e2e/run.sh), not self-provable from inside this suite."
 echo
-echo "E2E agent-chain-verify suite PASSED (Phase A rows + Phase B row 3; reported row by row per ADR-043 §2)"
+echo "E2E agent-chain-verify suite PASSED (Phase A rows + Phase B row 3 + row 6; reported row by row per ADR-043 §2)"
