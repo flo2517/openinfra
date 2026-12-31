@@ -2058,10 +2058,17 @@ impl LocalState {
         }
     }
 
-    /// The account a workload is held for, when it is known.
+    /// The account a workload is held for, when it is known. A damaged one is not known: the workload's
+    /// event entries then wait in their own place, and hold no other workload's.
     pub fn workload_account(&self, workload_id: &str) -> Result<Option<[u8; 32]>, LocalStateError> {
         match self.workload(workload_id) {
-            Ok(record) => self.record_account(&record),
+            Ok(record) => match self.record_account(&record) {
+                Err(LocalStateError::CorruptAccount(what)) => {
+                    tracing::warn!(workload = %workload_id, what, "a workload record has a damaged account");
+                    Ok(None)
+                }
+                account => account,
+            },
             Err(LocalStateError::WorkloadNotFound(_)) => Ok(None),
             Err(error) => Err(error),
         }
@@ -4544,6 +4551,26 @@ mod event_head_tests {
         old.phase = WorkloadPhase::Stopped;
         state.store_workload(&old).unwrap();
         assert_eq!(end(&state), Some(1_500));
+    }
+
+    #[test]
+    fn a_damaged_account_names_nobody_and_hides_no_other_workload() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = LocalState::open(directory.path()).unwrap();
+        for (workload, lease) in [("damaged", "7"), ("whole", "8")] {
+            state.reserve_workload(&leased(workload, lease), 8).unwrap();
+        }
+        let key = state.lease_key(b"7").unwrap();
+        state.lease_consumers.insert(key, &[1u8; 5][..]).unwrap();
+        state.note_lease_consumer("8", [3; 32]).unwrap();
+
+        assert_eq!(state.workload_account("damaged").unwrap(), None);
+        assert_eq!(state.workload_account("whole").unwrap(), Some([3; 32]));
+        assert_eq!(
+            state.workload_ids_of([3; 32]).unwrap(),
+            ["whole".to_string()].into()
+        );
+        assert!(state.workload_ids_of([0; 32]).unwrap().is_empty());
     }
 
     fn leased(workload_id: &str, lease_id: &str) -> WorkloadRecord {
