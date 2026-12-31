@@ -5,13 +5,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/pkg/tenantclient"
 )
 
@@ -165,7 +170,10 @@ func (f *rotationFakeChain) PresentKey(_ context.Context, account [32]byte) ([32
 
 func (f *rotationFakeChain) FreeBalance(context.Context, [32]byte) (uint64, error) { return 500, nil }
 
-func (f *rotationFakeChain) Rotate(_ context.Context, oldSeed, newSeed []byte) error {
+func (f *rotationFakeChain) Rotate(_ context.Context, genesis [32]byte, oldSeed, newSeed []byte) error {
+	if genesis != f.genesis {
+		return errors.New("the rotation names another chain")
+	}
 	signer, err := tenantclient.AccountFromSeed(oldSeed)
 	if err != nil {
 		return err
@@ -555,5 +563,41 @@ func TestMissingRecordAsksTheChainWhenThereIsNoMarker(t *testing.T) {
 	notRotated := func() (bool, error) { return false, nil }
 	if err := requireRecordAfterRotation(wallet, recPath, false, notRotated); err != nil {
 		t.Fatalf("a key the chain says was not rotated in is an ordinary first read: %v", err)
+	}
+}
+
+// The live rotation signs only for the genesis it is given: a node that names another chain at the signing gets nothing.
+func TestLiveRotationSignsOnlyForTheCheckedChain(t *testing.T) {
+	checked, other := [32]byte{1}, [32]byte{2}
+	var sent atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		var result any
+		switch req.Method {
+		case "state_getStorage": // no key was rotated here
+		case "state_getRuntimeVersion":
+			result = map[string]any{"specVersion": tenantclient.SupportedSpecVersion, "transactionVersion": tenantclient.SupportedTransactionVersion}
+		case "chain_getHeader":
+			result = map[string]any{"number": "0x10", "parentHash": hex.EncodeToString(other[:])}
+		case "author_submitExtrinsic":
+			sent.Add(1)
+			result = "0x" + hex.EncodeToString(other[:])
+		default:
+			result = "0x" + hex.EncodeToString(other[:])
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+	}))
+	defer srv.Close()
+	rpc, err := blockchainbridge.NewRPCClient(srv.URL, http.DefaultClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = liveRotationChain{rpc: rpc}.Rotate(context.Background(), checked, bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32))
+	if !errors.Is(err, blockchainbridge.ErrOtherChain) || sent.Load() != 0 {
+		t.Fatalf("err = %v, sent = %d", err, sent.Load())
 	}
 }
