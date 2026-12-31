@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,6 +44,9 @@ type PersistentStore interface {
 	// CHAIN decided (ADR-038 §7, issue #50): the provider and lease id come
 	// from pallet-scheduling's finalized decision, so there is no off-chain
 	// capacity check.
+	// MarkChainOrderSent records that the order is about to be sent to the
+	// chain, so that its lease is looked for if the workload ends first.
+	MarkChainOrderSent(context.Context, workloadapi.Workload) error
 	AssignOnChainLease(ctx context.Context, item workloadapi.Workload, providerID string, leaseID uint64, resourceHash [32]byte) error
 	// MarkLeased's blockHash is the finalized block at which
 	// EnsureLeaseCreated observed this lease on-chain (Created, or already
@@ -527,7 +529,7 @@ func (w *Worker) processItem(ctx context.Context, item workloadapi.Workload) err
 		}
 		// An Agent chooses this text. One of an unusual form is retried here,
 		// so it is never written to a row that would refuse it.
-		if !containerIDPattern.MatchString(containerID) {
+		if !workloadapi.ValidContainerID(containerID) {
 			return w.retry(ctx, item, "AGENT_RESPONSE_INVALID", errors.New("agent returned a container id of an invalid form"))
 		}
 		// ADR-045 Amendment 2 / AGENTS.md ("never report RUNNING before
@@ -584,8 +586,8 @@ func (w *Worker) processItem(ctx context.Context, item workloadapi.Workload) err
 		return w.store.MarkRunning(ctx, item, containerID)
 	case "STOPPING":
 		// Stopped before a lease was recorded: nothing was dispatched to an
-		// Agent, and there is no lease or capacity reservation to release
-		// from this row.
+		// Agent. If an order was already sent to the chain, the store keeps the
+		// row open and the lease janitor gives back the lease that order gets.
 		if item.LeaseID == "" {
 			return w.store.MarkStoppedWithoutLease(ctx, item)
 		}
@@ -1112,9 +1114,6 @@ type recordedOutcome struct{ cause error }
 
 func (e recordedOutcome) Error() string { return e.cause.Error() }
 func (e recordedOutcome) Unwrap() error { return e.cause }
-
-// containerIDPattern is the form of a container id the Agent may return.
-var containerIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
 
 // logTextLimit is the most characters of an error text one log line carries.
 const logTextLimit = 512
