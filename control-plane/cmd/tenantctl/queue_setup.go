@@ -87,14 +87,22 @@ func runQueueSetup(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	owner := client.Account()
-	id := tenantclient.QueueIDFromNonce(owner, nonce)
-	queueID := id[:]
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	if _, err := resolveSigningGenesis(ctx, client, *walletPath, *genesisOpts, os.Stderr); err != nil {
 		return err
 	}
+	// After a change of key the wallet acts for the account that owns the queue (ADR-045 Amendment 12).
+	if err := client.ActForItsAccount(ctx); err != nil {
+		return err
+	}
+	owner := client.Account()
+	inForce, err := client.KeyInForce(ctx, owner)
+	if err != nil {
+		return fmt.Errorf("the account's key in force cannot be read; not signing: %w", err)
+	}
+	id := tenantclient.QueueIDFromNonce(owner, nonce)
+	queueID := id[:]
 	if *version == 0 {
 		rec, err := chainQueueRecord(*chainRPC, *trustRPC, owner, queueID)
 		if err != nil {
@@ -129,6 +137,9 @@ func runQueueSetup(args []string, out io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("--policy-file: %w", err)
 	}
+	if policy.Owner != owner {
+		return errors.New("--policy-file names an owner other than this wallet's account")
+	}
 	ck, err := loadWalletComposite(*walletPath)
 	if err != nil {
 		return err
@@ -143,20 +154,28 @@ func runQueueSetup(args []string, out io.Writer) error {
 		if err != nil {
 			return fmt.Errorf("--out holds a bundle that does not parse: %w", err)
 		}
-		if err := prev.Verify(); err != nil {
+		if prev.Policy.Owner != owner {
+			return errors.New("--out holds a bundle of another owner: refusing to replace it")
+		}
+		// The owner's earlier bundle may be signed by a key replaced since. It is only compared with here, never
+		// trusted: it must be whole under the key it names, and it is signed again unless that key is in force.
+		var prevKey [32]byte
+		copy(prevKey[:], prev.OwnerKey)
+		if err := prev.Verify(prevKey); err != nil {
 			return fmt.Errorf("--out holds a bundle that does not verify: %w", err)
 		}
+		same := sameBundleContent(prev, queueID, policy, replicaSet)
 		switch {
 		case prev.Version > v:
 			return fmt.Errorf("--out holds version %d, newer than %d; refusing the older policy", prev.Version, v)
-		case prev.Version == v && sameBundleContent(prev, queueID, policy, replicaSet):
+		case prev.Version == v && same && prevKey == inForce.Present:
 			fmt.Fprintf(out, "already set: queue %s version %d is in %s\n", hex.EncodeToString(queueID), v, *outPath)
 			return nil
-		case prev.Version == v:
+		case prev.Version == v && !same:
 			return fmt.Errorf("--out already holds version %d with a different policy; a change needs a new version", v)
 		}
 	}
-	bundle, err := queueregistry.NewBundle(ck, nonce, v, policy, replicaSet)
+	bundle, err := queueregistry.NewBundle(ck, inForce.Present, nonce, v, policy, replicaSet)
 	if err != nil {
 		return err
 	}

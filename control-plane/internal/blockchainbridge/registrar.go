@@ -631,6 +631,9 @@ var ErrLeaseNumberTaken = errors.New("the lease id is held by another account")
 // another resource hash than the workload's: it is not that workload's lease.
 var ErrLeaseOfAnotherWorkload = errors.New("the lease under this id is another workload's")
 
+// ErrLeaseAbsent reports that the lease is not in finalized storage at all.
+var ErrLeaseAbsent = errors.New("the lease is not in finalized storage")
+
 type Registrar struct {
 	rpc        *RPCClient
 	privateKey ed25519.PrivateKey
@@ -694,7 +697,7 @@ func (r *Registrar) EnsureLeaseCompleted(ctx context.Context, leaseID uint64, re
 		return FinalizedLease{}, err
 	}
 	if !found {
-		return FinalizedLease{}, fmt.Errorf("lease %d does not exist in finalized storage", leaseID)
+		return FinalizedLease{}, fmt.Errorf("lease %d does not exist in finalized storage: %w", leaseID, ErrLeaseAbsent)
 	}
 	if lease.Consumer != r.Account() {
 		return FinalizedLease{}, fmt.Errorf("lease %d is not owned by the bridge account", leaseID)

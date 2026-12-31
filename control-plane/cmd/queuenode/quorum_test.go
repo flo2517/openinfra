@@ -266,7 +266,7 @@ func newFive(t *testing.T, producerVersion uint32, far int) *fiveEnv {
 	var qid32 [32]byte
 	copy(qid32[:], queueID[:])
 	commitment := tenantclient.QueueCommitment(queueID[:], owner, replicaSet, policyHash)
-	bundle, err := queueregistry.NewBundle(ownerKey, nonce, 1, policy, replicaSet)
+	bundle, err := queueregistry.NewBundle(ownerKey, [32]byte(ownerKey.PublicKey()[:32]), nonce, 1, policy, replicaSet)
 	if err != nil {
 		t.Fatal(err)
 	}

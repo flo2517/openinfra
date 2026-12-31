@@ -56,8 +56,8 @@ func scanVolume(row pgx.Row) (Volume, error) {
 //
 // The committed-usage read below deliberately reproduces
 // internal/projects.PostgresRepository.CommittedUsage's exact query
-// (referencing the same exported projects.OpenWorkloadStates, rather
-// than a second hand-copied list) instead of calling that method: doing
+// (referencing the same exported projects.HoldsQuotaSQL and
+// projects.OpenWorkloadStates, rather than a second hand-copied rule) instead of calling that method: doing
 // so would need a second connection from the pool alongside the one this
 // transaction's FOR UPDATE already holds -- fine in isolation, but under
 // a small connection pool with many concurrent callers for the same
@@ -91,7 +91,7 @@ func (r *PostgresRepository) CreateVolume(ctx context.Context, volume Volume) (V
 			SELECT COALESCE(SUM(w.reserved_storage_gb), 0)
 				+ (SELECT COALESCE(SUM(size_gb), 0) FROM cinder_volumes WHERE project_id = $1 AND deleted_at IS NULL)
 			FROM workloads w
-			WHERE w.project_id = $1 AND w.state = ANY($2)`,
+			WHERE w.project_id = $1 AND `+projects.HoldsQuotaSQL,
 			volume.ProjectID, projects.OpenWorkloadStates,
 		).Scan(&committedStorageGB); err != nil {
 			return Volume{}, err

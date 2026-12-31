@@ -103,7 +103,17 @@ func runKeystoreMigrate(args []string) error {
 	copy(seed, blob)
 	zeroBytes(blob)
 	defer zeroBytes(seed)
-	if err := sealAndWrite(seed, *walletPath, true); err != nil {
+	// One passphrase seals the wallet and the ML-DSA seed beside it: a sealed wallet
+	// refuses an unsealed seed file, so the seed must not be left plaintext.
+	pass, err := promptNewPassphrase()
+	if err != nil {
+		return err
+	}
+	defer zeroBytes(pass)
+	if err := migrateMLDSASeed(mldsaSeedPath(*walletPath), pass); err != nil {
+		return err
+	}
+	if err := sealWithPassphrase(seed, *walletPath, pass, true); err != nil {
 		return err
 	}
 	printAccountNotice(seed, *walletPath)
@@ -119,6 +129,11 @@ func sealAndWrite(seed []byte, dest string, replace bool) error {
 		return err
 	}
 	defer zeroBytes(pass)
+	return sealWithPassphrase(seed, dest, pass, replace)
+}
+
+// sealWithPassphrase is sealAndWrite with the passphrase already given.
+func sealWithPassphrase(seed []byte, dest string, pass []byte, replace bool) error {
 	blob, err := tenantkeystore.Seal(seed, pass)
 	if err != nil {
 		return err
