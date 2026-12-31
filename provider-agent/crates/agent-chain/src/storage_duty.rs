@@ -291,8 +291,8 @@ fn accounts(value: &[u8]) -> Result<Vec<[u8; 32]>, ChainError> {
 }
 
 /// The committee of `node` in `round`, with each member's current key and
-/// service address. A member that recorded no address is left out: it cannot
-/// be reached.
+/// service address. A member that recorded no address, or one that is not
+/// text, is left out: it cannot be reached, and the others still can.
 pub async fn members<V: ChainVerifier + ?Sized>(
     chain: &V,
     node: &[u8; 32],
@@ -318,10 +318,18 @@ pub async fn members<V: ChainVerifier + ?Sized>(
         let Some(value) = chain.read_storage_finalized(&key).await? else {
             continue;
         };
+        let Ok(address) = service_address(&value) else {
+            tracing::warn!(
+                validator = %hex::encode(account),
+                round,
+                "a storage validator's recorded address is not readable; it is left out of this round"
+            );
+            continue;
+        };
         out.push(Member {
             account,
             key: crate::rotation::present_key(chain, &account).await?,
-            address: service_address(&value)?,
+            address,
         });
     }
     Ok(out)
@@ -346,6 +354,30 @@ fn service_address(value: &[u8]) -> Result<String, ChainError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One validator with an address that is not text does not take the others out of the round.
+    #[tokio::test]
+    async fn a_member_with_an_unreadable_address_is_left_out() {
+        let chain = crate::testutil::TestChain::new();
+        {
+            let mut storage = chain.storage.lock().expect("the storage");
+            storage.insert(
+                round_key("RoundValidators", 3),
+                [&[2 << 2][..], &[1; 32], &[2; 32]].concat(),
+            );
+            let address = |account: u8| {
+                map_storage_key("NetworkValidator", "ServiceAddresses", &[account; 32])
+            };
+            storage.insert(address(1), vec![2 << 2, 0xff, 0xfe]);
+            storage.insert(address(2), [&[4 << 2][..], b"a:80"].concat());
+        }
+        let found = members(&chain, &[9; 32], 3).await.expect("the committee");
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            (found[0].account, found[0].address.as_str()),
+            ([2; 32], "a:80")
+        );
+    }
 
     // The vector of pallet-storage's the_challenge_draw_is_the_documented_hash.
     #[test]
