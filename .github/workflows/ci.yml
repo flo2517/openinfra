@@ -461,6 +461,7 @@ jobs:
         # Built as this user, run as root.
         run: |
           set -euo pipefail
+          sudo apt-get install -y -qq conntrack
           docker pull -q alpine:3.20
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' \
             cargo test --locked -p agent-executor --lib \
