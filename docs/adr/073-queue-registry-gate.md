@@ -138,3 +138,38 @@ owners and cannot be claimed by another owner's bundle.
 
 Amendment 2's owner keying and Amendment 1's hashes and vectors do not change. A queue created before this amendment is not supported:
 no queue exists yet on a real network, so no migration is needed.
+
+## Amendment 4: a deposit for each queue record (2026-12-30)
+
+Status: Accepted, 2026-12-30, by the coordinator under the repository owner's delegation. In force from runtime version 50.
+It answers the question the Decision left open ("no deposit in this gate") with the rule of ADR-046 §3: state that stays in storage needs a refundable deposit.
+
+1. **The deposit.** `register` holds 10 units from the owner's free balance, under a hold reason of the pallet's own. It is the
+   amount the other deposits of ADR-046 §3 start from (an order, an encryption key, a member of a private network). Without the
+   balance the call is refused (`InsufficientFreeBalance`). `update_commitment` and `retire` hold nothing more.
+2. **Getting it back.** A new call, `remove` (index 3), is for the owner of a retired queue. It deletes the record, gives the deposit back
+   and frees one of the owner's 64 places. An active queue is refused (`NotRetired`): it has to be retired first.
+3. **What stays readable.** R-Q2 kept a retired record for good. It now stays until its owner removes it, and the events
+   `Registered`, `CommitmentUpdated` and `Retired` remain in the blocks. An auditor that needs the record itself reads it at an
+   older block, from a node that keeps old states.
+4. **The nodes.** Nothing changes: an unknown queue already ends an admission exactly as a retired one does (Amendment 1).
+5. **Queues registered before.** They hold no deposit, and removing one gives nothing back. Nobody is charged by the upgrade.
+6. **Cost of filling the registry.** One owner can lock 640 units at most, and each further record needs another account and 10 more units
+   for as long as the record is there. Today it costs the transaction fee once.
+7. **A key change.** The deposit is held on the owner's account, which a key change does not move (ADR-049 Amendment 6). The new key
+   signs `remove` for that account, and the deposit comes back to it.
+8. **A version number never comes back.** Senders keep the node keys they accepted for each version of a queue, and refuse a
+   version older than the one they last sent at. Nodes keep a queue's files under its id. So the same id, registered again at
+   version 1, could be taken for the list of nodes and readers it had before, and a sender of a later version would refuse it for
+   good. The pallet keeps one number for the whole registry, the highest version of any record removed, and `register` starts one
+   above it. Until a first removal every queue still starts at version 1. An id registered again is then the same queue under a new
+   version, and its senders are asked to accept the nodes as after any other change. No mark is kept for each removed id: that
+   would be storage without a deposit again.
+9. **The runtime version.** One runtime version of its own, with a new `transaction_version` for the new call. `tenantctl queue create` shows,
+   before it signs, that 10 units are held and when they come back, and `tenantctl queue remove` sends the new call.
+
+Tests required: the deposit is held, and refused without the balance; `remove` gives back exactly what was held, frees the place, and is
+refused to anyone but the owner and on an active queue; the same id can be registered again after it, at a version above every one it
+had, also when a removed queue of another owner had a higher one; a record without a deposit is removed and gives nothing; an owner that changed its key gets the deposit back; the node ends an admission when the record is gone.
+
+The amount is a runtime constant: a later version can change it, and `remove` then still gives back what was held.

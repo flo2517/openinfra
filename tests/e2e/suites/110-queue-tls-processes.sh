@@ -56,6 +56,10 @@ go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/tenantctl" ./cmd/tenantc
 go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/queuenode" ./cmd/queuenode
 go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/mailbox" ./cmd/mailbox
 tenantctl="$E2E_BIN_DIR/tenantctl"
+# A consumer key is sealed under a passphrase (tenantctl queue consumer-key): every
+# command that opens one reads that passphrase as one line on stdin. Suite-only value.
+consumer_pass="e2e-consumer-passphrase"
+tenantctl_open() { printf '%s\n' "$consumer_pass" | "$tenantctl" "$@"; }
 queuenode="$E2E_BIN_DIR/queuenode"
 
 work="$(mktemp -d)"
@@ -220,7 +224,7 @@ producer_pub="$work/producer.pub"
 echo "$producer_pub_hex" >"$producer_pub"
 consumer_key="$work/consumer.pub"
 consumer_private="$work/consumer.key"
-"$tenantctl" queue consumer-key --out "$consumer_private" >"$consumer_key" \
+printf '%s\n%s\n' "$consumer_pass" "$consumer_pass" | "$tenantctl" queue consumer-key --out "$consumer_private" >"$consumer_key" \
   || fail "tenantctl queue consumer-key failed"
 [[ -s "$consumer_key" ]] || fail "the consumer key was not printed"
 
@@ -293,7 +297,7 @@ grep -q "confirmed by 5 of 5" <<<"$send_out" || fail "send was not confirmed by 
 row send "PASS: one send confirmed by 5 of 5"
 
 # Row: receive and ack, from this machine only (loopback replicas).
-recv_out="$("$tenantctl" queue receive --wallet "$tenant_seed" --genesis-hex "$genesis_hex" --producer-hex "$producer_short" \
+recv_out="$(tenantctl_open queue receive --wallet "$tenant_seed" --genesis-hex "$genesis_hex" --producer-hex "$producer_short" \
   --bundle "$work/bundle.json" --chain-rpc "$chain" --replicas-file "$work/replicas.json" \
   --queue-id-hex "$queue_id" --consumer-private-file "$consumer_private" --producer-pub-file "$producer_pub" 2>"$work/receive.err")" \
   || fail "receive failed: $recv_out $(grep -v 'plaintext seed' "$work/receive.err" || true)"
@@ -411,7 +415,7 @@ drain_as() { # label wallet private-file expected-text: read until the expected 
   local label="$1" wallet="$2" priv="$3" want="$4" i out text seq hash
   local skipped=0
   for i in $(seq 1 80); do
-    out="$("$tenantctl" queue receive --wallet "$wallet" --genesis-hex "$genesis_hex" --producer-hex "$producer_short" \
+    out="$(tenantctl_open queue receive --wallet "$wallet" --genesis-hex "$genesis_hex" --producer-hex "$producer_short" \
       --bundle "$BUNDLE_CUR" --chain-rpc "$chain" --replicas-file "$work/replicas.json" \
       --queue-id-hex "$queue_id" --consumer-private-file "$priv" --producer-pub-file "$producer_pub" 2>"$work/$label.err" || true)"
     if grep -q '"sequence"' <<<"$out"; then
@@ -430,7 +434,7 @@ drain_as() { # label wallet private-file expected-text: read until the expected 
     seq="$(sed -n 's/.*--skip-unopened --sequence \([0-9]*\) --entry-hash \([0-9a-f]*\).*/\1/p' "$work/$label.err" | tail -1)"
     hash="$(sed -n 's/.*--skip-unopened --sequence \([0-9]*\) --entry-hash \([0-9a-f]*\).*/\2/p' "$work/$label.err" | tail -1)"
     [[ -n "$seq" && -n "$hash" ]] || fail "$label: receive neither opened nor named an unopened entry: $(cat "$work/$label.err")"
-    "$tenantctl" queue ack --wallet "$wallet" --genesis-hex "$genesis_hex" --producer-hex "$producer_short" \
+    tenantctl_open queue ack --wallet "$wallet" --genesis-hex "$genesis_hex" --producer-hex "$producer_short" \
       --bundle "$BUNDLE_CUR" --chain-rpc "$chain" --replicas-file "$work/replicas.json" \
       --queue-id-hex "$queue_id" --sequence "$seq" --entry-hash "$hash" --skip-unopened \
       --consumer-private-file "$priv" --producer-pub-file "$producer_pub" >"$work/$label-skip.out" 2>&1 \
@@ -443,8 +447,8 @@ drain_as() { # label wallet private-file expected-text: read until the expected 
 
 # Setup: reader B and a probe key that no reader holds.
 head -c 32 /dev/urandom >"$work/readerb.key" && chmod 600 "$work/readerb.key"
-"$tenantctl" queue consumer-key --out "$work/readerb-private.key" >"$work/readerb.pub" || fail "reader B consumer key failed"
-"$tenantctl" queue consumer-key --out "$work/probe-private.key" >"$work/probe.pub" || fail "probe consumer key failed"
+printf '%s\n%s\n' "$consumer_pass" "$consumer_pass" | "$tenantctl" queue consumer-key --out "$work/readerb-private.key" >"$work/readerb.pub" || fail "reader B consumer key failed"
+printf '%s\n%s\n' "$consumer_pass" "$consumer_pass" | "$tenantctl" queue consumer-key --out "$work/probe-private.key" >"$work/probe.pub" || fail "probe consumer key failed"
 probe_pub="$work/probe.pub"
 readerb_account="$("$tenantctl" account --wallet "$work/readerb.key")" || fail "reader B account failed"
 [[ "$readerb_account" =~ ^[0-9a-f]{64}$ ]] || fail "reader B account is not 64 hex: '$readerb_account'"
@@ -501,7 +505,7 @@ out="$("$tenantctl" queue send --wallet "$tenant_seed" --genesis-hex "$genesis_h
   --consumer-key-file "$work/readerb.pub" --deadline-block 5000 --replicas-file "$work/replicas.json" \
   --bundle-file "$work/bundle-c.json" --chain "$chain" --payload-file "$work/payload-b.txt" 2>&1)" || true
 grep -Eq "confirmed by [3-5] of 5" <<<"$out" || fail "send to removed reader B's key was not confirmed at the quorum: $out"
-if "$tenantctl" queue receive --wallet "$work/readerb.key" --genesis-hex "$genesis_hex" --producer-hex "$producer_short" \
+if tenantctl_open queue receive --wallet "$work/readerb.key" --genesis-hex "$genesis_hex" --producer-hex "$producer_short" \
      --bundle "$work/bundle-c.json" --chain-rpc "$chain" --replicas-file "$work/replicas.json" \
      --queue-id-hex "$queue_id" --consumer-private-file "$work/readerb-private.key" --producer-pub-file "$producer_pub" \
      >"$work/refused-b.out" 2>"$work/refused-b.err"; then
@@ -531,7 +535,7 @@ chmod 600 "$work/tenant2.key" "$work/tenant3.key"
 # Row: the reader drains what is waiting with the old key, and acknowledges each entry, before the rotation.
 drained=0
 for i in 1 2 3 4 5; do
-  runc "drain-recv-$i" "$tenantctl" queue receive --wallet "$tenant_seed" --genesis-hex "$genesis_hex" --producer-hex "$producer_short" \
+  runc "drain-recv-$i" tenantctl_open queue receive --wallet "$tenant_seed" --genesis-hex "$genesis_hex" --producer-hex "$producer_short" \
     --bundle "$work/bundle.json" --chain-rpc "$chain" --replicas-file "$work/replicas.json" \
     --queue-id-hex "$queue_id" --consumer-private-file "$consumer_private" --producer-pub-file "$producer_pub"
   seq_d="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read())["sequence"])' <"$work/drain-recv-$i.out" 2>/dev/null || true)"
@@ -558,7 +562,7 @@ rotate_key rot1 "$tenant_seed" "$work/tenant2.key"
 if grep -q "^rotated:" "$work/rot1.out"; then report ok rotate1 "the tenant rotated its key once"; else report fail rotate1 "first rotation did not finalize: $(shown rot1)"; fi
 
 # Row: the reader's record moves with the rotation (QG231), so the new key reads the NEXT message, opened, and acks it.
-runc new-recv "$tenantctl" queue receive --wallet "$work/tenant2.key" --genesis-hex "$genesis_hex" --producer-hex "$producer_short" \
+runc new-recv tenantctl_open queue receive --wallet "$work/tenant2.key" --genesis-hex "$genesis_hex" --producer-hex "$producer_short" \
   --bundle "$work/bundle.json" --chain-rpc "$chain" --replicas-file "$work/replicas.json" \
   --queue-id-hex "$queue_id" --consumer-private-file "$consumer_private" --producer-pub-file "$producer_pub"
 new_text="$(python3 -c 'import json,sys,base64; print(base64.b64decode(json.loads(sys.stdin.read())["plaintext_base64"]).decode())' <"$work/new-recv.out" 2>/dev/null || true)"
@@ -572,7 +576,7 @@ if [[ -n "$new_seq" ]]; then
 fi
 
 # Row: the old wallet file, after the rotation, is refused by the nodes (their check is under the key in force).
-runc old-recv "$tenantctl" queue receive --wallet "$tenant_seed" --genesis-hex "$genesis_hex" --producer-hex "$producer_short" \
+runc old-recv tenantctl_open queue receive --wallet "$tenant_seed" --genesis-hex "$genesis_hex" --producer-hex "$producer_short" \
   --bundle "$work/bundle.json" --chain-rpc "$chain" --replicas-file "$work/replicas.json" \
   --queue-id-hex "$queue_id" --consumer-private-file "$consumer_private" --producer-pub-file "$producer_pub"
 if [[ "$(cat "$work/old-recv.rc")" != 0 ]] && ! grep -q '"sequence"' "$work/old-recv.out"; then report ok old-key-no-read "the old wallet reads nothing after the rotation: $(shown old-recv)"; else report fail old-key-no-read "the old wallet read after the rotation: $(shown old-recv)"; fi

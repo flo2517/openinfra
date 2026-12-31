@@ -8561,3 +8561,141 @@ async fn real_path_erase_refuses_while_a_container_runs_on_the_volume() {
     engine.stop(&inst.container_id).await.unwrap();
     engine.remove(&inst.container_id).await.unwrap();
 }
+
+mod unowned_volumes {
+    use super::*;
+    use crate::volumes::{end_unowned, list_unowned};
+    use agent_core::local_state::{
+        database_volume_name, LocalState, VolumeRetention, WorkloadPhase, WorkloadRecord,
+    };
+
+    const NOTED: &str = "pgdb-6f1d2c3e-0000-4000-8000-0000000000aa";
+    const OTHER: &str = "pgdb-6f1d2c3e-0000-4000-8000-0000000000bb";
+
+    fn state() -> LocalState {
+        let path = std::env::temp_dir().join(format!("pgdb-unowned-{}", uuid::Uuid::new_v4()));
+        LocalState::open(path).unwrap()
+    }
+
+    fn record(workload_id: &str, phase: WorkloadPhase) -> WorkloadRecord {
+        WorkloadRecord {
+            chain: None,
+            tenant: None,
+            tenant_network: false,
+            volume_uuid: None,
+            tenant_key: None,
+            gpu_devices: Vec::new(),
+            workload_id: workload_id.to_string(),
+            lease_id: "1".to_string(),
+            image: "example:tag".to_string(),
+            spec_hash: [1; 32],
+            container_id: None,
+            vm_handle: None,
+            runtime: Default::default(),
+            phase,
+            egress_mbps: 0,
+            rate_limited: false,
+            lease_end: None,
+            first_lease_end: None,
+            volume_mounts: Vec::new(),
+            security_group_rules: None,
+            security_groups_applied: false,
+            verified_deploy: None,
+        }
+    }
+
+    /// The noted database's record, brought to `phase`.
+    fn reserved(state: &LocalState, phase: WorkloadPhase) {
+        state
+            .reserve_workload(&record(NOTED, WorkloadPhase::Starting), 4)
+            .unwrap();
+        state.store_workload(&record(NOTED, phase)).unwrap();
+    }
+
+    fn names(state: &LocalState) -> Vec<String> {
+        list_unowned(state)
+            .unwrap()
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect()
+    }
+
+    fn engine_with(ids: &[&str]) -> FakeEngine {
+        let engine = FakeEngine::default();
+        *engine.volumes.lock().unwrap() = ids.iter().map(|id| database_volume_name(id)).collect();
+        engine
+    }
+
+    #[test]
+    fn a_noted_volume_is_listed_once_its_database_has_ended() {
+        for (phase, listed) in [
+            (WorkloadPhase::Running, false),
+            (WorkloadPhase::Starting, false),
+            (WorkloadPhase::Fenced, false),
+            (WorkloadPhase::Stopping, false),
+            (WorkloadPhase::Stopped, true),
+            (WorkloadPhase::Failed, true),
+            (WorkloadPhase::Lost, true),
+            (WorkloadPhase::Retained, true),
+        ] {
+            let state = state();
+            state.note_unowned_database_volume(NOTED).unwrap();
+            reserved(&state, phase);
+            assert_eq!(!names(&state).is_empty(), listed, "{phase:?}");
+        }
+        let state = state();
+        state.note_unowned_database_volume(NOTED).unwrap();
+        assert_eq!(names(&state), [database_volume_name(NOTED)], "no record");
+        state
+            .begin_volume_retention(
+                NOTED,
+                &VolumeRetention {
+                    tenant: [7; 32],
+                    volume_name: database_volume_name(NOTED),
+                    retained_until: Some(1),
+                    volume_bytes: 1,
+                    chain_period_secs: 0,
+                    chain_until: None,
+                },
+            )
+            .unwrap();
+        assert!(names(&state).is_empty(), "a retention entry owns it");
+    }
+
+    #[tokio::test]
+    async fn only_the_named_volume_goes_and_its_note_with_it() {
+        let state = state();
+        let engine = engine_with(&[NOTED, OTHER]);
+        state.note_unowned_database_volume(NOTED).unwrap();
+        reserved(&state, WorkloadPhase::Retained);
+        let (name, other) = (database_volume_name(NOTED), database_volume_name(OTHER));
+
+        assert!(end_unowned(&engine, &state, &name, &other).await.is_err());
+        // Docker holds it, and this Agent never noted it: another Agent's, or a lost record's.
+        assert!(end_unowned(&engine, &state, &other, &other).await.is_err());
+        assert!(engine.removed.lock().unwrap().is_empty());
+
+        // A wipe that is refused keeps the note, so the command can be run again.
+        engine.refused_wipes.lock().unwrap().push(name.clone());
+        assert!(end_unowned(&engine, &state, &name, &name).await.is_err());
+        assert_eq!(names(&state), std::slice::from_ref(&name));
+        engine.refused_wipes.lock().unwrap().clear();
+
+        end_unowned(&engine, &state, &name, &name).await.unwrap();
+        assert_eq!(*engine.removed.lock().unwrap(), std::slice::from_ref(&name));
+        assert_eq!(*engine.volumes.lock().unwrap(), [other]);
+        assert!(state.unowned_database_volumes().unwrap().is_empty());
+        assert!(end_unowned(&engine, &state, &name, &name).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_volume_without_the_agents_label_is_kept() {
+        let state = state();
+        let engine = engine_with(&[]);
+        state.note_unowned_database_volume(NOTED).unwrap();
+        let name = database_volume_name(NOTED);
+        assert!(end_unowned(&engine, &state, &name, &name).await.is_err());
+        assert!(engine.removed.lock().unwrap().is_empty());
+        assert_eq!(names(&state), [name]);
+    }
+}

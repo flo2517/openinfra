@@ -234,23 +234,78 @@ impl Ed25519IdentityManager {
             return Ok(());
         }
         keys.push(*key);
-        let mut text = String::new();
-        for key in &keys {
-            text.push_str(&hex::encode(key));
-            text.push('\n');
+        write_history(&self.history_path(), &keys)
+    }
+
+    /// The composite public keys this identity held before its current one. They are public data: the logs
+    /// stored before a rotation verify under them only (ADR-045 Amendment 9 §4).
+    fn composite_history_path(&self) -> PathBuf {
+        with_suffix(&self.key_path, ".composite.history")
+    }
+
+    /// The composite public keys held before the current one, oldest first, each once. A line that does not
+    /// parse is skipped, as in [`Self::retired_keys`].
+    pub fn retired_composite_keys(&self) -> Result<Vec<Vec<u8>>, IdentityError> {
+        let text = match std::fs::read_to_string(self.composite_history_path()) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(_) => return Err(IdentityError::KeyGenFailure),
+        };
+        let size = ParamSet::Composite65.public_key_size();
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        for line in text.lines() {
+            match hex::decode(line.trim()) {
+                Ok(key) if key.len() == size && !keys.contains(&key) => keys.push(key),
+                _ => {}
+            }
         }
-        let path = self.history_path();
+        Ok(keys)
+    }
+
+    /// Which ML-DSA key the seed file holds: the BLAKE2b-256 of its public key. `None` when there is no
+    /// seed yet. A rotation compares it to know whether the seed was already replaced.
+    pub fn mldsa_key_id(&self) -> Result<Option<[u8; 32]>, IdentityError> {
+        if !self.mldsa_seed_path().exists() {
+            return Ok(None);
+        }
+        let public = self.composite_identity()?.public_key();
+        Ok(Some(crate::composite::short_id_of_bytes(&public[32..])))
+    }
+
+    /// Replaces the ML-DSA seed after the identity key was rotated (ADR-045 Amendment 9 §3). The composite
+    /// public key it leaves is recorded first, as public data; the replaced seed is not kept. An identity
+    /// with no seed yet gets its own at the first composite signature.
+    pub fn replace_mldsa_seed(&mut self) -> Result<(), IdentityError> {
+        use rand::RngCore;
+        let path = self.mldsa_seed_path();
+        if !path.exists() {
+            return Ok(());
+        }
+        // The Ed25519 half in force before the rotation is the last one retired.
+        if let Some(replaced) = self.retired_keys()?.last() {
+            let mut public = self.composite_identity()?.public_key();
+            public[..32].copy_from_slice(replaced);
+            let mut keys = self.retired_composite_keys()?;
+            if !keys.contains(&public) {
+                keys.push(public);
+                write_history(&self.composite_history_path(), &keys)?;
+            }
+        }
         let staging = with_suffix(&path, ".new");
-        {
-            use std::io::Write;
-            let mut file =
-                std::fs::File::create(&staging).map_err(|_| IdentityError::KeyGenFailure)?;
-            file.write_all(text.as_bytes())
-                .and_then(|()| file.sync_all())
-                .map_err(|_| IdentityError::KeyGenFailure)?;
+        match std::fs::remove_file(&staging) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(IdentityError::KeyGenFailure)
+            }
+            _ => {}
         }
-        std::fs::rename(&staging, &path).map_err(|_| IdentityError::KeyGenFailure)?;
-        keyfile::sync_directory_of(&path).map_err(|_| IdentityError::KeyGenFailure)
+        let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut seed[..]);
+        write_private_key(&staging, &seed[..])?;
+        std::fs::rename(&staging, &path)
+            .and_then(|()| keyfile::sync_directory_of(&path))
+            .map_err(|_| IdentityError::KeyGenFailure)?;
+        self.composite = std::sync::OnceLock::new();
+        Ok(())
     }
 
     pub fn mldsa_seed_path(&self) -> PathBuf {
@@ -260,7 +315,8 @@ impl Ed25519IdentityManager {
     /// The ADR-050 composite Ed25519 + ML-DSA-65 identity built on this
     /// Ed25519 key. Its Ed25519 half IS this identity key, so the provider id
     /// and the on-chain account do not change; the ML-DSA seed is created on
-    /// first use (mode 0600, never overwritten) and reused afterwards.
+    /// first use (mode 0600) and reused until a key rotation replaces it
+    /// ([`Self::replace_mldsa_seed`]).
     pub fn composite_identity(&self) -> Result<CompositeKeyPair, IdentityError> {
         let ml_seed = self.load_or_create_mldsa_seed()?;
         let mut seed = [0u8; SEED_SIZE];
@@ -311,6 +367,25 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut path = path.as_os_str().to_os_string();
     path.push(suffix);
     PathBuf::from(path)
+}
+
+/// Writes public keys as hex lines to a new file, then renames it over the old one: a power loss leaves the
+/// old list or the new one.
+fn write_history<K: AsRef<[u8]>>(path: &Path, keys: &[K]) -> Result<(), IdentityError> {
+    use std::io::Write;
+    let mut text = String::new();
+    for key in keys {
+        text.push_str(&hex::encode(key));
+        text.push('\n');
+    }
+    let staging = with_suffix(path, ".new");
+    let mut file = std::fs::File::create(&staging).map_err(|_| IdentityError::KeyGenFailure)?;
+    file.write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|_| IdentityError::KeyGenFailure)?;
+    std::fs::rename(&staging, path)
+        .and_then(|()| keyfile::sync_directory_of(path))
+        .map_err(|_| IdentityError::KeyGenFailure)
 }
 
 fn read_signing_key(path: &Path) -> Result<SigningKey, IdentityError> {
@@ -582,5 +657,58 @@ mod tests {
         write_private_key(&identity.account_path(), &own).unwrap();
         let reloaded = Ed25519IdentityManager::new(path).unwrap();
         assert_eq!(reloaded.acts_for().await.unwrap(), None);
+    }
+
+    /// A rotation gives a new ML-DSA seed: nothing of the old composite key is left but its public half,
+    /// and the identity already loaded signs with the new one.
+    #[tokio::test]
+    async fn a_rotation_replaces_the_ml_dsa_seed_and_keeps_the_old_public_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("identity.key");
+        let identity = Ed25519IdentityManager::generate(path.clone()).unwrap();
+        let before = identity.composite_identity().unwrap().public_key();
+        let old_seed = fs::read(identity.mldsa_seed_path()).unwrap();
+        identity.generate_next_key(9).unwrap();
+        let mut identity = identity.adopt_next_key().unwrap();
+        // Loaded with the old seed, and a file left by a run that stopped.
+        identity.sign_composite("test", b"m").await.unwrap();
+        fs::write(with_suffix(&identity.mldsa_seed_path(), ".new"), b"cut").unwrap();
+        identity.replace_mldsa_seed().unwrap();
+
+        let after = identity.composite_identity().unwrap().public_key();
+        assert_ne!(after[..32], before[..32]);
+        assert_ne!(after[32..], before[32..], "the ML-DSA half changed too");
+        assert_eq!(identity.retired_composite_keys().unwrap(), vec![before]);
+        let signature = identity.sign_composite("test", b"m").await.unwrap();
+        crate::composite::verify(&after, "test", b"m", &signature.unwrap()).unwrap();
+        keyfile::check_private_key(&identity.mldsa_seed_path()).unwrap();
+        for entry in fs::read_dir(directory.path()).unwrap() {
+            let kept = entry.unwrap().path();
+            let bytes = fs::read(&kept).unwrap();
+            assert!(
+                !bytes.windows(32).any(|part| part == old_seed),
+                "{} still holds the replaced seed",
+                kept.display()
+            );
+        }
+        assert_eq!(
+            Ed25519IdentityManager::new(path)
+                .unwrap()
+                .composite_identity()
+                .unwrap()
+                .public_key(),
+            after
+        );
+    }
+
+    #[tokio::test]
+    async fn an_identity_without_an_ml_dsa_seed_has_none_to_replace() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut identity =
+            Ed25519IdentityManager::generate(directory.path().join("identity.key")).unwrap();
+        assert_eq!(identity.mldsa_key_id().unwrap(), None);
+        identity.replace_mldsa_seed().unwrap();
+        assert!(!identity.mldsa_seed_path().exists());
+        assert!(identity.retired_composite_keys().unwrap().is_empty());
     }
 }

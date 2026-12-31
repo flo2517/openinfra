@@ -8,6 +8,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/queueentry"
 	"github.com/openinfra/network/internal/queuequery"
 	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
@@ -140,4 +141,34 @@ func TestHeldEntryIsRateLimitedPerProducer(t *testing.T) {
 func codeOf(err error) codes.Code {
 	st, _ := status.FromError(err)
 	return st.Code()
+}
+
+// A producer the owner did not list takes nothing from the limit that the
+// listed ones share: any key can sign a query, so keys made for the purpose
+// could otherwise shut the listed producers out.
+func TestUnlistedProducersTakeNothingFromTheQueryLimit(t *testing.T) {
+	f := newFixture(t)
+	f.start(t)
+	f.appendOK(t, 1, [32]byte{}, []byte("ct"))
+	listed := f.producer
+	stranger, err := compositesig.GenerateKey(compositesig.Composite65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.producer = stranger
+	for i := 0; i < queryPerProducerPerMinute+1; i++ {
+		if _, err := f.held(t, f.heldReq(t, 1, f.genesis, f.provider, f.validUntil())); codeOf(err) != codes.PermissionDenied {
+			t.Fatalf("query %d of an unlisted producer: %v", i, err)
+		}
+	}
+	f.node.held.mu.Lock()
+	counted, keys := len(f.node.held.node), len(f.node.held.perKey)
+	f.node.held.mu.Unlock()
+	if counted != 0 || keys != 0 {
+		t.Fatalf("unlisted queries took %d places of the node's limit and %d keys", counted, keys)
+	}
+	f.producer = listed
+	if _, err := f.held(t, f.heldReq(t, 1, f.genesis, f.provider, f.validUntil())); err != nil {
+		t.Fatalf("the listed producer was refused: %v", err)
+	}
 }
