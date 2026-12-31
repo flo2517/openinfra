@@ -12073,6 +12073,84 @@ mod tests {
         );
     }
 
+    /// An honest image that takes 18 minutes to pull finishes while hostile pulls wait in line. Cut at ten
+    /// minutes because others wait, it keeps the place on its long turn, which runs to the end inside the
+    /// twenty-minute limit, so it is not failed.
+    #[tokio::test(start_paused = true)]
+    async fn an_honest_eighteen_minute_image_finishes_on_its_long_turn_while_others_wait() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = Arc::new(executor(engine.clone(), directory.path(), 8));
+        let honest = request_with_image(Uuid::new_v4(), '9');
+        engine.trickle_pulls_of(&honest.image, 1024 * 1024, 18 * 60 * 1024 * 1024);
+        let honest_task = {
+            let executor = executor.clone();
+            let honest = honest.clone();
+            tokio::spawn(async move {
+                let started = tokio::time::Instant::now();
+                loop {
+                    match executor
+                        .deploy_pulling_outside_lock(honest.clone(), Some(tenant(1)))
+                        .await
+                    {
+                        Ok(_) => return Ok(started.elapsed()),
+                        Err(error) => {
+                            if error.downcast_ref::<agent_api::BusyRefusal>().is_none() {
+                                return Err(format!("the honest image is never failed: {error:#}"));
+                            }
+                            if started.elapsed() >= Duration::from_secs(30 * 60) {
+                                return Err(format!("still busy after {:?}", started.elapsed()));
+                            }
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                    }
+                }
+            })
+        };
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // Hostile accounts whose pulls never end, asking whenever refused, so they wait in line.
+        let mut hostile = Vec::new();
+        for owner in 2..=5u8 {
+            let req = request_with_image(Uuid::new_v4(), char::from(b'0' + owner));
+            engine.trickle_pulls_of(&req.image, 300 * 1024, 1024 * 1024 * 1024);
+            let executor = executor.clone();
+            hostile.push(tokio::spawn(async move {
+                loop {
+                    match executor
+                        .deploy_pulling_outside_lock(req.clone(), Some(tenant(owner)))
+                        .await
+                    {
+                        Ok(_) => return Ok(()),
+                        Err(error) => {
+                            if error.downcast_ref::<agent_api::BusyRefusal>().is_none()
+                                && !format!("{error:#}")
+                                    .contains("did not finish within 20 minutes")
+                            {
+                                return Err(error);
+                            }
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                    }
+                }
+            }));
+        }
+        let took = honest_task
+            .await
+            .expect("the task ends")
+            .expect("the honest image finishes");
+        assert!(
+            took >= Duration::from_secs(18 * 60) && took < Duration::from_secs(20 * 60),
+            "finished inside its long turn, not before or after it: {took:?}"
+        );
+        for task in hostile {
+            assert!(
+                !task.is_finished(),
+                "no hostile pull ends with a counted failure"
+            );
+            task.abort();
+        }
+    }
+
     /// CP13 (4), chain path: five hostile accounts, each with a pull that moves 300 KiB a second and never
     /// ends, asking again whenever refused. An honest account starts within twelve minutes, and no hostile
     /// pull ends with a counted failure.
@@ -13206,6 +13284,65 @@ mod tests {
             "the entry is still there"
         );
     }
+    /// ADR-075 Amendment 1: a retained database's deadline survives an Agent restart. After the restart the
+    /// sweep keeps the volume before the deadline and deletes it at the deadline.
+    #[tokio::test]
+    async fn a_retained_databases_deadline_survives_an_agent_restart() {
+        let directory = tempfile::tempdir().expect("directory");
+        let secrets = tempfile::tempdir().expect("secrets");
+        let engine = Arc::new(FakeEngine::default());
+        let (tenant, database, _container, before) = tenant_with_a_database_sharing_its_container(
+            secrets.path(),
+            directory.path(),
+            engine.clone(),
+        )
+        .await;
+        before.stop(&tenant).await.expect("tenant stop");
+        let volume = retained_volume_name(&before, &database);
+        let deadline = retained_until(&before, &database).expect("deadline");
+        drop(before);
+
+        let mut restarted = executor(engine.clone(), directory.path(), 1);
+        restarted.recover().await.expect("recover");
+        assert_eq!(phase(&restarted, &database), WorkloadPhase::Retained);
+        assert_eq!(
+            retained_until(&restarted, &database),
+            Some(deadline),
+            "the deadline is kept across the restart"
+        );
+        let clock = chain_clock_at_the_end(deadline);
+        restarted.chain_clock = Some(clock.clone());
+        assert!(restarted
+            .sweep_expired_database_volumes_at(deadline)
+            .await
+            .expect("anchor")
+            .is_empty());
+
+        clock.set(Some(deadline - 1));
+        assert!(
+            restarted
+                .sweep_expired_database_volumes_at(deadline - 1)
+                .await
+                .expect("sweep")
+                .is_empty(),
+            "the volume is kept before its deadline"
+        );
+
+        clock.set(Some(deadline));
+        assert_eq!(
+            restarted
+                .sweep_expired_database_volumes_at(deadline)
+                .await
+                .expect("sweep"),
+            vec![database.clone()]
+        );
+        assert!(engine
+            .removed_volumes
+            .lock()
+            .expect("removed")
+            .contains(&volume));
+    }
+
     /// a database still in use keeps its volume past its deadline.
     /// a database still in use keeps its volume past the retention, on the chain's clock too.
     #[tokio::test]

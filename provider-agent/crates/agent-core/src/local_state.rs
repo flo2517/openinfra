@@ -5280,6 +5280,67 @@ mod setup_record_tests {
 }
 
 #[cfg(test)]
+mod retained_volume_capacity_tests {
+    use super::*;
+
+    #[test]
+    fn a_retained_volume_takes_no_workload_slot() {
+        // A retained database holds only its disk: every phase that runs or can run again takes a slot,
+        // and the phases that are over do not.
+        for phase in [
+            WorkloadPhase::Provisioning,
+            WorkloadPhase::Starting,
+            WorkloadPhase::Running,
+            WorkloadPhase::Stopping,
+            WorkloadPhase::Fenced,
+        ] {
+            assert!(phase.consumes_capacity(), "{phase:?} takes a slot");
+        }
+        for phase in [
+            WorkloadPhase::Stopped,
+            WorkloadPhase::Failed,
+            WorkloadPhase::Lost,
+            WorkloadPhase::Retained,
+        ] {
+            assert!(!phase.consumes_capacity(), "{phase:?} takes no slot");
+        }
+    }
+
+    #[test]
+    fn retained_bytes_count_only_volumes_that_reached_a_deadline() {
+        const GIB: i64 = 1024 * 1024 * 1024;
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let state = LocalState::open(directory.path()).expect("open state");
+        let volume = |name: &str, retained_until: Option<i64>, volume_bytes: i64| VolumeRetention {
+            tenant: [9; 32],
+            volume_name: name.to_string(),
+            retained_until,
+            volume_bytes,
+            chain_period_secs: 0,
+            chain_until: None,
+        };
+        state
+            .begin_volume_retention("pending-db", &volume("vol-pending", None, GIB))
+            .expect("pending retention");
+        state
+            .begin_volume_retention("kept-db", &volume("vol-kept", Some(42), 2 * GIB))
+            .expect("kept retention");
+
+        assert_eq!(
+            state.retained_volume_bytes().expect("retained bytes"),
+            2 * GIB
+        );
+        assert_eq!(
+            state.database_volume_bytes_held().expect("held bytes"),
+            3 * GIB,
+            "a pending placement is promised its bytes, though not yet retained"
+        );
+        state.end_volume_retention("kept-db").expect("wiped");
+        assert_eq!(state.retained_volume_bytes().expect("retained bytes"), 0);
+    }
+}
+
+#[cfg(test)]
 mod lease_index_tests {
     use super::*;
 
