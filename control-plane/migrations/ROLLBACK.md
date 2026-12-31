@@ -26,7 +26,9 @@ the schema it describes.
 
 Run manually (against a real database, never against `$POSTGRES_DB` in the
 Compose dev stack unless you mean it) with `psql -f`, applying each block in
-the order below, top to bottom.
+descending migration number: 000048 first, 000001 last. The sections are not
+in that order in this file (some later migrations come first), so take each
+block by its heading number, not by its position.
 
 ## 000033_drop_escrow_settlements.sql
 ```sql

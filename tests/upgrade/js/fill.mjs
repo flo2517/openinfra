@@ -168,7 +168,7 @@ async function fill(api) {
         api.tx.availability.submitProof(p.address, 1, at, 95, 100, h('proof'), '0x' + 'cd'.repeat(64)),
       );
   });
-  await step('three bad rounds of one provider, one disputed round of another', async () => {
+  await step('three bad rounds of one provider in two dimensions, one disputed round of another', async () => {
     const rounds = state.get().badRounds ?? [];
     for (let i = 0; i < 3; i++) {
       const r =
@@ -184,6 +184,7 @@ async function fill(api) {
       rounds[i] = r;
       state.put({ badRounds: rounds });
       await evidence(api, K.p3, r, DIM, 1000);
+      await evidence(api, K.p3, r, 'Reliability', 1000);
       if (i === 0) await evidence(api, K.p2, r, DIM, 6000);
       if (i === 1) await evidence(api, K.p2, r, 'Compute', 7000);
     }
@@ -191,6 +192,9 @@ async function fill(api) {
     for (const [p, r] of [...rounds.map((r) => [K.p3, r]), [K.p2, rounds[0]]])
       if ((await api.query.networkValidator.rounds(p.address, r, DIM)).isNone)
         await send(api, K.g1, api.tx.networkValidator.closeRound(p.address, r, DIM));
+    for (const r of rounds)
+      if ((await api.query.networkValidator.rounds(K.p3.address, r, 'Reliability')).isNone)
+        await send(api, K.g1, api.tx.networkValidator.closeRound(K.p3.address, r, 'Reliability'));
     await send(api, K.p2, api.tx.networkValidator.disputeRound(K.p2.address, rounds[0], DIM));
     // p2's Compute round stays open: it is closed under the next version.
   });

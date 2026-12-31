@@ -1210,6 +1210,9 @@ pub mod pallet {
                         matches!(record.status, ValidatorStatus::Suspended),
                         Error::<T>::NotSuspended
                     );
+                    // A bond that was slashed away vouches for nothing: such a
+                    // validator leaves and registers again (ADR-018 Amendment 4).
+                    ensure!(!record.stake.is_zero(), Error::<T>::InsufficientStake);
                     record.status = ValidatorStatus::Active;
                     Ok(())
                 })?;

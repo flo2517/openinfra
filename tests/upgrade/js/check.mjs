@@ -117,6 +117,11 @@ export async function money(api, at) {
   let sched = 0n;
   for (const [, v] of await a.query.scheduling.schedulingDeposits.entries()) sched += n(v.unwrap?.() ?? v);
   expect['Scheduling.SchedulingDeposit'] = sched;
+  if (a.query.providerSlashing.appealDeposits) {
+    let c = 0n;
+    for (const [, v] of await a.query.providerSlashing.appealDeposits.entries()) c += n(v.unwrap());
+    expect['ProviderSlashing.AppealDeposit'] = c;
+  }
   if (a.query.bucketStorage.commitments) {
     let c = 0n;
     for (const [, v] of await a.query.bucketStorage.commitments.entries())

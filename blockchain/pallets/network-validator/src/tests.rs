@@ -498,6 +498,26 @@ fn suspend_and_reinstate_require_the_suspension_origin() {
     });
 }
 
+/// ADR-018 Amendment 4: a validator whose bond was slashed away has nothing at
+/// stake, so governance cannot put it back on duty. It registers a new bond.
+#[test]
+fn a_validator_without_a_bond_is_not_reinstated() {
+    new_test_ext().execute_with(|| {
+        let signed = RuntimeOrigin::signed(1);
+        assert_ok!(NetworkValidator::register_validator(signed.clone(), 100));
+        assert_ok!(NetworkValidator::suspend(RuntimeOrigin::root(), 1));
+        crate::Validators::<Test>::mutate_extant(1, |record| record.stake = 0);
+        assert_noop!(
+            NetworkValidator::reinstate(RuntimeOrigin::root(), 1),
+            crate::Error::<Test>::InsufficientStake
+        );
+        assert!(!NetworkValidator::is_active(&1));
+
+        crate::Validators::<Test>::mutate_extant(1, |record| record.stake = 1);
+        assert_ok!(NetworkValidator::reinstate(RuntimeOrigin::root(), 1));
+    });
+}
+
 fn status(who: u64) -> Option<crate::ValidatorStatus<u64>> {
     crate::Validators::<Test>::get(who).map(|record| record.status)
 }

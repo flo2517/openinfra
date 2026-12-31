@@ -112,7 +112,9 @@ mod scheduling {
     /// setup carries the max-shape delivery (ADR-045 §4, issue #229
     /// slice 2) so the measured abandon includes the DeliveryLocators
     /// removal with a PRESENT key -- the worst case of the unconditional
-    /// kill -- and the assertion pins it.
+    /// kill -- and the assertion pins it. The lease was started, so its provider
+    /// abandons it and it ends too, through the terminal hook (ADR-045
+    /// Amendment 13): the heavier of the two arms.
     #[benchmark]
     fn abandon_unstarted_lease() {
         setup_candidates::<T>(1);
@@ -138,6 +140,10 @@ mod scheduling {
             .expect("setup recorded")
             .provider;
         crate::join_full_network::<T>(&caller, lease_id);
+        assert_ok!(pallet_openinfra_lease::Pallet::<T>::activate_lease(
+            RawOrigin::Signed(provider.clone()).into(),
+            lease_id
+        ));
         // Past the extrinsic's own window (its saturating check).
         let now = frame_system::Pallet::<T>::block_number();
         frame_system::Pallet::<T>::set_block_number(
@@ -145,7 +151,7 @@ mod scheduling {
         );
 
         #[extrinsic_call]
-        _(RawOrigin::Signed(caller), lease_id);
+        _(RawOrigin::Signed(provider.clone()), lease_id);
 
         assert!(
             pallet_scheduling::ScheduledLeases::<T>::get(lease_id).is_none(),
@@ -380,11 +386,6 @@ mod scheduling {
 /// `request_completion`, Disputed -> Completed through
 /// `resolve_lease_dispute`) fire the identical hook keyed on the new state;
 /// their measured cost is this one's.
-///
-/// `create_lease` keeps its pre-existing `()` zero stub: ADR-038 §3 already
-/// names the sibling pallets' stubbed weights as a known pre-existing gap
-/// out of scope here, and issue #253's boundary for pallet-lease is
-/// the lease calls' weights only.
 #[benchmarks]
 mod lease {
     use crate::{
@@ -395,6 +396,25 @@ mod lease {
     use frame_support::{assert_ok, traits::Get};
     use frame_system::RawOrigin;
     use pallet_openinfra_lease::{Call, LeaseState};
+
+    /// A lease taken directly from an active provider.
+    #[benchmark]
+    fn create_lease() {
+        let provider: T::AccountId = account("provider", 0, 0);
+        crate::seed_candidate::<T>(&provider);
+        let caller = whitelisted_caller::<T::AccountId>();
+
+        #[extrinsic_call]
+        _(
+            RawOrigin::Signed(caller),
+            1,
+            provider,
+            [1; 32],
+            <T as pallet_openinfra_lease::Config>::MaxDuration::get(),
+        );
+
+        assert!(pallet_openinfra_lease::Leases::<T>::contains_key(1));
+    }
 
     /// ADR-045 Amendment 2's provider-signed start: `Created -> Active`.
     /// The lighter arm (no terminal hook), measured so the runtime's

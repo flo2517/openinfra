@@ -11,5 +11,5 @@ var schedulingErrorNames = []string{
 	"InsufficientDepositFunds", "LeaseNotStarted", "NotTheLeaseConsumer", "LeaseNotCancellable",
 	"InsufficientDistinctProviders", "EmptyReplicaGroup", "DuplicateReplicaHash",
 	"GroupCommitmentTaken", "ReplicaGroupBoundExceeded", "DeliveriesLengthMismatch",
-	"EmptyReplicaDelivery", "CustodialGroupTakesNoDelivery",
+	"EmptyReplicaDelivery", "CustodialGroupTakesNoDelivery", "LeaseDisputed",
 }
