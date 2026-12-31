@@ -571,6 +571,13 @@ func runFundAccount(ctx context.Context, args []string) error {
 	if err != nil {
 		return fmt.Errorf("configure bridge signer: %w", err)
 	}
+	chainName, err := chain.SystemChain(ctx)
+	if err != nil {
+		return fmt.Errorf("read the chain spec name (system_chain): %w", err)
+	}
+	if !blockchainbridge.IsDevChainSpecName(chainName) {
+		return fmt.Errorf("REFUSING to fund: the chain reports spec name %q, which is not a dev spec; fund-account is for the local dev bootstrap only", chainName)
+	}
 	if err := registrar.FundAccount(ctx, dest, amount); err != nil {
 		return fmt.Errorf("transfer_allow_death: %w", err)
 	}
