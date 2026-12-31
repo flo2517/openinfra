@@ -66,6 +66,8 @@ make runtime-recovery SPEC_VERSION=<n> FINALIZED=<F> GRANDPA_KEYS=<key>,<key>,<k
 ```
 
 Add `AURA_KEYS=<key>,<key>,<key>` if the authors are replaced too. Keys are lower-case hex without `0x`.
+The chain must end with as many finality voters as block authors: governance names the operators again by pairing the two
+lists, and with lists of different lengths it cannot, until another runtime upgrade.
 
 The build refuses a `SPEC_VERSION` that is not higher than the one the commit declares, and prints the one it
 built on the first line of `openinfra_runtime.hashes`. **Check that it is exactly the running version plus

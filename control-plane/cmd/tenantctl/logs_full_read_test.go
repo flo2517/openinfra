@@ -186,6 +186,11 @@ func TestTheFullReadOnAFakeChainWithRealKeys(t *testing.T) {
 		passphrase(t, "suite-passphrase\n")
 		return capture(t, func() error { return runLogsLease(args(statement, extra...)) })
 	}
+	// Both nodes of this record are silent, so no name is listed: the read exits 6 without --strict.
+	incompleteExit := func(err error) bool {
+		var exit exitCodeError
+		return errors.As(err, &exit) && exit.code == exitIncomplete
+	}
 	checkSilent := func(out string) {
 		t.Helper()
 		if strings.Contains(out, "no logs") {
@@ -205,14 +210,14 @@ func TestTheFullReadOnAFakeChainWithRealKeys(t *testing.T) {
 
 	// First read, then a second read with the same statement: nothing new is written the second time.
 	out, _, err := read(statementPath)
-	if err != nil {
-		t.Fatalf("first read: %v\n%s", err, out)
+	if !incompleteExit(err) {
+		t.Fatalf("first read: want exit 6, both nodes silent and no name listed: %v\n%s", err, out)
 	}
 	checkSilent(out)
 	before := readFileBytes(t, p.RecordPath)
 	out, _, err = read(statementPath)
-	if err != nil {
-		t.Fatalf("second read: %v\n%s", err, out)
+	if !incompleteExit(err) {
+		t.Fatalf("second read: want exit 6, both nodes silent and no name listed: %v\n%s", err, out)
 	}
 	checkSilent(out)
 	if !bytes.Equal(before, readFileBytes(t, p.RecordPath)) {
@@ -229,8 +234,8 @@ func TestTheFullReadOnAFakeChainWithRealKeys(t *testing.T) {
 	writeFile(t, statementPath2, blob2)
 	setInForce(chain, provider, st2, 2)
 	out, _, err = read(statementPath2)
-	if err != nil {
-		t.Fatalf("read after a rotation: %v\n%s", err, out)
+	if !incompleteExit(err) {
+		t.Fatalf("read after a rotation: want exit 6, both nodes silent and no name listed: %v\n%s", err, out)
 	}
 	checkSilent(out)
 	bodies, err := mustLoad(t, p.RecordPath).StatementBodies()
@@ -240,8 +245,8 @@ func TestTheFullReadOnAFakeChainWithRealKeys(t *testing.T) {
 
 	// An ended lease of this provider and consumer is read.
 	chain.set(blockchainbridge.LeaseStorageKey(p.Lease), leaseItem(provider, consumer, 1, 3))
-	if out, _, err = read(statementPath2); err != nil {
-		t.Fatalf("an ended lease of the same provider: %v\n%s", err, out)
+	if out, _, err = read(statementPath2); !incompleteExit(err) {
+		t.Fatalf("an ended lease of the same provider: want exit 6, no name listed: %v\n%s", err, out)
 	}
 
 	// An over lease of another provider is refused, before any node is asked.
@@ -255,8 +260,8 @@ func TestTheFullReadOnAFakeChainWithRealKeys(t *testing.T) {
 	// A lease the chain does not hold is read alone, and the read says so.
 	chain.unset(blockchainbridge.LeaseStorageKey(p.Lease))
 	out, stderr, err := read(statementPath2)
-	if err != nil {
-		t.Fatalf("an absent lease is read alone: %v\n%s", err, out)
+	if !incompleteExit(err) {
+		t.Fatalf("an absent lease is read alone: want exit 6, no name listed: %v\n%s", err, out)
 	}
 	if !strings.Contains(stderr, "the chain has no lease") {
 		t.Fatalf("an absent lease is not said:\n%s", stderr)

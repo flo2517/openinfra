@@ -131,7 +131,7 @@ func runIngressDeclare(args []string, withdraw bool) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(*out, body, 0o600); err != nil {
+	if err := writeFileDurable(*out, body); err != nil {
 		return err
 	}
 	status, reply, err := postIngress(*intake, body)

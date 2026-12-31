@@ -67,7 +67,8 @@ pub const MAX_REPLICAS: u32 = 8;
 /// `endow_account`); at `T = Runtime` the extrinsics dispatch through the
 /// real pallets with the real runtime wiring.
 pub trait Config:
-    pallet_availability::Config
+    pallet_authorities::Config
+    + pallet_availability::Config
     + pallet_escrow::Config
     + pallet_governance::Config
     + pallet_keys::Config
@@ -420,6 +421,7 @@ pub fn fill_mirror<T: Config>(member: Option<&T::AccountId>) {
     pallet_scheduling::SchedulableProviders::<T>::put(set);
 }
 
+pub mod authorities;
 pub mod availability;
 pub mod benchmarks;
 pub mod epoch;

@@ -1,0 +1,39 @@
+[package]
+name = "pallet-authorities"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+codec = { workspace = true }
+frame-support = { workspace = true }
+frame-system = { workspace = true }
+pallet-aura = { version = "48.0.0", default-features = false }
+pallet-grandpa = { version = "49.0.0", default-features = false }
+scale-info = { workspace = true }
+sp-consensus-aura = { version = "0.49.0", default-features = false }
+sp-consensus-grandpa = { version = "30.0.0", default-features = false }
+sp-core = { workspace = true }
+sp-io = { workspace = true }
+sp-runtime = { workspace = true }
+
+[dev-dependencies]
+finality-grandpa = { version = "0.16.3" }
+pallet-timestamp = { version = "48.0.0" }
+
+[features]
+default = ["std"]
+runtime-benchmarks = []
+std = [
+    "codec/std",
+    "frame-support/std",
+    "frame-system/std",
+    "pallet-aura/std",
+    "pallet-grandpa/std",
+    "scale-info/std",
+    "sp-consensus-aura/std",
+    "sp-consensus-grandpa/std",
+    "sp-core/std",
+    "sp-io/std",
+    "sp-runtime/std",
+]

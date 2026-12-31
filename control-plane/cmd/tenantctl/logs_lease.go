@@ -108,11 +108,25 @@ func reportLeaseListing(out io.Writer, leaseID uint64, nodes int, union tenantlo
 	}
 	if union.Incomplete {
 		fmt.Fprintln(out, "incomplete: a node did not answer")
-		if strict {
+		if strict || cannotRuleOutCopies(nodes, union) {
 			return exitCodeError{code: exitIncomplete, msg: "incomplete listing"}
+		}
+		if len(union.Names) == 0 {
+			// Fewer silent nodes than the write quorum: every name with a quorum of copies is on an answering node.
+			fmt.Fprintln(out, "nothing stored on the nodes that answered")
 		}
 	}
 	return nil
+}
+
+// cannotRuleOutCopies reports whether an empty listing can hide a copy: no node answered, or at least the
+// write quorum did not, since a name is written to WriteQuorum nodes.
+func cannotRuleOutCopies(nodes int, union tenantlogs.Union) bool {
+	if len(union.Names) != 0 {
+		return false
+	}
+	silent := len(union.Unanswered)
+	return silent > 0 && (silent >= tenantobjects.WriteQuorum || silent >= nodes)
 }
 
 // leaseLogStreams are the streams `logs --lease` reads when --stream names none. Metrics are read when asked for.
@@ -128,7 +142,7 @@ func runLogsLease(args []string) error {
 	indexPath := flags.String("index", "", "the tenant's object index")
 	rootPath := flags.String("root", "", "the tenant's secrets root file")
 	keyPath := flags.String("key", "", "the wallet seed file, for the storage client key")
-	strict := flags.Bool("strict", false, "exit 6 when a node did not answer (incomplete)")
+	strict := flags.Bool("strict", false, "exit 6 when a node did not answer (incomplete); without it, exit 6 also when no name is listed and the silent nodes could hold a copy")
 	statementPath := flags.String("statement", "", "the provider's key statement file")
 	pinPath := flags.String("pin", "", "the file that pins each provider's key per chain, on first use")
 	oldStatements := flags.String("old-statement", "", "key statements the provider signed under earlier key counters, comma-separated")

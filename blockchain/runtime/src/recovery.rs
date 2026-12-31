@@ -116,6 +116,16 @@ where
     Ok(())
 }
 
+/// The places of ADR-085 name the keys that were just replaced. Governance adopts
+/// the new lists once finality is back, with the number the nodes then count.
+#[cfg_attr(not(feature = "finality-recovery"), allow(dead_code))]
+pub fn forget_places(voters: &[[u8; 32]]) {
+    let authors = pallet_aura::Authorities::<crate::Runtime>::get();
+    pallet_authorities::Pallet::<crate::Runtime>::lists_were_replaced(|key| {
+        voters.contains(key) || authors.iter().any(|author| author.as_ref() as &[u8] == key)
+    });
+}
+
 /// Replaces the Aura authorities. Does nothing for an empty list.
 pub fn replace_authors<T>(authors: &[[u8; 32]]) -> DispatchResult
 where
@@ -172,10 +182,13 @@ mod built {
 
     impl frame_support::traits::OnRuntimeUpgrade for ReplaceAuthorities {
         fn on_runtime_upgrade() -> Weight {
-            if let Err(error) = replace_authorities::<Runtime>(&VOTERS, &AUTHORS, FINALIZED) {
-                log::error!("finality recovery: nothing was replaced: {error:?}");
+            match replace_authorities::<Runtime>(&VOTERS, &AUTHORS, FINALIZED) {
+                Ok(()) => forget_places(&VOTERS),
+                Err(error) => {
+                    log::error!("finality recovery: nothing was replaced: {error:?}")
+                }
             }
-            <Runtime as frame_system::Config>::DbWeight::get().reads_writes(4, 4)
+            <Runtime as frame_system::Config>::DbWeight::get().reads_writes(8, 40)
         }
     }
 }
@@ -295,6 +308,39 @@ mod tests {
             let authors = pallet_aura::Authorities::<Runtime>::get();
             assert_eq!(authors.len(), 1);
             assert_eq!(AsRef::<[u8]>::as_ref(&authors[0]), &[9; 32]);
+        });
+    }
+
+    /// The places name the keys the recovery replaced: they go, waiting change
+    /// included, and only a key that is still listed can be used again.
+    #[test]
+    fn the_places_are_forgotten_with_their_keys() {
+        use pallet_authorities::{ChangeWaits, Place, Places, RetiredKeys};
+        TestExternalities::default().execute_with(|| {
+            System::set_block_number(99);
+            let place = |byte: u8| Place {
+                operator: [byte; 32].into(),
+                aura: [byte; 32],
+                grandpa: [byte + 100; 32],
+                keys_since: 0,
+            };
+            Places::<Runtime>::put(frame_support::BoundedVec::truncate_from(vec![
+                place(1),
+                place(2),
+            ]));
+            ChangeWaits::<Runtime>::put(());
+            replace_authorities::<Runtime>(&[[7; 32], [102; 32]], &[[1; 32]], 40).expect("usable");
+            forget_places(&[[7; 32], [102; 32]]);
+            assert!(Places::<Runtime>::get().is_empty());
+            assert!(!ChangeWaits::<Runtime>::exists());
+            for (key, retired) in [
+                ([1; 32], false),
+                ([2; 32], true),
+                ([101; 32], true),
+                ([102; 32], false),
+            ] {
+                assert_eq!(RetiredKeys::<Runtime>::contains_key(key), retired);
+            }
         });
     }
 

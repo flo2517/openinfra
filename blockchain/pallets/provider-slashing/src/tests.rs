@@ -52,6 +52,7 @@ thread_local! {
     static ROUNDS: RefCell<BTreeMap<(u64, u64, u8), RoundView<u64>>> =
         const { RefCell::new(BTreeMap::new()) };
     static SLASH_CALLS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+    static UNBONDED: RefCell<Option<u64>> = const { RefCell::new(None) };
     static FORCE_SUSPENDED: RefCell<bool> = const { RefCell::new(false) };
 }
 
@@ -77,6 +78,9 @@ impl crate::ProviderStakeSlasher<u64, u64> for TestSlasher {
         SLASH_CALLS.with(|calls| calls.borrow_mut().push((*provider, amount)));
         let force_suspended = FORCE_SUSPENDED.with(|f| *f.borrow());
         (amount, force_suspended)
+    }
+    fn has_bond(provider: &u64) -> bool {
+        UNBONDED.with(|unbonded| *unbonded.borrow() != Some(*provider))
     }
 }
 
@@ -933,5 +937,26 @@ fn rounds_before_a_new_bond_do_not_count() {
             Some(3)
         );
         record_breach_ok(PROVIDER, 4);
+    });
+}
+
+/// ADR-036 Amendment 3.
+#[test]
+fn no_penalty_is_opened_against_a_provider_without_a_bond() {
+    new_test_ext().execute_with(|| {
+        UNBONDED.with(|unbonded| *unbonded.borrow_mut() = Some(PROVIDER));
+        set_eligible_streak(PROVIDER, 1, 1);
+        System::set_block_number(1 + DISPUTE_WINDOW + 1);
+        assert_noop!(
+            ProviderSlashing::record_breach(RuntimeOrigin::signed(9), PROVIDER, DIM, 1),
+            crate::Error::<Test>::NoBond
+        );
+        UNBONDED.with(|unbonded| *unbonded.borrow_mut() = None);
+        assert_ok!(ProviderSlashing::record_breach(
+            RuntimeOrigin::signed(9),
+            PROVIDER,
+            DIM,
+            1
+        ));
     });
 }
