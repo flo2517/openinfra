@@ -45,10 +45,11 @@ func (s *Server) requireRole(minRole string, next http.HandlerFunc) http.Handler
 			return
 		}
 		// A project-scoped credential (the short token from the OpenStack bridge)
-		// is limited to that project. Operator routes are not project-scoped, so
-		// such a credential never opens one, whatever the user's role.
-		if projectID != nil && isOperatorRole(minRole) {
-			writeJSON(w, http.StatusForbidden, map[string]string{"error": "a project-scoped credential cannot open operator routes"})
+		// is refused on every console route, operator or tenant. The console and
+		// workloadctl use unscoped credentials; the OpenStack routes authenticate
+		// on their own and do not pass through this check.
+		if projectID != nil {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "a project-scoped credential cannot open this route"})
 			return
 		}
 		// The per-user budget is checked after authentication and role, so

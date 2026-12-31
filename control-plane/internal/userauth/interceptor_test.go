@@ -338,3 +338,19 @@ func TestAProjectScopedOperatorCannotOpenTheEventStream(t *testing.T) {
 		t.Fatal("a project-scoped operator reached the stream handler")
 	}
 }
+
+func TestAProjectScopedCredentialCannotCallAProtectedUnaryMethod(t *testing.T) {
+	hash := userauth.HashAPIKey(rawKey)
+	repository := fakeRepository{
+		users:  map[[32]byte]userauth.User{hash: {UserID: "user-1"}},
+		scoped: map[[32]byte]string{hash: "project-1"},
+	}
+	interceptor := userauth.NewUnaryInterceptor(repository, &fakeLimiter{allow: true})
+	md := metadata.Pairs("authorization", "Bearer "+rawKey)
+
+	_, err, handlerCtx := callWith(t, interceptor, "/openinfra.controlplane.v1.ControlPlaneService/SubmitWorkload", md)
+	assertCode(t, err, codes.PermissionDenied)
+	if handlerCtx != nil {
+		t.Fatal("a project-scoped credential reached the unary handler")
+	}
+}
