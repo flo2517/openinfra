@@ -502,7 +502,7 @@ func run(args []string) error {
 		if *storageGB > 1<<20 || *ramMB > 1<<40>>20 {
 			return errors.New("--storage-gb or --ram-mb is out of range for a database")
 		}
-		specCPU = 0.001
+		specCPU = tenantclient.DatabaseSpecCPUCores
 		database = &tenantclient.DatabaseInputs{
 			Image:        *image,
 			StorageBytes: *storageGB << 30,

@@ -2,8 +2,11 @@ package tenantclient
 
 import (
 	"bytes"
+	"context"
 	"testing"
+	"time"
 
+	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/specdomain"
 	"github.com/openinfra/network/internal/tenantsecrets"
 	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
@@ -105,5 +108,38 @@ func TestDatabaseSpecRefusesOtherSecretsAndAFunction(t *testing.T) {
 	fn := &FunctionInputs{ImageDigest: goodDigest, MemoryMB: 128}
 	if _, err := BuildSpecBytes(SpecInputs{WorkloadID: wid, Database: &d, Function: fn, Secrets: databaseSecrets()}, salt); err == nil {
 		t.Fatal("a spec cannot be both a database and a function")
+	}
+}
+
+// The workload around a database declares one millicore, and its order is still signed. Without a database block
+// the same CPU is refused, and a database below 0.01 core is refused through its own block.
+func TestADatabaseOrderIsSentWithItsOuterMillicore(t *testing.T) {
+	small := goodDatabase()
+	small.NanoCPUs = 9_999_999
+	good := goodDatabase()
+	for name, c := range map[string]struct {
+		database *DatabaseInputs
+		cpu      float32
+		sent     bool
+	}{
+		"a database":                 {&good, DatabaseSpecCPUCores, true},
+		"no outer CPU":               {&good, 0, false},
+		"a database below 0.01 core": {&small, DatabaseSpecCPUCores, false},
+		"a container":                {nil, DatabaseSpecCPUCores, false},
+	} {
+		spec := groupSpec("e2e00000-0000-4000-8000-0000000000d1")
+		spec.CPUCores, spec.MemoryMB = c.cpu, 1
+		if c.database != nil {
+			spec.Database, spec.Image, spec.Secrets = c.database, c.database.Image, databaseSecrets()
+		}
+		chain := newFakeChain()
+		chain.storage[blockchainbridge.OnChainSchedulingEnabledStorageKey()] = []byte{1}
+		chain.free = RequiredDatabaseBalance(1)
+		_, err := Submit(context.Background(), refusalClient(t, chain), SubmitOptions{Spec: spec, Salt: make([]byte, SaltLen),
+			Params: groupParams("https://mailbox.example:8081"), NoDeliver: true,
+			WaitTimeout: 20 * time.Millisecond, PollInterval: 5 * time.Millisecond})
+		if sent := len(chain.submitted) == 1; sent != c.sent {
+			t.Errorf("%s: sent %v, want %v: %v", name, sent, c.sent, err)
+		}
 	}
 }
