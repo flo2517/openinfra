@@ -2196,33 +2196,6 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     identity_manager.clone(),
                     account,
                 ));
-                // design §4.4 / ADR-044 required test 7: the restart rescan
-                // resumes confirmations not yet recorded on chain -- an
-                // Agent killed between local RUNNING and the extrinsic
-                // confirms exactly once after restart (the chain, not a
-                // local flag, is the source of truth). A not-yet-synced
-                // light client refuses with NotSynced until it can answer:
-                // retry on a bounded cadence, never give up silently.
-                let rescan_submitter = Arc::clone(&submitter);
-                let rescan_state = Arc::clone(&local_state);
-                tokio::spawn(async move {
-                    loop {
-                        match rescan_submitter.rescan(&rescan_state).await {
-                            Ok(enqueued) => {
-                                info!(
-                                    enqueued,
-                                    "restart rescan complete: unconfirmed on-chain \
-                                     deployments resumed"
-                                );
-                                break;
-                            }
-                            Err(error) => {
-                                warn!(%error, "restart rescan failed; retrying in 30s");
-                                tokio::time::sleep(Duration::from_secs(30)).await;
-                            }
-                        }
-                    }
-                });
                 Some(submitter)
             }
             _ => None,
@@ -2695,6 +2668,35 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         }
         Arc::new(executor)
     };
+    // design §4.4 / ADR-044 required test 7: the restart rescan resumes the
+    // confirmations not yet recorded on chain -- an Agent killed between local
+    // RUNNING and the extrinsic confirms exactly once after restart (the chain,
+    // not a local flag, is the source of truth). It starts only here, once the
+    // executor has compared every record with its container: before that, a record
+    // may name a workload that never ran. A not-yet-synced light client refuses
+    // with NotSynced until it can answer: retry on a bounded cadence, never give
+    // up silently.
+    if let Some(submitter) = confirmation_submitter.as_ref() {
+        let rescan_submitter = Arc::clone(submitter);
+        let rescan_state = Arc::clone(&local_state);
+        tokio::spawn(async move {
+            loop {
+                match rescan_submitter.rescan(&rescan_state).await {
+                    Ok(enqueued) => {
+                        info!(
+                            enqueued,
+                            "restart rescan complete: unconfirmed on-chain deployments resumed"
+                        );
+                        break;
+                    }
+                    Err(error) => {
+                        warn!(%error, "restart rescan failed; retrying in 30s");
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
+                }
+            }
+        });
+    }
     // IL63: with the layers on and Docker's root not read at start (Docker not ready yet), the root
     // is read again every 10 seconds until it answers. Until then every layer deploy is refused.
     if image_layers.is_some() && !docker_executor.publish_docker_root().await {
