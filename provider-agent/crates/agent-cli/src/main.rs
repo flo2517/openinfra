@@ -8921,6 +8921,7 @@ mod missing_payment_tests {
     }
 }
 
+#[cfg(test)]
 mod signing_config_read_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
