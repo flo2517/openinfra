@@ -649,7 +649,9 @@ func writeGrant(ctx context.Context, store *tenantobjects.Store, rpc *blockchain
 	if err != nil {
 		return fmt.Errorf("encode the grant: %w", err)
 	}
-	if err := os.WriteFile(f.out, encoded, 0o600); err != nil {
+	// Replaced whole, through a temp file that is synced and renamed: an earlier grant
+	// at --out survives a failed write, and no truncated grant is left at the path.
+	if err := writeFileDurable(f.out, encoded); err != nil {
 		return fmt.Errorf("write the grant: %w", err)
 	}
 	fmt.Fprintf(stdout, "wrote %s: reader %x may read %d object(s) for lease %d (provider %x, consumer %x) until %s\n",
