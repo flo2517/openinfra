@@ -828,7 +828,7 @@ func runOwnStatus(args []string, out io.Writer) error {
 		}
 		paths = []string{ownStatePath(dir, *f.genesis, hex.EncodeToString(acc[:]))}
 	} else {
-		paths, _ = filepath.Glob(filepath.Join(dir, *f.genesis+"-*.json"))
+		paths, _ = filepath.Glob(filepath.Join(dir, canonicalGenesisHex(*f.genesis)+"-*.json"))
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -849,7 +849,7 @@ func runOwnStatus(args []string, out io.Writer) error {
 		fmt.Fprintln(out, "no own-domain state for this chain: nothing is declared from this tool")
 	}
 	for _, p := range paths {
-		account := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(p), *f.genesis+"-"), ".json")
+		account := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(p), canonicalGenesisHex(*f.genesis)+"-"), ".json")
 		st, err := loadOwnState(p, *f.genesis, account)
 		if err != nil {
 			return err
