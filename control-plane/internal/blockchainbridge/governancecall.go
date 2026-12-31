@@ -127,7 +127,7 @@ func (r *Registrar) ExecuteGovernanceProposal(ctx context.Context, id uint32, ca
 	if _, err := DescribeGovernanceCall(call); err != nil {
 		return Included{}, err
 	}
-	included, err := r.submitChecked(ctx, encodeGovernanceExecuteCall(id, DefaultExecuteWeightBound), finalityStalled, r.holdsCall(id, call))
+	included, err := r.submitChecked(ctx, encodeGovernanceExecuteCall(id, executeWeightBound(call)), finalityStalled, r.holdsCall(id, call))
 	if err != nil {
 		return Included{}, err
 	}

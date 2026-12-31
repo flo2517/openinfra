@@ -1408,7 +1408,7 @@ impl pallet_authorities::OperatorRules for AuthorityOperators {
 pub struct AuthoritiesWeightInfo;
 impl pallet_authorities::WeightInfo for AuthoritiesWeightInfo {
     fn adopt() -> Weight {
-        measured(500_000_000, 180_000, 75, 75)
+        measured(500_000_000, 180_000, 110, 75)
     }
 
     fn admit() -> Weight {
