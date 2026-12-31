@@ -148,7 +148,7 @@ impl RateLimiter {
     /// Whether the policer and the root tbf are both on `iface` now, at `egress_mbps`, read back from tc.
     /// A read that fails is an error: it is never taken for a missing limit, or for a present one.
     pub fn is_applied(&self, iface: &str, egress_mbps: i32) -> Result<bool, ExecutorError> {
-        let want = format!("rate {egress_mbps}Mbit");
+        let want = format!("rate {}", printed_rate(egress_mbps));
         let filters = self.read_tc(
             iface,
             &["-s", "filter", "show", "dev", iface, "parent", "ffff:"],
@@ -194,6 +194,19 @@ impl RateLimiter {
         }
         Ok(())
     }
+}
+
+/// A rate as `tc` prints it: in the largest unit that keeps it whole, so 1000 Mbit is "1Gbit" and
+/// 1500 Mbit stays "1500Mbit".
+fn printed_rate(mbps: i32) -> String {
+    let (mut rate, mut unit) = (mbps, "Mbit");
+    for larger in ["Gbit", "Tbit"] {
+        if rate < 1000 || rate % 1000 != 0 {
+            break;
+        }
+        (rate, unit) = (rate / 1000, larger);
+    }
+    format!("{rate}{unit}")
 }
 
 /// The hook that sees what the host side receives. `replace`, so that a
@@ -320,6 +333,26 @@ mod tests {
                 .expect("read"),
             "no root tbf is a missing limit"
         );
+        let at = |rate: &str| {
+            let printed = format!("rate {rate}");
+            limiter(
+                &POLICER.replace("rate 50Mbit", &printed),
+                &ROOT_TBF.replace("rate 50Mbit", &printed),
+            )
+        };
+        for (mbps, printed) in [
+            (1, "1Mbit"),
+            (999, "999Mbit"),
+            (1000, "1Gbit"),
+            (1500, "1500Mbit"),
+            (10_000, "10Gbit"),
+        ] {
+            assert!(
+                at(printed).is_applied("veth0", mbps).expect("read"),
+                "tc prints {mbps} Mbit as {printed}"
+            );
+        }
+        assert!(!at("1Gbit").is_applied("veth0", 1).expect("read"));
     }
 
     #[test]
