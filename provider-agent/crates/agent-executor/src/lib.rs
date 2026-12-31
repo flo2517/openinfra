@@ -411,6 +411,13 @@ pub trait ContainerEngine: Send + Sync {
     /// comment) -- `DockerExecutor::deploy` is the single call site and
     /// already guards on that.
     async fn rate_limit(&self, container_id: &str, egress_mbps: i32) -> Result<(), ExecutorError>;
+    /// Whether the outgoing limit is on the container's interface now, read from the interface itself
+    /// and not from the Agent's own record. `Err` when it cannot be read.
+    async fn rate_limit_applied(
+        &self,
+        container_id: &str,
+        egress_mbps: i32,
+    ) -> Result<bool, ExecutorError>;
     /// ADR-035 §3: applies `rules` as a host-side nftables ruleset
     /// against this workload's veth (see `security_group.rs` for the
     /// full mechanism and its fail-closed-default reasoning). Callers
@@ -3155,6 +3162,16 @@ impl ContainerEngine for BollardEngine {
     async fn rate_limit(&self, container_id: &str, egress_mbps: i32) -> Result<(), ExecutorError> {
         let pid = self.container_pid(container_id).await?;
         self.rate_limiter.apply(Path::new("/"), pid, egress_mbps)
+    }
+
+    async fn rate_limit_applied(
+        &self,
+        container_id: &str,
+        egress_mbps: i32,
+    ) -> Result<bool, ExecutorError> {
+        let pid = self.container_pid(container_id).await?;
+        let veth = bandwidth::resolve_veth_name(Path::new("/"), pid)?;
+        self.rate_limiter.is_applied(&veth, egress_mbps)
     }
 
     async fn apply_security_groups(
@@ -6613,18 +6630,19 @@ impl DockerExecutor {
     /// read again under the operation lock, as `restore_missing_rules` does, so a
     /// stop under way is not undone.
     async fn restore_missing_rate_limits(&self) -> Result<()> {
-        let unlimited = |record: &WorkloadRecord| {
+        // Every running workload with a declared limit is checked against its interface, not only the ones
+        // the record calls unlimited: a limit can leave a running container without the record knowing.
+        let limited = |record: &WorkloadRecord| {
             record.egress_mbps > 0
-                && !record.rate_limited
                 && record.phase == WorkloadPhase::Running
                 && record.container_id.is_some()
         };
         let mut candidates = self.state.workloads()?;
-        candidates.retain(unlimited);
+        candidates.retain(limited);
         for seen in candidates {
             let _guard = self.operation_lock.lock().await;
             let mut record = match self.state.workload(&seen.workload_id) {
-                Ok(record) if unlimited(&record) => record,
+                Ok(record) if limited(&record) => record,
                 Ok(_) | Err(LocalStateError::WorkloadNotFound(_)) => continue,
                 Err(error) => return Err(error.into()),
             };
@@ -6634,6 +6652,28 @@ impl DockerExecutor {
             if !matches!(self.engine.inspect(&container).await, Ok(seen) if seen.running) {
                 continue;
             }
+            let applied = match self
+                .engine
+                .rate_limit_applied(&container, record.egress_mbps)
+                .await
+            {
+                Ok(applied) => applied,
+                Err(error) => {
+                    // Applying again is safe (the rule is replaced, not added), so an unreadable interface
+                    // gets the limit rather than none.
+                    warn!(workload_id = %record.workload_id, %error, "cannot read the outgoing limit; applying it again");
+                    false
+                }
+            };
+            if applied {
+                if !record.rate_limited {
+                    record.rate_limited = true;
+                    self.save_workload(&record)?;
+                }
+                continue;
+            }
+            // The record may still say "limited": what matters is what the interface has now.
+            record.rate_limited = false;
             self.apply_rate_limit_if_needed(&mut record, &container)
                 .await;
             if record.rate_limited {
@@ -9580,6 +9620,8 @@ mod tests {
         // deploy() invoked it with exactly the right target and rate (or
         // not at all).
         rate_limit_calls: StdMutex<Vec<(String, i32)>>,
+        // The containers whose outgoing limit is on their interface now (a test can take it away).
+        limits_on: StdMutex<Vec<String>>,
         // Per-container_id configured failure for rate_limit(); absent
         // means succeed.
         rate_limit_failures: StdMutex<HashMap<String, String>>,
@@ -10031,6 +10073,19 @@ mod tests {
             }
         }
 
+        async fn rate_limit_applied(
+            &self,
+            container_id: &str,
+            _egress_mbps: i32,
+        ) -> Result<bool, ExecutorError> {
+            Ok(self
+                .limits_on
+                .lock()
+                .expect("limits on lock")
+                .iter()
+                .any(|id| id == container_id))
+        }
+
         async fn rate_limit(
             &self,
             container_id: &str,
@@ -10047,6 +10102,10 @@ mod tests {
                 .get(container_id)
             {
                 return Err(ExecutorError::Engine(reason.clone()));
+            }
+            let mut on = self.limits_on.lock().expect("limits on lock");
+            if !on.iter().any(|id| id == container_id) {
+                on.push(container_id.to_string());
             }
             self.limited
                 .lock()
@@ -18968,6 +19027,58 @@ mod tests {
             second_result.is_err(),
             "capacity must still be held by the degraded-but-running workload: {second_result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_limit_that_left_a_running_container_is_put_back_by_the_watch_pass() {
+        // The limit was applied, then its interface lost it while the container runs: the Agent's own
+        // record still says "limited", so only the interface itself shows the loss.
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let mut request = request(Uuid::new_v4(), Uuid::new_v4());
+        request.limits.as_mut().expect("limits").egress_mbps = 50;
+        let workload_id = request.workload_id.clone();
+        executor.deploy(request).await.expect("deploy");
+        engine
+            .limits_on
+            .lock()
+            .expect("limits on lock")
+            .retain(|id| id != "container-1");
+
+        executor
+            .restore_missing_rate_limits()
+            .await
+            .expect("watch pass");
+
+        let calls = engine.rate_limit_calls.lock().expect("calls").len();
+        assert_eq!(calls, 2, "the watch pass applies the lost limit again");
+        assert!(
+            executor
+                .state
+                .workload(&workload_id)
+                .expect("record")
+                .rate_limited,
+            "the restored limit is recorded"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_limit_still_on_a_running_container_is_not_applied_again() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let mut request = request(Uuid::new_v4(), Uuid::new_v4());
+        request.limits.as_mut().expect("limits").egress_mbps = 50;
+        executor.deploy(request).await.expect("deploy");
+
+        executor
+            .restore_missing_rate_limits()
+            .await
+            .expect("watch pass");
+
+        let calls = engine.rate_limit_calls.lock().expect("calls").len();
+        assert_eq!(calls, 1, "a limit that is on its interface is not touched");
     }
 
     #[tokio::test]
