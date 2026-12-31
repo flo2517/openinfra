@@ -29,12 +29,13 @@ import {
 async function breach(api, dimension) {
   const r = state.get().badRounds;
   const closed = (await api.query.networkValidator.rounds(K.p3.address, r[2], dimension)).unwrap().closedAt.toNumber();
-  await until('the dispute window', async () => (await height(api)) > closed + 301, 3000);
+  const window = Number(api.consts.networkValidator.disputeWindow);
+  await until('the dispute window', async () => (await height(api)) > closed + window, 3000);
   await send(api, K.any, api.tx.providerSlashing.recordBreach(K.p3.address, dimension, r[0]));
 }
 
 // What must be on the chain just before a version, beyond what fill.mjs leaves.
-export const before = {
+export const prepare = {
   async 48(api) {
     await step('before 48: an appeal without a deposit is open', async () => {
       await breach(api, DIM);
@@ -447,7 +448,8 @@ export const life = {
     await step('48: an offer below what is reserved keeps its provider in the list', async () => {
       const who = providerName('long2');
       const address = K[who].address;
-      const listed = async () => (await api.query.scheduling.schedulableProviders()).map(String).includes(address);
+      const listed = async () =>
+        (await api.query.scheduling.schedulableProviders()).some((id) => id.eq(address));
       const offer = (await api.query.resourceMarket.offers(address)).unwrap();
       equal('listed', await listed(), true);
       await act(api, who, api.tx.resourceMarket.announceOffer(1, 1, 1, 'docker'));
