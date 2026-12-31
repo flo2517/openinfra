@@ -104,6 +104,10 @@ type LeaseRegistrar interface {
 	// EnsureLeaseCompleted completes the lease with that resource hash; another
 	// lease under the id is left as it is.
 	EnsureLeaseCompleted(context.Context, uint64, [32]byte) (blockchainbridge.FinalizedLease, error)
+	// LeaseIsActive reads the lease in finalized storage and submits nothing. A
+	// stop past its retry cap uses it to close once the chain no longer reads the
+	// lease as Active, without waiting for a provider that may never come back.
+	LeaseIsActive(context.Context, uint64) (bool, error)
 }
 
 // OnChainScheduler is the orchestrator's view of pallet-scheduling (ADR-038
@@ -593,6 +597,18 @@ func (w *Worker) processItem(ctx context.Context, item workloadapi.Workload) err
 		if err != nil {
 			return w.retry(ctx, item, "INVALID_LEASE_ID", fmt.Errorf("parse persisted lease id: %w", err))
 		}
+		// Past the retry cap a stop closes on its own once the chain no longer reads
+		// its lease as Active (ended, gone or never activated): the lease is then not
+		// billing, and a provider that never answers cannot hold the stop open.
+		if item.AttemptCount+1 >= w.retryPolicy.MaxAttempts {
+			readCtx, readCancel := context.WithTimeout(ctx, 30*time.Second)
+			active, readErr := w.leases.LeaseIsActive(readCtx, leaseID)
+			readCancel()
+			if readErr == nil && !active {
+				slog.Warn("a delayed stop closed: the chain no longer reads its lease as Active", "workload_id", item.WorkloadID, "lease_id", leaseID)
+				return w.store.MarkStoppedLeaseDeferred(ctx, item, leaseID)
+			}
+		}
 		provider, err := w.provider(ctx, item.ProviderID)
 		if err != nil {
 			return w.retry(ctx, item, "PROVIDER_UNAVAILABLE", err)
@@ -648,7 +664,16 @@ func (w *Worker) retry(ctx context.Context, item workloadapi.Workload, code stri
 		return w.waitBusy(ctx, item, cause, "AGENT_BUSY", "the Agent's image pulls")
 	}
 	attempt := item.AttemptCount + 1
-	if attempt >= w.retryPolicy.MaxAttempts {
+	if item.State == "STOPPING" {
+		// A stop the tenant asked for never ends FAILED: past the cap it keeps retrying
+		// at the longest delay, its status says it is delayed, and one alert is logged.
+		if attempt == w.retryPolicy.MaxAttempts {
+			slog.Error("a stop passed its retry cap and keeps retrying", "workload_id", item.WorkloadID, "error_code", code, "attempt", attempt, "error", logText(cause.Error()))
+		}
+		if attempt >= w.retryPolicy.MaxAttempts {
+			cause = fmt.Errorf("the stop is delayed after %d attempts and keeps retrying: %w", attempt, cause)
+		}
+	} else if attempt >= w.retryPolicy.MaxAttempts {
 		terminal := fmt.Errorf("giving up after %d attempts (%s): %w", attempt, code, cause)
 		recordCtx, cancelRecord := recordContext(ctx)
 		defer cancelRecord()

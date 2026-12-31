@@ -785,3 +785,6 @@ func TestMicroversionHeaderDefaultsWithoutAnyHeader(t *testing.T) {
 		t.Fatalf("OpenStack-API-Version = %q, want %q", got, "compute "+nova.MinMicroversion)
 	}
 }
+
+// LeaseIsActive: the lease is Active on chain.
+func (successfulLeases) LeaseIsActive(context.Context, uint64) (bool, error) { return true, nil }

@@ -395,3 +395,6 @@ func TestAStepPastItsLimitIsRecordedAndReleased(t *testing.T) {
 	cancel()
 	waitRunDone(t, done)
 }
+
+// LeaseIsActive: the lease is Active on chain.
+func (activeLeases) LeaseIsActive(context.Context, uint64) (bool, error) { return true, nil }

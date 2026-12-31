@@ -224,3 +224,6 @@ func TestLeaseNotActiveRetryRecoversOnceActivated(t *testing.T) {
 		t.Fatalf("action = %q, want mark-running", store.action)
 	}
 }
+
+// LeaseIsActive: a stop past its retry cap is not exercised by the activation tests.
+func (*activationLeases) LeaseIsActive(context.Context, uint64) (bool, error) { return true, nil }

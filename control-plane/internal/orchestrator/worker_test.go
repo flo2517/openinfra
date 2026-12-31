@@ -882,3 +882,6 @@ func TestAStopMeetingABusyLineIsNotFailedAtTheWaitLimit(t *testing.T) {
 		t.Fatalf("a stop past the wait limit recorded %q, want retry-busy", store.action)
 	}
 }
+
+// LeaseIsActive: the successful fake's lease is Active on chain.
+func (successfulLeases) LeaseIsActive(context.Context, uint64) (bool, error) { return true, nil }
