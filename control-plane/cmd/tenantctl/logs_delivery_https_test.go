@@ -17,6 +17,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/openinfra/network/internal/pki"
 )
 
 // ed25519TLSServer serves https with a self-signed Ed25519 certificate for 127.0.0.1. The mailbox client accepts
@@ -43,7 +45,10 @@ func ed25519TLSServer(t *testing.T, h http.Handler) *httptest.Server {
 		t.Fatal(err)
 	}
 	srv := httptest.NewUnstartedServer(h)
-	srv.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: priv}}}
+	srv.TLS = &tls.Config{
+		Certificates:     []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: priv}},
+		CurvePreferences: pki.CurvePreferences(),
+	}
 	srv.StartTLS()
 	return srv
 }
