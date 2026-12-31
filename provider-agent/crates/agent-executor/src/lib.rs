@@ -23093,10 +23093,11 @@ mod tests {
     /// stopped at its limit in its own filesystem, in a tenant volume and in
     /// the volume its image declares, and leaves no anonymous volume behind.
     /// Opt-in: `OPENINFRA_TEST_QUOTA_IMAGE` names, by digest, an image with `sh`
-    /// and `dd`, a command that keeps running and `VOLUME /var/lib/rabbitmq`. Needs the
-    /// network policy loaded and the probe image variable below.
+    /// and `dd`, a non-root user, a command that keeps running and `VOLUME /alertmanager`,
+    /// and that starts under the Agent's posture (no setgroups). Needs the XFS pquota
+    /// daemon (CI), the network policy loaded and the probe image variable below.
     #[tokio::test]
-    #[ignore = "real Docker, not yet in CI: its image needs setgroups, which the Agent's posture drops; see issue #1921"]
+    #[ignore = "needs a Docker daemon with XFS pquota and OPENINFRA_TEST_QUOTA_IMAGE"]
     async fn docker_integration_a_deployed_workload_cannot_write_past_its_quota() {
         let image = docker_env("OPENINFRA_TEST_QUOTA_IMAGE");
         let probe_image = docker_env("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE");
@@ -23104,9 +23105,7 @@ mod tests {
         let settings = ExecutorSettings {
             max_workloads: 1,
             max_cpu_cores: 1.0,
-            // 512 MiB for this test only, as a precaution for RabbitMQ (not a proven cause): its Erlang VM
-            // is close to the 256 MiB every other test uses. The disk quota is unchanged.
-            max_memory_mb: 512,
+            max_memory_mb: 256,
             max_container_disk_mb: 16,
             max_volume_disk_mb: 16,
             isolation_probe_image: probe_image,
@@ -23134,7 +23133,7 @@ mod tests {
         request.image = image;
         request.limits = Some(ResourceLimits {
             cpu_cores: 0.5,
-            memory_mb: 512,
+            memory_mb: 256,
             egress_mbps: 0,
             gpu_count: 0,
         });
@@ -23161,13 +23160,12 @@ mod tests {
             output.contains("overlay"),
             "/tmp is not on the container's own layer: {output}"
         );
-        // The volume rows run as root. A volume the Agent creates belongs to root, and nothing gives it to the
-        // image's user yet, so these rows prove the quota only, not a tenant's access. That access is
-        // proven in its own change.
+        // The tenant's volume (/data) runs as root, so this row proves the quota only, not a tenant's access.
+        // The image's own volume (/alertmanager) is written as the image's user, which is how it is used.
         let rows = [
             ("/tmp", None),
             ("/data", Some("0")),
-            ("/var/lib/rabbitmq", Some("0")),
+            ("/alertmanager", None),
         ];
         for (directory, user) in rows {
             for (megabytes, fits) in [(1, true), (64, false)] {
