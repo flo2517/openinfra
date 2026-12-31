@@ -198,6 +198,9 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 	if s.ownPair && !s.ownDomain {
 		return nil, errors.New("--own-pair needs --own-domain")
 	}
+	if s.ownDomain && s.ownSuffix == "" {
+		return nil, errors.New("--own-domain needs --own-suffix: the suffix the gateway serves own names under")
+	}
 	if s.ownPair != (s.ownGroupConsumer != [32]byte{}) {
 		return nil, errors.New("--own-pair and --own-group-consumer go together: set both or neither")
 	}
