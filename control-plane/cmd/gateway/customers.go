@@ -12,9 +12,9 @@ import (
 )
 
 // The customer list of the command (--customer-list). Each customer has its own declaration intake on
-// the loopback address written in its line, and the addresses are checked against the command's own
-// listeners. Off by default. This stage starts no customer route: a name is served only once its
-// customer's route is built, so until then no name is served for any customer.
+// the loopback address written in its line, and its own route builder over that intake. The addresses
+// are checked against the command's own listeners. Off by default. A name is served only once its
+// customer's route has been built, so until the first good refresh no name is served for a customer.
 
 // customerReadsTotal and customerReadsEach are the chain reads of all customers' intakes at once, and
 // each customer's share of them.
@@ -23,11 +23,13 @@ const (
 	customerReadsEach  = 8
 )
 
-// customerSlot is one customer in force: its name, its entry, and its own declaration intake.
+// customerSlot is one customer in force: its name, its entry, its own declaration intake, and its route
+// once it is started.
 type customerSlot struct {
 	name   string
 	entry  gateway.CustomerEntry
 	intake *gateway.CustomerIntake
+	route  *customerRoute
 }
 
 // customerIntakes is the customers in force, by account.
@@ -36,6 +38,37 @@ type customerIntakes struct {
 	group  [32]byte
 	list   gateway.CustomerList
 	byAcct map[[32]byte]*customerSlot
+	// route builds and starts a customer's route over its intake. It is set by the command; a nil route
+	// leaves the customer with its intake only.
+	route func(ctx context.Context, slot *customerSlot) (*customerRoute, error)
+}
+
+// gatewayFor is the gateway of a customer's name: the gateway of the customer's route. A customer with no
+// route yet has no gateway, so none of its names is served.
+func (cs *customerIntakes) gatewayFor(e gateway.CustomerEntry) (*gateway.Gateway, error) {
+	slot, ok := cs.byAcct[e.Account]
+	if !ok || slot.route == nil {
+		return nil, errNoRoute
+	}
+	return slot.route.gw, nil
+}
+
+// startSlot starts a customer's intake, then its route. A route that cannot be built stops the intake, so
+// a customer is either fully started or not at all.
+func (cs *customerIntakes) startSlot(ctx context.Context, slot *customerSlot) error {
+	if _, err := slot.intake.Start(ctx, slot.entry.Intake); err != nil {
+		return err
+	}
+	if cs.route == nil {
+		return nil
+	}
+	r, err := cs.route(ctx, slot)
+	if err != nil {
+		slot.intake.Stop()
+		return fmt.Errorf("its route: %w", err)
+	}
+	slot.route = r
+	return nil
 }
 
 // sameListen reports whether two listen addresses are the same address and port.
@@ -53,12 +86,19 @@ func sameListen(a, b string) bool {
 }
 
 // check refuses a list the command cannot hold: a customer that is the command's own group, whose
-// declarations would be split over two intakes, or an address of one of the command's own listeners.
+// declarations would be split over two intakes, a customer with two commitments, which has one route and
+// so one group, or an address of one of the command's own listeners.
 func (cs *customerIntakes) check(list gateway.CustomerList, reserved map[string]string) error {
+	commitments := map[[32]byte][32]byte{}
 	for _, name := range sortedNames(list) {
-		if list[name].Account == cs.group {
+		e := list[name]
+		if e.Account == cs.group {
 			return fmt.Errorf("customer %s: its account is --consumer, which has its intake already", name)
 		}
+		if was, ok := commitments[e.Account]; ok && was != e.Commitment {
+			return fmt.Errorf("customer %s: its account has another commitment on another line; a customer has one replica group", name)
+		}
+		commitments[e.Account] = e.Commitment
 	}
 	return checkCustomerAddresses(list, reserved)
 }
@@ -107,16 +147,38 @@ func newCustomerIntakes(group [32]byte, list gateway.CustomerList, reserved map[
 	return cs, nil
 }
 
-// startAll starts every customer's intake on its own address. A start that fails stops the command.
+// startAll starts every customer's intake and route on its own address. A start that fails stops the command.
 func (cs *customerIntakes) startAll(ctx context.Context, logf func(format string, args ...any)) error {
 	for _, acct := range sortedAccounts(cs.byAcct) {
 		slot := cs.byAcct[acct]
-		addr, err := slot.intake.Start(ctx, slot.entry.Intake)
-		if err != nil {
+		if err := cs.startSlot(ctx, slot); err != nil {
 			return fmt.Errorf("customer %s: its intake %s: %w", slot.name, slot.entry.Intake, err)
 		}
-		logf("customer %s: intake at %s, commitment %x", slot.name, addr, slot.entry.Commitment)
+		logf("customer %s: intake at %s, commitment %x", slot.name, slot.entry.Intake, slot.entry.Commitment)
 	}
+	return nil
+}
+
+// serveNames gives each listed name the gateway of its customer's route.
+func (cs *customerIntakes) serveNames(l *gateway.SNIListener, logf func(format string, args ...any)) {
+	if _, err := l.ApplyCustomerList(cs.list, cs.gatewayFor); err != nil {
+		logf("customer list: applied with errors: %v", err)
+	}
+}
+
+// rebuildRoute gives a customer in force the route of another commitment, over the same intake. The old
+// route is stopped and the customer's names are taken away first, which closes their connections, so no
+// visitor stays on the old group. A route that cannot be built is tried again at the next reading.
+func (cs *customerIntakes) rebuildRoute(ctx context.Context, slot *customerSlot, name string, e gateway.CustomerEntry, l *gateway.SNIListener) error {
+	slot.route.stop()
+	slot.route = nil
+	l.RemoveOwner(e.Account)
+	slot.name, slot.entry = name, e
+	r, err := cs.route(ctx, slot)
+	if err != nil {
+		return err
+	}
+	slot.route = r
 	return nil
 }
 
@@ -129,15 +191,17 @@ func sortedAccounts(m map[[32]byte]*customerSlot) [][32]byte {
 	return out
 }
 
-// retireAccount takes one customer out: its names, its served place and open entries, and its intake,
-// in the order of gateway.RetireCustomer. endOwn ends its own-domain names; the command refuses
-// --customer-list with --own-domain, so there are none to end.
+// retireAccount takes one customer out. Its route is stopped first, and a refresh in progress is waited
+// for, so no route is built for it while its names are taken away. Then its names, its served place and
+// open entries, and its intake are ended, in the order of gateway.RetireCustomer. endOwn ends its
+// own-domain names; the command refuses --customer-list with --own-domain, so there are none to end.
 func (cs *customerIntakes) retireAccount(acct [32]byte, l *gateway.SNIListener) (names, entries int, err error) {
 	slot, ok := cs.byAcct[acct]
 	if !ok {
 		return 0, 0, nil
 	}
 	delete(cs.byAcct, acct)
+	slot.route.stop()
 	return gateway.RetireCustomer(slot.intake, l, func([32]byte) int { return 0 })
 }
 
@@ -159,8 +223,7 @@ func sameEntries(a, b gateway.CustomerList) bool {
 // stays. A customer that is taken out is retired first, then the names are applied, so a removed account
 // is never given a name again. A customer whose intake could not be built or started is tried again.
 func (cs *customerIntakes) watch(ctx context.Context, path string, l *gateway.SNIListener, reserved map[string]string, every time.Duration,
-	build func(gateway.CustomerEntry) (*gateway.CustomerIntake, error), start func(context.Context, *customerSlot) error,
-	gatewayFor func(gateway.CustomerEntry) (*gateway.Gateway, error), logf func(format string, args ...any)) {
+	build func(gateway.CustomerEntry) (*gateway.CustomerIntake, error), logf func(format string, args ...any)) {
 	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for {
@@ -169,14 +232,14 @@ func (cs *customerIntakes) watch(ctx context.Context, path string, l *gateway.SN
 			return
 		case <-tick.C:
 		}
-		cs.reload(ctx, path, l, reserved, build, start, gatewayFor, logf)
+		cs.reload(ctx, path, l, reserved, build, logf)
 	}
 }
 
-// complete reports whether every customer of the list has its intake.
+// complete reports whether every customer of the list has its intake, and its route when routes are built.
 func (cs *customerIntakes) complete(list gateway.CustomerList) bool {
 	for _, e := range list {
-		if _, ok := cs.byAcct[e.Account]; !ok {
+		if slot, ok := cs.byAcct[e.Account]; !ok || (cs.route != nil && slot.route == nil) {
 			return false
 		}
 	}
@@ -185,8 +248,7 @@ func (cs *customerIntakes) complete(list gateway.CustomerList) bool {
 
 // reload reads the list once and applies it.
 func (cs *customerIntakes) reload(ctx context.Context, path string, l *gateway.SNIListener, reserved map[string]string,
-	build func(gateway.CustomerEntry) (*gateway.CustomerIntake, error), start func(context.Context, *customerSlot) error,
-	gatewayFor func(gateway.CustomerEntry) (*gateway.Gateway, error), logf func(format string, args ...any)) {
+	build func(gateway.CustomerEntry) (*gateway.CustomerIntake, error), logf func(format string, args ...any)) {
 	list, err := gateway.ReadCustomerList(path)
 	if err != nil {
 		logf("customer list: not read, the list in force stays: %v", err)
@@ -214,10 +276,18 @@ func (cs *customerIntakes) reload(ctx context.Context, path string, l *gateway.S
 			logf("customer list: a customer is taken out: %d names and %d entries ended (%v)", names, entries, err)
 		}
 	}
-	// Start the customers that are new, each on its own address.
+	// Start the customers that are new, each on its own address. A customer whose commitment changed gets
+	// a new route.
 	for _, name := range sortedNames(list) {
 		e := list[name]
-		if _, ok := cs.byAcct[e.Account]; ok {
+		if slot, ok := cs.byAcct[e.Account]; ok {
+			if cs.route != nil && (slot.route == nil || slot.entry.Commitment != e.Commitment) {
+				if err := cs.rebuildRoute(ctx, slot, name, e, l); err != nil {
+					logf("customer list: %s: its new route did not start, it is tried again: %v", name, err)
+				} else {
+					logf("customer list: %s: its route follows commitment %x", name, e.Commitment)
+				}
+			}
 			continue
 		}
 		in, err := build(e)
@@ -226,21 +296,45 @@ func (cs *customerIntakes) reload(ctx context.Context, path string, l *gateway.S
 			continue
 		}
 		slot := &customerSlot{name: name, entry: e, intake: in}
-		if err := start(ctx, slot); err != nil {
+		if err := cs.startSlot(ctx, slot); err != nil {
 			in.Stop()
-			logf("customer list: %s: its intake did not start, it is tried again: %v", name, err)
+			logf("customer list: %s: its intake or route did not start, it is tried again: %v", name, err)
 			continue
 		}
 		cs.byAcct[e.Account] = slot
+		logf("customer list: %s: intake at %s, commitment %x", name, e.Intake, e.Commitment)
 	}
 	cs.list = list
-	if _, err := l.ApplyCustomerList(list, gatewayFor); err != nil {
-		logf("customer list: applied with errors: %v", err)
-	}
+	cs.serveNames(l, logf)
 }
 
 // errNoRoute is what a customer's name gets until the customer's route is built: no name is served.
 var errNoRoute = errors.New("this customer's route is not built yet, so no name is served for it")
 
-// noRoute is the gateway lookup of this stage.
-func noRoute(gateway.CustomerEntry) (*gateway.Gateway, error) { return nil, errNoRoute }
+// customerRoute is one customer's route: its gateway, its builder, and the stop of the builder's loop.
+type customerRoute struct {
+	gw     *gateway.Gateway
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+// startCustomerRoute runs a customer's builder until the route is stopped. Each customer has its own
+// gateway, prober and builder, so one customer's slow proof does not hold another's route.
+func startCustomerRoute(ctx context.Context, gw *gateway.Gateway, b *gateway.RouteBuilder) *customerRoute {
+	rctx, cancel := context.WithCancel(ctx)
+	r := &customerRoute{gw: gw, cancel: cancel, done: make(chan struct{})}
+	go func() {
+		defer close(r.done)
+		_ = b.Run(rctx, gateway.DefaultRefreshInterval, randFloat)
+	}()
+	return r
+}
+
+// stop ends the builder's loop and waits for a refresh in progress to return. Nothing is built after it.
+func (r *customerRoute) stop() {
+	if r == nil {
+		return
+	}
+	r.cancel()
+	<-r.done
+}

@@ -65,6 +65,8 @@ func TestAuthenticateTheAWSDocumentationExample(t *testing.T) {
 type memoryBucket struct {
 	objects map[string][]byte
 	puts    int
+	// duringGet, when set, runs once inside Get, before the bytes are read.
+	duringGet func()
 }
 
 func (b *memoryBucket) object(name string) tenantobjects.Object {
@@ -105,6 +107,10 @@ func (b *memoryBucket) Put(_ context.Context, name string, source io.Reader, _ [
 func (b *memoryBucket) Get(_ context.Context, name, destination string) ([]tenantobjects.NodeFailure, error) {
 	if name == "unavailable" {
 		return nil, tenantobjects.ErrUnavailable
+	}
+	if hook := b.duringGet; hook != nil {
+		b.duringGet = nil
+		hook()
 	}
 	return nil, os.WriteFile(destination, b.objects[name], 0o600)
 }
@@ -232,6 +238,23 @@ func TestPutGetHeadDelete(t *testing.T) {
 	if head := f.do(http.MethodHead, key, ""); head.Code != http.StatusNotFound || head.Body.Len() != 0 {
 		t.Fatalf("%d %s", head.Code, head.Body)
 	}
+}
+
+// The bytes of one version are never sent with the ETag of another.
+func TestAnObjectReplacedDuringAReadIsRefused(t *testing.T) {
+	f := newFixture(t)
+	etag := f.do(http.MethodPut, "/bucket/k", "first").Header().Get("ETag")
+	replace := func() { f.bucket.objects["k"] = []byte("second") }
+
+	f.bucket.duringGet = replace
+	f.expect(f.do(http.MethodGet, "/bucket/k", ""), http.StatusServiceUnavailable, "replaced during the read")
+
+	// With If-Match the client named a version that is gone: a retry cannot help.
+	f.bucket.objects["k"] = []byte("first")
+	f.bucket.duringGet = replace
+	f.expect(f.do(http.MethodGet, "/bucket/k", "", "If-Match", etag), http.StatusPreconditionFailed, "PreconditionFailed")
+
+	f.expect(f.do(http.MethodGet, "/bucket/k", ""), http.StatusOK, "second")
 }
 
 func TestABodyThatDoesNotMatchIsNotStored(t *testing.T) {

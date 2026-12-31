@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/openinfra/network/internal/scheduler"
 	"github.com/openinfra/network/internal/userauth"
 	controlplanev1 "github.com/openinfra/network/protocol/generated/go/controlplane/v1"
 	sharedv1 "github.com/openinfra/network/protocol/generated/go/shared/v1"
@@ -119,6 +120,13 @@ type ProviderCapacity struct {
 	TotalRAMMB, TotalStorageGB        int64
 	TotalIngressMbps, TotalEgressMbps int64
 }
+
+const (
+	// minCPUMillicores is the Agent's own minimum, 0.01 core.
+	minCPUMillicores = 10
+	// maxCPUCores keeps the reservation, an integer column of millicores, far from its limit.
+	maxCPUCores = 100_000
+)
 
 // CPUCoresToMillicores converts a validated ResourceCapability/
 // ResourceRequirements CPU float (already checked positive, finite) into
@@ -539,6 +547,13 @@ func (s *Service) validateSubmission(request *controlplanev1.SubmitWorkloadReque
 	if requirements.Cpu <= 0 || math.IsNaN(float64(requirements.Cpu)) || math.IsInf(float64(requirements.Cpu), 0) {
 		return nil, [32]byte{}, errors.New("CPU must be finite and positive")
 	}
+	// Checked before the conversion, which has no answer for a number this big. The smallest order is the Agent's.
+	if requirements.Cpu > maxCPUCores {
+		return nil, [32]byte{}, fmt.Errorf("CPU must be at most %d cores", maxCPUCores)
+	}
+	if CPUCoresToMillicores(requirements.Cpu) < minCPUMillicores {
+		return nil, [32]byte{}, errors.New("CPU must be at least 0.01 core")
+	}
 	if requirements.RamMb <= 0 || requirements.StorageGb < 0 {
 		return nil, [32]byte{}, errors.New("RAM must be positive and storage non-negative")
 	}
@@ -557,6 +572,15 @@ func (s *Service) validateSubmission(request *controlplanev1.SubmitWorkloadReque
 	if bandwidth := requirements.Bandwidth; bandwidth != nil {
 		if bandwidth.IngressMbps < 0 || bandwidth.EgressMbps < 0 {
 			return nil, [32]byte{}, errors.New("bandwidth ingress/egress must be non-negative")
+		}
+	}
+	if constraints := definition.Constraints; constraints != nil {
+		// 0 is no floor. A fraction would be read as 0, so it is refused, not ignored.
+		if floor := constraints.MinReputation; floor != 0 && !(floor >= 1 && floor <= scheduler.DefaultMaxReputationScore) {
+			return nil, [32]byte{}, fmt.Errorf("min_reputation must be 0 (no floor) or between 1 and %d", scheduler.DefaultMaxReputationScore)
+		}
+		if constraints.MaxPrice != 0 || constraints.MaxLatencyMs != 0 {
+			return nil, [32]byte{}, errors.New("max_price and max_latency_ms are not enforced yet: leave them out")
 		}
 	}
 	if definition.DurationSeconds <= 0 || definition.DurationSeconds > 30*24*60*60 {
