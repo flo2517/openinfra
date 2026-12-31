@@ -55,27 +55,23 @@ func NewCustomerIntake(consumer [32]byte, gateway, ownGenesis [32]byte, reader L
 // An intake starts once: a second start, or a start after Stop, is refused, so no earlier listener can
 // stay open for a customer that was stopped.
 func (c *CustomerIntake) Start(ctx context.Context, addr string) (net.Addr, error) {
+	// The lock is held while the listener opens, so a Stop at the same moment either comes first, and
+	// refuses the start, or finds the listener and closes it.
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.started || c.stopped {
-		c.mu.Unlock()
 		return nil, errors.New("a customer intake starts once, and not after it is stopped")
 	}
-	c.started = true
-	c.mu.Unlock()
 	ln, err := c.Intake.Listen(addr)
 	if err != nil {
-		c.mu.Lock()
-		c.started = false
-		c.mu.Unlock()
 		return nil, err
 	}
+	c.started = true
 	ctx, cancel := context.WithCancel(ctx)
-	c.mu.Lock()
 	c.stop = func() {
 		cancel()
 		_ = ln.Close()
 	}
-	c.mu.Unlock()
 	go func() { _ = c.Intake.Serve(ctx, ln) }()
 	return ln.Addr(), nil
 }

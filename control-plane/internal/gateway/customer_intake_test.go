@@ -201,6 +201,34 @@ func TestACustomerIntakeStartsOnceAndNotAfterItsStop(t *testing.T) {
 	}
 }
 
+// A start and a stop at the same moment never leave the listener open.
+func TestACustomerIntakeStoppedWhileItStartsIsClosed(t *testing.T) {
+	_, leases, _, store, _ := callerFixture(t, activeFacts())
+	for i := 0; i < 200; i++ {
+		c, err := NewCustomerIntake([32]byte{1}, callerGateway, ingressDraft().Genesis, leases, store, signsForItself, sharedOne(t), oneShare(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		begin, stopped := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(stopped)
+			<-begin
+			c.Stop()
+		}()
+		close(begin)
+		addr, err := c.Start(context.Background(), "127.0.0.1:0")
+		<-stopped
+		if err != nil {
+			continue // the stop came first
+		}
+		ln, err := net.Listen("tcp", addr.String())
+		if err != nil {
+			t.Fatalf("round %d: the intake of a stopped customer still holds its address: %v", i, err)
+		}
+		_ = ln.Close()
+	}
+}
+
 // Removal ends the customer's own-domain names first, and needs that end to be given.
 func TestRemovalEndsTheOwnDomainNamesFirstAndNeedsThem(t *testing.T) {
 	_, leases, _, store, _ := callerFixture(t, activeFacts())
