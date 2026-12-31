@@ -274,7 +274,7 @@ and the data services in Docker. Findings, in the order a new operator meets the
    client starts but never gets a finalized head. Found and fixed in the rehearsal.
    `export-spec.sh` refuses a list that is not WebSocket.
 4b. **The provider's account must be funded** before its registration, with
-   `controlplane-admin fund-account <account-hex> <amount>`. The Agent's account is the public
+   `controlplane-admin fund-account <account-hex> <amount> --expect-genesis <0x hex>`. The Agent's account is the public
    half of its `identity.key`. That file is the private seed: never copy or print it.
 4c. **A provider is verified by the validators** before its join completes (a governance
    proposal, two thirds of the active validators, then a delay). The governance members must
@@ -328,7 +328,7 @@ the members can reach two thirds and that a proposal executes.
 **Funding the first provider on the real network.** The genesis allocation funds the founding
 accounts (the faucet and the bridge are in `allocation.txt`). Add one more there, used only
 to fund other accounts, with its key off the VM. The first provider's account is funded from it
-with `controlplane-admin fund-account <account-hex> <amount>`. Do not use the bridge's or the
+with `controlplane-admin fund-account <account-hex> <amount> --expect-genesis <0x hex>`. Do not use the bridge's or the
 faucet's key: a running service signs with it, and the two would take each other's place in
 the queue. The first provider gets its bond (1,000 units) plus 1,000 units for fees,
 so 2,000 in all: at about 41 units to join and about 19 per order, the fees cover some 50 orders before income.

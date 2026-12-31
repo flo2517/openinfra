@@ -40,6 +40,8 @@
 //     belong to the Control Plane alone (#312's nonce contention). Never
 //     by cmd/networkvalidator itself, which deliberately only ever signs
 //     with an ordinary validator's own account.
+//     On any other chain it needs --expect-genesis, and it returns only once
+//     the transfer is in a finalized block.
 //   - set-on-chain-scheduling (issue #281, owner decision 2026-12-10):
 //     flips pallet-scheduling's OnChainSchedulingEnabled flag, a governance
 //     act (ADR-049 §8) taken with the dev validators' keys like
@@ -54,7 +56,8 @@
 //     head is refused: it signs from a recent best block instead. Off unless
 //     passed; refused while finality keeps up, while the node is syncing and
 //     with --resume
-//     (internal/blockchainbridge/recovery.go).
+//     (internal/blockchainbridge/recovery.go). Needs --expect-genesis on any
+//     chain that is not a dev spec.
 //   - verify-provider (ADR-049 Amendment 3, issue #337): DEV TOOL. A provider
 //     is verified (Registered -> Verified) by a governance proposal run by
 //     the validators, never by the Control Plane. This subcommand plays the
@@ -233,7 +236,8 @@ func runRevokeProvider(ctx context.Context, args []string) error {
 	if err := repository.RevokeProvider(ctx, args[1]); err != nil {
 		return fmt.Errorf("revoke provider: %w", err)
 	}
-	fmt.Printf("provider %s is now REVOKED -- excluded from scheduling immediately, mTLS connectivity cut within one revocation-reconciliation interval\n", args[1])
+	fmt.Printf("provider %s is now REVOKED on this Control Plane -- its own scheduler excludes it immediately, mTLS connectivity cut within one revocation-reconciliation interval\n", args[1])
+	fmt.Println("The chain is not changed: with on-chain scheduling it can still place orders on this provider. This Control Plane sends it nothing, so such an order fails and its lease is given back. Only a governance vote (set_status) suspends a provider on the chain.")
 	return nil
 }
 
@@ -543,8 +547,12 @@ func splitValidatorKeys(args []string) (rest, keyFiles []string, err error) {
 // itself with its own key, never sudo-wrapped or run on the recipient's
 // behalf.
 func runFundAccount(ctx context.Context, args []string) error {
+	expected, args, err := takeExpectGenesis(args)
+	if err != nil {
+		return err
+	}
 	if len(args) != 3 {
-		return errors.New("usage: controlplane-admin fund-account <account-hex> <amount>")
+		return errors.New("usage: controlplane-admin fund-account <account-hex> <amount> [--expect-genesis <0x hex>]")
 	}
 	rpcURL := os.Getenv("SUBSTRATE_RPC_URL")
 	if rpcURL == "" {
@@ -570,6 +578,22 @@ func runFundAccount(ctx context.Context, args []string) error {
 	registrar, err := blockchainbridge.NewRegistrarFromPKCS8File(chain, signerKeyFile)
 	if err != nil {
 		return fmt.Errorf("configure bridge signer: %w", err)
+	}
+	if err := bindToChain(ctx, chain, registrar, expected); err != nil {
+		return err
+	}
+	if expected != nil {
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		defer cancel()
+		block, err := registrar.FundAccountFinalized(ctx, dest, amount)
+		if errors.Is(err, blockchainbridge.ErrOtherChain) {
+			return fmt.Errorf("nothing was signed: %w", err)
+		}
+		if err != nil {
+			return fmt.Errorf("transfer_allow_death: %w -- it may still land: read the account's balance before you run this again", err)
+		}
+		fmt.Printf("transfer_allow_death finalized in block %d: %d to %s\n", block, amount, args[1])
+		return nil
 	}
 	if err := registrar.FundAccount(ctx, dest, amount); err != nil {
 		return fmt.Errorf("transfer_allow_death: %w", err)
@@ -666,7 +690,46 @@ func runSetOnChainScheduling(ctx context.Context, args []string) error {
 	return nil
 }
 
-const setEscrowPauseUsage = "usage: controlplane-admin set-escrow-pause --pause [--finality-stalled] | --resume"
+// takeExpectGenesis removes --expect-genesis <0x hex> from args. nil when it is not there.
+func takeExpectGenesis(args []string) (*[32]byte, []string, error) {
+	var expected *[32]byte
+	var rest []string
+	for i := 0; i < len(args); i++ {
+		if args[i] != "--expect-genesis" {
+			rest = append(rest, args[i])
+			continue
+		}
+		if i+1 >= len(args) || expected != nil {
+			return nil, nil, errors.New("--expect-genesis takes the chain's genesis hash (0x + 64 hex digits), once")
+		}
+		i++
+		decoded, err := hex.DecodeString(strings.TrimPrefix(args[i], "0x"))
+		if err != nil || len(decoded) != 32 {
+			return nil, nil, fmt.Errorf("--expect-genesis %q is not a genesis hash (0x + 64 hex digits)", args[i])
+		}
+		expected = (*[32]byte)(decoded)
+	}
+	return expected, rest, nil
+}
+
+// bindToChain makes registrar sign for the chain the operator named and for no
+// other. Only a dev chain may go unnamed.
+func bindToChain(ctx context.Context, chain *blockchainbridge.RPCClient, registrar *blockchainbridge.Registrar, expected *[32]byte) error {
+	if expected != nil {
+		registrar.ExpectGenesis(*expected)
+		return nil
+	}
+	name, err := chain.SystemChain(ctx)
+	if err != nil {
+		return fmt.Errorf("read the chain spec name (system_chain): %w", err)
+	}
+	if !blockchainbridge.IsDevChainSpecName(name) {
+		return fmt.Errorf("refusing to sign: the chain %q is not a dev chain, so it must be named with --expect-genesis <0x hex>, the genesis hash of a node started from the published spec file", name)
+	}
+	return nil
+}
+
+const setEscrowPauseUsage = "usage: controlplane-admin set-escrow-pause --pause [--finality-stalled] | --resume  [--expect-genesis <0x hex>]"
 
 type escrowPauseArgs struct {
 	pause, finalityStalled bool
@@ -700,6 +763,10 @@ func parseSetEscrowPause(args []string) (escrowPauseArgs, error) {
 
 // runSetEscrowPause pauses or resumes pallet-escrow with the sudo key.
 func runSetEscrowPause(ctx context.Context, args []string) error {
+	expected, args, err := takeExpectGenesis(args)
+	if err != nil {
+		return err
+	}
 	parsed, err := parseSetEscrowPause(args[1:])
 	if err != nil {
 		return err
@@ -719,6 +786,9 @@ func runSetEscrowPause(ctx context.Context, args []string) error {
 	registrar, err := blockchainbridge.NewRegistrarFromPKCS8File(chain, signerKeyFile)
 	if err != nil {
 		return fmt.Errorf("configure signer: %w", err)
+	}
+	if err := bindToChain(ctx, chain, registrar, expected); err != nil {
+		return err
 	}
 	if parsed.finalityStalled {
 		fmt.Fprintln(os.Stderr, "controlplane-admin: --finality-stalled: the call will be signed from a block that is NOT finalized, and is dropped if that block is reorganised away")

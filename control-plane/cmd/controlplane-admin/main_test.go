@@ -11,12 +11,14 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -181,6 +183,47 @@ func TestSetEscrowPauseSignsFromAnUnfinalizedBlockOnlyWhenAsked(t *testing.T) {
 	for _, args := range [][]string{nil, {"--finality-stalled"}, {"--pause", "--resume"}, {"--pause", "--force"}, {"--resume", "--finality-stalled"}} {
 		if _, err := parseSetEscrowPause(args); err == nil {
 			t.Fatalf("%v: want an error", args)
+		}
+	}
+}
+
+// A command that spends or that uses the sudo key signs only for a chain the
+// operator named; a dev chain may go unnamed.
+func TestCommandsThatSignNeedTheChainNamedOutsideADevChain(t *testing.T) {
+	t.Setenv("SUBSTRATE_SIGNER_KEY_FILE", writeTestValidatorKey(t))
+	const pastTheCheck = "state_getRuntimeVersion"
+	named := []string{"--expect-genesis", "0x" + strings.Repeat("11", 32)}
+	for _, command := range [][]string{
+		{"fund-account", strings.Repeat("22", 32), "2000"},
+		{"set-escrow-pause", "--pause"},
+	} {
+		for _, c := range []struct {
+			chain string
+			extra []string
+			want  string
+		}{
+			{"OpenInfra Test Network", nil, "must be named with --expect-genesis"},
+			{"OpenInfra Test Network", []string{"--expect-genesis"}, "takes the chain's genesis hash"},
+			{"OpenInfra Test Network", []string{"--expect-genesis", "0x11"}, "is not a genesis hash"},
+			{"OpenInfra Test Network", named, pastTheCheck},
+			{"OpenInfra Development", nil, pastTheCheck},
+		} {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request struct{ Method string }
+				_ = json.NewDecoder(r.Body).Decode(&request)
+				if request.Method == "system_chain" {
+					fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":%q}`, c.chain)
+					return
+				}
+				// The first read of a signature.
+				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":%q}}`, request.Method)
+			}))
+			t.Setenv("SUBSTRATE_RPC_URL", server.URL)
+			args := append(slices.Clone(command), c.extra...)
+			if err := run(args); err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("run(%v) on %q = %v, want an error containing %q", args, c.chain, err, c.want)
+			}
+			server.Close()
 		}
 	}
 }
