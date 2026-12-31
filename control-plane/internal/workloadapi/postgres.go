@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/openinfra/network/internal/projects"
 
 	"github.com/openinfra/network/internal/eventlog"
 )
@@ -233,6 +234,23 @@ func (r *PostgresRepository) CreateOrGet(ctx context.Context, candidate Workload
 	}
 	if active >= int64(maxActive) {
 		return Workload{}, fmt.Errorf("%w: owner already has %d active workloads (limit %d)", ErrQuotaExceeded, active, maxActive)
+	}
+
+	// The project's quota is checked here, in the transaction that inserts the workload, under the project's quota
+	// row lock: a submission in the same project waits for this one to commit, and then counts it.
+	if candidate.ProjectID != "" {
+		err := projects.CheckQuotaIn(ctx, tx, candidate.ProjectID, projects.Usage{
+			CPUMillicores: candidate.ReservedCPUMillicores,
+			RAMMB:         candidate.ReservedRAMMB,
+			StorageGB:     candidate.ReservedStorageGB,
+			Workloads:     1,
+		})
+		if errors.Is(err, projects.ErrQuotaExceeded) {
+			return Workload{}, fmt.Errorf("%w: %v", ErrQuotaExceeded, err)
+		}
+		if err != nil {
+			return Workload{}, err
+		}
 	}
 
 	command, err := tx.Exec(ctx, `INSERT INTO workloads (workload_id, request_id, owner_id, project_id, request_hash, definition, image, vm_image_sha256, state, created_at, updated_at, reserved_cpu_millicores, reserved_ram_mb, reserved_storage_gb, reserved_ingress_mbps, reserved_egress_mbps) VALUES ($1,$2,$3,$4,$5,$6,$7,NULLIF($8,''),$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT DO NOTHING`, candidate.WorkloadID, candidate.RequestID, candidate.OwnerID, nullableID(candidate.ProjectID), candidate.RequestHash[:], candidate.Definition, candidate.Image, candidate.VmImageSha256, candidate.State, candidate.CreatedAt, candidate.UpdatedAt, candidate.ReservedCPUMillicores, candidate.ReservedRAMMB, candidate.ReservedStorageGB, candidate.ReservedIngressMbps, candidate.ReservedEgressMbps)
