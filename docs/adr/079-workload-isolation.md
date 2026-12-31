@@ -311,3 +311,18 @@ when VMs are off and no process runs under that range.
 A VM host needs `network-policy apply --watch` as a permanent service that restarts. With the rules erased,
 running VMs are shut down and their disks are kept; a VM start is refused with a message that names the
 missing table, and the start is retried.
+
+## Amendment 3: stop the workloads when isolation is gone (Proposed)
+
+Section 2 says the Agent never loads the policy, and it has no privilege to. While a workload runs, the
+Agent therefore needs another way to act on a policy that is no longer in place.
+
+The watch pass now probes default isolation every 60 seconds while a workload runs (section 3's probe).
+The Agent stops every running workload, keeping its data, only after three proofs in a row that the
+policy is gone. A proof is the probe's own answer that the policy is not loaded. A check that times
+out, or gets no answer at all, is an error in the log and counts neither way. A check that holds
+starts the count again. The Agent never changes the rules itself.
+
+Tests: three proofs in a row stop the workloads on the third; two proofs then a held check do not; checks
+with no answer never stop them; only the probe's own answer is a proof; a running workload's data is kept
+when it is stopped.
