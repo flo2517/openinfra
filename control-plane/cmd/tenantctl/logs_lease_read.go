@@ -77,6 +77,8 @@ type leaseSignatures struct {
 	observationKey *hybridkem.PrivateKey
 	statement      verifiedStatement
 	in             leaseKeyInputs
+	// absent: the chain has no such lease, so only the record was checked. Under --strict that is incomplete.
+	absent bool
 }
 
 // openLeaseSignatures reads the chain's genesis and the provider's key, and the observation key the
@@ -113,7 +115,7 @@ func openLeaseSignatures(ctx context.Context, in leaseKeyInputs, rec tenantlogs.
 	if err != nil {
 		return leaseSignatures{}, err
 	}
-	return leaseSignatures{leaseID: leaseID, genesis: genesis, signers: signers, counter: counter, observationKey: observationKey, statement: statement, in: in}, nil
+	return leaseSignatures{leaseID: leaseID, genesis: genesis, signers: signers, counter: counter, observationKey: observationKey, statement: statement, in: in, absent: absent}, nil
 }
 
 // accept is the check of one copy: it must be a sealed batch whose header names this lease and stream,
