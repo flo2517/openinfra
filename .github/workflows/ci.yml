@@ -1087,7 +1087,18 @@ jobs:
             echo "Or run make sdk-sync from the repository root, which regenerates every copy."
             exit 1
           fi
-          echo "Runtime metadata, call manifest, type graph and runtime version match."
+          # The layout of the storage the console decodes, from the same metadata. The console's
+          # tests check their decoders against this file.
+          LAYOUT=sdk/metadata/storage-layout.json
+          (cd blockchain && cargo run -q --locked -p tenant-codegen --bin storage_layout -- "${EXPORTED}" runtime/src/lib.rs) > "${RUNNER_TEMP}/storage-layout.json"
+          if ! cmp -s "${RUNNER_TEMP}/storage-layout.json" "${LAYOUT}"; then
+            echo "::error::${LAYOUT} differs from the storage layout generated from this runtime."
+            echo "Refresh it from the repository root:"
+            echo "  cd blockchain && cargo run -q -p tenant-codegen --bin storage_layout -- ../${COMMITTED} runtime/src/lib.rs > ../${LAYOUT}"
+            echo "Or run make sdk-sync from the repository root, which regenerates every copy."
+            exit 1
+          fi
+          echo "Runtime metadata, call manifest, type graph, runtime version and storage layout match."
       - name: Upload the runtime metadata
         if: always() && steps.guard.outputs.run == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
