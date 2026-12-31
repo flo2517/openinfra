@@ -1,12 +1,13 @@
 package gateway
 
 import (
+	"errors"
 	"testing"
 	"time"
 )
 
-// Taking a consumer out ends its names and their connections, closes its open join entries, and only
-// then removes it from the caller's served set. The other consumer keeps all three.
+// Taking a consumer out ends its names and their connections, its place in the caller's served set and
+// its open join entries. The other consumer keeps all three.
 func TestRetireEndsTheConsumersNamesEntriesAndServedAccount(t *testing.T) {
 	clk := &clock{now: time.Unix(1_700_000_000, 0)}
 	l := startSNI(t, SNIConfig{})
@@ -26,7 +27,7 @@ func TestRetireEndsTheConsumersNamesEntriesAndServedAccount(t *testing.T) {
 	caller := &IngressCaller{}
 	caller.SetServedConsumers([][32]byte{a, b})
 
-	names, entries := Retire(a, l, d, caller, [][32]byte{b})
+	names, entries := Retire(a, l, d, caller)
 	if names != 1 || entries != 1 {
 		t.Fatalf("retired %d names and %d entries, want one of each", names, entries)
 	}
@@ -42,5 +43,36 @@ func TestRetireEndsTheConsumersNamesEntriesAndServedAccount(t *testing.T) {
 	}
 	if caller.serves(a) || !caller.serves(b) {
 		t.Fatal("the served set does not hold only the consumer that stays")
+	}
+}
+
+// A declaration decided while its consumer was still served, and applied after the consumer was taken
+// out, opens nothing. Its revision is kept, so the same declaration cannot open the lease later.
+func TestADeclarationInProgressDoesNotReopenAConsumerTakenOut(t *testing.T) {
+	d := NewDeclared()
+	a, b := [32]byte{1}, [32]byte{2}
+	caller := &IngressCaller{}
+	caller.SetServedConsumers([][32]byte{a, b})
+	decided := func(consumer [32]byte) Decision {
+		return Decision{Open: true, Port: 443, Recorded: true, Consumer: consumer}
+	}
+	signed, err := Sign(ingressKey(t), ingressDraft())
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, second := signed, signed
+	first.Lease, first.Revision = 10, 5
+	second.Lease, second.Revision = 11, 5
+
+	caller.StopServing(a)
+	d.CloseConsumer(a)
+	if dec, err := d.apply(caller, first, decided(a), nil); dec.Open || !errors.Is(err, ErrIngressRefused) {
+		t.Fatalf("the consumer is no longer served, but its declaration gave %+v, %v", dec, err)
+	}
+	if r := d.routes[10]; r.open || r.revision != 5 {
+		t.Fatalf("the lease of the consumer taken out is %+v, want closed at revision 5", r)
+	}
+	if dec, err := d.apply(caller, second, decided(b), nil); !dec.Open || err != nil || !d.routes[11].open {
+		t.Fatalf("the consumer still served must open its lease: %+v, %v", dec, err)
 	}
 }

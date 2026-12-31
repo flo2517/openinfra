@@ -1,6 +1,6 @@
 package gateway
 
-// RemoveOwner ends every name of one account on the listener: each name is removed and its
+// RemoveOwner ends every name the listener serves for one account: each name is removed and its
 // connections are closed. It returns the number of names removed.
 func (l *SNIListener) RemoveOwner(account [32]byte) int {
 	removed := 0
@@ -13,14 +13,15 @@ func (l *SNIListener) RemoveOwner(account [32]byte) int {
 	return removed
 }
 
-// Retire takes one consumer out of the served set, in this order, and only in this order:
-// its names are removed and their connections closed, its open join entries are closed, and only
-// then does it leave the caller's served set, which becomes keep. An account leaves the set only
-// after its names are closed, so a name is never served for a consumer the set no longer has.
-// It returns the names removed and the join entries closed.
-func Retire(consumer [32]byte, l *SNIListener, declared *Declared, caller *IngressCaller, keep [][32]byte) (names, entries int) {
+// Retire takes one consumer out, in this order, and only in this order: its names are removed and
+// their connections closed, it leaves the caller's served set, and its open join entries are closed.
+// The names come first, so none is served for a consumer the set no longer has. The entries come last:
+// a declaration that is still being decided then finds the consumer gone and opens nothing.
+// It returns the names removed and the join entries closed. Names the consumer proved as its own
+// domain are not in this listener's customer names, and are not ended here.
+func Retire(consumer [32]byte, l *SNIListener, declared *Declared, caller *IngressCaller) (names, entries int) {
 	names = l.RemoveOwner(consumer)
+	caller.StopServing(consumer)
 	entries = declared.CloseConsumer(consumer)
-	caller.SetServedConsumers(keep)
 	return names, entries
 }

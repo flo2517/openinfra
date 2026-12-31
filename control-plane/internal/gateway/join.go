@@ -80,15 +80,28 @@ func (d *Declared) Decide(ctx context.Context, c *IngressCaller, decl IngressDec
 	// returns an error (a refused port or expiry). Otherwise the old route stays
 	// listed after a newer declaration was recorded. The tenant must sign a new
 	// revision to open it again.
-	if dec.Recorded {
-		d.mu.Lock()
-		berr := d.record(decl, dec)
-		d.mu.Unlock()
-		if berr != nil && err == nil {
-			// GC16: the join is full. The declaration is not applied, and the answer is
-			// a retryable 503 (ErrIngressDecision), not a 204 that never routes.
-			return Decision{Recorded: true}, fmt.Errorf("%w: %v", ErrIngressDecision, berr)
-		}
+	if !dec.Recorded {
+		return dec, err
+	}
+	return d.apply(c, decl, dec, err)
+}
+
+// apply puts one recorded decision in the join. The served set is read again under the join's lock:
+// a consumer can be taken out while its declaration is being decided, and StopServing comes before
+// CloseConsumer. So an opening is either seen here as no longer served, or already in the join when
+// CloseConsumer runs.
+func (d *Declared) apply(c *IngressCaller, decl IngressDeclaration, dec Decision, err error) (Decision, error) {
+	d.mu.Lock()
+	if dec.Open && !c.serves(dec.Consumer) {
+		dec = Decision{Reason: "the lease is not in the group this gateway serves", Recorded: true}
+		err = ErrIngressRefused
+	}
+	berr := d.record(decl, dec)
+	d.mu.Unlock()
+	if berr != nil && err == nil {
+		// GC16: the join is full. The declaration is not applied, and the answer is
+		// a retryable 503 (ErrIngressDecision), not a 204 that never routes.
+		return Decision{Recorded: true}, fmt.Errorf("%w: %v", ErrIngressDecision, berr)
 	}
 	return dec, err
 }

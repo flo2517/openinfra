@@ -81,6 +81,19 @@ func (c *IngressCaller) SetServedConsumers(consumers [][32]byte) {
 	c.servedMu.Unlock()
 }
 
+// StopServing takes one consumer out of the served set and leaves the others.
+func (c *IngressCaller) StopServing(consumer [32]byte) {
+	c.servedMu.Lock()
+	defer c.servedMu.Unlock()
+	set := map[[32]byte]bool{}
+	for other := range c.served {
+		if other != consumer {
+			set[other] = true
+		}
+	}
+	c.served = set
+}
+
 // serves reports whether the consumer is in the served set.
 func (c *IngressCaller) serves(consumer [32]byte) bool {
 	c.servedMu.RLock()
