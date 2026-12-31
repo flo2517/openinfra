@@ -2,6 +2,7 @@ package glance_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -86,5 +87,29 @@ func TestCreateImageRejectsAKeyThatIsNotAUUID(t *testing.T) {
 	token, _ := scopedToken(t, ctx, server, "alpha")
 	if r := doKeyedImageCreate(t, server, token, "not-a-uuid", "base"); r.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400; body=%s", r.Code, r.Body.String())
+	}
+}
+
+// A repeat after the image was deleted is refused with 409.
+func TestCreateImageRepeatAfterADeleteIsRefused(t *testing.T) {
+	ctx, server := newTestServer(t)
+	token, _ := scopedToken(t, ctx, server, "alpha")
+	key := uuid.NewString()
+	first := doKeyedImageCreate(t, server, token, key, "base")
+	var image struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(first.Body.Bytes(), &image); err != nil || first.Code != http.StatusCreated || image.ID == "" {
+		t.Fatalf("first status = %d, body=%s", first.Code, first.Body.String())
+	}
+	request := httptest.NewRequest(http.MethodDelete, "/v2/images/"+image.ID, nil)
+	request.Header.Set("X-Auth-Token", token)
+	removed := httptest.NewRecorder()
+	server.handler.ServeHTTP(removed, request)
+	if removed.Code != http.StatusNoContent {
+		t.Fatalf("delete status = %d, body=%s", removed.Code, removed.Body.String())
+	}
+	if r := doKeyedImageCreate(t, server, token, key, "base"); r.Code != http.StatusConflict {
+		t.Fatalf("repeat after a delete: status = %d, want 409; body=%s", r.Code, r.Body.String())
 	}
 }

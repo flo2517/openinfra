@@ -16,7 +16,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/openinfra/network/internal/openstackapi/createkey"
 	"io"
 	"log/slog"
 	"net"
@@ -194,8 +193,7 @@ func (s *Server) createPort(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		port, _, err = s.ports.CreatePortWithKey(ctx, Port{NetworkID: network.NetworkID, SubnetID: subnet.SubnetID, ProjectID: identity}, portKey, hash)
-		if errors.Is(err, createkey.ErrConflict) {
-			writeKeyConflict(w, "port")
+		if writeKeyRefusal(w, err, "port") {
 			return
 		}
 	} else {

@@ -153,3 +153,50 @@ func TestKeyedCreatesRepeatWithTheSameKey(t *testing.T) {
 		t.Fatalf("rule: %d %d; repeat %s, first %s", r1, r2, ruleRepeat, ruleFirst)
 	}
 }
+
+// A repeat after the resource was deleted is refused with 409, not answered as an outage that a client retries.
+func TestKeyedCreatesAfterADeleteAreRefused(t *testing.T) {
+	ctx, server := newTestServer(t, &fakeZoneLister{})
+	projectID := createTestProject(t, ctx, server.pool)
+	token := mintProjectScopedToken(t, ctx, server.pool, server.users, projectID)
+	networkID, _ := createNetworkAndSubnet(t, server, token, "10.92.0.0/24")
+	create := func(path, key, kind string, fields map[string]any) (int, string) {
+		status, body := keyedPost(server.handler, path, token, key, map[string]any{kind: fields})
+		var decoded map[string]map[string]any
+		_ = json.Unmarshal([]byte(body), &decoded)
+		id, _ := decoded[kind]["id"].(string)
+		return status, id
+	}
+	remove := func(path string) {
+		t.Helper()
+		request := httptest.NewRequest(http.MethodDelete, path, nil)
+		request.Header.Set("X-Auth-Token", token)
+		recorder := httptest.NewRecorder()
+		server.handler.ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusNoContent {
+			t.Fatalf("delete %s: status = %d, body=%s", path, recorder.Code, recorder.Body.String())
+		}
+	}
+	_, keptSubnet := create("/v2.0/subnets", uuid.NewString(), "subnet", map[string]any{"network_id": networkID, "cidr": "10.93.0.0/24"})
+	_, keptGroup := create("/v2.0/security-groups", uuid.NewString(), "security_group", map[string]any{"name": "kept"})
+	for _, c := range []struct {
+		path, kind string
+		fields     map[string]any
+	}{
+		{"/v2.0/networks", "network", map[string]any{"name": "gone"}},
+		{"/v2.0/subnets", "subnet", map[string]any{"network_id": networkID, "cidr": "10.94.0.0/24"}},
+		{"/v2.0/ports", "port", map[string]any{"network_id": networkID, "subnet_id": keptSubnet}},
+		{"/v2.0/security-groups", "security_group", map[string]any{"name": "gone"}},
+		{"/v2.0/security-group-rules", "security_group_rule", map[string]any{"security_group_id": keptGroup, "direction": "ingress", "protocol": "icmp", "remote_ip_prefix": "10.0.0.0/8"}},
+	} {
+		key := uuid.NewString()
+		status, id := create(c.path, key, c.kind, c.fields)
+		if status != http.StatusCreated || id == "" {
+			t.Fatalf("%s: first status = %d, id %q", c.kind, status, id)
+		}
+		remove(c.path + "/" + id)
+		if status, _ := create(c.path, key, c.kind, c.fields); status != http.StatusConflict {
+			t.Errorf("%s: repeat after a delete: status = %d, want 409", c.kind, status)
+		}
+	}
+}

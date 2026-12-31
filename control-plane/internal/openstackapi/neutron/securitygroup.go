@@ -19,7 +19,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/openinfra/network/internal/openstackapi/createkey"
 	"io"
 	"log/slog"
 	"net"
@@ -198,8 +197,7 @@ func (s *Server) createSecurityGroup(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		group, _, err = s.securityGroups.CreateSecurityGroupWithKey(ctx, SecurityGroup{ProjectID: identity, Name: name, Description: body.SecurityGroup.Description}, groupKey, hash)
-		if errors.Is(err, createkey.ErrConflict) {
-			writeKeyConflict(w, "security group")
+		if writeKeyRefusal(w, err, "security group") {
 			return
 		}
 	} else {
@@ -338,8 +336,7 @@ func (s *Server) createSecurityGroupRule(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		created, _, err = s.securityGroups.CreateRuleWithKey(ctx, rule, ruleKey, hash)
-		if errors.Is(err, createkey.ErrConflict) {
-			writeKeyConflict(w, "security group rule")
+		if writeKeyRefusal(w, err, "security group rule") {
 			return
 		}
 	} else {

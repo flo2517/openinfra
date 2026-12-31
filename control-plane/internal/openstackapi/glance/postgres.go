@@ -37,7 +37,7 @@ func (r *PostgresRepository) CreateImageWithKey(ctx context.Context, image Image
 	}
 	if replayed {
 		stored, err := r.GetImage(ctx, id, image.ProjectID)
-		return stored, true, err
+		return createkey.Stored(stored, err, ErrNotFound)
 	}
 	return image, false, nil
 }

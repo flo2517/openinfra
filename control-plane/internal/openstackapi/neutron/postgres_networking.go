@@ -48,7 +48,7 @@ func (r *PostgresNetworkRepository) CreateNetworkWithKey(ctx context.Context, ne
 	}
 	if replayed {
 		stored, err := r.GetNetwork(ctx, id, network.ProjectID)
-		return stored, true, err
+		return createkey.Stored(stored, err, ErrNetworkNotFound)
 	}
 	return network, false, nil
 }
@@ -165,7 +165,7 @@ func (r *PostgresNetworkRepository) CreateSubnetWithKey(ctx context.Context, sub
 	}
 	if replayed {
 		stored, err := r.GetSubnet(ctx, id, subnet.ProjectID)
-		return stored, true, err
+		return createkey.Stored(stored, err, ErrSubnetNotFound)
 	}
 	return subnet, false, nil
 }
@@ -328,7 +328,7 @@ func (r *PostgresPortRepository) CreatePortWithKey(ctx context.Context, port Por
 	}
 	if replayed {
 		stored, err := r.GetPort(ctx, id, port.ProjectID)
-		return stored, true, err
+		return createkey.Stored(stored, err, ErrPortNotFound)
 	}
 	return port, false, nil
 }
@@ -534,7 +534,7 @@ func (r *PostgresSecurityGroupRepository) CreateSecurityGroupWithKey(ctx context
 	}
 	if replayed {
 		stored, err := r.GetSecurityGroup(ctx, id, group.ProjectID)
-		return stored, true, err
+		return createkey.Stored(stored, err, ErrSecurityGroupNotFound)
 	}
 	return group, false, nil
 }
@@ -629,7 +629,7 @@ func (r *PostgresSecurityGroupRepository) CreateRuleWithKey(ctx context.Context,
 	}
 	if replayed {
 		stored, err := r.GetRule(ctx, id, rule.ProjectID)
-		return stored, true, err
+		return createkey.Stored(stored, err, ErrRuleNotFound)
 	}
 	return rule, false, nil
 }

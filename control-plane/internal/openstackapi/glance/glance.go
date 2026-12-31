@@ -270,6 +270,10 @@ func (s *Server) createImage(w http.ResponseWriter, r *http.Request) {
 			osauth.WriteError(w, http.StatusConflict, "Conflict", "Idempotency-Key was already used for another image; send a new key for a changed request")
 			return
 		}
+		if errors.Is(err, createkey.ErrSpent) {
+			osauth.WriteError(w, http.StatusConflict, "Conflict", "the image made with this Idempotency-Key was deleted; send a new key for a new one")
+			return
+		}
 	} else {
 		image, err = s.repository.CreateImage(ctx, want)
 	}

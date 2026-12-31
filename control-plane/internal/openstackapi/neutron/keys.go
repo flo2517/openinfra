@@ -4,10 +4,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/openinfra/network/internal/openstackapi/createkey"
 	"github.com/openinfra/network/internal/openstackapi/osauth"
 )
 
@@ -36,7 +38,16 @@ func requestHash(fields any) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-// writeKeyConflict answers a key that was used for another request of the same kind.
-func writeKeyConflict(w http.ResponseWriter, kind string) {
-	osauth.WriteError(w, http.StatusConflict, "Conflict", "Idempotency-Key was already used for another "+kind+"; send a new key for a changed request")
+// writeKeyRefusal answers a key that cannot name this create, and reports whether it did: a key used for another
+// request of the same kind, or one whose resource has been deleted since.
+func writeKeyRefusal(w http.ResponseWriter, err error, kind string) bool {
+	switch {
+	case errors.Is(err, createkey.ErrConflict):
+		osauth.WriteError(w, http.StatusConflict, "Conflict", "Idempotency-Key was already used for another "+kind+"; send a new key for a changed request")
+	case errors.Is(err, createkey.ErrSpent):
+		osauth.WriteError(w, http.StatusConflict, "Conflict", "the "+kind+" made with this Idempotency-Key was deleted; send a new key for a new one")
+	default:
+		return false
+	}
+	return true
 }

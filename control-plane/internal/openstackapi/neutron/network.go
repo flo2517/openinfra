@@ -11,7 +11,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/openinfra/network/internal/openstackapi/createkey"
 	"io"
 	"log/slog"
 	"net"
@@ -189,8 +188,7 @@ func (s *Server) createNetwork(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		network, _, err = s.networks.CreateNetworkWithKey(ctx, Network{ProjectID: identity, Name: name, Shared: body.Network.Shared}, key, hash)
-		if errors.Is(err, createkey.ErrConflict) {
-			writeKeyConflict(w, "network")
+		if writeKeyRefusal(w, err, "network") {
 			return
 		}
 	} else {
@@ -323,8 +321,7 @@ func (s *Server) createSubnet(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		subnet, _, err = s.networks.CreateSubnetWithKey(ctx, Subnet{NetworkID: network.NetworkID, ProjectID: identity, CIDR: cidr, GatewayIP: gatewayIP}, subnetKey, hash)
-		if errors.Is(err, createkey.ErrConflict) {
-			writeKeyConflict(w, "subnet")
+		if writeKeyRefusal(w, err, "subnet") {
 			return
 		}
 	} else {

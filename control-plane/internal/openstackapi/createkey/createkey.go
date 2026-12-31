@@ -15,6 +15,19 @@ import (
 // ErrConflict is returned when a key comes with a request other than the one it first named.
 var ErrConflict = errors.New("idempotency key was used for another request")
 
+// ErrSpent is returned when the resource a key made has been deleted since: it is not an answer to a create.
+var ErrSpent = errors.New("the resource made with this idempotency key was deleted")
+
+// Stored turns the read of the resource a key names into the answer of a repeat: a resource that is not there any
+// more is ErrSpent.
+func Stored[T any](stored T, err, notFound error) (T, bool, error) {
+	if errors.Is(err, notFound) {
+		var none T
+		return none, false, ErrSpent
+	}
+	return stored, err == nil, err
+}
+
 // Querier is what an insert needs: a pool or a transaction.
 type Querier interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
