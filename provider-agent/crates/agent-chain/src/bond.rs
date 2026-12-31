@@ -150,6 +150,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_core::identity::IdentityManager;
+use agent_core::local_state::LocalStateError;
 use tracing::{info, warn};
 
 use crate::codec::{self, CodecError};
@@ -744,6 +745,101 @@ pub enum BondTick {
         finalized: u64,
     },
     Failed(ChainError),
+    /// The local state could not say whether a satisfied bond was ever seen
+    /// on this chain. Nothing was signed; the next tick reads again.
+    MarkerUnreadable(LocalStateError),
+    /// The finalized bond satisfies the minimum, but the marker that says so
+    /// is not on disk yet. The loop goes on until it is.
+    MarkerNotRecorded {
+        stake: u64,
+        error: LocalStateError,
+    },
+}
+
+/// The durable memory of a satisfied bond, as the automatic path uses it.
+/// [`LocalState`](agent_core::local_state::LocalState) is the real one.
+pub trait BondMemory: Send + Sync {
+    /// Whether a satisfied bond was seen on this chain.
+    fn satisfied_observed(&self, genesis: &[u8; 32]) -> Result<bool, LocalStateError>;
+    /// Whether the marker without a genesis (issue #355) is present.
+    fn legacy_marker_present(&self) -> Result<bool, LocalStateError>;
+    /// Records durably that a satisfied bond was seen on this chain.
+    fn record_satisfied(&self, genesis: &[u8; 32]) -> Result<(), LocalStateError>;
+}
+
+impl BondMemory for agent_core::local_state::LocalState {
+    fn satisfied_observed(&self, genesis: &[u8; 32]) -> Result<bool, LocalStateError> {
+        self.bond_satisfied_observed(genesis)
+    }
+
+    fn legacy_marker_present(&self) -> Result<bool, LocalStateError> {
+        self.legacy_bond_satisfied_marker_present()
+    }
+
+    fn record_satisfied(&self, genesis: &[u8; 32]) -> Result<(), LocalStateError> {
+        self.record_bond_satisfied_observed(genesis)
+    }
+}
+
+/// The loop's own view of the memory: a satisfied bond this process has seen
+/// stays seen while its marker cannot be written, so a release during that
+/// time is still respected. Each later read tries the write again.
+struct LoopMemory<M> {
+    durable: M,
+    unwritten: std::sync::Mutex<Option<[u8; 32]>>,
+}
+
+impl<M: BondMemory> LoopMemory<M> {
+    fn new(durable: M) -> Self {
+        Self {
+            durable,
+            unwritten: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn unwritten(&self) -> std::sync::MutexGuard<'_, Option<[u8; 32]>> {
+        self.unwritten
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl<M: BondMemory> BondMemory for LoopMemory<M> {
+    fn satisfied_observed(&self, genesis: &[u8; 32]) -> Result<bool, LocalStateError> {
+        let seen_here = *self.unwritten() == Some(*genesis);
+        if seen_here {
+            // The answer is known, whatever this write returns.
+            if let Err(error) = self.record_satisfied(genesis) {
+                warn!(%error, "the bond-satisfied marker still cannot be written");
+            }
+            return Ok(true);
+        }
+        self.durable.satisfied_observed(genesis)
+    }
+
+    fn legacy_marker_present(&self) -> Result<bool, LocalStateError> {
+        self.durable.legacy_marker_present()
+    }
+
+    fn record_satisfied(&self, genesis: &[u8; 32]) -> Result<(), LocalStateError> {
+        let result = self.durable.record_satisfied(genesis);
+        *self.unwritten() = result.is_err().then_some(*genesis);
+        result
+    }
+}
+
+impl<M: BondMemory + ?Sized> BondMemory for Arc<M> {
+    fn satisfied_observed(&self, genesis: &[u8; 32]) -> Result<bool, LocalStateError> {
+        (**self).satisfied_observed(genesis)
+    }
+
+    fn legacy_marker_present(&self) -> Result<bool, LocalStateError> {
+        (**self).legacy_marker_present()
+    }
+
+    fn record_satisfied(&self, genesis: &[u8; 32]) -> Result<(), LocalStateError> {
+        (**self).record_satisfied(genesis)
+    }
 }
 
 /// One loop iteration: [`bond_once`] mapped onto the loop's vocabulary. The
@@ -808,13 +904,12 @@ pub async fn bond_tick(
 /// or an existing satisfied bond) -- records the marker durably, so a
 /// LATER release is never auto-re-bonded even across a daemon restart.
 ///
-/// The marker read/write are best-effort-by-loudness: a local-state failure
-/// is a loud `warn`, never a silent policy change. A failed READ fails open
-/// (auto-bond proceeds as on a fresh chain -- a corrupt local store must not
-/// silently become a "released" verdict); a failed WRITE warns (the bond is
-/// on chain, authoritative; the marker is this Agent's memory, and the
-/// daemon's own `LocalState` open at startup already proves the store
-/// healthy in practice).
+/// The automatic path signs only when it knows that no satisfied bond was
+/// released: an unread genesis, marker or legacy marker ends the tick before
+/// anything is signed, with the reason, and the next tick reads again. An
+/// explicit `agent-cli bond` stays possible, whatever the local state says.
+/// A marker that could not be written is [`BondTick::MarkerNotRecorded`], and
+/// the loop goes on until it is written.
 pub async fn bond_auto_tick(
     verifier: &dyn ChainVerifier,
     identity: &dyn IdentityManager,
@@ -822,53 +917,32 @@ pub async fn bond_auto_tick(
     bond_amount: u64,
     fee_float: u64,
     timing: &SubmitTiming,
-    local_state: &agent_core::local_state::LocalState,
+    memory: &dyn BondMemory,
 ) -> BondTick {
     // The marker is keyed by the chain's genesis (issue #331): a marker from
-    // another chain never speaks for this one. An unknown genesis (the chain
-    // has not synced yet) fails open -- the bond cannot be signed then anyway.
+    // another chain never speaks for this one. The signing step reads the
+    // genesis again by itself, so an unread one must end the tick here: no
+    // genesis means no marker lookup, not "no marker".
     let genesis = match verifier.signing_genesis_hash().await {
-        Ok(genesis) => Some(genesis),
-        Err(error) => {
-            warn!(
-                %error,
-                "could not read the genesis hash; the durable bond-satisfied marker is \
-                 treated as ABSENT and not recorded this tick (fail-open, loud)"
-            );
-            None
-        }
+        Ok(genesis) => genesis,
+        Err(error) => return BondTick::Failed(error),
     };
-    let satisfied_bond_observed = match genesis {
-        Some(genesis) => match local_state.bond_satisfied_observed(&genesis) {
-            Ok(value) => value,
-            Err(error) => {
-                warn!(
-                    %error,
-                    "could not read the durable bond-satisfied marker; treating it as ABSENT \
-                     (fail-open, loud -- a local-state problem must not silently become a \
-                     \"released\" verdict that blocks bonding)"
-                );
-                false
-            }
-        },
-        None => false,
+    let satisfied_bond_observed = match memory.satisfied_observed(&genesis) {
+        Ok(value) => value,
+        Err(error) => return BondTick::MarkerUnreadable(error),
     };
     // Issue #355: a pre-#331 unkeyed marker with no keyed marker for this
     // genesis cannot say whether it was observed on this chain. Refuse the
     // automatic placement it would otherwise allow (fresh bond after a
     // release) and keep the marker's guard in force. An observed satisfied
     // bond still records the keyed marker, which resolves the legacy state.
-    let legacy_unresolved = match genesis {
-        Some(_) if !satisfied_bond_observed => {
-            match local_state.legacy_bond_satisfied_marker_present() {
-                Ok(present) => present,
-                Err(error) => {
-                    warn!(%error, "could not read the legacy bond-satisfied marker; treating it as ABSENT (fail-open, loud)");
-                    false
-                }
-            }
+    let legacy_unresolved = if satisfied_bond_observed {
+        false
+    } else {
+        match memory.legacy_marker_present() {
+            Ok(present) => present,
+            Err(error) => return BondTick::MarkerUnreadable(error),
         }
-        _ => false,
     };
     let tick = bond_tick(
         verifier,
@@ -899,17 +973,9 @@ pub async fn bond_auto_tick(
         BondTick::AlreadyBonded { stake } => Some(*stake),
         _ => None,
     };
-    if let (Some(stake), Some(genesis)) = (observed_stake, genesis) {
-        if stake >= MIN_PROVIDER_STAKE {
-            if let Err(error) = local_state.record_bond_satisfied_observed(&genesis) {
-                warn!(
-                    %error,
-                    "the bond is on chain, but the durable bond-satisfied marker could \
-                     not be recorded: a future automatic tick after an operator release \
-                     might re-bond -- fix the Agent's local state (owner directive \
-                     2026-12-09)"
-                );
-            }
+    if let Some(stake) = observed_stake.filter(|stake| *stake >= MIN_PROVIDER_STAKE) {
+        if let Err(error) = memory.record_satisfied(&genesis) {
+            return BondTick::MarkerNotRecorded { stake, error };
         }
     }
     tick
@@ -934,6 +1000,10 @@ pub async fn bond_auto_tick(
 ///   sees `AlreadyBonded` and ends). Bounded cadence, no log-flood;
 /// - a chain `Failed` logs every tick (a verification that cannot complete
 ///   is never a pass);
+/// - `MarkerUnreadable` logs every tick: nothing is signed until the local
+///   state says whether a satisfied bond was seen before;
+/// - `MarkerNotRecorded` logs every tick and the loop goes on: it ends only
+///   once the marker is on disk;
 /// - `Bonded`/`AlreadyBonded` log and end the loop (the durable marker is
 ///   recorded inside [`bond_auto_tick`] before the loop ends, so a LATER
 ///   release is never auto-re-bonded -- including across a restart).
@@ -951,129 +1021,173 @@ pub fn spawn_bond_loop(
     local_state: Arc<agent_core::local_state::LocalState>,
 ) {
     tokio::spawn(async move {
-        let timing = SubmitTiming::default();
-        // The last tick's "quiet" class, for transition-only logging of the
-        // states that are normal-when-repeated (NotRegistered, Unbonding,
-        // ReleasedAfterSatisfaction) -- the shortfall/failed classes log
-        // every tick.
-        let mut last_quiet: Option<&'static str> = None;
-        loop {
-            let tick = bond_auto_tick(
-                &*verifier,
-                &*identity,
-                &account,
-                bond_amount,
-                fee_float,
-                &timing,
-                &local_state,
-            )
-            .await;
-            match &tick {
-                BondTick::Bonded { requested, stake } => {
-                    info!(
-                        requested,
-                        stake,
-                        "provider bond placed by the Agent's own key (bond_stake, ADR-044 \
+        run_bond_loop(
+            &*verifier,
+            &*identity,
+            &account,
+            bond_amount,
+            fee_float,
+            local_state,
+        )
+        .await;
+    });
+}
+
+/// [`spawn_bond_loop`]'s body: returns once the bond is satisfied and its
+/// marker is written.
+async fn run_bond_loop(
+    verifier: &dyn ChainVerifier,
+    identity: &dyn IdentityManager,
+    account: &[u8; 32],
+    bond_amount: u64,
+    fee_float: u64,
+    memory: impl BondMemory,
+) {
+    let timing = SubmitTiming::default();
+    let memory = LoopMemory::new(memory);
+    // The last tick's "quiet" class, for transition-only logging of the
+    // states that are normal-when-repeated (NotRegistered, Unbonding,
+    // ReleasedAfterSatisfaction) -- the shortfall/failed classes log
+    // every tick.
+    let mut last_quiet: Option<&'static str> = None;
+    loop {
+        let tick = bond_auto_tick(
+            verifier,
+            identity,
+            account,
+            bond_amount,
+            fee_float,
+            &timing,
+            &memory,
+        )
+        .await;
+        match &tick {
+            BondTick::Bonded { requested, stake } => {
+                info!(
+                    requested,
+                    stake,
+                    "provider bond placed by the Agent's own key (bond_stake, ADR-044 \
                          Amendment 1); the Control Plane activates once it reads this \
                          finalized bond (ADR-036 §1)"
-                    );
-                    return;
-                }
-                BondTick::AlreadyBonded { stake } => {
-                    info!(
-                        stake,
-                        "the finalized chain already carries this provider's bond at or \
+                );
+                return;
+            }
+            BondTick::AlreadyBonded { stake } => {
+                info!(
+                    stake,
+                    "the finalized chain already carries this provider's bond at or \
                          above MinProviderStake; nothing to place (ADR-044 Amendment 1 \
                          rule 2: never a top-up beyond the minimum on the Agent's own)"
-                    );
-                    return;
-                }
-                BondTick::NotRegistered => {
-                    if last_quiet != Some("not_registered") {
-                        info!(
-                            "this account is not registered on chain yet; the auto-bond \
+                );
+                return;
+            }
+            BondTick::NotRegistered => {
+                if last_quiet != Some("not_registered") {
+                    info!(
+                        "this account is not registered on chain yet; the auto-bond \
                              loop is waiting for the Control Plane's registration (join) \
                              -- bond_stake requires Providers[self] (ADR-036 §1)"
-                        );
-                        last_quiet = Some("not_registered");
-                    }
+                    );
+                    last_quiet = Some("not_registered");
                 }
-                BondTick::Shortfall {
+            }
+            BondTick::Shortfall {
+                free,
+                needed,
+                missing,
+            } => {
+                warn!(
                     free,
                     needed,
                     missing,
-                } => {
-                    warn!(
-                        free,
-                        needed,
-                        missing,
-                        "bond shortfall (DEGRADED): free balance {free} does not cover the \
+                    "bond shortfall (DEGRADED): free balance {free} does not cover the \
                          bond {needed} (bond amount + ADR-046 §2 fee float); missing \
                          {missing} -- no bond_stake submitted; retrying on the bounded \
                          cadence (dev: deployments/scripts/fund-dev-providers.sh)"
-                    );
-                    last_quiet = None;
-                }
-                BondTick::Unbonding { stake } => {
-                    if last_quiet != Some("unbonding") {
-                        warn!(
-                            stake,
-                            "the bond record is Exiting (stake {stake}); the Agent never \
+                );
+                last_quiet = None;
+            }
+            BondTick::Unbonding { stake } => {
+                if last_quiet != Some("unbonding") {
+                    warn!(
+                        stake,
+                        "the bond record is Exiting (stake {stake}); the Agent never \
                              unbonds and will not top up an exiting bond (the pallet \
                              refuses) -- waiting for the operator's unbonding to complete; \
                              once the record is removed the durable marker decides: a bond \
                              that had satisfied the minimum is NOT auto-re-bonded (owner \
                              directive 2026-12-09) -- only an explicit `agent-cli bond` \
                              re-places it"
-                        );
-                        last_quiet = Some("unbonding");
-                    }
+                    );
+                    last_quiet = Some("unbonding");
                 }
-                BondTick::ReleasedAfterSatisfaction => {
-                    // Owner directive 2026-12-09: the named degraded state.
-                    // Logged once per state entry (bounded cadence, no
-                    // log-flood); the loop KEEPS TICKING -- reacting if the
-                    // operator re-places the bond explicitly (the next tick
-                    // sees AlreadyBonded and ends) -- but NEVER submits in
-                    // this state.
-                    if last_quiet != Some("released_after_satisfaction") {
-                        warn!(
-                            "bond released after being satisfied -- automatic re-bond \
+            }
+            BondTick::ReleasedAfterSatisfaction => {
+                // Owner directive 2026-12-09: the named degraded state.
+                // Logged once per state entry (bounded cadence, no
+                // log-flood); the loop KEEPS TICKING -- reacting if the
+                // operator re-places the bond explicitly (the next tick
+                // sees AlreadyBonded and ends) -- but NEVER submits in
+                // this state.
+                if last_quiet != Some("released_after_satisfaction") {
+                    warn!(
+                        "bond released after being satisfied -- automatic re-bond \
                              disabled; explicit `agent-cli bond` re-places it (owner \
                              directive 2026-12-09, ADR-044 Amendment 1 rule 1: releasing \
                              collateral is an operator decision; the daemon does not \
                              override it)"
-                        );
-                        last_quiet = Some("released_after_satisfaction");
-                    }
-                }
-                BondTick::SubmissionPending {
-                    until_block,
-                    finalized,
-                } => {
-                    if last_quiet != Some("submission_pending") {
-                        info!(
-                            until_block,
-                            finalized,
-                            "a bond_stake may still be on its way; not sent again until it \
-                             shows in finalized state or the chain can no longer include it"
-                        );
-                        last_quiet = Some("submission_pending");
-                    }
-                }
-                BondTick::Failed(error) => {
-                    warn!(
-                        %error,
-                        "auto-bond tick failed; retrying in {}s (a verification that \
-                         cannot complete is never a pass)",
-                        BOND_CHECK_INTERVAL.as_secs()
                     );
-                    last_quiet = None;
+                    last_quiet = Some("released_after_satisfaction");
                 }
             }
-            tokio::time::sleep(BOND_CHECK_INTERVAL).await;
+            BondTick::SubmissionPending {
+                until_block,
+                finalized,
+            } => {
+                if last_quiet != Some("submission_pending") {
+                    info!(
+                        until_block,
+                        finalized,
+                        "a bond_stake may still be on its way; not sent again until it \
+                             shows in finalized state or the chain can no longer include it"
+                    );
+                    last_quiet = Some("submission_pending");
+                }
+            }
+            BondTick::Failed(error) => {
+                warn!(
+                    %error,
+                    "auto-bond tick failed; retrying in {}s (a verification that \
+                     cannot complete is never a pass)",
+                    BOND_CHECK_INTERVAL.as_secs()
+                );
+                last_quiet = None;
+            }
+            BondTick::MarkerUnreadable(error) => {
+                warn!(
+                    %error,
+                    "the local state cannot say whether a bond was released on this chain; \
+                     nothing is signed, retrying in {}s. If this stays, repair the Agent's \
+                     state directory, or place the bond yourself with `agent-cli bond`",
+                    BOND_CHECK_INTERVAL.as_secs()
+                );
+                last_quiet = None;
+            }
+            BondTick::MarkerNotRecorded { stake, error } => {
+                warn!(
+                    stake,
+                    %error,
+                    "the bond is on chain, but the durable bond-satisfied marker could not \
+                     be written; retrying in {}s. Repair the Agent's state directory: \
+                     without the marker, a restart after a release would place the bond \
+                     again",
+                    BOND_CHECK_INTERVAL.as_secs()
+                );
+                last_quiet = None;
+            }
         }
-    });
+        tokio::time::sleep(BOND_CHECK_INTERVAL).await;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1155,6 +1269,8 @@ mod tests {
         bond_on_submit: bool,
         /// The chain's genesis hash (issue #331): the marker is keyed by it.
         genesis: [u8; 32],
+        /// How many of the next genesis reads fail.
+        genesis_failures: std::sync::atomic::AtomicUsize,
         /// The submission ledger a real source keeps; the mock keeps one too,
         /// so the in-flight bond record is exercised the way production uses it.
         ledger: crate::submit::SubmitLedger,
@@ -1170,6 +1286,7 @@ mod tests {
                 submissions: Mutex::new(Vec::new()),
                 bond_on_submit: true,
                 genesis: TEST_GENESIS,
+                genesis_failures: std::sync::atomic::AtomicUsize::new(0),
                 ledger: crate::submit::SubmitLedger::default(),
             }
         }
@@ -1305,6 +1422,9 @@ mod tests {
         }
 
         async fn signing_genesis_hash(&self) -> Result<[u8; 32], ChainError> {
+            if take_one(&self.genesis_failures) {
+                return Err(ChainError::NotSynced("no genesis yet".into()));
+            }
             Ok(self.genesis)
         }
 
@@ -1389,6 +1509,212 @@ mod tests {
 
         fn max_finality_stale(&self) -> Duration {
             Duration::from_secs(60)
+        }
+    }
+
+    /// Whether one of the planned failures is left; uses it up.
+    fn take_one(failures: &std::sync::atomic::AtomicUsize) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        failures
+            .fetch_update(SeqCst, SeqCst, |left| left.checked_sub(1))
+            .is_ok()
+    }
+
+    /// A memory whose reads and writes fail a planned number of times.
+    #[derive(Default)]
+    struct FlakyMemory {
+        keyed_failures: std::sync::atomic::AtomicUsize,
+        legacy_failures: std::sync::atomic::AtomicUsize,
+        write_failures: std::sync::atomic::AtomicUsize,
+        marker: Mutex<Option<[u8; 32]>>,
+        legacy: bool,
+    }
+
+    impl BondMemory for FlakyMemory {
+        fn satisfied_observed(&self, genesis: &[u8; 32]) -> Result<bool, LocalStateError> {
+            if take_one(&self.keyed_failures) {
+                return Err(LocalStateError::CorruptSequence);
+            }
+            Ok(*self.marker.lock().unwrap() == Some(*genesis))
+        }
+
+        fn legacy_marker_present(&self) -> Result<bool, LocalStateError> {
+            if take_one(&self.legacy_failures) {
+                return Err(LocalStateError::CorruptSequence);
+            }
+            Ok(self.legacy)
+        }
+
+        fn record_satisfied(&self, genesis: &[u8; 32]) -> Result<(), LocalStateError> {
+            if take_one(&self.write_failures) {
+                return Err(LocalStateError::CorruptSequence);
+            }
+            *self.marker.lock().unwrap() = Some(*genesis);
+            Ok(())
+        }
+    }
+
+    /// A registered, funded provider without a bond: the state in which only
+    /// the marker holds the automatic path back.
+    fn unbonded_and_funded(account: &[u8; 32]) -> BondMockChain {
+        let chain = BondMockChain::new();
+        chain.with_registered(account);
+        chain.with_free_balance(account, 10_000);
+        chain
+    }
+
+    async fn auto_tick(
+        chain: &BondMockChain,
+        identity: &dyn IdentityManager,
+        account: &[u8; 32],
+        memory: &dyn BondMemory,
+    ) -> BondTick {
+        bond_auto_tick(
+            chain,
+            identity,
+            account,
+            MIN_PROVIDER_STAKE,
+            100,
+            &fast_timing(),
+            memory,
+        )
+        .await
+    }
+
+    /// The genesis fails once, then answers: the signing step would read it
+    /// itself, so the first tick must end before it.
+    #[tokio::test]
+    async fn an_unread_genesis_signs_nothing_and_the_next_tick_sees_the_release() {
+        let (identity, account, _dir) = test_identity(0xe1);
+        let chain = unbonded_and_funded(&account);
+        chain
+            .genesis_failures
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        let memory = FlakyMemory {
+            marker: Mutex::new(Some(TEST_GENESIS)),
+            ..Default::default()
+        };
+
+        let first = auto_tick(&chain, &*identity, &account, &memory).await;
+        assert!(
+            matches!(first, BondTick::Failed(ChainError::NotSynced(_))),
+            "{first:?}"
+        );
+        assert_eq!(chain.submission_count(), 0);
+
+        let second = auto_tick(&chain, &*identity, &account, &memory).await;
+        assert!(
+            matches!(second, BondTick::ReleasedAfterSatisfaction),
+            "{second:?}"
+        );
+        assert_eq!(chain.submission_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_unread_marker_signs_nothing_whichever_of_the_two_it_is() {
+        let (identity, account, _dir) = test_identity(0xe2);
+        for legacy in [false, true] {
+            let chain = unbonded_and_funded(&account);
+            let memory = FlakyMemory {
+                marker: Mutex::new((!legacy).then_some(TEST_GENESIS)),
+                legacy,
+                ..Default::default()
+            };
+            let failing = if legacy {
+                &memory.legacy_failures
+            } else {
+                &memory.keyed_failures
+            };
+            failing.store(1, std::sync::atomic::Ordering::SeqCst);
+
+            let first = auto_tick(&chain, &*identity, &account, &memory).await;
+            assert!(
+                matches!(first, BondTick::MarkerUnreadable(_)),
+                "legacy {legacy}: {first:?}"
+            );
+            assert_eq!(chain.submission_count(), 0, "legacy {legacy}");
+
+            let second = auto_tick(&chain, &*identity, &account, &memory).await;
+            assert!(
+                matches!(second, BondTick::ReleasedAfterSatisfaction),
+                "legacy {legacy}: {second:?}"
+            );
+            assert_eq!(chain.submission_count(), 0, "legacy {legacy}");
+        }
+    }
+
+    /// The loop doesn't end on a satisfied bond whose marker isn't written:
+    /// it ticks again, writes it, then ends.
+    #[tokio::test(start_paused = true)]
+    async fn the_loop_goes_on_until_the_marker_is_written() {
+        let (identity, account, _dir) = test_identity(0xe3);
+        let chain = BondMockChain::new();
+        chain.with_registered(&account);
+        chain.with_bond(&account, MIN_PROVIDER_STAKE);
+        let memory = Arc::new(FlakyMemory::default());
+        // One failed write, then one failed retry at the start of the next
+        // tick; that tick's own write succeeds.
+        memory
+            .write_failures
+            .store(2, std::sync::atomic::Ordering::SeqCst);
+
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(
+            BOND_CHECK_INTERVAL * 10,
+            run_bond_loop(
+                &chain,
+                &*identity,
+                &account,
+                MIN_PROVIDER_STAKE,
+                100,
+                memory.clone(),
+            ),
+        )
+        .await
+        .expect("the loop ends once the marker is written");
+        assert_eq!(started.elapsed(), BOND_CHECK_INTERVAL, "one more tick");
+        assert_eq!(*memory.marker.lock().unwrap(), Some(TEST_GENESIS));
+        assert_eq!(chain.submission_count(), 0);
+    }
+
+    /// A bond released while its marker can't be written is still a released
+    /// bond for the process that saw it.
+    #[tokio::test]
+    async fn a_release_is_respected_while_the_marker_cannot_be_written() {
+        let (identity, account, _dir) = test_identity(0xe4);
+        let chain = unbonded_and_funded(&account);
+        chain.with_bond(&account, MIN_PROVIDER_STAKE);
+        let memory = LoopMemory::new(FlakyMemory::default());
+        memory
+            .durable
+            .write_failures
+            .store(2, std::sync::atomic::Ordering::SeqCst);
+
+        let tick = auto_tick(&chain, &*identity, &account, &memory).await;
+        assert!(
+            matches!(
+                tick,
+                BondTick::MarkerNotRecorded {
+                    stake: MIN_PROVIDER_STAKE,
+                    ..
+                }
+            ),
+            "{tick:?}"
+        );
+        chain
+            .storage
+            .lock()
+            .unwrap()
+            .remove(&provider_bonds_storage_key(&account));
+
+        for written in [false, true] {
+            let tick = auto_tick(&chain, &*identity, &account, &memory).await;
+            assert!(
+                matches!(tick, BondTick::ReleasedAfterSatisfaction),
+                "{tick:?}"
+            );
+            assert_eq!(chain.submission_count(), 0);
+            assert_eq!(memory.durable.marker.lock().unwrap().is_some(), written);
         }
     }
 
