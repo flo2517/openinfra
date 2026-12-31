@@ -23013,6 +23013,36 @@ mod tests {
         assert_eq!(outcome.is_ok(), expected == "enforced");
     }
 
+    /// Runs a shell script in a container as its image's user and returns its exit code and output.
+    async fn run_in(docker: &Docker, container: &str, script: &str) -> (Option<i64>, String) {
+        let exec = docker
+            .create_exec(
+                container,
+                bollard::exec::CreateExecOptions {
+                    cmd: Some(vec!["sh".to_string(), "-c".to_string(), script.to_string()]),
+                    attach_stdout: Some(true),
+                    attach_stderr: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create exec");
+        let mut collected = String::new();
+        if let bollard::exec::StartExecResults::Attached { mut output, .. } =
+            docker.start_exec(&exec.id, None).await.expect("start exec")
+        {
+            while let Some(chunk) = output.next().await {
+                collected.push_str(&chunk.expect("exec output chunk").to_string());
+            }
+        }
+        let code = docker
+            .inspect_exec(&exec.id)
+            .await
+            .expect("inspect exec")
+            .exit_code;
+        (code, collected)
+    }
+
     /// ADR-079 §4, on a host that enforces quotas: a deployed workload is
     /// stopped at its limit in its own filesystem, in a tenant volume and in
     /// the volume its image declares, and leaves no anonymous volume behind.
@@ -23062,35 +23092,41 @@ mod tests {
         });
         let container_id = executor.deploy(request.clone()).await.expect("deploy");
 
-        for directory in ["", "/data", "/cache"] {
+        // The image's own user (not root: a tenant's workload is not root) writes to a folder on the
+        // container's own layer. /var/cache/nginx belongs to that user in this image. The check below
+        // proves that it is writable and on the overlay, not on a tmpfs or a volume.
+        let (code, output) = run_in(
+            &docker,
+            &container_id,
+            "test -w /var/cache/nginx && df -T /var/cache/nginx | tail -n 1",
+        )
+        .await;
+        assert_eq!(
+            code,
+            Some(0),
+            "the image's user cannot write /var/cache/nginx: {output}"
+        );
+        assert!(
+            output.contains("overlay"),
+            "/var/cache/nginx is not on the container's own layer: {output}"
+        );
+        for directory in ["/var/cache/nginx", "/data", "/cache"] {
             for (megabytes, fits) in [(1, true), (64, false)] {
-                let exec = docker
-                    .create_exec(
-                        &container_id,
-                        bollard::exec::CreateExecOptions {
-                            cmd: Some(vec![
-                                "sh".to_string(),
-                                "-c".to_string(),
-                                format!(
-                                    "dd if=/dev/zero of={directory}/blob bs=1M count={megabytes}"
-                                ),
-                            ]),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .expect("create exec");
-                docker.start_exec(&exec.id, None).await.expect("start exec");
-                let code = loop {
-                    let state = docker.inspect_exec(&exec.id).await.expect("inspect exec");
-                    if state.running != Some(true) {
-                        if let Some(code) = state.exit_code {
-                            break code;
-                        }
-                    }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                };
-                assert_eq!(code == 0, fits, "{megabytes} MiB in {directory}/");
+                let (code, output) = run_in(
+                    &docker,
+                    &container_id,
+                    &format!("dd if=/dev/zero of={directory}/blob bs=1M count={megabytes} 2>&1"),
+                )
+                .await;
+                let code = code.expect("exit code");
+                assert_eq!(code == 0, fits, "{megabytes} MiB in {directory}/: {output}");
+                if !fits {
+                    assert!(
+                        output.contains("No space left on device")
+                            || output.contains("Disk quota exceeded"),
+                        "{megabytes} MiB in {directory}/ was refused for another reason: {output}"
+                    );
+                }
             }
         }
         // Docker mounts these three from its own data directory, where neither
