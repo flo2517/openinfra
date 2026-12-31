@@ -347,9 +347,10 @@ func (r *PostgresRepository) ListByProject(ctx context.Context, projectID string
 // holdsOpenLeaseSQL is the one rule for when a workload still holds its owner's
 // quota place and its provider's reserved capacity: its lease is open on the
 // chain (not yet released), which is the case for a FAILED workload, and for a
-// STOPPED one whose close was deferred. Every quota count and capacity sum uses
-// this rule, so they cannot drift apart.
-const holdsOpenLeaseSQL = `((state = 'FAILED' OR (state = 'STOPPED' AND lease_close_deferred)) AND lease_id IS NOT NULL AND lease_released_at IS NULL)`
+// STOPPED one whose close was deferred. An order sent to the chain that has no
+// lease recorded yet counts too, until the janitor knows what became of it.
+// Every quota count and capacity sum uses this rule, so they cannot drift apart.
+const holdsOpenLeaseSQL = `((state = 'FAILED' OR (state = 'STOPPED' AND lease_close_deferred)) AND (lease_id IS NOT NULL OR chain_order_sent_at IS NOT NULL) AND lease_released_at IS NULL)`
 
 // ProviderReservedTotals sums reserved_cpu_millicores/ram_mb/storage_gb/
 // ingress_mbps/egress_mbps across every currently-open workload assigned
@@ -563,15 +564,21 @@ const markStoppedSQL = `UPDATE workloads SET state='STOPPED',version=version+1,u
 // as Created: the workload is STOPPED and the lease is marked for the janitor to close.
 const markStoppedDeferredSQL = `UPDATE workloads SET state='STOPPED',lease_close_deferred=true,version=version+1,updated_at=now(),next_attempt_at=NULL,error_code=NULL,last_error=NULL,worker_id=NULL,worker_lease_until=NULL WHERE workload_id=$1 AND state='STOPPING' AND lease_id IS NOT DISTINCT FROM $2 AND version=$3 AND worker_id=$4 AND worker_lease_until>now()`
 
+// markStoppedWithoutLeaseSQL is markStoppedSQL for a row with no lease recorded ($2 is NULL).
+// When an order was sent to the chain, its lease may still appear: the row then stays open for the janitor.
+const markStoppedWithoutLeaseSQL = `UPDATE workloads SET state='STOPPED',lease_close_deferred=(chain_order_sent_at IS NOT NULL),version=version+1,updated_at=now(),lease_released_at=CASE WHEN chain_order_sent_at IS NULL THEN now() END,next_attempt_at=NULL,error_code=NULL,last_error=NULL,worker_id=NULL,worker_lease_until=NULL WHERE workload_id=$1 AND state='STOPPING' AND lease_id IS NOT DISTINCT FROM $2 AND version=$3 AND worker_id=$4 AND worker_lease_until>now()`
+
 func (r *PostgresRepository) MarkStopped(ctx context.Context, item Workload, leaseID uint64) error {
 	return r.markStopped(ctx, item, &leaseID, markStoppedSQL)
 }
 
 // MarkStoppedWithoutLease completes a stop requested before a lease was
 // recorded. It applies only while the row's lease_id is still NULL, and
-// records the same events as MarkStopped.
+// records the same events as MarkStopped. If an order was sent to the chain
+// for it, the janitor still has to find out what became of it
+// (ListUnresolvedOrders).
 func (r *PostgresRepository) MarkStoppedWithoutLease(ctx context.Context, item Workload) error {
-	return r.markStopped(ctx, item, nil, markStoppedSQL)
+	return r.markStopped(ctx, item, nil, markStoppedWithoutLeaseSQL)
 }
 
 // markStopped is the shared STOPPING -> STOPPED transition; a nil leaseID
@@ -620,7 +627,10 @@ const (
 	//
 	// A FAILED row leaves that state only as runsAgainSQL allows. Its attempts
 	// start from zero, since the orchestrator may have to deploy it again.
-	reconcileSQL = `UPDATE workloads SET state=$1, container_id=COALESCE(NULLIF($2,''), container_id), error_code=NULL, last_error=NULL, attempt_count=CASE WHEN state='FAILED' THEN 0 ELSE attempt_count END, version=version+1, updated_at=now(), next_attempt_at=NULL, first_refusal_at=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$3 AND provider_id=$4 AND state=ANY($5) AND (state<>'FAILED' OR ` + runsAgainSQL + `)`
+	//
+	// One that the Agent ended by itself keeps its place while its lease is open on
+	// the chain, like a stop whose close was deferred.
+	reconcileSQL = `UPDATE workloads SET state=$1, lease_close_deferred=(lease_close_deferred OR ($1='STOPPED' AND lease_id IS NOT NULL AND lease_released_at IS NULL)), container_id=COALESCE(NULLIF($2,''), container_id), error_code=NULL, last_error=NULL, attempt_count=CASE WHEN state='FAILED' THEN 0 ELSE attempt_count END, version=version+1, updated_at=now(), next_attempt_at=NULL, first_refusal_at=NULL, worker_id=NULL, worker_lease_until=NULL WHERE workload_id=$3 AND provider_id=$4 AND state=ANY($5) AND (state<>'FAILED' OR ` + runsAgainSQL + `)`
 
 	// runsAgainSQL is a workload that only its Agent reported failed or lost, so
 	// it may run again: nobody asked for its stop and its lease was not given
@@ -919,6 +929,98 @@ func (r *PostgresRepository) AssignOnChainLease(ctx context.Context, item Worklo
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// MarkChainOrderSent records, before it is sent, that this workload's order goes to the chain's
+// scheduler. It holds the same claim as the step that sends it: a workload whose stop was requested
+// meanwhile gets ErrConflict, and nothing is sent.
+func (r *PostgresRepository) MarkChainOrderSent(ctx context.Context, item Workload) error {
+	command, err := r.pool.Exec(ctx, `
+		UPDATE workloads SET chain_order_sent_at=now()
+		WHERE workload_id=$1 AND state='SCHEDULING' AND version=$2 AND worker_id=$3 AND worker_lease_until>now()`,
+		item.WorkloadID, item.Version, item.WorkerID)
+	if err != nil {
+		return err
+	}
+	if command.RowsAffected() != 1 {
+		return ErrConflict
+	}
+	return nil
+}
+
+// UnresolvedOrder is an ended workload whose order was sent to the chain and
+// whose lease, if the chain made one, is not recorded.
+type UnresolvedOrder struct {
+	WorkloadID string
+	Definition []byte
+	Image      string
+	// SentFor is the time since the order was last recorded as being sent.
+	SentFor time.Duration
+	// ExpiresAfter is the finalized block from which the order's remaining life
+	// is counted, nil until MarkOrderExpiry records it.
+	ExpiresAfter *uint64
+}
+
+const unresolvedOrderSQL = `state IN ('STOPPED', 'FAILED') AND lease_id IS NULL AND chain_order_sent_at IS NOT NULL AND lease_released_at IS NULL`
+
+// ListUnresolvedOrders returns up to limit of them, the least recently checked first.
+func (r *PostgresRepository) ListUnresolvedOrders(ctx context.Context, limit int) ([]UnresolvedOrder, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT workload_id::text, definition, image, EXTRACT(EPOCH FROM now() - chain_order_sent_at)::double precision, chain_order_expires_after
+		FROM workloads
+		WHERE `+unresolvedOrderSQL+`
+		ORDER BY lease_checked_at ASC NULLS FIRST, updated_at
+		LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var orders []UnresolvedOrder
+	for rows.Next() {
+		var order UnresolvedOrder
+		var seconds float64
+		var expiresAfter *int64
+		if err := rows.Scan(&order.WorkloadID, &order.Definition, &order.Image, &seconds, &expiresAfter); err != nil {
+			return nil, err
+		}
+		order.SentFor = time.Duration(seconds * float64(time.Second))
+		if expiresAfter != nil {
+			block := uint64(*expiresAfter)
+			order.ExpiresAfter = &block
+		}
+		orders = append(orders, order)
+	}
+	return orders, rows.Err()
+}
+
+// MarkOrderExpiry records the finalized block from which an unresolved order's
+// remaining life is counted. The first block recorded stands.
+func (r *PostgresRepository) MarkOrderExpiry(ctx context.Context, workloadID string, block uint64) error {
+	_, err := r.pool.Exec(ctx, `
+		UPDATE workloads SET chain_order_expires_after=$2, lease_checked_at=now()
+		WHERE workload_id=$1 AND chain_order_expires_after IS NULL AND `+unresolvedOrderSQL, workloadID, int64(block))
+	return err
+}
+
+// RecordLateLease writes on an ended workload the lease the chain made for its
+// order, so that ListOpenLeases returns it and the lease is given back like any
+// other. The state does not change. A provider this database does not know is
+// left out: the lease is closed by its id.
+func (r *PostgresRepository) RecordLateLease(ctx context.Context, workloadID, providerID string, leaseID uint64, resourceHash [32]byte) error {
+	command, err := r.pool.Exec(ctx, `
+		UPDATE workloads SET lease_id=$2, resource_hash=$3, provider_id=(SELECT provider_id FROM providers WHERE provider_id=$4),
+		    lease_close_deferred=(state='STOPPED'), version=version+1, updated_at=now()
+		WHERE workload_id=$1 AND `+unresolvedOrderSQL, workloadID, int64(leaseID), resourceHash[:], providerID)
+	if err != nil {
+		return err
+	}
+	if command.RowsAffected() != 1 {
+		return ErrConflict
+	}
+	return nil
 }
 
 // OnChainLeaseFirstID is the first lease id of pallet-scheduling's

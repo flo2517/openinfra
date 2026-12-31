@@ -32,9 +32,9 @@ var OpenWorkloadStates = []string{"REQUESTED", "SCHEDULING", "LEASE_PENDING", "L
 
 // holdsOpenLeaseSQL mirrors workloadapi's holdsOpenLeaseSQL, the one rule for a
 // workload that still holds its provider's capacity and its owner's place: its
-// lease is open on the chain. The rule is repeated here because workloadapi's
+// lease is open on the chain, or its order was sent and may still get one. The rule is repeated here because workloadapi's
 // constant is unexported; both must change together.
-const holdsOpenLeaseSQL = `((w.state = 'FAILED' OR (w.state = 'STOPPED' AND w.lease_close_deferred)) AND w.lease_id IS NOT NULL AND w.lease_released_at IS NULL)`
+const holdsOpenLeaseSQL = `((w.state = 'FAILED' OR (w.state = 'STOPPED' AND w.lease_close_deferred)) AND (w.lease_id IS NOT NULL OR w.chain_order_sent_at IS NOT NULL) AND w.lease_released_at IS NULL)`
 
 // HoldsQuotaSQL is the one rule for a workload (alias w) that counts toward its
 // project's quota; $2 is OpenWorkloadStates. CommittedUsage and the volume

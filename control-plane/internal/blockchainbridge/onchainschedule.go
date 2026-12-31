@@ -34,6 +34,7 @@ package blockchainbridge
 //     for that (WaitLeaseActive), exactly as for an off-chain-scheduled lease.
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -214,6 +215,65 @@ func (r *Registrar) finalizedScheduledWorkload(ctx context.Context, hash [32]byt
 		return ScheduledDecision{}, false, err
 	}
 	return decision, true, nil
+}
+
+// OrderLookup is what finalized storage says of one order.
+type OrderLookup struct {
+	// Found: the chain made a lease for this order, and this Control Plane is
+	// its consumer.
+	Found    bool
+	LeaseID  uint64
+	Provider [32]byte
+	// FinalizedBlock is the block that was read.
+	FinalizedBlock uint64
+}
+
+// OrderLifeBlocks is how many blocks after the finalized head it was signed at
+// an order can still be included. It is the era of every transaction signed here.
+const OrderLifeBlocks = mortalEraPeriod
+
+// LookupOrder reads the chain's answer to an order that was already sent. It
+// submits nothing, and it does not need the lease to still exist: the chain
+// keeps the index entry when the lease is given back.
+func (r *Registrar) LookupOrder(ctx context.Context, workloadIDHash [32]byte) (OrderLookup, error) {
+	head, err := r.rpc.FinalizedHead(ctx)
+	if err != nil {
+		return OrderLookup{}, err
+	}
+	header, err := r.rpc.HeaderAt(ctx, head)
+	if err != nil {
+		return OrderLookup{}, err
+	}
+	block, err := header.BlockNumber()
+	if err != nil {
+		return OrderLookup{}, err
+	}
+	lookup := OrderLookup{FinalizedBlock: block}
+	value, found, err := r.rpc.Storage(ctx, ScheduledWorkloadStorageKey(workloadIDHash), head)
+	if err != nil || !found {
+		return lookup, err
+	}
+	if len(value) != 40 {
+		return OrderLookup{}, fmt.Errorf("ScheduledWorkloads[%x] is %d bytes, expected exactly 40 (lease_id u64 + consumer)", workloadIDHash, len(value))
+	}
+	account := r.Account()
+	if !bytes.Equal(value[8:], account[:]) {
+		// The hash belongs to another consumer, so the chain refused this order.
+		return lookup, nil
+	}
+	lookup.Found = true
+	lookup.LeaseID = binary.LittleEndian.Uint64(value[:8])
+	lease, leaseFound, err := r.rpc.Storage(ctx, leaseStorageKey(lookup.LeaseID), head)
+	if err != nil {
+		return OrderLookup{}, err
+	}
+	if leaseFound {
+		if len(lease) != 105 {
+			return OrderLookup{}, fmt.Errorf("lease %d storage has invalid length %d", lookup.LeaseID, len(lease))
+		}
+		copy(lookup.Provider[:], lease[:32])
+	}
+	return lookup, nil
 }
 
 // OnChainSchedulingEnabled reads pallet-scheduling's rollback flag from

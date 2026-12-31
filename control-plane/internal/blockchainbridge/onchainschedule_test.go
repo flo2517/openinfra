@@ -372,3 +372,35 @@ func TestScheduleWorkloadRefusesAnIndexEntryWithoutItsLease(t *testing.T) {
 		t.Fatalf("err = %v, want a hard corruption error", err)
 	}
 }
+
+// LookupOrder submits nothing, finds a lease that was already given back, and
+// never takes another consumer's.
+func TestLookupOrderReadsWhatTheChainMadeOfAnOrder(t *testing.T) {
+	chain := &fakeScheduleChain{storage: map[string][]byte{}, head: 321}
+	registrar := newScheduleTestRegistrar(t, chain)
+	hash := sampleScheduleRequest().WorkloadIDHash
+	const leaseID = uint64(1)<<32 + 4
+
+	lookup, err := registrar.LookupOrder(context.Background(), hash)
+	if err != nil || lookup.Found || lookup.FinalizedBlock != 321 {
+		t.Fatalf("no entry: %+v, %v", lookup, err)
+	}
+	installDecision(chain, hash, leaseID, registrar.Account(), providerAccount(0x42))
+	lookup, err = registrar.LookupOrder(context.Background(), hash)
+	if err != nil || !lookup.Found || lookup.LeaseID != leaseID || lookup.Provider != providerAccount(0x42) {
+		t.Fatalf("our lease: %+v, %v", lookup, err)
+	}
+	chain.del(leaseStorageKey(leaseID))
+	lookup, err = registrar.LookupOrder(context.Background(), hash)
+	if err != nil || !lookup.Found || lookup.LeaseID != leaseID {
+		t.Fatalf("our lease, already gone: %+v, %v", lookup, err)
+	}
+	installDecision(chain, hash, leaseID, providerAccount(0x99), providerAccount(0x42))
+	lookup, err = registrar.LookupOrder(context.Background(), hash)
+	if err != nil || lookup.Found {
+		t.Fatalf("another consumer's lease: %+v, %v", lookup, err)
+	}
+	if len(chain.submitted) != 0 {
+		t.Fatalf("%d transactions were submitted", len(chain.submitted))
+	}
+}
