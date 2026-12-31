@@ -199,9 +199,14 @@ func runLogsLease(args []string) error {
 	defer cancel()
 	// One time budget per node for the listing and the reads together (SG93).
 	ctx = withNodeClock(ctx)
-	copies, unanswered, err := listLeaseCopies(ctx, store, nodes, *leaseID)
+	copies, unanswered, listReasons, err := listLeaseCopiesWithReasons(ctx, store, nodes, *leaseID)
 	if err != nil {
 		return err
+	}
+	for _, node := range unanswered {
+		if why := listReasons[node]; why != "" {
+			fmt.Fprintf(os.Stdout, "refused: listing of %s: %s\n", node, why)
+		}
 	}
 	// The newest heads only are downloaded (SG112); the batches are all read.
 	saved, err := savedHeadHeights(*pinPath, sig.genesis, sig.leaseID)

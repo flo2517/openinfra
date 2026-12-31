@@ -185,3 +185,33 @@ func TestTheReportNeverSaysComplete(t *testing.T) {
 		t.Fatalf("the report states what it does not check: %s", text)
 	}
 }
+
+// A node that refuses a read says why, and the report carries the reason, not only the node's name.
+type refusingNodeReader struct{ refuses string }
+
+func (r refusingNodeReader) ReadNamedBlob(_ context.Context, address tenantobjects.NodeAddress, _ []byte, size, _ uint64, sink io.Writer) error {
+	if address.HostPort == r.refuses {
+		return errors.New("node refuses the read: rate limit exceeded")
+	}
+	_, err := sink.Write(make([]byte, size))
+	return err
+}
+
+func TestAReadRefusedByANodeKeepsTheReason(t *testing.T) {
+	copies := []leaseCopy{
+		{Node: "a:1", Address: node("a:1"), Name: "observation/7/stdout/0001", BlobID: []byte{1}, Size: 4},
+		{Node: "b:1", Address: node("b:1"), Name: "observation/7/stdout/0001", BlobID: []byte{1}, Size: 4},
+	}
+	contents, err := fetchLeaseContents(context.Background(), refusingNodeReader{refuses: "b:1"}, copies)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(contents.Refusals) != 1 || !strings.Contains(contents.Refusals[0], "b:1") || !strings.Contains(contents.Refusals[0], "rate limit exceeded") {
+		t.Fatalf("refusals = %v, want the node and its reason", contents.Refusals)
+	}
+	var out bytes.Buffer
+	reportLeaseContents(&out, contents)
+	if !strings.Contains(out.String(), "rate limit exceeded") {
+		t.Fatalf("the report does not carry the reason:\n%s", out.String())
+	}
+}
