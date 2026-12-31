@@ -28,6 +28,13 @@ form (`request_id`, the dashboard change merged as #1815).
   are not covered by this ADR. Each of them makes a durable row that a repeat duplicates; they need the same rule in
   their own change if a client is expected to repeat them.
 
+## How long a key is kept
+
+A key is kept for as long as the resource it named exists, with no time limit: a repeat after a long delay still
+returns the first answer. Volume keys are rows in `cinder_create_keys`; server keys are the derived workload and its
+server record. Neither is removed by this change. Removing a key with its resource (after the owner's erase of that
+resource) is not implemented yet; until it is, the table only grows with creates, and no key expires.
+
 ## Tests required
 
 - A repeat with the same key returns the first answer and takes no quota (server and volume).
