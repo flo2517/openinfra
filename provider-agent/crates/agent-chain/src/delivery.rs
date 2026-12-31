@@ -559,6 +559,27 @@ pub(crate) struct RetryState {
     pub(crate) next: tokio::time::Instant,
 }
 
+/// Counts one failed attempt of the lease and sets its next try: 5 s, doubling, at most 5 min.
+fn note_failure(retries: &StdMutex<std::collections::HashMap<u64, RetryState>>, lease_id: u64) {
+    let mut retries = retries.lock().expect("retry lock");
+    let failures = retries
+        .get(&lease_id)
+        .map_or(0, |state| state.failures)
+        .saturating_add(1);
+    let delay = RETRY_FIRST
+        .checked_mul(2u32.saturating_pow(failures - 1))
+        .unwrap_or(RETRY_MAX)
+        .min(RETRY_MAX);
+    retries.insert(
+        lease_id,
+        RetryState {
+            failures,
+            refusals: 0,
+            next: tokio::time::Instant::now() + delay,
+        },
+    );
+}
+
 /// PQ13/PQ4: a deploy task's hold on its lease and its slot. Dropping it, even by a panic, frees the
 /// slot first and then takes the lease out of flight, so a settled lease can always take a slot.
 struct InFlight {
@@ -719,8 +740,10 @@ impl SpecDelivery {
                     lease_id,
                     timeout_secs = DELIVERY_ATTEMPT_TIMEOUT.as_secs(),
                     "spec delivery attempt timed out (a slow or hanging mailbox); retrying \
-                     on the next cycle"
+                     after a wait"
                 );
+                // The watcher's pass waits for each attempt, so a mailbox that hangs is not asked at each pass.
+                note_failure(&self.retry_after, lease_id);
                 return Ok(DeliveryOutcome::Nothing);
             }
         };
@@ -741,14 +764,14 @@ impl SpecDelivery {
         tokio::spawn(async move {
             let result = handler.on_verified_spec(verified).await;
             {
-                let mut retries = retry_after.lock().expect("retry lock");
                 match &result {
                     Ok(()) => {
-                        retries.remove(&lease_id);
+                        retry_after.lock().expect("retry lock").remove(&lease_id);
                     }
                     // PQ18: a "come back soon" waits 5 s, then longer, up to 30 s. A busy Agent or
                     // an unfunded escrow is not left waiting for minutes, and is not read every 5 s.
                     Err(DeployRefusal::Later(_)) => {
+                        let mut retries = retry_after.lock().expect("retry lock");
                         let mut state = retries.get(&lease_id).copied().unwrap_or(RetryState {
                             failures: 0,
                             refusals: 0,
@@ -758,21 +781,7 @@ impl SpecDelivery {
                         state.next = tokio::time::Instant::now() + later_wait(state.refusals);
                         retries.insert(lease_id, state);
                     }
-                    Err(DeployRefusal::Failed(_)) => {
-                        let mut state = retries.get(&lease_id).copied().unwrap_or(RetryState {
-                            failures: 0,
-                            refusals: 0,
-                            next: tokio::time::Instant::now(),
-                        });
-                        state.failures += 1;
-                        state.refusals = 0;
-                        let delay = RETRY_FIRST
-                            .checked_mul(2u32.saturating_pow(state.failures - 1))
-                            .unwrap_or(RETRY_MAX)
-                            .min(RETRY_MAX);
-                        state.next = tokio::time::Instant::now() + delay;
-                        retries.insert(lease_id, state);
-                    }
+                    Err(DeployRefusal::Failed(_)) => note_failure(&retry_after, lease_id),
                 }
             }
             // The hold goes last: the slot is free and the lease is out of flight together.
@@ -985,23 +994,19 @@ impl SpecDelivery {
             let path = format!("/envelopes/{lease_id}/ingress/{slot}");
             for candidate in &candidates {
                 let base = &candidate.base;
-                let request = match self
-                    .channel
-                    .request(candidate, reqwest::Method::GET, &path)
-                    .await
-                {
-                    Ok(request) => request,
-                    Err(reason) => {
-                        warn!(lease_id, slot, locator = %base, %reason, "ingress slot locator refused; skipped");
-                        continue;
-                    }
-                };
                 // AW8: a mailbox that never answers costs this slot one bounded wait, not the lease.
+                // Its name is looked up within that wait.
                 let until = asked_until.min(tokio::time::Instant::now() + INGRESS_MAILBOX_LIMIT);
-                let fetched = match tokio::time::timeout_at(
-                    until,
-                    self.fetch_envelope(base, &path, request),
-                )
+                let fetched = match tokio::time::timeout_at(until, async {
+                    let request = self
+                        .channel
+                        .request(candidate, reqwest::Method::GET, &path)
+                        .await
+                        .map_err(|reason| format!("locator refused: {reason}"))?;
+                    self.fetch_envelope(base, &path, request)
+                        .await
+                        .map_err(|error| error.to_string())
+                })
                 .await
                 {
                     Ok(Ok(fetched)) => fetched,
@@ -1912,11 +1917,8 @@ fn validate_operator_mailbox(raw: &str) -> Result<(String, bool), String> {
 /// Strips a leading `http://` (case-insensitive), returning the remainder;
 /// `None` for any other scheme (the caller names the refusal).
 fn stripped_scheme(value: &str) -> Option<&str> {
-    if value.len() >= 7 && value[..7].eq_ignore_ascii_case("http://") {
-        Some(&value[7..])
-    } else {
-        None
-    }
+    let (scheme, rest) = value.split_at_checked(7)?;
+    scheme.eq_ignore_ascii_case("http://").then_some(rest)
 }
 
 /// Trims a fixed-size locator array at its trailing NULs (the zero padding
@@ -1976,6 +1978,11 @@ mod tests {
             "http://h.example/a b",
             "http://h.example/\tx",
             "http://h.example/\x7f",
+            // A character of several bytes, also across the end of the scheme.
+            "http://h.example/\u{e9}",
+            "http:/\u{e9}h.example",
+            "abcdef\u{e9}",
+            "\u{1f600}\u{1f600}",
         ] {
             assert!(validate_mailbox_base(bad).is_err(), "accepted {bad:?}");
         }
@@ -2508,6 +2515,12 @@ mod tests {
         assert!(matches!(outcome, DeliveryOutcome::Nothing), "{outcome:?}");
         assert!(started.elapsed() <= DELIVERY_ATTEMPT_TIMEOUT + Duration::from_secs(1));
         assert!(handler.specs.lock().unwrap().is_empty());
+        // The next pass does not wait for the same mailboxes again: the wait grows from 5 s.
+        let outcome = delivery.try_deliver(lease_id).await.expect("attempt");
+        assert!(matches!(outcome, DeliveryOutcome::Backoff), "{outcome:?}");
+        tokio::time::advance(RETRY_FIRST).await;
+        let outcome = delivery.try_deliver(lease_id).await.expect("attempt");
+        assert!(matches!(outcome, DeliveryOutcome::Nothing), "{outcome:?}");
     }
 
     #[tokio::test]
@@ -2710,6 +2723,54 @@ mod tests {
             .expect("still this provider's lease");
         assert!(fetch.frames.iter().all(|f| f.is_none()));
         drop(listener);
+    }
+
+    /// Never answers a name lookup.
+    struct SilentResolver;
+
+    #[async_trait]
+    impl HostResolver for SilentResolver {
+        async fn resolve(&self, _: &str, _: u16) -> Result<Vec<IpAddr>, String> {
+            std::future::pending().await
+        }
+    }
+
+    /// A name lookup that never ends costs a slot the same bounded wait as a silent mailbox.
+    #[tokio::test(start_paused = true)]
+    async fn a_name_lookup_that_hangs_is_within_the_slot_limit() {
+        let (chain, private, _envelope) = scheduled_lease(7, &[0xa5; 64]);
+        let mut value = crate::codec::compact_encode(1);
+        let mut locator = [0u8; 128];
+        let url = b"http://mailbox.example";
+        locator[..url.len()].copy_from_slice(url);
+        value.extend_from_slice(&locator);
+        chain
+            .storage
+            .lock()
+            .unwrap()
+            .insert(crate::codec::delivery_locators_storage_key(7), value);
+        let delivery = SpecDelivery::with_options(
+            chain as Arc<dyn ChainVerifier>,
+            private,
+            Vec::new(),
+            Arc::new(RecordingHandler {
+                specs: Mutex::new(Vec::new()),
+            }),
+            DeliveryOptions {
+                resolver: Some(Arc::new(SilentResolver)),
+                ..Default::default()
+            },
+        )
+        .expect("delivery builds");
+        let started = tokio::time::Instant::now();
+        let fetch = delivery
+            .fetch_ingress_slots(7, [0x11; 32])
+            .await
+            .expect("an answer")
+            .expect("still this provider's lease");
+        assert!(fetch.frames.iter().all(Option::is_none));
+        assert!(started.elapsed() >= INGRESS_MAILBOX_LIMIT);
+        assert!(started.elapsed() <= INGRESS_FRAMES_LIMIT);
     }
 
     /// The frame of the key in force is taken before one of a replaced key with a higher revision, and
