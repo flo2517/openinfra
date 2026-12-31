@@ -771,7 +771,7 @@ func runOwnWithdraw(args []string, out io.Writer) error {
 			return fmt.Errorf("lease %s is not in the state: --gateway and --port are needed", lk)
 		}
 		rev := nextRevision(last, time.Now())
-		sealed, h, err := ownDeclaration(ck, *f.name, saltB, lease, port, gatewayB, genesis, rev, 1)
+		sealed, _, err := ownDeclaration(ck, *f.name, saltB, lease, port, gatewayB, genesis, rev, 1)
 		if err != nil {
 			return err
 		}
@@ -785,14 +785,22 @@ func runOwnWithdraw(args []string, out io.Writer) error {
 		}
 		fmt.Fprintf(out, "lease %d: gateway answered %d: %s\n", lease, status, reply)
 		// Only a closed name or a name that was not held lets the entry go. Any other answer may leave the
-		// name open or bring it back, so the entry stays, the record string is printed, and the command fails.
+		// name open or bring it back, so the entry stays and the command fails.
 		if !(status == http.StatusAccepted && (reply == "withdrawn" || reply == "nothing held")) {
-			fmt.Fprintf(out, "lease %d: the name may still be open: the entry is kept\n", lease)
-			if status == http.StatusConflict {
-				fmt.Fprintf(out, "lease %d: the gateway's floor is above this revision: run the withdrawal again, it takes a later revision\n", lease)
+			fmt.Fprintf(out, "lease %d: the name may still be open: the entry is kept; leave its record in the zone until the name is closed\n", lease)
+			// A 409 has other reasons too (the lease, the key or the gateway): only this one is helped by a rerun.
+			if status == http.StatusConflict && strings.Contains(reply, "later revision") {
+				fmt.Fprintf(out, "lease %d: run the withdrawal again, it takes a later revision\n", lease)
 			}
-			fmt.Fprintf(out, "lease %d: the record to remove from the zone, once the name is closed: %s%s\n", lease, ownTXTPrefix, hex.EncodeToString(h[:]))
 			return fmt.Errorf("lease %d: the gateway did not close the name (%d)", lease, status)
+		}
+		// The string comes from the stored entry: it was signed with the key and the salt of that time, which
+		// this withdrawal does not have to share. It goes with the entry, so it is printed first.
+		switch {
+		case e == nil:
+			fmt.Fprintf(out, "lease %d: this computer does not know the record of the name: remove its %s... string from the zone if no other lease uses it\n", lease, ownTXTPrefix)
+		case !ownStringKept(nm, e.H, lk):
+			fmt.Fprintf(out, "lease %d: remove this string from the zone: %s%s\n", lease, ownTXTPrefix, e.H)
 		}
 		if nm != nil {
 			delete(nm.Leases, lk)
