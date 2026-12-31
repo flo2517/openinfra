@@ -191,9 +191,6 @@ func openQuorumSend(ctx context.Context, bundle *queueregistry.Bundle, routes []
 	for _, r := range routes {
 		leaseOf[r.entry.Provider] = r.lease
 	}
-	if err := bundle.Verify(); err != nil {
-		return nil, fmt.Errorf("--bundle-file: %w", err)
-	}
 	endpoints, err := tenantclient.ParseEndpoints(chainURL)
 	if err != nil {
 		return nil, err
@@ -230,6 +227,14 @@ func openQuorumSend(ctx context.Context, bundle *queueregistry.Bundle, routes []
 	}
 
 	owner := bundle.Policy.Owner
+	// The bundle must be signed by the owner's key in force at the head read above (ADR-045 Amendment 12).
+	ownerKey, err := reg.PresentKeyAt(signCtx, signHead, owner)
+	if err != nil {
+		return nil, fmt.Errorf("the owner's key in force cannot be read; not sending: %w", err)
+	}
+	if err := bundle.Verify(ownerKey); err != nil {
+		return nil, fmt.Errorf("--bundle-file: %w", err)
+	}
 	policyHash, err := tenantclient.PolicyHash(bundle.Policy)
 	if err != nil {
 		return nil, err

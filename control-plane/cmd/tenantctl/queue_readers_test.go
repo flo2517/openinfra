@@ -222,7 +222,7 @@ func (r *readersRun) load(t *testing.T, path string) *queueregistry.Bundle {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Verify(); err != nil {
+	if err := b.Verify(b.Policy.Owner); err != nil {
 		t.Fatal(err)
 	}
 	return b

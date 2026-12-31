@@ -211,9 +211,6 @@ func runQueueReaders(args []string, out io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("--bundle does not parse: %w", err)
 	}
-	if err := bundle.Verify(); err != nil {
-		return fmt.Errorf("--bundle does not verify: %w", err)
-	}
 	plan, err := planReaders(bundle, adds, removes)
 	if err != nil {
 		return err
@@ -237,6 +234,16 @@ func runQueueReaders(args []string, out io.Writer) error {
 	owner := client.Account()
 	if owner != bundle.Policy.Owner {
 		return errors.New("the wallet is not the queue's owner in the bundle: only the owner changes its readers")
+	}
+	// The bundle must be signed by the account's key in force, read at a finalized head (ADR-045 Amendment 12).
+	keyCtx, cancelKey := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancelKey()
+	inForce, err := client.KeyInForce(keyCtx, owner)
+	if err != nil {
+		return fmt.Errorf("the account's key in force cannot be read; not changing readers: %w", err)
+	}
+	if err := bundle.Verify(inForce.Present); err != nil {
+		return fmt.Errorf("--bundle does not verify: %w", err)
 	}
 	rec, err := queueFinalRead(*chainRPC, *trustRPC, owner, bundle.QueueID)
 	if err != nil {

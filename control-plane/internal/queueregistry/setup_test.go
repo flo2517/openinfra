@@ -142,7 +142,7 @@ func TestTamperedPolicyFailsTheSignature(t *testing.T) {
 	b := *f.bundle
 	b.Policy.Producers = append([][]byte{}, f.bundle.Policy.Producers...)
 	b.Policy.Producers = append(b.Policy.Producers, other.PublicKey())
-	if err := b.Verify(); err == nil {
+	if err := b.Verify(ownerKeyOf(f)); err == nil {
 		t.Fatal("a changed policy under the owner's signature must fail")
 	}
 }
@@ -156,7 +156,7 @@ func TestBundleFromAnotherAccountFails(t *testing.T) {
 	}
 	b := *f.bundle
 	b.OwnerKey = stranger.PublicKey()
-	if err := b.Verify(); err == nil {
+	if err := b.Verify(ownerKeyOf(f)); err == nil {
 		t.Fatal("a bundle carrying another account's key must fail")
 	}
 }
@@ -172,7 +172,7 @@ func TestBundleFileRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := back.Verify(); err != nil {
+	if err := back.Verify(ownerKeyOf(f)); err != nil {
 		t.Fatalf("parsed bundle must verify: %v", err)
 	}
 	if !bytes.Equal(back.OwnerKey, f.bundle.OwnerKey) || back.ReplicaSet != f.bundle.ReplicaSet || back.Version != 1 {
@@ -201,7 +201,7 @@ func TestBundleRefusesAnotherOwnersQueueID(t *testing.T) {
 	}
 	forged := &Bundle{QueueID: f.queueID, Nonce: other.nonce, Version: 1, OwnerKey: other.owner.PublicKey(),
 		Policy: other.policy, ReplicaSet: other.replicas, Signature: sig}
-	if err := forged.Verify(); err == nil {
+	if err := forged.Verify(ownerKeyOf(f)); err == nil {
 		t.Fatal("a bundle carrying another owner's queue id must fail verification")
 	}
 	if _, err := s.Install(f.chain, forged); err == nil {

@@ -143,7 +143,9 @@ func runQueueSetup(args []string, out io.Writer) error {
 		if err != nil {
 			return fmt.Errorf("--out holds a bundle that does not parse: %w", err)
 		}
-		if err := prev.Verify(); err != nil {
+		var walletKey [32]byte
+		copy(walletKey[:], ck.PublicKey()[:32])
+		if err := prev.Verify(walletKey); err != nil {
 			return fmt.Errorf("--out holds a bundle that does not verify: %w", err)
 		}
 		switch {

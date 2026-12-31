@@ -78,11 +78,39 @@ func NewBundle(owner *compositesig.PrivateKey, nonce [32]byte, version uint32,
 		Policy: policy, ReplicaSet: replicaSet, Signature: sig}, nil
 }
 
-// Verify checks that the bundle is signed by the owner and that the owner key
-// is the policy's owner.
-func (b *Bundle) Verify() error {
-	if len(b.OwnerKey) < 32 || !bytes.Equal(b.OwnerKey[:32], b.Policy.Owner[:]) {
-		return errors.New("the bundle's signing key is not the policy's owner")
+// Verify checks the bundle against the account's key in force, which the caller reads at a finalized head and
+// names: a bundle signed by any other key is refused. A version the chain does not hold yet is checked this way,
+// before it is recorded. There is no default key: a caller that has no key in force cannot verify.
+func (b *Bundle) Verify(keyInForce [32]byte) error {
+	if len(b.OwnerKey) < 32 || !bytes.Equal(b.OwnerKey[:32], keyInForce[:]) {
+		return errors.New("the bundle is not signed by the account's key in force")
+	}
+	return b.verifyFile()
+}
+
+// VerifyRecorded checks a bundle whose commitment and version the chain holds. Only the account's key in force
+// could have recorded them, so the chain's digest is the proof of the policy. The signature must still verify
+// under the key the file names, which may have been replaced since the version was recorded (ADR-045 Amendment
+// 12). The commitment is recomputed here, so no caller passes a digest the file does not carry.
+func (b *Bundle) VerifyRecorded(commitment [32]byte, version uint32) error {
+	if b.Version != version {
+		return errors.New("the bundle's version is not the chain's")
+	}
+	ph, err := tenantclient.PolicyHash(b.Policy)
+	if err != nil {
+		return err
+	}
+	if tenantclient.QueueCommitment(b.QueueID, b.Policy.Owner, b.ReplicaSet, ph) != commitment {
+		return errors.New("the bundle does not match the chain's commitment")
+	}
+	return b.verifyFile()
+}
+
+// verifyFile checks what every bundle must satisfy under the key that signed it: the replica list against its
+// commitment, the queue id against the owner and nonce, and the signature over the signed core.
+func (b *Bundle) verifyFile() error {
+	if len(b.OwnerKey) < 32 {
+		return errors.New("the bundle carries no signing key")
 	}
 	if len(b.Replicas) > 0 {
 		c, err := tenantclient.ReplicaSetCommitment(b.Replicas)
@@ -220,19 +248,21 @@ func (s *Store) Admitted(queueID []byte) (*Admitted, bool) {
 	return a, ok
 }
 
-// Install verifies a bundle, admits it against the chain, and records it.
+// Install admits a bundle against the chain's record, verifies its signature for that record, and keeps it.
 // Installing the same bundle again changes nothing. A bundle whose version is
 // not the chain's, or older than one already installed, is refused.
 func (s *Store) Install(chain Chain, b *Bundle) (*Admitted, error) {
-	if err := b.Verify(); err != nil {
-		return nil, fmt.Errorf("bundle signature: %w", err)
-	}
 	a, err := Admit(chain, b.QueueID, b.Policy, b.ReplicaSet)
 	if err != nil {
 		return nil, err
 	}
 	if a.Version != b.Version {
 		return nil, ErrPolicyVersion
+	}
+	// The chain holds this commitment and version: the file's own key signs it, which may have been replaced
+	// since the version was recorded.
+	if err := b.VerifyRecorded(a.Commitment, a.Version); err != nil {
+		return nil, fmt.Errorf("bundle signature: %w", err)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
