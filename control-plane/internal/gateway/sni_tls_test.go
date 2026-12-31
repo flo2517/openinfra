@@ -11,6 +11,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/openinfra/network/internal/pki"
 )
 
 // tlsTestPair makes a throwaway CA and a server certificate for name, signed by that CA.
@@ -56,7 +58,7 @@ func TestOwnNameServesTLSEndToEnd(t *testing.T) {
 	const page = "tls-page"
 	cert, roots := tlsTestPair(t, name)
 
-	tln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
+	tln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}, CurvePreferences: pki.CurvePreferences()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +90,7 @@ func TestOwnNameServesTLSEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer raw.Close()
-	conn := tls.Client(raw, &tls.Config{ServerName: name, RootCAs: roots})
+	conn := tls.Client(raw, &tls.Config{ServerName: name, RootCAs: roots, CurvePreferences: pki.CurvePreferences()})
 	conn.SetDeadline(time.Now().Add(10 * time.Second))
 	got := make([]byte, len(page))
 	if _, err := io.ReadFull(conn, got); err != nil {
@@ -107,7 +109,7 @@ func TestOwnNameServesTLSEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer other.Close()
-	oc := tls.Client(other, &tls.Config{ServerName: "other.example.test", RootCAs: roots})
+	oc := tls.Client(other, &tls.Config{ServerName: "other.example.test", RootCAs: roots, CurvePreferences: pki.CurvePreferences()})
 	oc.SetDeadline(time.Now().Add(10 * time.Second))
 	if n, err := io.ReadFull(oc, make([]byte, len(page))); err == nil {
 		t.Fatalf("a name with no proven lease got %d bytes", n)
