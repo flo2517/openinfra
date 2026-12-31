@@ -48,12 +48,14 @@ func waitFor(t *testing.T, within time.Duration, what string, ok func() bool) {
 
 // A listener that fails three times and then accepts keeps serving: the loop retries after each failure.
 func TestTheLimitListenerRetriesAfterAFailedAccept(t *testing.T) {
-	s := &scriptedListener{closed: make(chan struct{}), script: func(n int32) (net.Conn, error) {
+	closed := make(chan struct{})
+	s := &scriptedListener{closed: closed, script: func(n int32) (net.Conn, error) {
 		if n <= 3 {
 			return nil, tooManyFiles
 		}
 		if n > 4 {
-			// The listener ends after the one connection the test wants, so the loop does not spin.
+			// No further connection comes: the call waits, as a real listener does, until the listener is closed.
+			<-closed
 			return nil, net.ErrClosed
 		}
 		client, server := net.Pipe()
@@ -62,7 +64,8 @@ func TestTheLimitListenerRetriesAfterAFailedAccept(t *testing.T) {
 	}}
 	l := newLimitListener(s, &tls.Config{}, ConnLimits{})
 	t.Cleanup(func() { _ = l.Close() })
-	waitFor(t, 2*time.Second, "the fourth accept, after three failures", func() bool { return s.calls.Load() >= 4 })
+	// The fifth call shows that the loop took the fourth one's connection and went on.
+	waitFor(t, 2*time.Second, "the fifth accept, after three failures and a connection", func() bool { return s.calls.Load() >= 5 })
 	select {
 	case <-s.closed:
 		t.Fatal("the listener was closed by a failed accept")
