@@ -111,16 +111,18 @@ use crate::verifier::{ChainError, ChainVerifier};
 /// design -- slice 1's contract), and identical semantics on both sources.
 const WATCH_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
-/// Keys of the `Leases` map read per pass.
+/// Leases read with one request, and keys of the `Leases` map read per pass.
 const SCAN_PAGE_COUNT: u32 = 256;
 
-/// The longest a pass reads leases it has not seen yet.
+/// The most leases, on average, in one slice of the `Leases` map.
+const SLICE_LEASES: u64 = 4_096;
+
+/// The longest a pass reads leases it has not seen yet. The request being
+/// answered when it is over is finished first.
 const NEW_LEASES_LIMIT: Duration = Duration::from_secs(10);
 /// The longest a pass takes over this Agent's open leases, mailboxes included.
 /// The lease being handled when it is over is finished first.
 const OPEN_LEASES_LIMIT: Duration = Duration::from_secs(20);
-/// The longest a pass walks the `Leases` map.
-const MAP_WALK_LIMIT: Duration = Duration::from_secs(5);
 /// Leases of the map walk remembered as needing nothing more. Beyond that they
 /// are read again at each turn of the walk.
 const MAP_SETTLED_LIMIT: usize = 65_536;
@@ -142,6 +144,46 @@ pub const DEPLOYMENT_TIMEOUT_BLOCKS: u32 = 4096;
 /// still on chain) and resumes -- the same recovery shape the confirmation
 /// flow's restart rescan gives.
 const ABANDON_ENQUEUE_LIMIT: u32 = 3;
+
+/// The slice of the `Leases` map that the walk is in: a key prefix with about
+/// [`SLICE_LEASES`] leases or fewer. To answer one page, the light client fetches
+/// every key under the prefix it is given, so the prefix must not be the whole map
+/// of a chain with many leases. The keys start with a hash, so the slices are even.
+fn map_slice(cursor: Option<&[u8]>, placed: u64) -> Vec<u8> {
+    let map = codec::leases_map_prefix();
+    let mut slice = map.to_vec();
+    let mut leases = placed;
+    while leases > SLICE_LEASES {
+        let next = cursor.and_then(|cursor| cursor.get(slice.len()));
+        slice.push(next.copied().unwrap_or(0));
+        leases /= 256;
+    }
+    slice
+}
+
+/// The slice after this one, `None` after the last.
+fn slice_after(mut slice: Vec<u8>) -> Option<Vec<u8>> {
+    while slice.len() > codec::leases_map_prefix().len() {
+        match slice.pop()? {
+            u8::MAX => {}
+            byte => {
+                slice.push(byte + 1);
+                return Some(slice);
+            }
+        }
+    }
+    None
+}
+
+/// What the chain holds for a lease number it gave out.
+enum Placement {
+    Record(Result<SchedulingRecord, codec::CodecError>),
+    /// The lease without its record: released, or read at an older head than the
+    /// lease itself ([`PullWatcher::was_released`] tells the two apart).
+    Unplaced(Result<codec::Lease, codec::CodecError>),
+    /// Neither is there yet at the head that was read.
+    NotThere,
+}
 
 /// One scan cycle's observable actions (tests + the run loop's logging).
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -776,29 +818,77 @@ impl PullWatcher {
             if started.elapsed() >= NEW_LEASES_LIMIT {
                 return Ok(false);
             }
-            let lease_id = index.next_unread;
-            match self.verifier.read_scheduled(lease_id).await {
-                Ok(Some(record)) if record.provider != self.account => {}
-                Ok(None) if self.was_released(lease_id).await? => {}
-                // This read saw an older head than the one before.
-                Ok(None) => return Ok(false),
-                // One record that can't be decoded doesn't hide the next ones: it is
-                // tried again with the open leases.
-                Ok(Some(_)) | Err(ChainError::Decode(_)) => {
-                    index.open.insert(lease_id);
+            let batch: Vec<u64> = (index.next_unread..next)
+                .take(SCAN_PAGE_COUNT as usize)
+                .collect();
+            let records = self.read_placements(&batch).await?;
+            for (lease_id, placement) in batch.into_iter().zip(records) {
+                match placement {
+                    // This read saw an older head than the one before.
+                    Placement::NotThere => return Ok(false),
+                    Placement::Record(Ok(record)) if record.provider != self.account => {}
+                    Placement::Unplaced(Ok(lease)) if lease.provider != self.account => {}
+                    // The open leases tell whether one of ours was released. One that can't
+                    // be decoded doesn't hide the next ones: it is tried again there too.
+                    Placement::Record(_) | Placement::Unplaced(_) => {
+                        index.open.insert(lease_id);
+                    }
                 }
-                Err(error) => return Err(error),
+                index.next_unread = lease_id + 1;
             }
-            index.next_unread += 1;
         }
         Ok(true)
     }
 
     /// Whether a lease with no `ScheduledLeases` record had one: it was abandoned
-    /// or cancelled. The runtime never removes a lease, so one that is missing
-    /// is not there yet at the head that was read.
-    async fn was_released(&self, lease_id: u64) -> Result<bool, ChainError> {
-        Ok(self.verifier.read_lease(lease_id).await?.is_some())
+    /// or cancelled. The runtime then ends the lease: it is completed, or its `end`
+    /// moves to that block. One that still runs was read at an older head than its
+    /// record.
+    fn was_released(&self, lease: &codec::Lease, head_number: u64) -> bool {
+        lease.provider != self.account
+            || matches!(lease.state, LeaseState::Completed | LeaseState::Expired)
+            || head_number >= u64::from(lease.end)
+    }
+
+    /// The placements of these leases, in their order. For those without a record,
+    /// the record and the lease are read again together, at one head.
+    async fn read_placements(&self, lease_ids: &[u64]) -> Result<Vec<Placement>, ChainError> {
+        let keys: Vec<Vec<u8>> = lease_ids
+            .iter()
+            .map(|id| codec::scheduled_leases_storage_key(*id))
+            .collect();
+        let records = self.verifier.read_storage_many_finalized(&keys).await?;
+        let absent: Vec<Vec<u8>> = lease_ids
+            .iter()
+            .zip(&records)
+            .filter(|(_, record)| record.is_none())
+            .flat_map(|(id, _)| {
+                [
+                    codec::scheduled_leases_storage_key(*id),
+                    codec::leases_storage_key(*id),
+                ]
+            })
+            .collect();
+        let mut again = if absent.is_empty() {
+            Vec::new()
+        } else {
+            self.verifier.read_storage_many_finalized(&absent).await?
+        }
+        .into_iter();
+        Ok(records
+            .into_iter()
+            .map(|record| {
+                let (record, lease) = match record {
+                    Some(record) => (Some(record), None),
+                    None => (again.next().flatten(), again.next().flatten()),
+                };
+                match (record, lease) {
+                    (Some(bytes), _) => Placement::Record(SchedulingRecord::decode(&bytes)),
+                    (None, Some(bytes)) => Placement::Unplaced(codec::Lease::decode(&bytes)),
+                    (None, None) => Placement::NotThere,
+                }
+            })
+            .collect())
     }
 
     /// Handles this Agent's open leases until the time limit, and drops those
@@ -849,8 +939,12 @@ impl PullWatcher {
         head_number: u64,
         outcome: &mut ScanOutcome,
     ) -> Result<bool, ChainError> {
-        let Some(record) = self.verifier.read_scheduled(lease_id).await? else {
-            return self.was_released(lease_id).await;
+        let record = match self.read_placements(&[lease_id]).await?.pop() {
+            Some(Placement::Record(record)) => record.map_err(ChainError::Decode)?,
+            Some(Placement::Unplaced(lease)) => {
+                return Ok(self.was_released(&lease.map_err(ChainError::Decode)?, head_number));
+            }
+            Some(Placement::NotThere) | None => return Ok(false),
         };
         if record.provider != self.account {
             return Ok(true);
@@ -878,82 +972,88 @@ impl PullWatcher {
 
     /// One page of the `Leases` map, for the leases created without the chain's
     /// placement: their numbers follow no order. The walk starts over at the
-    /// map's end.
+    /// map's end. It goes through the map slice by slice ([`map_slice`]).
     async fn walk_lease_map(
         &self,
         index: &mut LeaseIndex,
         head_number: u64,
         outcome: &mut ScanOutcome,
     ) -> Result<(), ChainError> {
+        let placed = index.next_unread.saturating_sub(codec::LEASE_ID_SPACE_BASE);
+        let slice = map_slice(index.map_cursor.as_deref(), placed);
+        let start = index
+            .map_cursor
+            .as_deref()
+            .filter(|cursor| cursor.len() > slice.len());
         let mut page = self
             .verifier
-            .read_storage_keys_paged(
-                &codec::leases_map_prefix(),
-                SCAN_PAGE_COUNT,
-                index.map_cursor.as_deref(),
-            )
+            .read_storage_keys_paged(&slice, SCAN_PAGE_COUNT, start)
             .await?;
-        let last_page = page.len() < SCAN_PAGE_COUNT as usize;
+        let slice_is_done = page.len() < SCAN_PAGE_COUNT as usize;
         // Sources differ on whether the start key is included.
-        if let Some(last) = index.map_cursor.as_ref() {
-            page.retain(|key| key > last);
+        if let Some(start) = start {
+            page.retain(|key| key.as_slice() > start);
         }
-        let started = tokio::time::Instant::now();
-        let mut cursor = index.map_cursor.clone();
-        for key in page {
-            if started.elapsed() >= MAP_WALK_LIMIT {
-                index.map_cursor = cursor;
-                return Ok(());
-            }
-            let read = match codec::lease_id_from_map_key(&key) {
-                Ok(lease_id) => self.walk_one(lease_id, head_number, outcome).await,
-                // A malformed key is refused alone, never fatal to the cycle.
-                Err(error) => {
-                    warn!(
-                        key = %hex::encode(&key),
-                        %error,
-                        "pull watcher: skipping a malformed Leases key"
-                    );
-                    Ok(())
+        let mut lease_ids = Vec::with_capacity(page.len());
+        for key in &page {
+            match codec::lease_id_from_map_key(key) {
+                // From this number on, the chain placed it: it is read by its number.
+                Ok(lease_id) if lease_id >= codec::LEASE_ID_SPACE_BASE => {}
+                Ok(lease_id) => {
+                    if !self.lock_state().map_settled.contains(&lease_id) {
+                        lease_ids.push(lease_id);
+                    }
                 }
-            };
-            cursor = Some(key);
-            if let Err(error) = read {
-                // The walk goes on after it, and comes back to it at its next turn.
-                index.map_cursor = cursor;
-                return Err(error);
+                // A malformed key is refused alone, never fatal to the cycle.
+                Err(error) => warn!(
+                    key = %hex::encode(key),
+                    %error,
+                    "pull watcher: skipping a malformed Leases key"
+                ),
             }
         }
-        index.map_cursor = cursor.filter(|_| !last_page);
+        if !lease_ids.is_empty() {
+            let keys: Vec<Vec<u8>> = lease_ids
+                .iter()
+                .map(|id| codec::leases_storage_key(*id))
+                .collect();
+            let values = self.verifier.read_storage_many_finalized(&keys).await?;
+            for (lease_id, value) in lease_ids.into_iter().zip(values) {
+                match value.as_deref().map(codec::Lease::decode) {
+                    Some(Ok(lease)) => self.walk_one(lease_id, &lease, head_number, outcome),
+                    // Read again at the walk's next turn.
+                    Some(Err(error)) => {
+                        warn!(lease_id, %error, "pull watcher: a lease could not be decoded");
+                    }
+                    None => {}
+                }
+            }
+        }
+        index.map_cursor = if slice_is_done {
+            slice_after(slice)
+        } else {
+            page.pop()
+        };
         Ok(())
     }
 
-    async fn walk_one(
+    fn walk_one(
         &self,
         lease_id: u64,
+        lease: &codec::Lease,
         head_number: u64,
         outcome: &mut ScanOutcome,
-    ) -> Result<(), ChainError> {
-        // The chain placed it: it is read by its number.
-        if lease_id >= codec::LEASE_ID_SPACE_BASE
-            || self.lock_state().map_settled.contains(&lease_id)
-        {
-            return Ok(());
-        }
-        let Some(lease) = self.verifier.read_lease(lease_id).await? else {
-            return Ok(());
-        };
+    ) {
         let ours = lease.provider == self.account;
         if ours {
             outcome.leases_seen += 1;
-            self.process_offchain(lease_id, &lease, head_number, outcome);
+            self.process_offchain(lease_id, lease, head_number, outcome);
         }
         let over = matches!(lease.state, LeaseState::Completed | LeaseState::Expired);
         let mut state = self.lock_state();
         if (!ours || over) && state.map_settled.len() < MAP_SETTLED_LIMIT {
             state.map_settled.insert(lease_id);
         }
-        Ok(())
     }
 
     /// One discovered on-chain-scheduled lease (a `ScheduledLeases` record
@@ -2676,6 +2776,15 @@ mod tests {
         assert_eq!((outcome.scheduled_seen, outcome.behind), (3, false));
         assert_eq!(open_leases(&fx.watcher), ours);
         assert_eq!(records_read(&fx.chain).len(), 5_000);
+        let requests = fx
+            .chain
+            .grouped_reads
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            requests,
+            5_000usize.div_ceil(256) + ours.len(),
+            "256 leases a request, and one request for each of ours"
+        );
 
         next_block(&fx.chain);
         fx.watcher.scan_once().await.expect("scan");
@@ -2702,8 +2811,12 @@ mod tests {
         for lease_id in [LEASE_7, LEASE_8, LEASE_42] {
             place(&fx.chain, lease_id, fx.account);
         }
-        // Cancelled by its customer: the scheduling record is gone and the lease stays.
+        // Cancelled by its customer: the scheduling record is gone, and the lease stays with its
+        // end at that block.
         fx.chain.abandon_lands(LEASE_7);
+        let mut cancelled = active_lease(fx.account);
+        (cancelled.state, cancelled.end) = (LeaseState::Created, 95);
+        fx.chain.with_lease(LEASE_7, &cancelled);
         // An older head: the next number is known, this lease isn't.
         let hidden: Vec<_> = [
             codec::scheduled_leases_storage_key(LEASE_8),
@@ -2724,6 +2837,28 @@ mod tests {
         let outcome = fx.watcher.scan_once().await.expect("scan");
         assert!(!outcome.behind);
         assert_eq!(open_leases(&fx.watcher), [LEASE_8, LEASE_42]);
+    }
+
+    /// The scheduling record was read at an older head than the lease: the lease still runs, so it is
+    /// neither passed over nor dropped.
+    #[tokio::test]
+    async fn a_running_lease_whose_record_is_not_seen_yet_is_kept() {
+        let fx = fixture(0x39);
+        place(&fx.chain, LEASE_7, fx.account);
+        let key = codec::scheduled_leases_storage_key(LEASE_7);
+        let record = fx.chain.storage.lock().unwrap().remove(&key);
+        fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(open_leases(&fx.watcher), [LEASE_7]);
+
+        fx.chain
+            .storage
+            .lock()
+            .unwrap()
+            .insert(key, record.expect("stored"));
+        next_block(&fx.chain);
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(outcome.scheduled_seen, 1);
+        assert_eq!(open_leases(&fx.watcher), [LEASE_7]);
     }
 
     /// Fewer leases than were read: the chain started over, so everything is read again.
@@ -2783,6 +2918,43 @@ mod tests {
         let outcome = fx.watcher.scan_once().await.expect("scan");
         assert_eq!((outcome.scheduled_seen, outcome.behind), (1, true));
         assert_eq!(open_leases(&fx.watcher), [LEASE_7, LEASE_8]);
+    }
+
+    /// On a chain with many placed leases, the walk goes through the map in slices, and still reads
+    /// each key once per turn.
+    #[tokio::test]
+    async fn a_large_lease_map_is_walked_in_slices() {
+        let map = codec::leases_map_prefix().to_vec();
+        for (placed, bytes) in [(0, 0), (4_096, 0), (4_097, 1), (100_000, 1), (2_000_000, 2)] {
+            assert_eq!(map_slice(None, placed).len(), map.len() + bytes, "{placed}");
+        }
+        let after = |bytes: &[u8]| slice_after([&map, bytes].concat());
+        assert_eq!(after(&[]), None);
+        assert_eq!(after(&[4]), Some([&map[..], &[5]].concat()));
+        assert_eq!(after(&[4, 255]), Some([&map[..], &[5]].concat()));
+        assert_eq!(after(&[255, 255]), None);
+
+        let fx = fixture(0x3a);
+        for lease_id in 1..=600 {
+            fx.chain.with_lease(lease_id, &active_lease(OTHER));
+        }
+        for lease_id in [601, 602] {
+            fx.chain.with_lease(lease_id, &active_lease(fx.account));
+        }
+        let mut index = LeaseIndex {
+            next_unread: PLACED + 100_000,
+            ..LeaseIndex::default()
+        };
+        let mut outcome = ScanOutcome::default();
+        for step in 1..=256 {
+            fx.watcher
+                .walk_lease_map(&mut index, 100, &mut outcome)
+                .await
+                .expect("walk");
+            assert_eq!(index.map_cursor.is_none(), step == 256, "step {step}");
+        }
+        assert_eq!(outcome.leases_seen, 2);
+        assert_eq!(fx.chain.reads.lock().unwrap().len(), 602);
     }
 
     /// Never answers, and records what it was asked.

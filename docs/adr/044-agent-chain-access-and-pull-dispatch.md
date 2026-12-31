@@ -149,7 +149,7 @@ the Agent.
 | Storage | Used for |
 |---|---|
 | `pallet-lease::Leases[lease_id]` | provider, consumer, `resource_hash`, `start`/`end`, `state` |
-| `pallet-scheduling::NextLeaseId` (Amendment 12, Proposed) | how far to read `ScheduledLeases` by number |
+| `pallet-scheduling::NextLeaseId` (Amendment 12) | how far to read `ScheduledLeases` by number |
 | `pallet-scheduling::ScheduledLeases[lease_id]` | committed `cpu`/`ram`/`storage` for on-chain-scheduled leases |
 | `pallet-scheduling::DeployConfirmations[lease_id]` | whether a confirmation was already recorded |
 | `pallet-scheduling` `WorkloadScheduled` events (Phase B) | discovering new leases naming this provider |
@@ -832,9 +832,10 @@ runtime's own prices.
 - A partial statement is not sent from the reserve.
 - The fees equal those of the runtime.
 
-## Amendment 12 — the Agent reads placed leases by their number (Proposed, 2026-12-31)
+## Amendment 12 — the Agent reads placed leases by their number (Accepted, 2026-12-31)
 
-Status: Proposed. It merges with the code that uses it, once accepted.
+Status: Accepted by the coordinator under the repository owner's delegation for technical decisions, after the
+security review.
 
 **Why.** The watcher (§4) finds its leases in two maps of the chain, `ScheduledLeases` and `Leases`. The runtime never
 removes a lease, so both only grow, and their keys follow no useful order. The chain numbers the leases it places one
@@ -848,12 +849,17 @@ after the other, so an Agent that keeps the last number it read needs only the n
 
 **Rule.**
 1. **Placed leases.** The numbers start at 2^32. Each pass reads the leases from the first unread number up to
-   `NextLeaseId`, each one once: a lease's provider never changes, so another provider's lease is never read again.
+   `NextLeaseId`, 256 per request, each one once: a lease's provider never changes, so another provider's lease is
+   never read again.
 2. **Open leases.** The Agent's own leases are kept in a list and read again at each new finalized head. One leaves
-   the list when nothing is left to do for it: it is completed or expired, its placement was withdrawn, or it is
-   confirmed and past its end. A disputed lease stays.
+   the list when nothing is left to do for it: it is completed or expired, its placement was withdrawn and its term
+   ended with it, or it is confirmed and past its end. A disputed lease stays. So does a lease that still runs, when a
+   read doesn't show its placement.
 3. **Leases created without the chain's placement** have numbers below 2^32, in no order. The Agent walks the `Leases`
-   map for them, one page of 256 per pass, and starts over at its end.
+   map for them, one page of 256 per pass, and starts over at its end. Such a lease holds no capacity on chain, and its
+   order reaches the Agent by the push path: the walk only records that the lease exists.
+   On a chain with more than 4,096 placed leases, the walk goes through the map in slices, by the first bytes of the
+   key. The light client fetches every key under the prefix it is asked for, whatever the page size.
 4. **What is saved.** The first unread number, the open leases and the walk's position are kept in the Agent's local
    state, per chain (genesis hash). They are saved after the read, never before. Without them, or when they can't be
    read, the Agent reads everything again.
@@ -861,9 +867,9 @@ after the other, so an Agent that keeps the last number it read needs only the n
    saw an older head: the Agent stops at that number and tries again.
 6. **Fewer leases than were read before** mean that the chain started over or that the node is behind. The Agent says
    so in its log and reads from the first number again.
-7. **Time limits per pass.** 10 seconds for new leases, 20 for the open ones and 5 for the walk, checked before each
-   lease. A pass that reaches one goes on at the next poll, without waiting for a new head, and starts with the first
-   open lease it had no time for.
+7. **Time limits per pass.** 10 seconds for new leases and 20 for the open ones, checked before each request or lease.
+   The walk reads one page. A pass that reaches a limit goes on at the next poll, without waiting for a new head, and
+   starts with the first open lease it had no time for.
 8. **One lease that can't be read** delays neither the next ones nor the open ones.
 9. **The stop of finished workloads** runs in a loop of its own. It never waits for the reading of leases or for a
    delivery.
@@ -871,9 +877,25 @@ after the other, so an Agent that keeps the last number it read needs only the n
 **What does not change.** Finalized state only, behind §5's readiness gate. No new write. No lease is removed from the
 chain: its record is what a statement, a dispute or a proof refers to.
 
-**Limits.** The first start on a chain with many leases reads them one by one: 10 seconds of each pass until it has
-caught up, longer with the light client, whose reads are slower. A lease created without placement is found at the
-latest after one whole walk of the map.
+**The first reading of a chain with many leases.** Measured on a test chain with 100,000 placed leases, a tenth of them
+released, the chain and the Agent on one machine:
+
+| Source | One lease per request | 256 leases per request |
+|---|---|---|
+| the operator's own node | about 80 seconds | 3 seconds |
+| the light client | about 2 minutes | 5 to 7 seconds |
+
+Over a network, each request also waits for one round trip. At 100 ms, that adds about 80 seconds to the 782 requests
+above, and nearly 3 hours to 100,000 single ones. This is why the reads are grouped. With the pauses between passes,
+the Agent has then caught up in about 2 minutes.
+
+Leases are read in the order of their numbers, so **a new order waits until the Agent has caught up**: a few seconds to
+about 2 minutes on such a chain, once, at the first start or when the saved state is lost. The chain keeps the order
+for `DeploymentTimeout` (4,096 blocks, over 3 hours), so the wait doesn't lose it. Open leases already found are served
+at each pass, and finished workloads are stopped meanwhile.
+
+**Limit.** The walk of 100,000 leases takes about 25 minutes, one page per block. This delays only the record that a lease
+without placement exists.
 
 **Tests required.**
 - In a list of 5,000 placed leases, those of this Agent are found at the start, in the middle and at the end. Another
@@ -882,6 +904,8 @@ latest after one whole walk of the map.
 - With mailboxes that never answer, a pass ends within its limit, and every open lease gets its turn.
 - A lease that is not there yet is not passed over, and a chain that started over is read from its first lease.
 - A record that can't be decoded hides no other lease.
-- The walk covers the whole map page by page, also after a restart.
+- The walk covers the whole map page by page, also after a restart, and in slices on a chain with many leases.
+- Leases are read 256 per request, and an answer that leaves out a key is an error, never an absent lease.
+- A lease that still runs is neither passed over nor dropped when its placement isn't seen.
 - A finished workload is stopped while the reading of leases waits.
 - The numbers' first value and the storage item are those of the pallets' source.

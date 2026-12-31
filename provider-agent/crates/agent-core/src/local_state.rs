@@ -3327,7 +3327,7 @@ pub struct LeaseIndex {
     pub next_unread: u64,
     /// This Agent's leases below it that may still need something.
     pub open: std::collections::BTreeSet<u64>,
-    /// The last key read of the `Leases` map; `None` starts it over.
+    /// Where the walk of the `Leases` map goes on, exclusive; `None` starts it over.
     pub map_cursor: Option<Vec<u8>>,
 }
 

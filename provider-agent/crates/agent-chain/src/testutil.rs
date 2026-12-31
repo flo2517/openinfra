@@ -34,6 +34,8 @@ pub(crate) struct TestChain {
     pub reads: Mutex<Vec<Vec<u8>>>,
     /// Calls to `read_storage_keys_paged`, which the mesh never makes.
     pub paged_reads: AtomicUsize,
+    /// Requests for the values of several keys at once.
+    pub grouped_reads: AtomicUsize,
     /// When set, report a best head 99 blocks ahead of the finalized head.
     pub not_ready: AtomicBool,
     /// How many seconds ago the finalized head last moved.
@@ -52,6 +54,7 @@ impl TestChain {
             fail_reads: AtomicBool::new(false),
             reads: Mutex::new(Vec::new()),
             paged_reads: AtomicUsize::new(0),
+            grouped_reads: AtomicUsize::new(0),
             not_ready: AtomicBool::new(false),
             stale_secs: AtomicU64::new(0),
             // The chain this mock models: the pair the signature-
@@ -225,6 +228,18 @@ impl ChainVerifier for TestChain {
         }
         self.reads.lock().unwrap().push(key.to_vec());
         Ok(self.storage.lock().unwrap().get(key).cloned())
+    }
+
+    async fn read_storage_many_finalized(
+        &self,
+        keys: &[Vec<u8>],
+    ) -> Result<Vec<Option<Vec<u8>>>, ChainError> {
+        self.grouped_reads.fetch_add(1, Ordering::SeqCst);
+        let mut values = Vec::with_capacity(keys.len());
+        for key in keys {
+            values.push(self.read_storage_finalized(key).await?);
+        }
+        Ok(values)
     }
 
     async fn read_storage_keys_paged(
