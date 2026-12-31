@@ -747,7 +747,7 @@ fn spawn_left_offer_withdrawal(config: &AgentConfig, identity: Arc<Ed25519Identi
 /// Lists or ends the unowned database volumes (agent-pgdb `volumes`). The Agent must be stopped: a running
 /// Agent holds the local state.
 async fn handle_database_volumes(command: DatabaseVolumesCommand) -> Result<()> {
-    let config = load_config()?;
+    let config = load_trusted_config()?;
     let state_path = &config.executor.state_path;
     // Opening makes an empty state where there is none, and an empty state names no volume.
     if !state_path.is_dir() {
@@ -5198,7 +5198,7 @@ fn parse_genesis(genesis_hex: &str) -> Result<[u8; 32]> {
 
 fn handle_confirm_chain(genesis_hex: &str) -> Result<()> {
     let genesis = parse_genesis(genesis_hex)?;
-    let state_path = load_config()?.executor.state_path;
+    let state_path = load_trusted_config()?.executor.state_path;
     let pending = agent_core::chain_change::confirm(&state_path, genesis)?;
     println!(
         "confirmed: the Agent will stop {} workload(s) of another chain and keep their data until \
@@ -6738,7 +6738,7 @@ async fn main() -> Result<()> {
             account_hex,
         } => {
             let account = parse_hex32("--account-hex", &account_hex)?;
-            give_volume_account(&load_config()?.executor.state_path, &volume_id, account)?;
+            give_volume_account(&load_trusted_config()?.executor.state_path, &volume_id, account)?;
             println!("volume {volume_id} now belongs to account {account_hex}");
         }
         Commands::DatabaseVolumes(command) => handle_database_volumes(command).await?,
