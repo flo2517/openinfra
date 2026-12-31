@@ -47,6 +47,8 @@ func TestTheCustomerListIsReadAndABadLineRefusesIt(t *testing.T) {
 		"shop.example.test " + filled(1) + " " + filled(2) + " [::1]",
 		"shop.example.test " + filled(1) + " " + filled(2) + " 127.0.0.1:9101\nshop.example.test " + filled(1) + " " + filled(2) + " 127.0.0.1:9102",
 		"shop.example.test " + filled(1) + " " + filled(2) + " 127.0.0.1:9101\nblog.example.test " + filled(3) + " " + filled(4) + " 127.0.0.1:9101",
+		"shop.example.test " + filled(1) + " " + filled(2) + " 127.0.0.1:9101\nblog.example.test " + filled(3) + " " + filled(4) + " 127.0.0.1:09101",
+		"shop.example.test " + filled(1) + " " + filled(2) + " 127.0.0.1:9101\nblog.example.test " + filled(1) + " " + filled(4) + " 127.0.0.1:9102",
 	} {
 		writeList(t, path, bad+"\n")
 		if _, err := ReadCustomerList(path); err == nil {
@@ -55,6 +57,23 @@ func TestTheCustomerListIsReadAndABadLineRefusesIt(t *testing.T) {
 	}
 	if _, err := ReadCustomerList(path + ".missing"); err == nil {
 		t.Fatal("a missing list was read")
+	}
+}
+
+// A customer with two names has one intake: both lines carry its address, and reading the same list
+// again is not a change of address.
+func TestACustomerWithTwoNamesHasOneIntake(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "customers.txt")
+	writeList(t, path, "shop.example.test "+filled(1)+" "+filled(2)+" 127.0.0.1:9101\nblog.example.test "+filled(1)+" "+filled(3)+" 127.0.0.1:9101\n")
+	list, err := ReadCustomerList(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("read %v, want two names", list)
+	}
+	if err := CheckIntakesUnchanged(list, list); err != nil {
+		t.Fatalf("the list in force is refused when it is read again: %v", err)
 	}
 }
 

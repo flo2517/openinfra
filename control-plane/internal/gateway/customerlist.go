@@ -27,8 +27,8 @@ type CustomerList map[string]CustomerEntry
 // ReadCustomerList reads the list: one line a name, the customer's account and its commitment (32
 // bytes of hex each), and the loopback address of its declaration intake with an explicit port. '#'
 // starts a comment. A line with a missing or malformed field refuses the whole list, and so does an
-// intake address that is not loopback, has no explicit port, or is used by two customers. The caller
-// keeps the list it has.
+// intake address that is not loopback, has no explicit port, or is used by two customers. A customer
+// has one intake, so all of its names carry the same address. The caller keeps the list it has.
 func ReadCustomerList(path string) (CustomerList, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -59,8 +59,11 @@ func ReadCustomerList(path string) (CustomerList, error) {
 				return nil, fmt.Errorf("customer list line %d: the name is listed twice", n)
 			}
 			for other, e := range list {
-				if e.Intake == intake {
-					return nil, fmt.Errorf("customer list line %d: the intake address is used by %s too", n, other)
+				if e.Account == account && e.Intake != intake {
+					return nil, fmt.Errorf("customer list line %d: the customer has another intake address at %s", n, other)
+				}
+				if e.Account != account && e.Intake == intake {
+					return nil, fmt.Errorf("customer list line %d: the intake address is used by another customer, at %s", n, other)
 				}
 			}
 			list[fields[0]] = CustomerEntry{Account: account, Commitment: commitment, Intake: intake}
@@ -184,14 +187,12 @@ func loopbackIntake(s string) (string, error) {
 	if ip == nil || !ip.IsLoopback() {
 		return "", errors.New("not a loopback IP literal")
 	}
-	if port == "" || port == "0" {
-		return "", errors.New("the port must be explicit, not 0")
+	p, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || p == 0 {
+		return "", errors.New("the port must be explicit, a number from 1 to 65535")
 	}
-	p, err := strconv.Atoi(port)
-	if err != nil || p < 1 || p > 65535 {
-		return "", errors.New("the port is not a number from 1 to 65535")
-	}
-	return net.JoinHostPort(ip.String(), port), nil
+	// Written back from the number, so one address has one spelling.
+	return net.JoinHostPort(ip.String(), strconv.FormatUint(p, 10)), nil
 }
 
 // CheckIntakesUnchanged refuses a reloaded list in which a customer that is in force has another intake
