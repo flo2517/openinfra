@@ -24450,11 +24450,11 @@ mod tests {
             output.contains("overlay"),
             "/tmp is not on the container's own layer: {output}"
         );
-        // The tenant's volume (/data) runs as root, so this row proves the quota only, not a tenant's access.
-        // The image's own volume (/alertmanager) is written as the image's user, which is how it is used.
+        // Both volumes are written as the image's user, which is how a tenant uses them: the owner change
+        // (ADR-034) gives each new volume to that user before any container gets it.
         let rows = [
             ("/tmp", None),
-            ("/data", Some("0")),
+            ("/data", None),
             ("/alertmanager", None),
         ];
         for (directory, user) in rows {
