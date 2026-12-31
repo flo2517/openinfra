@@ -172,6 +172,7 @@ func (s *Server) activeReleaseOrigins(ctx context.Context) []string {
 		s.releaseOriginsCache = nil
 		return nil
 	}
-	s.releaseOriginsCache = release.AllowedLoginOrigins
+	// The signed list: the login origins column is not covered by the signature.
+	s.releaseOriginsCache = release.Manifest.AllowedLoginOrigins
 	return s.releaseOriginsCache
 }

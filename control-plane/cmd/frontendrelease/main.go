@@ -314,6 +314,14 @@ func runManifest(args []string) error {
 	if *dir == "" || *cid == "" || *out == "" {
 		return errors.New("usage: frontendrelease manifest -dir <dir> -cid <cid> -out <manifest.json> [-api-origin <url>] [-allowed-origins <csv>] [-previous-cid <cid>]")
 	}
+	// The same secret scan the build runs: a manifest over a directory that holds a key is refused.
+	findings, err := frontendrelease.ScanForSecrets(*dir)
+	if err != nil {
+		return err
+	}
+	if len(findings) > 0 {
+		return fmt.Errorf("refusing the manifest: %d file(s) look like secrets: %s", len(findings), strings.Join(findings, ", "))
+	}
 	files, err := frontendrelease.HashTree(*dir)
 	if err != nil {
 		return err
@@ -466,11 +474,41 @@ func runRollback(ctx context.Context, args []string) error {
 	if err != nil {
 		return fmt.Errorf("load target release %s: %w", *targetID, err)
 	}
+	// A revoked release is never brought back (ADR-037 §7). The row's columns are not signed: the
+	// signed manifest is what is checked, and the columns must agree with it.
+	if target.RevokedAt != nil {
+		return fmt.Errorf("release %s is revoked: a revoked release is never rolled back to", *targetID)
+	}
+	if target.CID != target.Manifest.CID {
+		return fmt.Errorf("release %s: its row and its signed manifest name different CIDs; refusing", *targetID)
+	}
+	composite, err := loadCompositeKey(*keyPath, priv)
+	if err != nil {
+		return err
+	}
+	var compositePub []byte
+	if composite != nil {
+		compositePub = composite.PublicKey()
+	}
+	pub, ok := priv.Public().(ed25519.PublicKey)
+	if !ok {
+		return errors.New("the signing key has no Ed25519 public half")
+	}
+	if err := frontendrelease.VerifyWith(pub, compositePub, target.Manifest); err != nil {
+		return fmt.Errorf("release %s does not verify under this key, so it is not rolled back to: %w", *targetID, err)
+	}
+	// previous_cid is the CID of the release live now, not the target's own.
+	previousCID := ""
+	if latest, latestErr := repository.Latest(ctx); latestErr == nil {
+		previousCID = latest.CID
+	} else if !errors.Is(latestErr, frontendrelease.ErrNoActiveRelease) {
+		return latestErr
+	}
 	// ADR-037 §9: rollback is a freshly signed manifest pointing cid back
 	// at the target's still-pinned bytes -- never a mutation of the old
 	// row, and never a re-signing that trusts the old row's own
 	// signature (a new signature is minted here, over a new manifest).
-	unsigned, err := frontendrelease.BuildManifest(target.CID, target.Manifest.Files, target.APIOrigin, target.AllowedLoginOrigins, target.CID, time.Now())
+	unsigned, err := frontendrelease.BuildManifest(target.Manifest.CID, target.Manifest.Files, target.Manifest.APIOrigin, target.Manifest.AllowedLoginOrigins, previousCID, time.Now())
 	if err != nil {
 		return err
 	}
