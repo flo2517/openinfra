@@ -477,6 +477,9 @@ jobs:
           docker pull -q alpine:3.20
           # The Agent takes only a digest-pinned image, so the test gets alpine's digest reference.
           export OPENINFRA_TEST_DOCKER_IMAGE="$(docker image inspect --format '{{index .RepoDigests 0}}' alpine:3.20)"
+          # A deploy on the shared network is refused unless the ADR-079 policy is loaded on the host.
+          cargo build --locked -p agent-cli
+          sudo ./target/debug/agent-cli network-policy apply
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' \
             cargo test --locked -p agent-executor --lib \
             docker_integration_an_order_without_a_declared_limit_gets_the_default -- --nocapture | tee limit.log
