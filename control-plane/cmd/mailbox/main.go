@@ -190,7 +190,11 @@ func run(args []string) error {
 		if *snapshotReturnsMaxLeases < 4 {
 			return errors.New("--snapshot-returns-max-leases must be at least 4")
 		}
-		server.EnableSnapshotReturns(mailbox.NewRPCValidator(rpc), genesis, *snapshotReturnsMaxLeases)
+		returnsChain, err := mailbox.NewRouteValidator(rpc, *leaseLookups)
+		if err != nil {
+			return err
+		}
+		server.EnableSnapshotReturns(returnsChain, genesis, *snapshotReturnsMaxLeases)
 		if err := server.ConfigureSnapshotReturnLeasesPerProvider(*snapshotReturnsPerProvider); err != nil {
 			return err
 		}
@@ -216,7 +220,11 @@ func run(args []string) error {
 		logger.Info("mailbox: lease endpoint record route on", "https_required", !*leaseDevHTTP)
 	}
 	if *peerRecords {
-		server.EnablePeerRecords(mailbox.NewRPCValidator(rpc), *maxLeases)
+		peerChain, err := mailbox.NewRouteValidator(rpc, *leaseLookups)
+		if err != nil {
+			return err
+		}
+		server.EnablePeerRecords(peerChain, *maxLeases)
 		logger.Info("mailbox: peer record route on", "max_recipients", *maxLeases)
 	}
 	var recordsStop chan struct{}
