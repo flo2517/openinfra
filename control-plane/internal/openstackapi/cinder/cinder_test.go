@@ -5,12 +5,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -61,18 +63,23 @@ func newTestPool(t *testing.T) (context.Context, *pgxpool.Pool) {
 // fakeDispatcher is a VolumeDispatcher double that records every call and
 // can be configured to fail -- lets tests assert deleteVolume both
 // invokes the Agent-facing dispatch for a provider-bound volume and
-// handles a dispatch failure by rolling the row back to 'available'
-// rather than losing it in 'deleting' or falsely marking it deleted.
+// handles a dispatch failure by leaving the row 'deleting', to be sent
+// again, rather than offering it again or falsely marking it deleted.
 type fakeDispatcher struct {
 	mu    sync.Mutex
 	calls []struct{ providerID, volumeID string }
 	fail  error
+	// during, when set, runs inside each call.
+	during func()
 }
 
 func (f *fakeDispatcher) DeleteVolume(_ context.Context, providerID, volumeID string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, struct{ providerID, volumeID string }{providerID, volumeID})
+	if f.during != nil {
+		f.during()
+	}
 	return f.fail
 }
 
@@ -672,26 +679,81 @@ func TestDeleteVolumeFailsClosedWithNoDispatcherConfigured(t *testing.T) {
 	}
 }
 
-// refusedByAgent is the Agent's own refusal, as the dispatcher reports it: the Agent answered that it did not delete.
-type refusedByAgent struct{}
-
-func (refusedByAgent) Error() string { return "Agent rejected volume deletion: busy" }
-func (refusedByAgent) Refused() bool { return true }
-
-// The Agent's refusal is the only answer that puts a volume back to 'available'.
-func TestDeleteVolumeRefusedByTheAgentIsRolledBackToAvailable(t *testing.T) {
+// The Agent answers "not deleted" while an earlier wipe still runs, and when the wipe itself failed half way: no
+// answer but a success says that the data is whole, so a volume once asked to be deleted is never offered again.
+func TestDeleteVolumeRefusedDuringAnEarlierWipeIsNotOfferedAgain(t *testing.T) {
 	ctx, s := newTestServer(t)
 	actor := newProjectActor(t, ctx, s, "alpha")
-	volumeID, _ := attachVolume(t, ctx, s, actor, "provider-1")
-	doRequest(t, s, http.MethodPost, "/v3/"+actor.projectID+"/volumes/"+volumeID+"/action", actor.token, detachActionBody())
+	volumeID, workloadID := attachVolume(t, ctx, s, actor, "provider-1")
+	path := "/v3/" + actor.projectID + "/volumes/" + volumeID
+	doRequest(t, s, http.MethodPost, path+"/action", actor.token, detachActionBody())
 
-	s.dispatcher.fail = refusedByAgent{}
-	if recorder := doRequest(t, s, http.MethodDelete, "/v3/"+actor.projectID+"/volumes/"+volumeID, actor.token, nil); recorder.Code != http.StatusServiceUnavailable {
-		t.Fatalf("refused delete: status = %d, want %d", recorder.Code, http.StatusServiceUnavailable)
+	for _, answer := range []string{"deadline exceeded", "Agent rejected volume deletion: the volume is being deleted"} {
+		s.dispatcher.fail = errors.New(answer)
+		if recorder := doRequest(t, s, http.MethodDelete, path, actor.token, nil); recorder.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s: status = %d, want %d", answer, recorder.Code, http.StatusServiceUnavailable)
+		}
 	}
-	got := decodeVolume(t, doRequest(t, s, http.MethodGet, "/v3/"+actor.projectID+"/volumes/"+volumeID, actor.token, nil).Body.Bytes())
-	if got.Status != "available" {
-		t.Fatalf("status after the Agent's refusal = %q, want 'available'", got.Status)
+	if got := decodeVolume(t, doRequest(t, s, http.MethodGet, path, actor.token, nil).Body.Bytes()); got.Status != "deleting" {
+		t.Fatalf("status = %q, want 'deleting'", got.Status)
+	}
+	if recorder := doRequest(t, s, http.MethodPost, path+"/action", actor.token, attachActionBody(workloadID, "/data")); recorder.Code != http.StatusBadRequest {
+		t.Fatalf("attach of a volume being deleted: status = %d, want %d", recorder.Code, http.StatusBadRequest)
+	}
+}
+
+// The row is finished after a wipe longer than the time allowed to finish it, and after the client hung up.
+func TestDeleteVolumeFinishesAfterALongWipeAndAClientThatLeft(t *testing.T) {
+	ctx, s := newTestServer(t)
+	cinder.SetDeleteFinishTimeout(t, 500*time.Millisecond)
+	actor := newProjectActor(t, ctx, s, "alpha")
+	volumeID, _ := attachVolume(t, ctx, s, actor, "provider-1")
+	path := "/v3/" + actor.projectID + "/volumes/" + volumeID
+	doRequest(t, s, http.MethodPost, path+"/action", actor.token, detachActionBody())
+
+	requestCtx, hangUp := context.WithCancel(ctx)
+	s.dispatcher.during = func() { hangUp(); time.Sleep(700 * time.Millisecond) }
+	request := httptest.NewRequest(http.MethodDelete, path, nil).WithContext(requestCtx)
+	request.Header.Set("X-Auth-Token", actor.token)
+	recorder := httptest.NewRecorder()
+	s.handler.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want %d; body=%s", recorder.Code, http.StatusAccepted, recorder.Body.String())
+	}
+	if recorder := doRequest(t, s, http.MethodGet, path, actor.token, nil); recorder.Code != http.StatusNotFound {
+		t.Fatalf("the deleted volume is still there: %d", recorder.Code)
+	}
+}
+
+// Attach and detach are refused while the workload may have a container, a failed one with an open lease included.
+func TestAttachAndDetachAreRefusedWhileTheWorkloadMayHaveAContainer(t *testing.T) {
+	ctx, s := newTestServer(t)
+	actor := newProjectActor(t, ctx, s, "alpha")
+	volumeID, workloadID := attachVolume(t, ctx, s, actor, "provider-1")
+	path := "/v3/" + actor.projectID + "/volumes/" + volumeID + "/action"
+	if _, err := s.pool.Exec(ctx, `UPDATE workloads SET lease_id = nextval('workload_lease_id_seq'), container_id = 'c' WHERE workload_id = $1`, workloadID); err != nil {
+		t.Fatal(err)
+	}
+	set := func(state string, released bool) {
+		t.Helper()
+		if _, err := s.pool.Exec(ctx, `UPDATE workloads SET state = $2, lease_released_at = CASE WHEN $3 THEN now() END WHERE workload_id = $1`, workloadID, state, released); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, action := range []struct {
+		name string
+		body []byte
+	}{{"detach", detachActionBody()}, {"attach", attachActionBody(workloadID, "/data")}} {
+		for _, state := range []string{"DEPLOYING", "RUNNING", "STOPPING", "FAILED"} {
+			set(state, false)
+			if recorder := doRequest(t, s, http.MethodPost, path, actor.token, action.body); recorder.Code != http.StatusConflict || !strings.Contains(recorder.Body.String(), "may still have a container") {
+				t.Errorf("%s while %s: status = %d; body=%s", action.name, state, recorder.Code, recorder.Body.String())
+			}
+		}
+		set("FAILED", true)
+		if recorder := doRequest(t, s, http.MethodPost, path, actor.token, action.body); recorder.Code != http.StatusOK {
+			t.Fatalf("%s once the lease is over: status = %d; body=%s", action.name, recorder.Code, recorder.Body.String())
+		}
 	}
 }
 
