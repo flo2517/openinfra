@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -173,6 +174,27 @@ func (r *WorkloadResource) Create(ctx context.Context, req resource.CreateReques
 	if result.LeaseID == 0 {
 		resp.Diagnostics.AddError("openinfra_workload submit", "the chain did not return a lease")
 		return
+	}
+	// Submit returns no error when a mailbox refuses the envelope; the
+	// outcome is per locator. One mailbox that took it is enough: the Agent
+	// reads every mailbox the order names. An error here would mark a lease
+	// that works for replacement, so it is one only when none took it.
+	var missing []string
+	for _, locator := range result.Locators {
+		if !locator.OK() {
+			missing = append(missing, locator.Locator)
+		}
+	}
+	if len(missing) > 0 && len(missing) == len(result.Locators) {
+		resp.Diagnostics.AddError("openinfra_workload delivery", fmt.Sprintf(
+			"lease %d is on chain and recorded in state, but no mailbox took the spec envelope (%s), so no Agent will deploy it. Run terraform destroy to stop the lease. The next terraform apply replaces it: it stops this lease and places a second order.",
+			result.LeaseID, strings.Join(missing, ", ")))
+		return
+	}
+	if len(missing) > 0 {
+		resp.Diagnostics.AddWarning("openinfra_workload delivery", fmt.Sprintf(
+			"lease %d: these mailboxes did not take the spec envelope: %s. Another one did, and the Agent can deploy from it.",
+			result.LeaseID, strings.Join(missing, ", ")))
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
 }

@@ -817,3 +817,25 @@ func TestAReplicaDownPastTheBufferStaysBehindAndSendsContinue(t *testing.T) {
 		return f.clients[4].tipValue() == last && !p.isBehind(f.replicas[4].Name)
 	})
 }
+
+// A wait that ends at its time limit marks the replica behind at the earliest entry that may still be unresolved,
+// not at the entry before it: entry 1 is still in flight here, so the gap is entry 1, and entry 2 is not sent.
+func TestAWaitThatTimesOutNamesTheEarliestUnresolvedEntry(t *testing.T) {
+	f := newSignedFixture(t)
+	p, _ := f.producer(t, true)
+	p.Timeout = 100 * time.Millisecond
+	r := p.Replicas[4]
+	// Entry 1 holds its place and its call has not ended; entry 2 waits behind it; entry 3 waits behind entry 2.
+	_, _, _ = p.reserveLane(r.Name, 1)
+	_, mine2, _ := p.reserveLane(r.Name, 2)
+	prev3, mine3, prevSeq3 := p.reserveLane(r.Name, 3)
+	if prev3 != mine2 || prevSeq3 != 2 {
+		t.Fatal("the lanes are not chained in order")
+	}
+	results := make(chan asked, 1)
+	p.sendOne(context.Background(), r, &queuev1.AppendRequest{Sequence: 3}, [32]byte{3}, 3, results, prev3, mine3, prevSeq3, false)
+	if got := p.gap[r.Name]; got != 1 {
+		t.Fatalf("the gap is entry %d, want entry 1: entry 1 may still be the one the replica lacks", got)
+	}
+	close(mine2)
+}

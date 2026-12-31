@@ -447,7 +447,9 @@ func run() error {
 	// on: a lease scheduled before the flag was turned off must still be
 	// released.
 	go orchestrator.NewKeepDataStopper(workloadRepository, directory, agentClient).Run(ctx)
-	go orchestrator.NewLeaseJanitor(workloadRepository, registrar, orchestrator.DefaultJanitorInterval).Run(ctx)
+	// The janitor signs from the bridge account, so it is a singleton loop
+	// (ADR-064 §2): only the replica that holds the gate sweeps.
+	go gate.Run(ctx, "orchestrator.lease-janitor", orchestrator.NewLeaseJanitor(workloadRepository, registrar, orchestrator.DefaultJanitorInterval).Run)
 	// Issue #147 / ADR-078: periodic usage collection. Off by default: when
 	// OPENINFRA_METERING_COLLECTOR_ENABLED is not true, nothing polls Agents
 	// for metering evidence. Even when on, without a metering epoch the

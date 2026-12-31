@@ -153,7 +153,7 @@ use agent_core::identity::IdentityManager;
 use tracing::{info, warn};
 
 use crate::codec::{self, CodecError};
-use crate::submit::{sign_and_submit, SubmitTiming};
+use crate::submit::{sign_and_submit_noting, SubmitTiming};
 use crate::verifier::{ChainError, ChainVerifier};
 
 /// ADR-036 §1/§3's minimum bonded stake, mirrored from the runtime's
@@ -511,6 +511,14 @@ pub enum BondError {
          rule 1: releasing collateral is an operator decision)"
     )]
     ReleasedAfterSatisfaction,
+    /// A bond_stake was submitted and has not shown in finalized state yet.
+    /// Sending another now could add a second stake amount, so the caller
+    /// waits until the chain can no longer include the first.
+    #[error(
+        "a bond_stake sent earlier has not shown in finalized state yet; not sent again before \
+         block {until_block} is finalized (now {finalized}) -- the earlier one may still be included"
+    )]
+    SubmissionPending { until_block: u64, finalized: u64 },
     #[error(transparent)]
     Chain(#[from] ChainError),
 }
@@ -556,6 +564,20 @@ pub async fn bond_once(
     timing: &SubmitTiming,
     release_policy: ReleasePolicy,
 ) -> Result<BondOutcome, BondError> {
+    // An earlier bond_stake that may still be on its way, and the finalized
+    // block read BEFORE the bond record: once that block is past the earlier
+    // extrinsic's era, the record read after it shows the bond if it was ever
+    // included. A clock could not tell: finality may stand still for hours.
+    let held = match verifier
+        .submit_ledger()
+        .and_then(|ledger| ledger.bond_held_until(account))
+    {
+        Some(until_block) => {
+            let finalized = verifier.finalized_head().await?.number;
+            (finalized < until_block).then_some((until_block, finalized))
+        }
+        None => None,
+    };
     let (registered, bond, free) = read_bond_facts(verifier, account).await?;
     let bond_satisfied_observed = match release_policy {
         ReleasePolicy::Guarded {
@@ -576,6 +598,9 @@ pub async fn bond_once(
     );
     let amount = match plan {
         BondPlan::AlreadyBonded { stake } => {
+            if let Some(ledger) = verifier.submit_ledger() {
+                ledger.forget_bond_submission(account);
+            }
             return Ok(BondOutcome::AlreadyBonded { stake });
         }
         BondPlan::NotRegistered => return Err(BondError::NotRegistered),
@@ -605,9 +630,29 @@ pub async fn bond_once(
         .as_ref()
         .map_or(amount, |bond| bond.stake.saturating_add(amount));
 
-    sign_and_submit(verifier, identity, account, &bond_stake_call(amount))
-        .await
-        .map_err(BondError::Chain)?;
+    // A bond_stake sent earlier and not yet visible holds this one back: the
+    // earlier one may still be included, and a second would add its amount to
+    // the stake (finality lag, not a failed submission, is the case here).
+    if let Some((until_block, finalized)) = held {
+        return Err(BondError::SubmissionPending {
+            until_block,
+            finalized,
+        });
+    }
+
+    sign_and_submit_noting(
+        verifier,
+        identity,
+        account,
+        &bond_stake_call(amount),
+        &|until_block| {
+            if let Some(ledger) = verifier.submit_ledger() {
+                ledger.hold_bond_until(account, until_block);
+            }
+        },
+    )
+    .await
+    .map_err(BondError::Chain)?;
     info!(
         amount,
         target,
@@ -693,6 +738,11 @@ pub enum BondTick {
     /// loop NEVER re-submits in this state; only an explicit `agent-cli
     /// bond` re-places.
     ReleasedAfterSatisfaction,
+    /// A bond_stake is in flight (not yet visible); nothing was sent this tick.
+    SubmissionPending {
+        until_block: u64,
+        finalized: u64,
+    },
     Failed(ChainError),
 }
 
@@ -740,6 +790,13 @@ pub async fn bond_tick(
         },
         Err(BondError::Unbonding { stake }) => BondTick::Unbonding { stake },
         Err(BondError::ReleasedAfterSatisfaction) => BondTick::ReleasedAfterSatisfaction,
+        Err(BondError::SubmissionPending {
+            until_block,
+            finalized,
+        }) => BondTick::SubmissionPending {
+            until_block,
+            finalized,
+        },
         Err(BondError::Chain(error)) => BondTick::Failed(error),
     }
 }
@@ -990,6 +1047,20 @@ pub fn spawn_bond_loop(
                         last_quiet = Some("released_after_satisfaction");
                     }
                 }
+                BondTick::SubmissionPending {
+                    until_block,
+                    finalized,
+                } => {
+                    if last_quiet != Some("submission_pending") {
+                        info!(
+                            until_block,
+                            finalized,
+                            "a bond_stake may still be on its way; not sent again until it \
+                             shows in finalized state or the chain can no longer include it"
+                        );
+                        last_quiet = Some("submission_pending");
+                    }
+                }
                 BondTick::Failed(error) => {
                     warn!(
                         %error,
@@ -1073,6 +1144,10 @@ mod tests {
     struct BondMockChain {
         storage: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
         nonce: std::sync::atomic::AtomicU64,
+        /// The finalized head's number; a test moves it, or lets it stand still.
+        head: std::sync::atomic::AtomicU64,
+        /// When true, the relay's reply is an error although the extrinsic left.
+        lose_reply: bool,
         submissions: Mutex<Vec<Vec<u8>>>,
         /// When true, a bond_stake submission writes the ProviderBonds entry
         /// (the mock's "inclusion"); when false, submissions are recorded but
@@ -1080,6 +1155,9 @@ mod tests {
         bond_on_submit: bool,
         /// The chain's genesis hash (issue #331): the marker is keyed by it.
         genesis: [u8; 32],
+        /// The submission ledger a real source keeps; the mock keeps one too,
+        /// so the in-flight bond record is exercised the way production uses it.
+        ledger: crate::submit::SubmitLedger,
     }
 
     impl BondMockChain {
@@ -1087,9 +1165,12 @@ mod tests {
             Self {
                 storage: Mutex::new(HashMap::new()),
                 nonce: std::sync::atomic::AtomicU64::new(0),
+                head: std::sync::atomic::AtomicU64::new(100),
+                lose_reply: false,
                 submissions: Mutex::new(Vec::new()),
                 bond_on_submit: true,
                 genesis: TEST_GENESIS,
+                ledger: crate::submit::SubmitLedger::default(),
             }
         }
 
@@ -1181,10 +1262,14 @@ mod tests {
             "mock"
         }
 
+        fn submit_ledger(&self) -> Option<&crate::submit::SubmitLedger> {
+            Some(&self.ledger)
+        }
+
         async fn finalized_head(&self) -> Result<crate::verifier::FinalizedHead, ChainError> {
             Ok(crate::verifier::FinalizedHead {
                 hash: [7u8; 32],
-                number: 100,
+                number: self.head.load(std::sync::atomic::Ordering::SeqCst),
             })
         }
 
@@ -1229,6 +1314,9 @@ mod tests {
 
         async fn submit_extrinsic(&self, extrinsic: &[u8]) -> Result<(), ChainError> {
             self.submissions.lock().unwrap().push(extrinsic.to_vec());
+            if self.lose_reply {
+                return Err(ChainError::Timeout);
+            }
             if self.bond_on_submit {
                 // Simulate inclusion: the call is the extrinsic's tail --
                 // [pallet index, call index, amount(8 LE)].
@@ -1794,6 +1882,115 @@ mod tests {
     }
 
     // --- required test 2: already bonded -> no submission ------------------
+
+    // --- finality lag: an in-flight bond is not sent again --------------------
+
+    /// The finality wait ends before the bond shows (the chain lags). The
+    /// caller's next tick must NOT sign a second bond_stake: the first one may
+    /// still be included, and two included calls add two amounts to the stake.
+    #[tokio::test]
+    async fn a_bond_still_in_flight_is_not_submitted_again() {
+        let (identity, account, _dir) = test_identity(0x44);
+        let mut chain = BondMockChain::new();
+        chain.bond_on_submit = false; // submitted, but finality has not shown it
+        chain.with_registered(&account);
+        chain.with_free_balance(&account, 2 * MIN_PROVIDER_STAKE + 100);
+        let policy = ReleasePolicy::Guarded {
+            satisfied_bond_observed: false,
+        };
+
+        let first = bond_once(
+            &chain,
+            &*identity,
+            &account,
+            MIN_PROVIDER_STAKE,
+            100,
+            &fast_timing(),
+            policy,
+        )
+        .await;
+        assert!(
+            matches!(first, Err(BondError::Chain(ChainError::Timeout))),
+            "the first attempt times out waiting for the bond to show"
+        );
+        assert_eq!(chain.submission_count(), 1);
+
+        let second = bond_once(
+            &chain,
+            &*identity,
+            &account,
+            MIN_PROVIDER_STAKE,
+            100,
+            &fast_timing(),
+            policy,
+        )
+        .await;
+        assert!(
+            matches!(second, Err(BondError::SubmissionPending { .. })),
+            "the next tick reports the bond as in flight instead of submitting"
+        );
+        assert_eq!(
+            chain.submission_count(),
+            1,
+            "still exactly one bond_stake extrinsic"
+        );
+    }
+
+    /// The rule that keeps a provider from bonding twice: while the finalized
+    /// head has not passed the era of the bond that left, no second one leaves,
+    /// however long that takes; and once it has, the bond is sent again.
+    #[tokio::test]
+    async fn a_bond_is_sent_again_only_when_the_chain_can_no_longer_include_the_first() {
+        use std::sync::atomic::Ordering;
+        // With and without a reply from the relay: a lost reply is no refusal.
+        for lose_reply in [false, true] {
+            let (identity, account, _dir) = test_identity(0x23);
+            let mut chain = BondMockChain::new();
+            chain.bond_on_submit = false;
+            chain.lose_reply = lose_reply;
+            chain
+                .with_registered(&account)
+                .with_free_balance(&account, 10_000);
+            let tick = || async {
+                bond_once(
+                    &chain,
+                    &*identity,
+                    &account,
+                    MIN_PROVIDER_STAKE,
+                    100,
+                    &fast_timing(),
+                    ReleasePolicy::Explicit,
+                )
+                .await
+            };
+            assert!(matches!(tick().await, Err(BondError::Chain(_))));
+            assert_eq!(chain.submission_count(), 1);
+
+            // Sent at finalized block 100, so includable before block 164.
+            for head in [100, 163] {
+                chain.head.store(head, Ordering::SeqCst);
+                assert!(
+                    matches!(
+                        tick().await,
+                        Err(BondError::SubmissionPending { until_block: 164, finalized }) if finalized == head
+                    ),
+                    "still held at block {head}"
+                );
+                assert_eq!(chain.submission_count(), 1);
+            }
+
+            chain.head.store(164, Ordering::SeqCst);
+            assert!(matches!(tick().await, Err(BondError::Chain(_))));
+            assert_eq!(chain.submission_count(), 2, "sent again, once");
+            assert!(matches!(
+                tick().await,
+                Err(BondError::SubmissionPending {
+                    until_block: 228,
+                    ..
+                })
+            ));
+        }
+    }
 
     #[tokio::test]
     async fn an_already_bonded_provider_submits_nothing() {

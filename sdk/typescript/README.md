@@ -5,9 +5,10 @@ and status reads. Node 22 or later.
 
 ## Entry points
 
-- `@openinfra/tenant-sdk` (browser-safe): call encoders and the offline parts. It imports nothing
-  from Node, and nothing from the experimental code.
-- `@openinfra/tenant-sdk/browser`: the same browser-safe surface.
+- `@openinfra/tenant-sdk` (Node): call encoders, the offline parts and signing. It imports Node's
+  `crypto` and `fs`, so it is not for browsers. It imports nothing from the experimental code.
+- `@openinfra/tenant-sdk/browser`: the browser-safe surface, call encoders only. It imports nothing
+  from Node (`test/browser-safe.test.ts` checks this).
 - Signing and key derivation are Node-only.
 
 ## Runtime dependency

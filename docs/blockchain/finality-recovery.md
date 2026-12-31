@@ -45,7 +45,9 @@ sign, they can finalize one block while the new voters finalize a different one.
 
 - Each new voter generates an Ed25519 key (`openinfra-node key generate --scheme ed25519`) and sends the
   public key to the others themselves. A mistyped key is a voter nobody holds.
-- To also replace the block authors, each new author does the same with `--scheme sr25519`.
+- An operator that lost its voting key has usually lost its block author key too. Each new author does the same
+  with `--scheme sr25519`. Replace the authors in the same upgrade: a lost author leaves its turn empty, and
+  the chain is slower until it is replaced.
 - `SPEC_VERSION` is the running `spec_version` (`state_getRuntimeVersion`) plus one. It has to be higher
   than the running one: the chain refuses to apply anything else (`SpecVersionNeedsToIncrease`).
 - `FINALIZED` is `F`.
@@ -77,8 +79,9 @@ confirmed its key.** A plain `cargo build` gives another hash, which depends on 
 
 ## 7. Authorize and apply it through governance
 
-If the authors are replaced, **start the new author nodes first**, synced and with their keys: they produce
-the blocks from two blocks after the apply, and block production stops without them.
+If the authors are replaced, **the new author nodes come first**, synced and with their keys: they produce
+the blocks from two blocks after the apply, and block production stops without them. A node that runs takes
+the key at once, with no restart:
 
 ```sh
 openinfra-node key insert --base-path <dir> --chain <spec> --key-type aura --scheme sr25519
@@ -189,8 +192,10 @@ Every Agent operator then does the following, in this order.
 4. **Confirm the Agent takes work again.** Confirm it with the first new lease it is offered after the restart. If
    none comes, report it to the network's operators.
 
-   This is not verified in the code yet. The Agent's operator-node source checks the node's finalized view; it does
-   not check the new voters' block itself, and nothing in the rehearsal runs the Agent.
+   The rehearsal reads the chain with the Agent's own code: in `operator_node` mode the finalized head follows the
+   chain after the change, for a reader that ran all along and for a new one. In light-client mode it stays at `F`,
+   and once the change is applied it gives no answer at all, also after a restart. The rehearsal does not run a
+   whole Agent with a workload.
 
 What the operator trusts. The `operator_node` source trusts its own node about what is final, with no GRANDPA
 check in the Agent (ADR-044 §1 allows this for the operator's own node only). The node must be the operator's own.
@@ -219,25 +224,28 @@ Calls signed during the stall from the finalized head are lost and must be sent 
 
 ## Rehearsal
 
-`tests/e2e/finality-recovery.sh` runs steps 1 to 10 on a throwaway chain on one machine: three nodes, three
-validators, two of the three voter keys destroyed. Step 9 checks the operator's full node: it must hold the block the
-voters applied the change in, and its full sync time is printed. The rehearsal does not run an Agent. It takes about 20 minutes, and needs
-Docker and a node built with the `fast-governance` windows. Run it again after a change to this procedure.
+`tests/e2e/finality-recovery.sh` runs steps 1 to 10 on a throwaway chain on one machine: four authorities, four
+validators, and the voting keys of two of the four destroyed. Both lists are replaced by four new keys each. It
+takes about 30 minutes, and needs Docker and a node built with the `fast-governance` windows. Run it again after a
+change to this procedure.
 
-It passed again on 23 December 2026 at spec 38, with the operator steps of section 9 and the full sync time measured
-from the start of the late node until it finalized the recovery block.
+It passed on 30 December 2026 at spec 47:
 
-It passed on 23 December 2026. Finality stopped at block 17 and came back about 300 blocks later, with three new
-voters. Six nodes then held the same finalized chain: the three voters, a full node that ran all along, one that
-joined 78 blocks into the stall and one that joined after the recovery. The last three also followed after a restart.
+| Time after the loss | What happened |
+|---|---|
+| 1 min | finality stops at block 21, blocks go on |
+| 4 to 15 min | the emergency runtime is built (11 minutes on 4 CPUs) |
+| 17 min | the upgrade is applied, about 335 blocks after `F` |
+| 18 min | four new voters and four new authors are in the chain state |
+| 20 min | every node finalizes again |
 
-An earlier run the same day cut one node off with its own proposal 0 while the others voted. The vote signed on
-one fork was refused on the other (`bad signature`), and the upgrade tool refused to approve the other proposal.
-That run also replaced the authors. A light client stayed behind, both one that was running and one started
-afterwards, and warp sync did not get past the change.
+Seven nodes then held the same finalized chain: the four authorities, a full node that ran all along, one that joined
+during the stall and one that joined afterwards, which synced and finalized in 41 seconds. The block authors
+changed with no restart. The nodes without a key also followed after a restart. Signed calls were finalized
+again and the escrow pause was lifted.
 
 Not rehearsed: the release governance windows (at least 27 hours of blocks that are not final), several machines,
-the console, a payment settled after the recovery.
+the console, an Agent with a running workload, a payment settled after the recovery.
 
 ## Limits
 

@@ -20,7 +20,6 @@ import (
 
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/compositesig"
-	"github.com/openinfra/network/internal/tenantsecrets"
 	"github.com/openinfra/network/pkg/tenantclient"
 	"github.com/openinfra/network/pkg/tenantobjects"
 	"github.com/openinfra/network/pkg/tenantsnapshot"
@@ -174,7 +173,7 @@ func snapshotRun(command string, args []string, stdout, stderr io.Writer) error 
 	if err := checkChainTrust(endpoints, trustRPC, stderr); err != nil {
 		return err
 	}
-	root, err := tenantsecrets.LoadRoot(rootFile)
+	root, err := loadTenantRoot(rootFile)
 	if err != nil {
 		return err
 	}

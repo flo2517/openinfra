@@ -374,7 +374,9 @@ type RPCValidator struct {
 
 // NewRPCValidator builds the chain validator over the bridge's RPC client.
 func NewRPCValidator(rpc *blockchainbridge.RPCClient) *RPCValidator {
-	return &RPCValidator{rpc: rpc, lookups: leaseLookups{perSecond: DefaultLeaseLookupsPerSecond}}
+	validator := &RPCValidator{rpc: rpc}
+	validator.lookups.limit(DefaultLeaseLookupsPerSecond)
+	return validator
 }
 
 // Lease reads pallet_lease::Leases[lease_id] at the finalized head and
@@ -401,7 +403,7 @@ func (v *RPCValidator) LeaseSigner(ctx context.Context, leaseID uint64) (LeaseFa
 	if held, ok := v.lookups.held(head, leaseID); ok {
 		return held.facts, held.exists, held.key, nil
 	}
-	if !v.lookups.take(time.Now()) {
+	if !v.lookups.take(time.Now(), ctx.Value(knownSourceKey{}) != nil) {
 		return LeaseFacts{}, false, [32]byte{}, ErrTooManyLookups
 	}
 	var read leaseSigner
@@ -551,6 +553,7 @@ type Server struct {
 	// maxHeld the bytes of all stores.
 	puts     putLimit
 	unproven putLimit
+	known    knownSources
 	budgetMu sync.Mutex
 	maxHeld  int
 }
@@ -673,8 +676,9 @@ func leaseIDFromPath(path string) (uint64, error) {
 // the envelope's digest (the X-OpenInfra-Consumer-Signature header). A
 // chain read that cannot complete refuses the Put (validation is the gate --
 // fail closed); a Get is not blocked by the same failure (the package doc's
-// deletion note). The signature is verified after the lease-state conditions
-// and the size bound, but BEFORE the store's own first-write-wins check --
+// deletion note). The signature is verified after the lease's state and the
+// size bound, before the confirmation is read (a PUT without a valid one
+// causes no further read), and BEFORE the store's own first-write-wins check --
 // the "has no envelope yet" condition lives in Store.Put, which runs after
 // the signature -- so a well-formed signature that does not verify is a
 // named 403 even at a FULL mailbox, where a valid signature would get the
@@ -700,11 +704,11 @@ func (s *Server) putEnvelope(w http.ResponseWriter, r *http.Request, leaseID uin
 		writeError(w, http.StatusBadRequest, ErrTooSmall.Error())
 		return
 	}
-	proven, ok := s.provePut(w, r)
+	ctx, proven, ok := s.provePut(w, r, leaseID)
 	if !ok {
 		return
 	}
-	facts, exists, signer, err := s.validator.LeaseSigner(r.Context(), leaseID)
+	facts, exists, signer, err := s.validator.LeaseSigner(ctx, leaseID)
 	if err != nil {
 		s.log.Warn("PutEnvelope validation failed (chain unavailable); refusing",
 			"lease_id", leaseID, "err", err)
@@ -719,19 +723,8 @@ func (s *Server) putEnvelope(w http.ResponseWriter, r *http.Request, leaseID uin
 		writeError(w, http.StatusConflict, ErrLeaseTerminal.Error())
 		return
 	}
-	confirmed, err := s.validator.Confirmed(r.Context(), leaseID)
-	if err != nil {
-		s.log.Warn("PutEnvelope validation failed (chain unavailable); refusing",
-			"lease_id", leaseID, "err", err)
-		writeError(w, http.StatusServiceUnavailable, ErrChainUnavailable.Error())
-		return
-	}
-	if confirmed {
-		writeError(w, http.StatusConflict, ErrLeaseConfirmed.Error())
-		return
-	}
-	// Amendment 1's condition, the last gate before the store: the
-	// signature must verify against the lease's consumer over sha256(domain
+	// Amendment 1's condition: the signature must verify against the lease's
+	// consumer over sha256(domain
 	// || genesis || lease_id || sha256(envelope)) -- the consumer from the
 	// SAME Leases read above (no new chain storage read), the genesis from
 	// the node's own metadata. Fail closed: an unverifiable lease or an
@@ -750,6 +743,17 @@ func (s *Server) putEnvelope(w http.ResponseWriter, r *http.Request, leaseID uin
 		return
 	}
 	proven()
+	confirmed, err := s.validator.Confirmed(r.Context(), leaseID)
+	if err != nil {
+		s.log.Warn("PutEnvelope validation failed (chain unavailable); refusing",
+			"lease_id", leaseID, "err", err)
+		writeError(w, http.StatusServiceUnavailable, ErrChainUnavailable.Error())
+		return
+	}
+	if confirmed {
+		writeError(w, http.StatusConflict, ErrLeaseConfirmed.Error())
+		return
+	}
 	if err := s.admit(len(body), func() error { return s.store.PutFor(leaseID, body, signer) }); err != nil {
 		status := http.StatusConflict
 		if errors.Is(err, ErrStoreFull) || errors.Is(err, ErrByteBudget) {

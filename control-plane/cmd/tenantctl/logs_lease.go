@@ -16,7 +16,6 @@ import (
 
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/observationbatch"
-	"github.com/openinfra/network/internal/tenantsecrets"
 	"github.com/openinfra/network/pkg/tenantlogs"
 	"github.com/openinfra/network/pkg/tenantobjects"
 )
@@ -239,7 +238,7 @@ func openLeaseStore(chainRPC, indexPath, rootPath, keyPath string, trustRPC bool
 	}
 	key := ed25519.NewKeyFromSeed(seed)
 	zeroBytes(seed)
-	root, err := tenantsecrets.LoadRoot(rootPath)
+	root, err := loadTenantRoot(rootPath)
 	if err != nil {
 		return nil, err
 	}

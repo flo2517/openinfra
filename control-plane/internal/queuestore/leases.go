@@ -69,8 +69,9 @@ func (s *Store) leaseFile(qh string) (fsFile, error) {
 	return f, nil
 }
 
-// loadLeases replays every queue's lease log. A torn tail is truncated; any
-// other damage is ErrCorrupt.
+// loadLeases replays every queue's lease log. An unfinished last frame is
+// truncated; any other damage, including a complete frame that fails its
+// checks, is ErrCorrupt.
 func (s *Store) loadLeases() error {
 	root := filepath.Join(s.cfg.Dir, "queue")
 	qdirs, err := fsys.ReadDir(root)
@@ -93,6 +94,14 @@ func (s *Store) loadLeases() error {
 		for off < len(data) {
 			key, st, n, err := parseLease(data[off:], qd.Name())
 			if err != nil {
+				// Only the last frame may be unfinished: a crash during its
+				// write leaves fewer bytes than one frame. A complete frame
+				// that fails is damage before the tail; cutting from there
+				// would undo acknowledgements (the message becomes deliverable
+				// again), so the store refuses to open instead.
+				if len(data)-off >= leaseFrameLen {
+					return fmt.Errorf("%w: %s at byte %d: %v", ErrCorrupt, path, off, err)
+				}
 				f, oerr := fsys.OpenFile(path, os.O_RDWR, 0o600)
 				if oerr != nil {
 					return oerr
@@ -144,6 +153,9 @@ func encodeLease(kind byte, key leaseKey, st leaseState) []byte {
 }
 
 const leaseBodyLen = 1 + 32 + 32 + 8 + 8 + 4
+
+// leaseFrameLen is one whole frame: length, body and checksum.
+const leaseFrameLen = 4 + leaseBodyLen + 4
 
 func parseLease(b []byte, qh string) (leaseKey, leaseState, int, error) {
 	if len(b) < 4 {

@@ -1012,7 +1012,8 @@ impl VmExecutor {
             vm_handle: None,
             runtime: WorkloadRuntime::Vm,
             phase: WorkloadPhase::Provisioning,
-            egress_mbps: request.egress_mbps,
+            // A VM that declares no outgoing limit gets the provider's default, as a container does.
+            egress_mbps: self.settings.egress_limit(request.egress_mbps),
             rate_limited: false,
             lease_end: Some(request.lease_end),
             first_lease_end: None,
@@ -5677,7 +5678,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deploy_does_not_apply_a_rate_limit_when_none_was_declared() {
+    async fn deploy_holds_a_vm_with_no_declared_limit_to_the_providers_default() {
         let directory = tempfile::tempdir().expect("dir");
         let cache = directory.path().join("cache");
         let (bytes, digest) = image_fixture();
@@ -5689,14 +5690,9 @@ mod tests {
             .await
             .expect("deploy");
 
-        assert!(
-            engine
-                .rate_limit_calls
-                .lock()
-                .expect("rate limit calls")
-                .is_empty(),
-            "no bandwidth reservation was declared; rate_limit() must never be called"
-        );
+        let calls = engine.rate_limit_calls.lock().expect("rate limit calls");
+        assert_eq!(calls.len(), 1, "one ceiling, from the default: {calls:?}");
+        assert_eq!(calls[0].1, vm_executor.settings.default_egress_mbps);
     }
 
     #[tokio::test]

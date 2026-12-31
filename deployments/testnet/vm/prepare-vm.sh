@@ -19,6 +19,14 @@ DATA_DEV=${DATA_DEV:-/dev/vdb}
 GATEWAY=${GATEWAY:-192.168.250.1}   # the host's bridge address: DNS and the operator's SSH
 HOST_ADDRESSES=${HOST_ADDRESSES:?the public IPv4 addresses of the host, separated by spaces}
 
+# The mount options of a volume, one per line, on stdin: true when project quotas are on.
+# XFS writes the option as prjquota in the mount table, whatever the fstab says, so both
+# spellings count. Kept as a function so that deployments/testnet/vm/test-mount-check.sh
+# can test it.
+project_quota_on() {
+  tr , '\n' | grep -qxE 'pquota|prjquota'
+}
+
 if [ "$(id -u)" != 0 ]; then
   echo "run as root (sudo)" >&2
   exit 1
@@ -63,7 +71,7 @@ fi
 if ! mountpoint -q /srv/docker; then
   mount /srv/docker
 fi
-if ! findmnt -no OPTIONS /srv/docker | tr , '\n' | grep -qx pquota; then
+if ! findmnt -no OPTIONS /srv/docker | project_quota_on; then
   echo "pquota is not active on /srv/docker: the disk quota cannot be enforced" >&2
   exit 1
 fi

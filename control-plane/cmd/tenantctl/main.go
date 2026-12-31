@@ -464,8 +464,6 @@ func run(args []string) error {
 			return err
 		}
 		secrets = append(secrets, connection...)
-		// Read before anything is paid.
-		fmt.Println("notice: " + databaseSameProviderNotice())
 	}
 	var database *tenantclient.DatabaseInputs
 	// With a database block the managed container is the lease's only container, so the lease's limits
@@ -548,6 +546,16 @@ func run(args []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// A connecting container is useful on the database's provider only, so that provider is known before anything is paid.
+	var databaseProvider [32]byte
+	if *connectDir != "" {
+		databaseProvider, err = databaseLeaseProvider(ctx, client, *connectDir)
+		if err != nil {
+			return fmt.Errorf("--database-connect-dir: %w (nothing was paid by this run)", err)
+		}
+		fmt.Println("notice: " + connectProviderNotice(databaseProvider))
+	}
 
 	// grantLogs issues the log grant of a lease that is placed and delivered. Its failure leaves the workload
 	// running; the command that issues the grant again is printed with the lease id.
@@ -693,6 +701,9 @@ func run(args []string) error {
 	if err != nil {
 		return fmt.Errorf("%w (nothing was paid by this run)", err)
 	}
+	if *connectDir != "" {
+		checkProvider = sameProviderCheck(databaseProvider, checkProvider)
+	}
 	spec := tenantclient.SpecInputs{
 		ImageSignerPolicy: signerPolicy,
 		WorkloadID:        workload,
@@ -798,6 +809,9 @@ func run(args []string) error {
 		fmt.Printf("lease:        %d\n", result.LeaseID)
 		fmt.Printf("provider:     %x\n", result.Provider)
 		fmt.Printf("check it:     tenantctl status --chain <rpc> --lease-id %d (it says what to do if the lease does not start)\n", result.LeaseID)
+		if errors.Is(err, errOtherProvider) {
+			return fmt.Errorf("%w\n%s", err, otherProviderAdvice(result.LeaseID))
+		}
 		if errors.Is(err, tenantclient.ErrProviderRefused) {
 			return fmt.Errorf("%w\n%s", err, signerRefusalMoney(result.LeaseID, workload))
 		}
@@ -976,8 +990,9 @@ func runPutEnvelope(args []string) error {
 	leaseID := flags.Uint64("lease-id", 0, "the lease id the envelope binds to (the signature binds it)")
 	envelopePath := flags.String("envelope", "", "the sealed envelope file (raw bytes -- exactly what gets signed and PUT)")
 	trustRPC := flags.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint whose answers are NOT verified against finalized headers (ADR-062 §4 Stage A; prints a warning on every run)")
+	mailboxCA := flags.String("mailbox-ca", "", "with an https:// --mailbox: the PEM certificate of that mailbox (required there)")
 	flags.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: tenantctl put-envelope --wallet <seed-file> --chain <json-rpc> --mailbox <url> --lease-id <n> --envelope <file>")
+		fmt.Fprintln(os.Stderr, "usage: tenantctl put-envelope --wallet <seed-file> --chain <json-rpc> --mailbox <url> --lease-id <n> --envelope <file> [--mailbox-ca <file>]")
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(args); err != nil {
@@ -1001,6 +1016,11 @@ func runPutEnvelope(args []string) error {
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf("missing required flags: %s", strings.Join(missing, ", "))
+	}
+	// An https mailbox is trusted only through its own --mailbox-ca, as the other commands that write to one are.
+	mailboxClient, err := oneMailboxClient(*mailboxURL, *mailboxCA, &http.Client{Timeout: 15 * time.Second})
+	if err != nil {
+		return err
 	}
 	seed, err := loadWalletSeed(*walletPath)
 	if err != nil {
@@ -1034,7 +1054,7 @@ func runPutEnvelope(args []string) error {
 		return err
 	}
 	signature := client.SignEnvelope(genesis, *leaseID, envelope)
-	statusCode, err := tenantclient.PutEnvelope(ctx, client.HTTPClient(), *mailboxURL, *leaseID, envelope, signature)
+	statusCode, err := tenantclient.PutEnvelope(ctx, mailboxClient, *mailboxURL, *leaseID, envelope, signature)
 	if err != nil {
 		return fmt.Errorf("put the envelope: %w", err)
 	}
