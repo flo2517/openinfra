@@ -350,6 +350,10 @@ impl ContainerEngine for FakeEngine {
     async fn bandwidth(&self, _id: &str) -> Result<WorkloadBandwidth, ExecutorError> {
         Err(ExecutorError::Engine("not used".into()))
     }
+    async fn rate_limit_applied(&self, _id: &str, _mbps: i32) -> Result<bool, ExecutorError> {
+        Ok(true)
+    }
+
     async fn rate_limit(&self, _id: &str, _mbps: i32) -> Result<(), ExecutorError> {
         Ok(())
     }
@@ -8199,6 +8203,10 @@ mod stop_matrix_tests {
         async fn bandwidth(&self, _: &str) -> Result<WorkloadBandwidth, ExecutorError> {
             Err(err("no"))
         }
+        async fn rate_limit_applied(&self, _: &str, _: i32) -> Result<bool, ExecutorError> {
+            Ok(true)
+        }
+
         async fn rate_limit(&self, _: &str, _: i32) -> Result<(), ExecutorError> {
             Ok(())
         }

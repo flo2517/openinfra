@@ -212,7 +212,7 @@ var ErrActsForAnotherAccount = errors.New("tenantclient: this key is the key in 
 
 // ActForItsAccount makes the client act for the account its key was rotated in for, if any: Account then is that
 // account, and every call is sent through Keys.act_as. A key that is no longer in force is refused. Call it before
-// Account is read. A workload's order and the queue owner's commands (create, setup, readers) call it.
+// Account is read. A workload's order and the queue owner's commands (create, setup, readers, retire, remove) call it.
 func (c *Client) ActForItsAccount(ctx context.Context) error {
 	account, err := c.actingAccount(ctx)
 	if err != nil {
