@@ -47,7 +47,7 @@ func layersPartInfo(genesis [32]byte, leaseID uint64) []byte {
 
 // publishPartUsage is the command's usage text.
 const publishPartUsage = `usage:
-   tenantctl images publish-part --wallet <seed> --key <storage key> --index <file> --root <file> --chain <json-rpc> --lease <id> --list <push-layers --out file> --nodes <account>@<host>:<port>,... --mailbox <url>[,<url>...] [--ttl <duration>]
+   tenantctl images publish-part --wallet <seed> --key <storage key> --index <file> --root <file> --chain <json-rpc> --lease <id> --list <push-layers --out file> --nodes <account>@<host>:<port>,... --mailbox <url>[,<url>...] [--mailbox-ca <file>[,<file>...]] [--ttl <duration>]
 
   Reads the layer list that push-layers wrote, grants the lease's Agent read access to those
   objects, seals the part to the provider's published key, signs it as the consumer, and PUTs it
@@ -90,7 +90,7 @@ func runPublishPart(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("--lease: %q is not a lease id", lease)
 	}
-	// SG144: each https mailbox is trusted only through its own --mailbox-ca, before anything is signed or sent.
+	// Each https mailbox is trusted only through its own --mailbox-ca, before anything is signed or sent.
 	mailboxClientsByURL, err := mailboxClients(mailboxRaw, mailboxCA)
 	if err != nil {
 		return err

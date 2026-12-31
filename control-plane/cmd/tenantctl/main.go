@@ -1003,8 +1003,8 @@ func runPutEnvelope(args []string) error {
 	if len(missing) > 0 {
 		return fmt.Errorf("missing required flags: %s", strings.Join(missing, ", "))
 	}
-	// SG144: an https mailbox is trusted only through its own --mailbox-ca, as the other commands that write to one are.
-	mailboxClientsByURL, err := mailboxClients(*mailboxURL, *mailboxCA)
+	// An https mailbox is trusted only through its own --mailbox-ca, as the other commands that write to one are.
+	mailboxClient, err := oneMailboxClient(*mailboxURL, *mailboxCA, &http.Client{Timeout: 15 * time.Second})
 	if err != nil {
 		return err
 	}
@@ -1040,11 +1040,7 @@ func runPutEnvelope(args []string) error {
 		return err
 	}
 	signature := client.SignEnvelope(genesis, *leaseID, envelope)
-	httpClient := client.HTTPClient()
-	if mailbox, ok := mailboxClientsByURL[*mailboxURL]; ok {
-		httpClient = mailbox
-	}
-	statusCode, err := tenantclient.PutEnvelope(ctx, httpClient, *mailboxURL, *leaseID, envelope, signature)
+	statusCode, err := tenantclient.PutEnvelope(ctx, mailboxClient, *mailboxURL, *leaseID, envelope, signature)
 	if err != nil {
 		return fmt.Errorf("put the envelope: %w", err)
 	}
