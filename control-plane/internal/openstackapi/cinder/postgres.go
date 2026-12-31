@@ -209,6 +209,37 @@ func (r *PostgresRepository) ListVolumes(ctx context.Context, projectID string) 
 	return volumes, rows.Err()
 }
 
+// updateUnlessStarted runs an attach or a detach, and undoes it with ErrWorkloadStarted when the workload may have a
+// container: it is being deployed, runs or is being stopped, or it failed and its lease is still open (its Agent may
+// be out of reach with the container up, and a later report can set it running again). The workload's row is locked
+// first, so its deployment, which reads the attached volumes after it is marked, sees this change or refuses it.
+func (r *PostgresRepository) updateUnlessStarted(ctx context.Context, workloadID, query string, args ...any) (Volume, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return Volume{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var started bool
+	err = tx.QueryRow(ctx, `
+		SELECT state IN ('DEPLOYING', 'RUNNING', 'STOPPING')
+			OR (state = 'FAILED' AND lease_id IS NOT NULL AND lease_released_at IS NULL)
+		FROM workloads WHERE workload_id = $1 FOR SHARE`, workloadID).Scan(&started)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return Volume{}, err
+	}
+	volume, err := scanVolume(tx.QueryRow(ctx, query, args...))
+	if err != nil {
+		return Volume{}, err
+	}
+	if started {
+		return Volume{}, ErrWorkloadStarted
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Volume{}, err
+	}
+	return volume, nil
+}
+
 // AttachVolume is the single atomic statement that is issue #26's
 // double-attachment guard: the WHERE clause's state='available' check
 // and the SET that flips it to 'in-use' happen in the same UPDATE, so
@@ -218,14 +249,13 @@ func (r *PostgresRepository) ListVolumes(ctx context.Context, projectID string) 
 // check (COALESCE(provider_id, $3) = $3, i.e. "unset, or already this
 // provider") is in the same WHERE clause for the identical reason.
 func (r *PostgresRepository) AttachVolume(ctx context.Context, volumeID, projectID, providerID, workloadID, mountPath string, readOnly bool) (Volume, error) {
-	row := r.pool.QueryRow(ctx, `
+	volume, err := r.updateUnlessStarted(ctx, workloadID, `
 		UPDATE cinder_volumes
 		SET state = 'in-use', provider_id = $3, attached_workload_id = $4, mount_path = $5, read_only = $6
 		WHERE volume_id = $1 AND project_id = $2 AND deleted_at IS NULL AND state = 'available'
 			AND (provider_id IS NULL OR provider_id = $3)
 		RETURNING volume_id, project_id, name, size_gb, state, provider_id, attached_workload_id, mount_path, read_only, encrypted, created_at`,
 		volumeID, projectID, providerID, workloadID, mountPath, readOnly)
-	volume, err := scanVolume(row)
 	if err == nil {
 		return volume, nil
 	}
@@ -254,13 +284,12 @@ func (r *PostgresRepository) AttachVolume(ctx context.Context, volumeID, project
 // state='in-use' AND attached_workload_id=$3 check and the SET that
 // clears it happen in the same UPDATE.
 func (r *PostgresRepository) DetachVolume(ctx context.Context, volumeID, projectID, workloadID string) (Volume, error) {
-	row := r.pool.QueryRow(ctx, `
+	volume, err := r.updateUnlessStarted(ctx, workloadID, `
 		UPDATE cinder_volumes
 		SET state = 'available', attached_workload_id = NULL, mount_path = NULL, read_only = false
 		WHERE volume_id = $1 AND project_id = $2 AND deleted_at IS NULL AND state = 'in-use' AND attached_workload_id = $3
 		RETURNING volume_id, project_id, name, size_gb, state, provider_id, attached_workload_id, mount_path, read_only, encrypted, created_at`,
 		volumeID, projectID, workloadID)
-	volume, err := scanVolume(row)
 	if err == nil {
 		return volume, nil
 	}
@@ -277,7 +306,7 @@ func (r *PostgresRepository) BeginDelete(ctx context.Context, volumeID, projectI
 	row := r.pool.QueryRow(ctx, `
 		UPDATE cinder_volumes
 		SET state = 'deleting'
-		WHERE volume_id = $1 AND project_id = $2 AND deleted_at IS NULL AND state = 'available'
+		WHERE volume_id = $1 AND project_id = $2 AND deleted_at IS NULL AND state IN ('available', 'deleting')
 		RETURNING volume_id, project_id, name, size_gb, state, provider_id, attached_workload_id, mount_path, read_only, encrypted, created_at`,
 		volumeID, projectID)
 	volume, err := scanVolume(row)
@@ -328,15 +357,4 @@ func (r *PostgresRepository) ListAttachedForWorkload(ctx context.Context, worklo
 		volumes = append(volumes, volume)
 	}
 	return volumes, rows.Err()
-}
-
-func (r *PostgresRepository) AbortDelete(ctx context.Context, volumeID string) error {
-	command, err := r.pool.Exec(ctx, `UPDATE cinder_volumes SET state = 'available' WHERE volume_id = $1 AND state = 'deleting' AND deleted_at IS NULL`, volumeID)
-	if err != nil {
-		return err
-	}
-	if command.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
 }

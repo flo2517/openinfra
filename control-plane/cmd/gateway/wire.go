@@ -198,6 +198,9 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 	if s.ownPair && !s.ownDomain {
 		return nil, errors.New("--own-pair needs --own-domain")
 	}
+	if s.ownDomain && s.ownSuffix == "" {
+		return nil, errors.New("--own-domain needs --own-suffix: the suffix the gateway serves own names under")
+	}
 	if s.ownPair != (s.ownGroupConsumer != [32]byte{}) {
 		return nil, errors.New("--own-pair and --own-group-consumer go together: set both or neither")
 	}
@@ -317,6 +320,38 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 			_ = revisions.Close()
 			return nil, fmt.Errorf("--customer-list: %w", err)
 		}
+		// Each customer's route: its own gateway, prober and builder over its own declarations, grouped
+		// by the customer's account and commitment (the group's source is shared; its reads are not).
+		customers.route = func(ctx context.Context, slot *customerSlot) (*customerRoute, error) {
+			cgw, err := gateway.New(gateway.Config{
+				Enabled:                true,
+				ListenAddr:             s.routeAddr,
+				AllowLoopbackEndpoints: s.dev,
+				GatewayAccount:         s.account,
+				TransportKey:           s.transportKey,
+				AllowedObservers:       []string{gateway.SelfObserver},
+				NoOwnAddresses:         true,
+				Quorum:                 1,
+				Now:                    now,
+			})
+			if err != nil {
+				return nil, err
+			}
+			cpr, err := prober(cgw)
+			if err != nil {
+				return nil, err
+			}
+			joined, err := gateway.NewJoined(source, slot.intake.Declared)
+			if err != nil {
+				return nil, err
+			}
+			b, err := gateway.NewRouteBuilder(cgw, joined, cpr, gateway.Group{Consumer: slot.entry.Account, Commitment: slot.entry.Commitment}, gateway.DefaultRouteTTL, now)
+			if err != nil {
+				return nil, err
+			}
+			b.WithHead(head)
+			return startCustomerRoute(ctx, cgw, b), nil
+		}
 	}
 	intake, err := gateway.NewIntake(caller, declared, head.Read)
 	if err != nil {
@@ -349,7 +384,7 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 		if s.customerList != "" {
 			customerIntakes = gateway.MaxCustomers
 		}
-		sni, err := gateway.NewSNIListener(gateway.SNIConfig{Enabled: true, ListenAddr: s.sniAddr, OtherConns: gw.MaxConns(), CustomerIntakes: customerIntakes})
+		sni, err := gateway.NewSNIListener(gateway.SNIConfig{Enabled: true, ListenAddr: s.sniAddr, OtherConns: gw.MaxConns(), CustomerIntakes: customerIntakes, Mailboxes: len(s.mailboxes)})
 		if err != nil {
 			_ = revisions.Close()
 			_ = ln.Close()
@@ -434,11 +469,8 @@ func (a *app) serve(ctx context.Context, logger *slog.Logger) error {
 			if err := a.customers.startAll(ctx, logf); err != nil {
 				return err
 			}
-			go a.customers.watch(ctx, a.customerPath, a.sni, a.customerReserved, 30*time.Second, a.customerBuild,
-				func(ctx context.Context, slot *customerSlot) error {
-					_, err := slot.intake.Start(ctx, slot.entry.Intake)
-					return err
-				}, noRoute, logf)
+			a.customers.serveNames(a.sni, logf)
+			go a.customers.watch(ctx, a.customerPath, a.sni, a.customerReserved, 30*time.Second, a.customerBuild, logf)
 		}
 		if a.takeDown != "" {
 			logger.Info("gateway: the take-down list is in force", "names", len(a.takeDownList.Names), "accounts", len(a.takeDownList.Accounts))

@@ -6204,7 +6204,9 @@ fn check_vm_folder_below(
     }
     // symlink_metadata, not metadata: a link is refused as a link, never followed.
     let lstat = |path: &std::path::Path| std::fs::symlink_metadata(path);
-    let (_, ancestors) = parts.split_last().expect("an absolute path has a root");
+    let Some((_, ancestors)) = parts.split_last() else {
+        return refuse(format!("the VM folder {} has no root", folder.display()));
+    };
     // the folder itself: absent (to be made), or a real root-owned directory closed to others
     let folder_meta = match lstat(folder) {
         Ok(meta) => Some(meta),

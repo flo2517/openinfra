@@ -281,8 +281,8 @@ pub enum Scope {
     Custodial,
 }
 
-/// ADR-039 Amendment 3, rule 1. Order-independent; a bridge signer forces
-/// custodial.
+/// ADR-039 Amendment 3, rule 1. Order-independent; a consumer that is the bridge
+/// is custodial.
 pub fn schedule_scope(
     calls: &[ScheduleCall],
     hash: &[u8; 32],
@@ -426,7 +426,8 @@ pub fn read_block_for(
 
 /// The signed schedule_workload calls in a block's raw extrinsics. A call whose
 /// version cannot be read is still returned, with version 0, so it counts as a
-/// match and the scope is not verified (never skipped).
+/// match and the scope is not verified (never skipped). An extrinsic that does
+/// not decode at all is not a schedule call and is skipped.
 pub fn read_schedules(
     spec: u32,
     tx: u32,

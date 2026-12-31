@@ -7971,7 +7971,7 @@ mod bond_state_access_tests {
 
 #[cfg(test)]
 mod replica_certificate_checks {
-    use super::{ensure_certificate_account, resolve_issued_at};
+    use super::{chown_right_missing_in, ensure_certificate_account, resolve_issued_at};
 
     #[test]
     fn only_the_providers_own_account_is_accepted() {
@@ -7988,15 +7988,46 @@ mod replica_certificate_checks {
         assert!(resolve_issued_at(Some(1_301), 1_000).is_err());
         assert!(resolve_issued_at(Some(1_000 + 365 * 24 * 3600), 1_000).is_err());
     }
+
+    #[test]
+    fn a_chown_right_that_cannot_be_read_is_refused_by_name() {
+        let root = "Name:\tagent\nCapEff:\t00000000000000ff\n";
+        let none = "Name:\tagent\nCapEff:\t0000000000000000\n";
+        // no status file at all: refused, not assumed
+        assert!(chown_right_missing_in(None).is_some_and(|why| why.contains("cannot read")));
+        // no CapEff line, or a value that is not hex: refused, not assumed
+        assert!(chown_right_missing_in(Some("Name:\tagent\n"))
+            .is_some_and(|why| why.contains("cannot read")));
+        assert!(chown_right_missing_in(Some("CapEff:\tnot-hex\n"))
+            .is_some_and(|why| why.contains("cannot read")));
+        // a readable set without CAP_CHOWN is refused for that reason
+        assert!(
+            chown_right_missing_in(Some(none)).is_some_and(|why| why.contains("lacks CAP_CHOWN"))
+        );
+        // a readable set with CAP_CHOWN passes
+        assert_eq!(chown_right_missing_in(Some(root)), None);
+    }
 }
 
-/// `Some(reason)` when this process has neither root nor CAP_CHOWN in its effective set.
+/// `Some(reason)` when this process has neither root nor CAP_CHOWN in its effective set, or when
+/// its capabilities cannot be read: an unknown right is refused, not assumed.
 fn missing_chown_right() -> Option<&'static str> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let cap_eff = status
+    chown_right_missing_in(std::fs::read_to_string("/proc/self/status").ok().as_deref())
+}
+
+/// The check on the text of `/proc/self/status`; `None` when the file could not be read.
+fn chown_right_missing_in(status: Option<&str>) -> Option<&'static str> {
+    const UNREADABLE: &str = "cannot read its capabilities (/proc/self/status), so it cannot show CAP_CHOWN: it cannot hand a database's server key to the image's user";
+    let Some(status) = status else {
+        return Some(UNREADABLE);
+    };
+    let Some(cap_eff) = status
         .lines()
         .find_map(|line| line.strip_prefix("CapEff:"))
-        .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())?;
+        .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
+    else {
+        return Some(UNREADABLE);
+    };
     const CAP_CHOWN: u64 = 1 << 0;
     if cap_eff & CAP_CHOWN == 0 {
         Some("lacks CAP_CHOWN (run it as root, or grant CAP_CHOWN): it cannot hand a database's server key to the image's user")

@@ -194,6 +194,9 @@ func (s *Server) createNetwork(w http.ResponseWriter, r *http.Request) {
 	} else {
 		network, err = s.networks.CreateNetwork(ctx, Network{NetworkID: uuid.NewString(), ProjectID: identity, Name: name, Shared: body.Network.Shared})
 	}
+	if writeCapRefusal(w, err) {
+		return
+	}
 	if err != nil {
 		slog.Error("neutron: network creation failed", "error", err)
 		osauth.WriteError(w, http.StatusServiceUnavailable, "Service Unavailable", "network creation unavailable")
@@ -332,6 +335,8 @@ func (s *Server) createSubnet(w http.ResponseWriter, r *http.Request) {
 		osauth.WriteError(w, http.StatusBadRequest, "Bad Request", ErrSubnetOverlapsReservedRange.Error())
 	case errors.Is(err, ErrSubnetCIDRInUse):
 		osauth.WriteError(w, http.StatusConflict, "Conflict", ErrSubnetCIDRInUse.Error())
+	case writeCapRefusal(w, err):
+		return
 	case err != nil:
 		slog.Error("neutron: subnet creation failed", "error", err)
 		osauth.WriteError(w, http.StatusServiceUnavailable, "Service Unavailable", "subnet creation unavailable")

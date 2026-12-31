@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -11,6 +13,8 @@ import (
 	"time"
 
 	"github.com/openinfra/network/internal/gateway"
+	"github.com/openinfra/network/internal/pki"
+	"github.com/openinfra/network/internal/replicaroute"
 )
 
 // noLeases is a lease reader that finds no lease: the customer intake is built and started, and every
@@ -167,12 +171,7 @@ func TestAReloadRetiresStartsAndTriesAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := newTestSNI(t)
-	reload := func() {
-		cs.reload(t.Context(), path, l, nil, build, func(ctx context.Context, slot *customerSlot) error {
-			_, err := slot.intake.Start(ctx, slot.entry.Intake)
-			return err
-		}, noRoute, t.Logf)
-	}
+	reload := func() { cs.reload(t.Context(), path, l, nil, build, t.Logf) }
 	answers := func(addr string) bool {
 		conn, err := net.DialTimeout("tcp", addr, time.Second)
 		if err == nil {
@@ -211,8 +210,116 @@ func TestAReloadRetiresStartsAndTriesAgain(t *testing.T) {
 
 // Until a customer's route is built, no name is served for it.
 func TestNoNameIsServedBeforeTheCustomersRouteIsBuilt(t *testing.T) {
-	if _, err := noRoute(gateway.CustomerEntry{}); err == nil {
+	cs := &customerIntakes{byAcct: map[[32]byte]*customerSlot{}}
+	if _, err := cs.gatewayFor(gateway.CustomerEntry{Account: acct(1)}); err == nil {
+		t.Fatal("a name with no customer was given a route")
+	}
+	cs.byAcct[acct(1)] = &customerSlot{}
+	if _, err := cs.gatewayFor(gateway.CustomerEntry{Account: acct(1)}); err == nil {
 		t.Fatal("a customer's name was given a route before the route is built")
+	}
+}
+
+// fakeRoutes gives each customer a route whose builder runs until the route is stopped.
+func fakeRoutes(t *testing.T) func(context.Context, *customerSlot) (*customerRoute, error) {
+	t.Helper()
+	return func(ctx context.Context, slot *customerSlot) (*customerRoute, error) {
+		gw, err := gateway.New(gateway.Config{NoOwnAddresses: true, ListenAddr: "127.0.0.1:0", Group: []uint64{1},
+			Endpoints: map[uint64]string{1: "127.0.0.1:1"}, AllowLoopbackEndpoints: true, Quorum: 1, Now: time.Now})
+		if err != nil {
+			return nil, err
+		}
+		rctx, cancel := context.WithCancel(ctx)
+		r := &customerRoute{gw: gw, cancel: cancel, done: make(chan struct{})}
+		go func() {
+			defer close(r.done)
+			<-rctx.Done()
+		}()
+		return r, nil
+	}
+}
+
+// Each customer has its own route and gateway, and a name gets the gateway of its own customer only.
+func TestEachCustomerHasItsOwnRouteAndGateway(t *testing.T) {
+	ports := freeLoopbackPorts(t, 2)
+	list := listOf(t,
+		"one.example.test "+hexFill(1)+" "+hexFill(2)+" "+ports[0],
+		"two.example.test "+hexFill(3)+" "+hexFill(4)+" "+ports[1],
+	)
+	cs, err := newCustomerIntakes(acct(7), list, nil, buildFor(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs.route = fakeRoutes(t)
+	if err := cs.startAll(t.Context(), t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	one, two := cs.byAcct[acct(1)], cs.byAcct[acct(3)]
+	if one.route == nil || two.route == nil || one.route == two.route || one.route.gw == two.route.gw {
+		t.Fatal("two customers do not have their own route and gateway")
+	}
+	gwOne, err := cs.gatewayFor(gateway.CustomerEntry{Account: acct(1)})
+	if err != nil || gwOne != one.route.gw {
+		t.Fatalf("a name of customer one got another gateway: %v", err)
+	}
+	gwTwo, err := cs.gatewayFor(gateway.CustomerEntry{Account: acct(3)})
+	if err != nil || gwTwo != two.route.gw {
+		t.Fatalf("a name of customer two got another gateway: %v", err)
+	}
+	cs.retireAccount(acct(1), newTestSNI(t))
+	if _, err := cs.gatewayFor(gateway.CustomerEntry{Account: acct(1)}); err == nil {
+		t.Fatal("a removed customer still has a gateway")
+	}
+	select {
+	case <-two.route.done:
+		t.Fatal("another customer's route stopped with the removal")
+	default:
+	}
+	cs.retireAccount(acct(3), newTestSNI(t))
+}
+
+// A removal stops the customer's route before its names are taken away, and a list applied at the same
+// moment does not recreate a removed customer's route.
+func TestARemovalStopsTheRouteAndTheSameListRecreatesNothing(t *testing.T) {
+	ports := freeLoopbackPorts(t, 2)
+	path := filepath.Join(t.TempDir(), "customers.txt")
+	line := func(name string, account byte, addr string) string {
+		return name + ".example.test " + hexFill(account) + " " + hexFill(2) + " " + addr
+	}
+	if err := writeFile(path, line("one", 1, ports[0])+"\n"+line("two", 3, ports[1])+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	list, err := gateway.ReadCustomerList(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := buildFor(t)
+	cs, err := newCustomerIntakes(acct(7), list, nil, build)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs.route = fakeRoutes(t)
+	if err := cs.startAll(t.Context(), t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	gone := cs.byAcct[acct(1)].route
+	if err := writeFile(path, line("two", 3, ports[1])+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	cs.reload(t.Context(), path, newTestSNI(t), nil, build, t.Logf)
+	select {
+	case <-gone.done:
+	default:
+		t.Fatal("the removed customer's route was not stopped")
+	}
+	if _, ok := cs.byAcct[acct(1)]; ok {
+		t.Fatal("the removed customer is still in force")
+	}
+	if _, err := cs.gatewayFor(gateway.CustomerEntry{Account: acct(1)}); err == nil {
+		t.Fatal("a removed customer's name got a route in the same list")
+	}
+	if cs.byAcct[acct(3)].route == nil {
+		t.Fatal("the remaining customer lost its route")
 	}
 }
 
@@ -245,5 +352,148 @@ func waitRefused(t *testing.T, addr string) {
 			t.Fatal("a removed customer's intake still accepts connections")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// servedBy says which backend a visitor of name reaches through the listener: the index of the backend
+// that receives the visitor's bytes, or -1 when the name is refused.
+func servedBy(t *testing.T, l *gateway.SNIListener, name string, backends []net.Listener) int {
+	t.Helper()
+	conn, err := net.Dial("tcp", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	refused := make(chan struct{})
+	go func() {
+		defer close(refused)
+		_ = tls.Client(conn, &tls.Config{ServerName: name, MinVersion: tls.VersionTLS12, CurvePreferences: pki.CurvePreferences()}).Handshake()
+	}()
+	reached := make(chan int, len(backends))
+	for i, b := range backends {
+		_ = b.(*net.TCPListener).SetDeadline(time.Now().Add(2 * time.Second))
+		go func() {
+			if c, err := b.Accept(); err == nil {
+				_ = c.Close()
+				reached <- i
+			}
+		}()
+	}
+	defer func() {
+		for _, b := range backends {
+			_ = b.(*net.TCPListener).SetDeadline(time.Now())
+		}
+	}()
+	select {
+	case i := <-reached:
+		return i
+	case <-refused:
+		select {
+		case i := <-reached:
+			return i
+		case <-time.After(100 * time.Millisecond):
+			return -1
+		}
+	}
+}
+
+// The list read at the start is served without waiting for a change of the file, and a customer whose
+// commitment changes gets a new route: its old one is stopped, and its names reach the new group only.
+// A new route that cannot be built is tried again.
+func TestTheFirstListIsServedAndANewCommitmentGetsANewRoute(t *testing.T) {
+	backends := make([]net.Listener, 2)
+	for i := range backends {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		backends[i] = ln
+	}
+	port := freeLoopbackPorts(t, 1)[0]
+	path := filepath.Join(t.TempDir(), "customers.txt")
+	write := func(commitment byte) {
+		if err := writeFile(path, "one.example.test "+hexFill(1)+" "+hexFill(commitment)+" "+port+"\n"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(1)
+	list, err := gateway.ReadCustomerList(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := buildFor(t)
+	cs, err := newCustomerIntakes(acct(7), list, nil, build)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failing := false
+	fake := fakeRoutes(t)
+	cs.route = func(ctx context.Context, slot *customerSlot) (*customerRoute, error) {
+		if failing {
+			return nil, errors.New("not now")
+		}
+		r, err := fake(ctx, slot)
+		if err != nil {
+			return nil, err
+		}
+		// Commitment 1 is the first backend's group, commitment 2 the second's.
+		backend := backends[slot.entry.Commitment[0]-1].Addr().String()
+		r.gw, err = gateway.New(gateway.Config{NoOwnAddresses: true, ListenAddr: "127.0.0.1:0", Group: []uint64{1},
+			Endpoints: map[uint64]string{1: backend}, AllowLoopbackEndpoints: true,
+			AllowedObservers: []string{gateway.SelfObserver}, Quorum: 1, Now: time.Now})
+		if err != nil {
+			return nil, err
+		}
+		if !r.gw.Record(replicaroute.Observation{Lease: 1, Observer: gateway.SelfObserver, Sequence: 1, Healthy: true, Deadline: time.Now().Add(time.Minute)}) {
+			return nil, errors.New("the observation was refused")
+		}
+		return r, nil
+	}
+	l := newTestSNI(t)
+	go func() { _ = l.Serve(t.Context()) }()
+	for l.Addr() == nil {
+		time.Sleep(time.Millisecond)
+	}
+	if err := cs.startAll(t.Context(), t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	cs.serveNames(l, t.Logf)
+	if got := servedBy(t, l, "one.example.test", backends); got != 0 {
+		t.Fatalf("the first list's name reached backend %d, want the first group's", got)
+	}
+
+	first := cs.byAcct[acct(1)].route
+	failing = true
+	write(2)
+	cs.reload(t.Context(), path, l, nil, build, t.Logf)
+	select {
+	case <-first.done:
+	default:
+		t.Fatal("the old commitment's route was not stopped")
+	}
+	if got := servedBy(t, l, "one.example.test", backends); got != -1 {
+		t.Fatalf("with no route for the new commitment the name reached backend %d", got)
+	}
+	failing = false
+	cs.reload(t.Context(), path, l, nil, build, t.Logf)
+	if got := servedBy(t, l, "one.example.test", backends); got != 1 {
+		t.Fatalf("after the commitment changed the name reached backend %d, want the new group's", got)
+	}
+	cs.retireAccount(acct(1), l)
+	if got := servedBy(t, l, "one.example.test", backends); got != -1 {
+		t.Fatalf("a removed customer's name reached backend %d", got)
+	}
+}
+
+// One customer has one route, so a list that gives its names two commitments is refused.
+func TestACustomerWithTwoCommitmentsIsRefused(t *testing.T) {
+	list := listOf(t,
+		"one.example.test "+hexFill(1)+" "+hexFill(2)+" 127.0.0.1:7901",
+		"two.example.test "+hexFill(1)+" "+hexFill(3)+" 127.0.0.1:7901",
+	)
+	if _, err := newCustomerIntakes(acct(7), list, nil, buildFor(t)); err == nil {
+		t.Fatal("a customer with two commitments was accepted")
 	}
 }

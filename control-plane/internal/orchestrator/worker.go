@@ -878,7 +878,8 @@ func (w *Worker) rankableCandidates(ctx context.Context, providers []agentmanage
 				}
 				candidate.HasReputation = found
 			} else {
-				slog.Warn("reputation read failed; ranking with default score", "provider_id", p.ProviderID, "error", err)
+				candidate.ReputationUnread = true
+				slog.Warn("reputation read failed; ranking with default score, and not placed under a reputation floor", "provider_id", p.ProviderID, "error", err)
 			}
 		}
 		candidates = append(candidates, candidate)

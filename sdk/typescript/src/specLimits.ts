@@ -16,10 +16,10 @@ export interface SpecLimits {
 }
 
 // The upper bounds on CPU and memory depend on each Agent's settings, so the
-// client cannot check them; it checks only that they are above zero.
+// client cannot check them; it checks only the lowest order an Agent takes.
 export function checkSpecLimits(p: SpecLimits): void {
-  if (!p.isFunction && !(p.cpuCores > 0)) {
-    throw new RangeError(`cpu_cores must be above 0, got ${p.cpuCores}`);
+  if (!p.isFunction && !(p.cpuCores >= 0.01)) {
+    throw new RangeError(`cpu_cores must be at least 0.01, got ${p.cpuCores}`);
   }
   if (!p.isFunction && p.memoryMb < 1n) {
     throw new RangeError(`memory_mb must be at least 1, got ${p.memoryMb}`);

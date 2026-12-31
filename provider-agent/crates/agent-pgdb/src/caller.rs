@@ -108,6 +108,9 @@ pub fn spec_from_block(
             "storage, memory and CPU must be positive".into(),
         ));
     }
+    if block.nano_cpus < agent_executor::MIN_NANO_CPUS {
+        return Err(PgError::Refused("CPU must be at least 0.01 core".into()));
+    }
     if block.pids_limit <= 0 || container_bytes <= 0 {
         return Err(PgError::Refused(
             "pids and container limits must be positive".into(),

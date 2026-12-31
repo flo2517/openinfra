@@ -598,3 +598,15 @@ BEGIN;
 DROP TABLE IF EXISTS openstack_create_keys;
 COMMIT;
 ```
+
+## 000051_network_object_cap.sql
+
+Rolling back removes the per-project cap on networking objects. Objects already created stay as they are, and the
+creates no longer refuse at a cap. Roll the Control Plane back in the same step: the later one reads the column on
+every networking create.
+
+```sql
+BEGIN;
+ALTER TABLE project_quotas DROP COLUMN IF EXISTS max_network_objects;
+COMMIT;
+```
