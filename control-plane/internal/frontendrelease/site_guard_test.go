@@ -53,3 +53,19 @@ func TestSymlinksAreRefusedNotFollowed(t *testing.T) {
 		t.Fatal("a symlink was copied into a release")
 	}
 }
+
+func TestAManifestRefusesOneBadOriginInAList(t *testing.T) {
+	files := []ManifestFile{{Path: "index.html", SHA256: "00", Size: 1}}
+	if _, err := BuildManifest("bafy-test", files, "", []string{"https://app.example.org", "https://app.example.org/path"}, "", time.Now()); err == nil {
+		t.Fatal("a list holding one origin with a path was accepted into a manifest")
+	}
+	if _, err := BuildManifest("bafy-test", files, "", []string{"https://app.example.org", "http://127.0.0.1:3000"}, "", time.Now()); err != nil {
+		t.Fatalf("a valid origin list was refused: %v", err)
+	}
+}
+
+func TestAnEmptyOriginListAdmitsNoOrigin(t *testing.T) {
+	if IsAllowedOrigin("https://app.example.org", nil) {
+		t.Fatal("an empty allow list admitted an origin")
+	}
+}
