@@ -523,6 +523,24 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_stop_leaves_the_session_running() {
+        // A workload whose stop was refused has not ended, so the observer is never told it
+        // ended, and its session keeps running.
+        let stops = Arc::new(AtomicUsize::new(0));
+        let starter = FakeStarter::new(vec![Step::Start(Arc::clone(&stops))]);
+        let observer = LogObserver::new(starter.clone());
+        observer.running("w1", 5, "c1");
+        wait_until(|| starter.sessions.load(Ordering::SeqCst) >= 1);
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(stops.load(Ordering::SeqCst), 0, "the workload still runs");
+        assert_eq!(
+            starter.starts.load(Ordering::SeqCst),
+            1,
+            "one session, not restarted"
+        );
+    }
+
+    #[test]
     fn a_busy_folder_is_retried_until_the_session_starts() {
         // SG45: a restart inside the drain finds the folder held; the start waits and then attaches.
         let stops = Arc::new(AtomicUsize::new(0));
