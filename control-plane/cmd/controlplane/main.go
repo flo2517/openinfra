@@ -373,6 +373,10 @@ func run() error {
 	// FINALIZED, without depending on the Agent retrying CompleteJoin.
 	reconciler := providerjoin.NewReconciler(providerRepository, providerRepository, registrar, providerjoin.DefaultReconcilerConfig())
 	go gate.Run(ctx, "providerjoin.reconciler", reconciler.Run)
+	// Providers that joined and never became active are removed after a day, so the cap on them frees up.
+	go gate.Run(ctx, "providerjoin.never-active", func(ctx context.Context) {
+		providerjoin.RunNeverActivePruning(ctx, providerRepository, time.Hour, 24*time.Hour)
+	})
 	directory := agentmanager.NewDirectory(agentmanager.NewPostgresRegistry(pool), agentmanager.NewRedisLivenessStore(redisClient))
 	agentClient, err := agentmanager.NewMTLSClient(os.Getenv("AGENT_CLIENT_TLS_CERT_FILE"), os.Getenv("AGENT_CLIENT_TLS_KEY_FILE"), os.Getenv("AGENT_CLIENT_TLS_CA_FILE"))
 	if err != nil {

@@ -70,6 +70,9 @@ var (
 	// ErrProviderRevoked: REVOKED is final. No join or chain reconciliation
 	// moves a provider out of it (ADR-027 §4).
 	ErrProviderRevoked = errors.New("provider is revoked")
+	// ErrTooManyNeverActive: MaxNeverActiveProviders providers have joined and never been active. A new
+	// provider is refused until one of them activates or is removed; a repeat join is not refused.
+	ErrTooManyNeverActive = errors.New("too many providers have joined and not yet become active: try again later")
 	// ErrKeyHeldElsewhere: the key is already the key in force of another provider.
 	ErrKeyHeldElsewhere = errors.New("public_key is already the key in force of another provider")
 	// ErrKeyChangedAtCounter: the stored key in force differs from the chain's at the same counter.
@@ -421,6 +424,10 @@ const maxPendingChallenges = 1024
 
 // maxChainReadsPerChallenge caps the chain reads one challenge may cause.
 const maxChainReadsPerChallenge = 3
+
+// MaxNeverActiveProviders bounds the providers that have joined and never become active, so joins cannot
+// fill the providers table. A provider that has been active once is not counted.
+const MaxNeverActiveProviders = 256
 
 func (s *Service) BeginJoin(ctx context.Context, request *controlplanev1.BeginJoinRequest) (*controlplanev1.BeginJoinResponse, error) {
 	if request != nil && request.JoinVersion != joinVersion {
@@ -1321,6 +1328,8 @@ func repositoryError(err error) error {
 		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, ErrChainReadStale):
 		return status.Error(codes.Unavailable, err.Error())
+	case errors.Is(err, ErrTooManyNeverActive):
+		return status.Error(codes.ResourceExhausted, err.Error())
 	case errors.Is(err, ErrKeyNotInForce), errors.Is(err, ErrKeyReadStale):
 		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, ErrChallengeNotFound):
