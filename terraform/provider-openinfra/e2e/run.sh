@@ -82,7 +82,21 @@ $zone_line
 TF
 
 cd "$work"
-terraform apply -auto-approve -input=false -no-color
+# The passphrase goes through a file, not a grep argument, so it never shows in
+# the process list. An empty passphrase is refused above.
+printf '%s' "$OPENINFRA_KEYSTORE_PASSPHRASE" > "$work/passphrase"
+
+# The passphrase must be absent from every log the run writes, as well as from the state.
+refuse_if_passphrase_in() {
+  if grep -q -F -f "$work/passphrase" "$1"; then
+    echo "E2E FAIL: the keystore passphrase is in ${1#"$work"/}" >&2
+    exit 1
+  fi
+}
+
+# The apply output is kept in a log, and shown as it runs. pipefail keeps a failed apply a failure.
+terraform apply -auto-approve -input=false -no-color 2>&1 | tee "$work/apply.log"
+refuse_if_passphrase_in "$work/apply.log"
 state_file="$work/terraform.tfstate"
 if [ ! -s "$state_file" ]; then
   echo "E2E FAIL: no state file was written" >&2
@@ -91,13 +105,7 @@ fi
 
 # ADR-062 §7: the state holds no wallet key, passphrase or spec salt. The
 # passphrase is checked by value; the state must not contain it.
-# The passphrase goes through a file, not a grep argument, so it never shows in
-# the process list. An empty passphrase is refused above.
-printf '%s' "$OPENINFRA_KEYSTORE_PASSPHRASE" > "$work/passphrase"
-if grep -q -F -f "$work/passphrase" "$state_file"; then
-  echo "E2E FAIL: the keystore passphrase is in the Terraform state" >&2
-  exit 1
-fi
+refuse_if_passphrase_in "$state_file"
 echo "state check: passphrase not present in state"
 
 # Read back: the lease id must be in state, and a plan right after the apply
@@ -118,6 +126,7 @@ if [ "$plan_code" -ne 0 ]; then
   echo "E2E FAIL: a plan after the apply shows a change (exit $plan_code)" >&2
   exit 1
 fi
+refuse_if_passphrase_in "$work/plan.log"
 echo "plan after apply: no change"
 
 # Optional hook between apply and destroy: a script given the lease id. The suite uses it
@@ -125,5 +134,7 @@ echo "plan after apply: no change"
 if [ -n "${OPENINFRA_E2E_BEFORE_DESTROY:-}" ]; then
   "$OPENINFRA_E2E_BEFORE_DESTROY" "$lease_id" || { echo "E2E FAIL: the wait before destroy failed for lease $lease_id" >&2; exit 1; }
 fi
-terraform destroy -auto-approve -input=false -no-color
+terraform destroy -auto-approve -input=false -no-color 2>&1 | tee "$work/destroy.log"
+refuse_if_passphrase_in "$work/destroy.log"
+echo "canary scan: passphrase absent from plan, apply and destroy logs"
 echo "E2E PASS: create, read-back, no-change plan and destroy of openinfra_workload"
