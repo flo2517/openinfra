@@ -126,13 +126,13 @@ Rules:
 
    - `/home/openinfra/scripts-main`: only the known-key check
      (`scripts/check-no-known-keys.py`) and the files of `deployments/testnet/vm/`, which the
-     image's commit does not have or has in an older version. They come from `<SCRIPTS_COMMIT>`, a
+     image's commit does not have or has in an older version. They come from `9726a3b80f201bfd7a855a43bebbb2b2134cb635`, a
      commit of `main` whose wipe also removes the Agent's folder. The operator writes that hash
      here. Until then, neither the wipe nor the check runs.
 
      ```bash
      git clone https://github.com/flo2517/openinfra /home/openinfra/scripts-main
-     git -C /home/openinfra/scripts-main checkout --detach <SCRIPTS_COMMIT>
+     git -C /home/openinfra/scripts-main checkout --detach 9726a3b80f201bfd7a855a43bebbb2b2134cb635
      cd /home/openinfra/scripts-main/deployments/testnet
      test -f scripts/check-no-known-keys.py && grep -q '^main "\$@"$' vm/rehearsal-wipe.sh && echo 'right scripts'
      ```
@@ -175,11 +175,11 @@ Rules:
    keys as constants, which gives nobody any right, and zeros are ordinary empty fields there.
 3. Create `.env` from `.env.example` (mode 0600), fill in the passwords and
    `OPENINFRA_TESTNET_BOOTNODE=/dns4/bootnode/tcp/30333/ws/p2p/<peer id>`, then start the chain:
-   `docker compose -f docker-compose.yml up -d --no-build --wait`. Go on only when the boot node
+   `docker compose -f docker-compose.yml up -d --no-build --scale faucet=0 --wait`. Go on only when the boot node
    counts its three peers (`system_health`) and the finalized head moves
    (`chain_getFinalizedHead`, twice, a minute apart).
 4. Start the Control Plane layer:
-   `docker compose -f docker-compose.yml -f control-plane.yml up -d --no-build --wait`.
+   `docker compose -f docker-compose.yml -f control-plane.yml up -d --no-build --scale faucet=0 --wait`.
    PostgreSQL, Redis and IPFS are on the `data` network only, and the Control Plane is
    the only container that joins it.
 5. Check: the two commands of section 1, point 4; `docker network inspect` shows
