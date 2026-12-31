@@ -14618,6 +14618,7 @@ mod tests {
     }
 
     /// The real script, with a `nc` and an `ip` that answer what each case would.
+    /// As BusyBox's, this `nc` keeps a refusal to itself unless `-v` is there twice.
     #[test]
     fn the_probe_tells_a_host_that_answers_from_a_silent_one() {
         let unreachable = "nc: x: Host is unreachable";
@@ -14640,7 +14641,8 @@ mod tests {
         ] {
             let script = format!(
                 "ip() {{ echo 'default via 10.0.0.1 dev eth0'; }}; \
-                 nc() {{ case \"$4\" in 10.0.0.1) echo '{host}' ;; *) echo '{beyond}' ;; esac; }}; {}",
+                 nc() {{ case \"$5\" in 10.0.0.1) said='{host}' ;; *) said='{beyond}' ;; esac; \
+                 case \"$2 $said\" in '-v '*|*' open'|*timed*|*unreachable*) echo \"$said\" ;; esac; }}; {}",
                 isolation::probe_script()
             );
             let status = std::process::Command::new("sh")
@@ -22610,7 +22612,7 @@ mod tests {
     /// whether the host refused, timed out or was unreachable. It changes neither the probe nor the proof rule.
     fn gateway_answer(probe_image: &str) -> String {
         let script = format!(
-            "gw=$(ip route | awk '/^default/{{print $3; exit}}'); nc -v -w 3 \"$gw\" {} </dev/null 2>&1; echo \"exit=$?\"",
+            "gw=$(ip route | awk '/^default/{{print $3; exit}}'); nc -v -v -w 3 \"$gw\" {} </dev/null 2>&1; echo \"exit=$?\"",
             isolation::PROBE_PORT
         );
         let out = docker_cli(&[

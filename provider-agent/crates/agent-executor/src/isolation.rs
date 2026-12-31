@@ -300,11 +300,12 @@ pub const POLICY_GONE_EXIT: i64 = 4;
 /// What the probe container runs. Exit 0 means both chains refused it the way
 /// this policy does: an open port, a closed one ("refused"), a silent drop by
 /// some other firewall or a missing route ("network is unreachable") all fail.
+/// `-v` is there twice: BusyBox's `nc` prints nothing for a refused connection when it is there once.
 pub fn probe_script() -> String {
     format!(
         "gw=$(ip route | awk '/^default/{{print $3; exit}}'); [ -n \"$gw\" ] || exit 3; \
          for t in \"$gw\" {FORWARD_CANARY}; do \
-         case \"$(nc -v -w 3 \"$t\" {PROBE_PORT} </dev/null 2>&1)\" in \
+         case \"$(nc -v -v -w 3 \"$t\" {PROBE_PORT} </dev/null 2>&1)\" in \
          *'No route to host'*|*'Host is unreachable'*) ;; \
          *'Connection refused'*|*' open'*) [ \"$t\" != \"$gw\" ] || exit {POLICY_GONE_EXIT}; exit 1 ;; \
          *) exit 1 ;; esac; done"
