@@ -4129,7 +4129,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
 async fn handle_join(dev: bool) -> Result<()> {
     let mut failed = None;
     // ADR-064 Amendment 2: each Portal is joined on its own and issues its own certificate.
-    for portal in load_config()?.control_plane.contacted_portals() {
+    for portal in load_trusted_config()?.control_plane.contacted_portals() {
         if let Some(account) = portal {
             println!("Joining the Portal of account {}", hex::encode(account));
         }
@@ -5267,7 +5267,7 @@ async fn handle_replica_certificate(
     not_after: u64,
     out: &std::path::Path,
 ) -> Result<()> {
-    let config = load_config()?;
+    let config = load_trusted_config()?;
     let genesis = parse_hex32("--genesis-hex", genesis_hex)?;
     let account = parse_hex32("--account-hex", account_hex)?;
     let node_key = parse_hex32("--node-key-hex", node_key_hex)?;
@@ -5338,7 +5338,12 @@ async fn handle_provider_key_statement(
 }
 
 async fn handle_heartbeat(dev: bool) -> Result<()> {
-    let config = load_config()?;
+    // It signs, so it reads config.yaml as `start` does.
+    let config = if dev {
+        load_config()?
+    } else {
+        load_trusted_config()?
+    };
     let state = LocalState::open(&config.executor.state_path)?;
     // A one-shot `heartbeat` CLI invocation has no running mTLS server to
     // update, so this allowlist handle is discarded after the call; it
