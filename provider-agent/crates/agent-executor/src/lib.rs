@@ -14046,7 +14046,13 @@ mod tests {
                 (engine.clone(), "create_container", 3),
                 // The probe, and `start`. The image user lookup creates two containers that are
                 // never started (network none, nothing of the image runs), so it adds creates only.
-                (engine, "start_container", 2),
+                (engine.clone(), "start_container", 2),
+                // `give_volume_to_owner`: one helper that runs `chown` on a volume the Agent has just
+                // created and that no container has, with no network and CAP_CHOWN only. It is created
+                // twice only when the helper image is missing and must be pulled first. The helper is
+                // started once. Security reviews this path (ADR-034 owner change).
+                (engine.clone(), "create_container", 2),
+                (engine, "start_container", 1),
             ]
         );
     }
