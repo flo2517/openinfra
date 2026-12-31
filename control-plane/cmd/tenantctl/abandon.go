@@ -32,11 +32,12 @@ import (
 const approxBlockSeconds = 3
 
 type leaseAbandonRequest struct {
-	wallet  string
-	chain   string
-	lease   uint64
-	yes     bool
-	genesis genesisOptions
+	wallet   string
+	chain    string
+	trustRPC bool
+	lease    uint64
+	yes      bool
+	genesis  genesisOptions
 	// databaseDir, when set, names the managed database of the lease: its deposit is reported.
 	databaseDir string
 }
@@ -57,6 +58,7 @@ func parseLeaseAbandon(args []string, stderr io.Writer) (leaseAbandonRequest, er
 	var lease string
 	fs.StringVar(&req.wallet, "wallet", "", "tenant wallet seed (the consumer)")
 	fs.StringVar(&req.chain, "chain", "", "chain RPC endpoint")
+	fs.BoolVar(&req.trustRPC, "trust-rpc", false, "accept a non-loopback --chain endpoint (ADR-062 §4 Stage A; prints a warning on every run)")
 	fs.StringVar(&req.databaseDir, "database-dir", "", "the database directory of the lease, if it is a managed database: its deposit is reported")
 	fs.StringVar(&lease, "lease", "", "lease id (u64)")
 	fs.BoolVar(&req.yes, "yes", false, "sign without asking for confirmation (scripts)")
@@ -124,6 +126,9 @@ func approxWait(blocks uint64) string {
 }
 
 func runLeaseAbandon(ctx context.Context, req leaseAbandonRequest, stdin io.Reader, stdout io.Writer) error {
+	if err := checkChainFlag(req.chain, req.trustRPC); err != nil {
+		return err
+	}
 	if err := checkDatabaseDirOfLease(req.databaseDir, req.lease); err != nil {
 		return err
 	}

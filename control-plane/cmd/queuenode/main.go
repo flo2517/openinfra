@@ -315,7 +315,12 @@ func run(args []string, out io.Writer, stop <-chan struct{}) error {
 		rl.markLoadedAt(certStart)
 		go certReloadLoop(rl, certReloadEvery, stop)
 	}
-	<-stop
+	select {
+	case <-stop:
+	case err := <-node.Failed():
+		// The listener failed for good: stop with an error, so a supervisor sees the process end and restarts it.
+		return fmt.Errorf("the node stopped serving: %w", err)
+	}
 	return nil
 }
 

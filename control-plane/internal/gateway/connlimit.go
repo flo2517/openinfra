@@ -14,6 +14,20 @@ const intakeMaxConns = 128
 // intakeListeners is how many intakes one process may serve: the group's and the own-domain one.
 const intakeListeners = 2
 
+// MaxCustomers is how many customers of a list one process may hold, each with its own intake.
+const MaxCustomers = 32
+
+// customerMaxConns bounds the connections one customer's intake holds at once. It is lower than a group's,
+// because every customer's connections count in the one open-file limit of the process.
+const customerMaxConns = 16
+
+// groupReplicas is how many replicas a group may have on the chain (MaxReplicasPerGroup).
+const groupReplicas = 8
+
+// customerRouteConns is the connections one customer's route may open at once in a refresh: each
+// replica's endpoint record read from every mailbox, or one proof of each replica.
+func customerRouteConns(mailboxes int) int { return groupReplicas * (mailboxes + 1) }
+
 // capListener accepts at most cap connections at once. A place is given back when its connection closes.
 type capListener struct {
 	net.Listener

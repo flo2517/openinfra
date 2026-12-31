@@ -122,3 +122,37 @@ func TestALegacyRecordWithoutIDIsNotFoundByID(t *testing.T) {
 		t.Fatalf("a legacy record must not match an id: ok=%v err=%v", ok, err)
 	}
 }
+
+// An explicit salt with a workload id is checked against the records of that id: a salt that is not one of them
+// would be a second order, so the call is refused before paying. A matching salt, or no record, goes on.
+func TestAnExplicitSaltWithAnIDIsCheckedAgainstItsRecords(t *testing.T) {
+	recorded := bytes.Repeat([]byte{7}, tenantclient.SaltLen)
+	other := bytes.Repeat([]byte{9}, tenantclient.SaltLen)
+	wallet := saltTestWallet(t)
+	var out bytes.Buffer
+
+	// No record of the id beside the wallet: the explicit salt is used.
+	got, err := resolveSubmitSalt(other, nil, [32]byte{}, saltTestWorkload, true, wallet, false, &out)
+	if err != nil || !bytes.Equal(got, other) {
+		t.Fatalf("no record: got %x, err %v", got, err)
+	}
+
+	saveSaltTestRecord(t, wallet, recorded, saltTestWorkload)
+
+	// The record's own salt is accepted.
+	got, err = resolveSubmitSalt(recorded, nil, [32]byte{}, saltTestWorkload, true, wallet, false, &out)
+	if err != nil || !bytes.Equal(got, recorded) {
+		t.Fatalf("matching record: got %x, err %v", got, err)
+	}
+
+	// Another salt under the same id is refused, and nothing is paid.
+	if _, err := resolveSubmitSalt(other, nil, [32]byte{}, saltTestWorkload, true, wallet, false, &out); err == nil {
+		t.Fatal("a second salt for a recorded id must be refused before paying")
+	}
+
+	// Without an id the explicit salt is used as given, as before.
+	got, err = resolveSubmitSalt(other, nil, [32]byte{}, "", false, wallet, false, &out)
+	if err != nil || !bytes.Equal(got, other) {
+		t.Fatalf("no id: got %x, err %v", got, err)
+	}
+}

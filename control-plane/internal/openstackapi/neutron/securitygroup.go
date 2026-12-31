@@ -100,6 +100,8 @@ type SecurityGroupRule struct {
 // internal/openstackapi/cinder.ErrNotFound already documents).
 type SecurityGroupRepository interface {
 	CreateSecurityGroup(ctx context.Context, group SecurityGroup) (SecurityGroup, error)
+	// CreateSecurityGroupWithKey is CreateSecurityGroup under an Idempotency-Key (ADR-087).
+	CreateSecurityGroupWithKey(ctx context.Context, group SecurityGroup, key, requestHash string) (SecurityGroup, bool, error)
 	GetSecurityGroup(ctx context.Context, groupID, projectID string) (SecurityGroup, error)
 	ListSecurityGroups(ctx context.Context, projectID string) ([]SecurityGroup, error)
 	// DeleteSecurityGroup returns ErrSecurityGroupInUse if the group is
@@ -114,6 +116,8 @@ type SecurityGroupRepository interface {
 	// CreateRule inserts a new rule. Returns ErrDuplicateRule on an exact
 	// duplicate (migration 000022's dedup index).
 	CreateRule(ctx context.Context, rule SecurityGroupRule) (SecurityGroupRule, error)
+	// CreateRuleWithKey is CreateRule under an Idempotency-Key (ADR-087).
+	CreateRuleWithKey(ctx context.Context, rule SecurityGroupRule, key, requestHash string) (SecurityGroupRule, bool, error)
 	GetRule(ctx context.Context, ruleID, projectID string) (SecurityGroupRule, error)
 	ListRules(ctx context.Context, groupID, projectID string) ([]SecurityGroupRule, error)
 	DeleteRule(ctx context.Context, ruleID, projectID string) error
@@ -177,7 +181,31 @@ func (s *Server) createSecurityGroup(w http.ResponseWriter, r *http.Request) {
 		osauth.WriteError(w, http.StatusBadRequest, "Bad Request", "security_group.description must be at most 2000 characters")
 		return
 	}
-	group, err := s.securityGroups.CreateSecurityGroup(ctx, SecurityGroup{SecurityGroupID: uuid.NewString(), ProjectID: identity, Name: name, Description: body.SecurityGroup.Description})
+	groupKey, groupKeyOK := idempotencyKey(w, r)
+	if !groupKeyOK {
+		return
+	}
+	var group SecurityGroup
+	var err error
+	if groupKey != "" {
+		hash, hashErr := requestHash(struct {
+			Name        string `json:"name"`
+			Description string `json:"description"`
+		}{name, body.SecurityGroup.Description})
+		if hashErr != nil {
+			osauth.WriteError(w, http.StatusServiceUnavailable, "Service Unavailable", "security group creation unavailable")
+			return
+		}
+		group, _, err = s.securityGroups.CreateSecurityGroupWithKey(ctx, SecurityGroup{ProjectID: identity, Name: name, Description: body.SecurityGroup.Description}, groupKey, hash)
+		if writeKeyRefusal(w, err, "security group") {
+			return
+		}
+	} else {
+		group, err = s.securityGroups.CreateSecurityGroup(ctx, SecurityGroup{SecurityGroupID: uuid.NewString(), ProjectID: identity, Name: name, Description: body.SecurityGroup.Description})
+	}
+	if writeCapRefusal(w, err) {
+		return
+	}
 	if err != nil {
 		slog.Error("neutron: security group creation failed", "error", err)
 		osauth.WriteError(w, http.StatusServiceUnavailable, "Service Unavailable", "security group creation unavailable")
@@ -290,13 +318,39 @@ func (s *Server) createSecurityGroupRule(w http.ResponseWriter, r *http.Request)
 		osauth.WriteError(w, http.StatusBadRequest, "Bad Request", validationErr.Error())
 		return
 	}
-	rule.RuleID = uuid.NewString()
+	ruleKey, ruleKeyOK := idempotencyKey(w, r)
+	if !ruleKeyOK {
+		return
+	}
 	rule.SecurityGroupID = group.SecurityGroupID
 	rule.ProjectID = identity
-	created, err := s.securityGroups.CreateRule(ctx, rule)
+	var created SecurityGroupRule
+	if ruleKey != "" {
+		hash, hashErr := requestHash(struct {
+			SecurityGroupID string `json:"security_group_id"`
+			Direction       any    `json:"direction"`
+			Protocol        any    `json:"protocol"`
+			PortRangeMin    any    `json:"port_range_min"`
+			PortRangeMax    any    `json:"port_range_max"`
+			RemoteIPPrefix  any    `json:"remote_ip_prefix"`
+		}{rule.SecurityGroupID, rule.Direction, rule.Protocol, rule.PortRangeMin, rule.PortRangeMax, rule.RemoteIPPrefix})
+		if hashErr != nil {
+			osauth.WriteError(w, http.StatusServiceUnavailable, "Service Unavailable", "security group rule creation unavailable")
+			return
+		}
+		created, _, err = s.securityGroups.CreateRuleWithKey(ctx, rule, ruleKey, hash)
+		if writeKeyRefusal(w, err, "security group rule") {
+			return
+		}
+	} else {
+		rule.RuleID = uuid.NewString()
+		created, err = s.securityGroups.CreateRule(ctx, rule)
+	}
 	switch {
 	case errors.Is(err, ErrDuplicateRule):
 		osauth.WriteError(w, http.StatusConflict, "Conflict", ErrDuplicateRule.Error())
+	case writeCapRefusal(w, err):
+		return
 	case err != nil:
 		slog.Error("neutron: security group rule creation failed", "error", err)
 		osauth.WriteError(w, http.StatusServiceUnavailable, "Service Unavailable", "security group rule creation unavailable")

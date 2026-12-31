@@ -136,3 +136,8 @@ No migration runs, and nothing changes until governance uses it. After the upgra
   `docs/blockchain/chain-authorities.md`). No authority key can be replaced before that.
 - The nodes need the release of this version as well: the command reads the number of the list of voters from
   `grandpa_roundState`, and an operator's node makes its keys through `author_rotateKeysWithOwner`.
+
+## Spec 50: a queue holds a deposit (ADR-073 Amendment 4)
+
+No migration runs. A new queue holds 10 units on its owner's account, and `tenantctl queue remove` gives them back once
+the queue is retired. A queue registered before this version holds nothing, and its removal returns nothing.

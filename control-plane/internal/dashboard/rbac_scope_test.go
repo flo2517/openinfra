@@ -59,6 +59,7 @@ func TestAProjectScopedCredentialDoesNotOpenOperatorRoutes(t *testing.T) {
 	}{
 		"scoped admin on an admin route":        {admin, scopedAdmin},
 		"scoped read-only on a read-only route": {readOnly, scopedReadOnly},
+		"scoped tenant on a tenant route":       {tenant, scopedTenant},
 	} {
 		recorder := httptest.NewRecorder()
 		request := httptest.NewRequest(http.MethodPost, "/x", nil)
@@ -72,13 +73,21 @@ func TestAProjectScopedCredentialDoesNotOpenOperatorRoutes(t *testing.T) {
 		t.Fatalf("a refused scoped credential reached the handler %d times", called)
 	}
 
-	// Scoped credentials still work on tenant routes, and an unscoped admin still opens admin routes.
+	// A scoped credential is refused on tenant routes too, and an unscoped tenant and an unscoped admin still open them.
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodGet, "/x", nil)
 	request.Header.Set("Authorization", "Bearer "+scopedTenant)
 	tenant(recorder, request)
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("scoped tenant on a tenant route: status = %d, want 403", recorder.Code)
+	}
+	_, tenantKey := issueSessionKeyForUser(t, server, userauth.RoleTenant)
+	recorder = httptest.NewRecorder()
+	request = httptest.NewRequest(http.MethodGet, "/x", nil)
+	request.Header.Set("Authorization", "Bearer "+tenantKey)
+	tenant(recorder, request)
 	if recorder.Code != http.StatusOK {
-		t.Fatalf("scoped tenant on a tenant route: status = %d, want 200", recorder.Code)
+		t.Fatalf("unscoped tenant on a tenant route: status = %d, want 200", recorder.Code)
 	}
 	_, adminKey := issueSessionKeyForUser(t, server, userauth.RoleOperatorAdmin)
 	recorder = httptest.NewRecorder()

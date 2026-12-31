@@ -203,6 +203,28 @@ pub fn ruleset_with_legacy_vm_chain(
     )
 }
 
+/// The rule that keeps the workloads of the shared bridge apart whatever the host's bridge settings: the chains
+/// of [`ruleset`] see traffic inside one bridge only while the kernel hands bridged packets to them. It is a
+/// script of its own, since a kernel that cannot match a bridge's name refuses the whole script that asks for it.
+/// It comes after those chains, which answer "unreachable" where they can.
+pub fn shared_bridge_script() -> String {
+    format!(
+        "table bridge {TABLE_NAME}\ndelete table bridge {TABLE_NAME}\ntable bridge {TABLE_NAME} {{\n  \
+         chain forward {{\n    type filter hook forward priority 10; policy accept;\n    \
+         meta ibrname \"{BRIDGE_NAME}\" meta obrname \"{BRIDGE_NAME}\" drop\n  }}\n}}\n"
+    )
+}
+
+/// The same policy, whose first canary is dropped in silence: it protects as before, and the Agent's probe no
+/// longer confirms it, so no workload starts. For a host that does not keep neighbours apart.
+pub fn unconfirmed(ruleset: &str) -> String {
+    ruleset.replacen(
+        &format!("ip daddr {FORWARD_CANARY} reject with icmpx admin-prohibited"),
+        &format!("ip daddr {FORWARD_CANARY} drop"),
+        1,
+    )
+}
+
 /// The prefix of the table that holds one Agent's VM rule. Each table is named by its range, so
 /// two Agents of different ranges on one host keep separate rules.
 pub const VM_TABLE_PREFIX: &str = "openinfra_vm_";
@@ -367,6 +389,127 @@ mod tests {
         assert!(at("ip daddr 192.0.2.1 reject") < at("ip daddr 192.168.1.20/32 accept"));
         assert!(at("ip daddr 192.168.1.20/32 accept") < at("ip daddr { "));
         assert!(script.contains("ip6 daddr fd00:1::/64 accept"));
+    }
+
+    /// Real packets, in a network namespace of its own that has no Docker rule at all: a "host" with the
+    /// shared bridge, two workloads on it, and a second machine with a private and a public address.
+    /// Needs root, `unshare`, `ip`, `nft` and `python3`. Without them it says why and returns;
+    /// `OPENINFRA_REQUIRE_NETNS_TESTS=1` turns that skip into a failure.
+    #[test]
+    fn the_policy_alone_keeps_workloads_apart_and_off_the_host() {
+        const SCRIPT: &str = r#"
+set -e
+mount -t sysfs sysfs /sys
+ip link set lo up
+ip link add oinfra0 type bridge
+ip addr add 172.30.0.1/24 dev oinfra0
+ip link set oinfra0 up
+pids=
+trap 'kill $pids 2>/dev/null' EXIT
+machine() {
+  unshare --net sleep 60 & pid=$!
+  pids="$pids $pid"
+  while [ "$(readlink /proc/$pid/ns/net)" = "$(readlink /proc/self/ns/net)" ]; do sleep 0.05; done
+}
+serve() { nsenter -t "$1" -n python3 -m http.server 8080 --bind 0.0.0.0 >/dev/null 2>&1 & pids="$pids $!"; }
+for n in 2 3; do
+  machine
+  ip link add veth$n type veth peer name eth0 netns $pid
+  ip link set veth$n master oinfra0 up
+  nsenter -t $pid -n sh -ec "ip addr add 172.30.0.$n/24 dev eth0; ip link set eth0 up; ip route add default via 172.30.0.1"
+  eval "workload$n=$pid"
+done
+machine
+ip link add out type veth peer name eth0 netns $pid
+ip addr add 10.9.0.1/24 dev out
+ip link set out up
+nsenter -t $pid -n sh -ec 'ip link set lo up; ip addr add 10.9.0.2/24 dev eth0; ip addr add 8.9.9.9/32 dev lo
+  ip link set eth0 up; ip route add default via 10.9.0.1'
+ip route add 8.9.9.9/32 via 10.9.0.2
+echo 1 > /proc/sys/net/ipv4/ip_forward
+serve $pid
+serve $workload3
+python3 -m http.server 8080 --bind 0.0.0.0 >/dev/null 2>&1 & pids="$pids $!"
+look() {
+  nsenter -t $workload2 -n python3 - "$1" <<'PY'
+import socket, sys, time
+found = []
+targets = (("neighbour", "172.30.0.3"), ("host", "172.30.0.1"), ("private", "10.9.0.2"), ("public", "8.9.9.9"))
+def answers(address):
+    try:
+        socket.create_connection((address, 8080), 1).close()
+        return True
+    except OSError:
+        return False
+if sys.argv[1] == "none":
+    # The baseline is taken only once every server answers: a server that starts late is not a missing target.
+    for name, address in targets:
+        end = time.time() + 30
+        while not answers(address) and time.time() < end:
+            time.sleep(0.1)
+        if not answers(address):
+            print(f"{name} did not answer on {address}:8080 within 30 s", file=sys.stderr)
+for name, address in targets:
+    for _ in range(20 if sys.argv[1] == "none" else 1):
+        try:
+            socket.create_connection((address, 8080), 1).close()
+            found.append(name)
+            break
+        except OSError:
+            time.sleep(0.1)
+print(sys.argv[1], *found)
+PY
+}
+look none
+nft -f "$POLICY"
+# As Docker sets it for a bridge whose containers are kept apart.
+echo 1 > /proc/sys/net/bridge/bridge-nf-call-iptables
+look on
+# The neighbours stay apart with that setting off too, where the kernel can match a bridge's name.
+echo 0 > /proc/sys/net/bridge/bridge-nf-call-iptables
+if nft -f "$BRIDGE" 2>/dev/null; then look off; else echo "off: not supported"; fi
+nft -f "$UNCONFIRMED"
+nft list table inet openinfra_isolation | grep -c 'ip daddr 192.0.2.1 drop'
+"#;
+        let policy = tempfile::NamedTempFile::new().expect("file");
+        std::fs::write(policy.path(), ruleset(&[], &[])).expect("write");
+        let bridge = tempfile::NamedTempFile::new().expect("file");
+        std::fs::write(bridge.path(), shared_bridge_script()).expect("write");
+        let silent = tempfile::NamedTempFile::new().expect("file");
+        std::fs::write(silent.path(), unconfirmed(&ruleset(&[], &[]))).expect("write");
+        let output = std::process::Command::new("unshare")
+            .args(["--mount", "--net", "bash", "-c", SCRIPT])
+            .env("POLICY", policy.path())
+            .env("BRIDGE", bridge.path())
+            .env("UNCONFIRMED", silent.path())
+            .output();
+        let (seen, errors) = match &output {
+            Ok(output) => (
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            ),
+            Err(error) => (String::new(), error.to_string()),
+        };
+        // The first line, with no policy, shows that every target answers.
+        if !seen.starts_with("none neighbour host private public\n") {
+            assert!(
+                std::env::var_os("OPENINFRA_REQUIRE_NETNS_TESTS").is_none(),
+                "this test must run here: {seen}{errors}"
+            );
+            eprintln!("skipped: no namespace of its own for the test: {errors}");
+            return;
+        }
+        let off = if seen.contains("off: not supported") {
+            eprintln!("this kernel cannot match a bridge's name: the setting alone keeps neighbours apart");
+            "off: not supported"
+        } else {
+            "off public"
+        };
+        assert_eq!(
+            seen,
+            format!("none neighbour host private public\non public\n{off}\n1\n"),
+            "{errors}"
+        );
     }
 
     #[test]

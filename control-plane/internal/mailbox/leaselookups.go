@@ -57,9 +57,10 @@ func (s *Server) ConfigureUnprovenPutLimit(perMinute int) error {
 	return nil
 }
 
-// provePut counts the PUT against its source's PUTs without a valid signature, before the chain is read
-// for it. The caller reads the lease with ctx, and calls proven once the signature verifies: the PUT then
-// counts no more, and its source is known. When the source has none left, provePut answers 429 and ok is false.
+// provePut counts the request against its source's requests without a valid signature, before the chain is
+// read for it (the PUTs of the envelopes, layers, ingress and return routes, and the peer-record PUTs and GETs).
+// The caller reads with ctx, and calls proven once the signature verifies: the request then counts no more,
+// and its source is known. When the source has none left, provePut answers 429 and ok is false.
 func (s *Server) provePut(w http.ResponseWriter, r *http.Request, leaseID uint64) (ctx context.Context, proven func(), ok bool) {
 	source := sourceOf(r)
 	giveBack, ok := s.unproven.take(source)

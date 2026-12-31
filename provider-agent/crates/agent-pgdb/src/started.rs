@@ -165,6 +165,16 @@ impl ContainerEngine for GuardedEngine {
         self.inner.counters(container_id).await
     }
 
+    async fn rate_limit_applied(
+        &self,
+        container_id: &str,
+        egress_mbps: i32,
+    ) -> Result<bool, ExecutorError> {
+        self.inner
+            .rate_limit_applied(container_id, egress_mbps)
+            .await
+    }
+
     async fn rate_limit(&self, container_id: &str, egress_mbps: i32) -> Result<(), ExecutorError> {
         self.inner.rate_limit(container_id, egress_mbps).await
     }
@@ -311,6 +321,10 @@ mod tests {
         async fn bandwidth(&self, _id: &str) -> Result<WorkloadBandwidth, ExecutorError> {
             Err(ExecutorError::Engine("not used".into()))
         }
+        async fn rate_limit_applied(&self, _id: &str, _mbps: i32) -> Result<bool, ExecutorError> {
+            Ok(true)
+        }
+
         async fn rate_limit(&self, _id: &str, _mbps: i32) -> Result<(), ExecutorError> {
             Ok(())
         }

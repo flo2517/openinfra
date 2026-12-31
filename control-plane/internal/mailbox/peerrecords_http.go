@@ -76,10 +76,6 @@ func (s *Server) EnablePeerRecords(mesh MeshValidator, maxRecipients int) {
 }
 
 func (s *Server) peerRecords(w http.ResponseWriter, r *http.Request) {
-	if s.refused.over(r) {
-		writeError(w, http.StatusTooManyRequests, "mailbox: too many refused signatures from this address; retry in a minute")
-		return
-	}
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, peerRecordsPathBase), "/")
 	ids := make([]uint64, len(parts))
 	for i, part := range parts {
@@ -165,30 +161,34 @@ func (s *Server) putPeerRecord(w http.ResponseWriter, r *http.Request, recipient
 		writeError(w, http.StatusBadRequest, "mailbox: the record does not name the leases of the path")
 		return
 	}
-	head, err := s.mesh.AtHead(r.Context())
-	if err != nil {
-		s.peerChainError(w, sender, err)
-		return
-	}
-	senderLease, ok := s.liveLease(r.Context(), w, head, sender)
+	ctx, proven, ok := s.provePut(w, r, sender)
 	if !ok {
 		return
 	}
-	genesis, err := s.validator.Genesis(r.Context())
+	genesis, err := s.validator.Genesis(ctx)
 	if err != nil {
 		s.peerChainError(w, sender, err)
 		return
 	}
-	signer, err := head.PresentKey(r.Context(), senderLease.Provider)
+	head, err := s.mesh.AtHead(ctx)
+	if err != nil {
+		s.peerChainError(w, sender, err)
+		return
+	}
+	senderLease, ok := s.liveLease(ctx, w, head, sender)
+	if !ok {
+		return
+	}
+	signer, err := head.PresentKey(ctx, senderLease.Provider)
 	if err != nil {
 		s.peerChainError(w, sender, err)
 		return
 	}
 	if !verifyProvider(signer, peerRecordSignedMessage(genesis, record), record.Signature) {
-		s.refused.add(r)
 		writeError(w, http.StatusForbidden, "mailbox: not signed by the sender lease's provider")
 		return
 	}
+	proven()
 	finalized := head.FinalizedBlock()
 	// The sequence is held below the deadline, and the deadline near the head,
 	// so that no record can leave a floor the next ones cannot pass.
@@ -197,14 +197,14 @@ func (s *Server) putPeerRecord(w http.ResponseWriter, r *http.Request, recipient
 		writeError(w, http.StatusUnprocessableEntity, "mailbox: the record's deadline or sequence is out of bounds")
 		return
 	}
-	if _, ok := s.liveLease(r.Context(), w, head, recipient); !ok {
+	if _, ok := s.liveLease(ctx, w, head, recipient); !ok {
 		return
 	}
 	for _, member := range []struct {
 		leaseID uint64
 		key     []byte
 	}{{sender, record.WgPublicKey}, {recipient, record.RecipientWgPublicKey}} {
-		in, err := inNetwork(r.Context(), head, member.leaseID, record, member.key)
+		in, err := inNetwork(ctx, head, member.leaseID, record, member.key)
 		if err != nil {
 			s.peerChainError(w, member.leaseID, err)
 			return
@@ -261,36 +261,39 @@ func (s *Server) getPeerRecords(w http.ResponseWriter, r *http.Request, recipien
 		writeError(w, http.StatusBadRequest, "mailbox: a fetch carries a block number and the provider's signature")
 		return
 	}
-	head, err := s.mesh.AtHead(r.Context())
+	ctx, proven, ok := s.provePut(w, r, recipient)
+	if !ok {
+		return
+	}
+	genesis, err := s.validator.Genesis(ctx)
 	if err != nil {
 		s.peerChainError(w, recipient, err)
 		return
 	}
-	lease, ok := s.liveLease(r.Context(), w, head, recipient)
+	head, err := s.mesh.AtHead(ctx)
+	if err != nil {
+		s.peerChainError(w, recipient, err)
+		return
+	}
+	lease, ok := s.liveLease(ctx, w, head, recipient)
 	if !ok {
 		return
 	}
 	finalized := head.FinalizedBlock()
-	genesis, err := s.validator.Genesis(r.Context())
-	if err != nil {
-		s.peerChainError(w, recipient, err)
-		return
-	}
-	key, err := head.PresentKey(r.Context(), lease.Provider)
+	key, err := head.PresentKey(ctx, lease.Provider)
 	if err != nil {
 		s.peerChainError(w, recipient, err)
 		return
 	}
 	recent := block <= finalized+peerFetchWindowBlocks && block+peerFetchWindowBlocks >= finalized
 	signed := verifyProvider(key, peerRecordFetchMessage(genesis, recipient, block), signature)
-	if !signed {
-		s.refused.add(r)
-	}
 	if !recent || !signed {
 		writeError(w, http.StatusForbidden, "mailbox: not a recent fetch by the lease's provider")
 		return
 	}
-	records, err := s.current(r.Context(), head, recipient)
+	// Only a fetch that is signed and recent counts as proven: a replayed old signature is charged.
+	proven()
+	records, err := s.current(ctx, head, recipient)
 	if err != nil {
 		s.peerChainError(w, recipient, err)
 		return

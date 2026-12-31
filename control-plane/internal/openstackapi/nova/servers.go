@@ -7,11 +7,13 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/openinfra/network/internal/openstackapi/glance"
 	"github.com/openinfra/network/internal/projects"
 	"github.com/openinfra/network/internal/userauth"
@@ -234,21 +236,61 @@ func (s *Server) createServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// An Idempotency-Key (a UUID) makes a repeat of the same create return the server the first call made. Its
+	// request id and workload id are both derived from the owner, the project and the key (a request id is unique
+	// over all owners), so the same key names the same workload here and nothing in another project, and
+	// SubmitWorkload refuses the same key with another order as a conflict. Without a key, every call
+	// is a new server, as before.
+	requestID := uuid.NewString()
+	workloadID := uuid.NewString()
+	keyed, replayed := false, false
+	if key := strings.TrimSpace(r.Header.Get("Idempotency-Key")); key != "" {
+		parsed, err := uuid.Parse(key)
+		if err != nil {
+			writeNovaError(w, http.StatusBadRequest, "badRequest", "Idempotency-Key must be a UUID")
+			return
+		}
+		keyed = true
+		scope := identity.UserID + "/" + projectID + "/" + parsed.String()
+		requestID = uuid.NewSHA1(uuid.NameSpaceURL, []byte("openinfra/openstack-create-server-request/"+scope)).String()
+		workloadID = uuid.NewSHA1(uuid.NameSpaceURL, []byte("openinfra/openstack-create-server/"+scope)).String()
+		// A repeat of a create that already made its server is not a new server: it takes no new quota. The
+		// workload layer compares only the deploy order, so the server's name, flavor and metadata are compared
+		// here: another create with the same key is refused rather than answered with the first server. A workload
+		// with no server record yet is a create that was cut short, or that another call is finishing: this call
+		// finishes it.
+		if _, err := s.store.GetByProject(r.Context(), workloadID, projectID); err == nil {
+			recorded, same, sameErr := s.sameServerCreate(r.Context(), workloadID, name, flavor.ID, body.Server.Metadata)
+			if sameErr != nil {
+				slog.Error("nova: keyed create could not be compared", "workload_id", workloadID, "error", sameErr)
+				writeNovaError(w, http.StatusServiceUnavailable, "computeFault", "server creation unavailable")
+				return
+			}
+			if recorded && !same {
+				writeNovaError(w, http.StatusConflict, "conflictingRequest", keyReusedMessage)
+				return
+			}
+			replayed = true
+		}
+	}
+
 	usage := projects.Usage{
 		CPUMillicores: workloadapi.CPUCoresToMillicores(float32(flavor.VCPUs)),
 		RAMMB:         flavor.RAMMB,
 		StorageGB:     flavor.DiskGB,
 		Workloads:     1,
 	}
-	if err := projects.CheckQuota(r.Context(), s.projects, projectID, usage); err != nil {
-		if errors.Is(err, projects.ErrQuotaExceeded) {
-			dimension, requested, limit, _ := projects.QuotaErrorDetail(err)
-			writeNovaError(w, http.StatusForbidden, "forbidden", quotaExceededMessage(dimension, requested, limit))
+	if !replayed {
+		if err := projects.CheckQuota(r.Context(), s.projects, projectID, usage); err != nil {
+			if errors.Is(err, projects.ErrQuotaExceeded) {
+				dimension, requested, limit, _ := projects.QuotaErrorDetail(err)
+				writeNovaError(w, http.StatusForbidden, "forbidden", quotaExceededMessage(dimension, requested, limit))
+				return
+			}
+			slog.Error("nova: quota check failed", "project_id", projectID, "error", err)
+			writeNovaError(w, http.StatusServiceUnavailable, "computeFault", "quota check unavailable")
 			return
 		}
-		slog.Error("nova: quota check failed", "project_id", projectID, "error", err)
-		writeNovaError(w, http.StatusServiceUnavailable, "computeFault", "quota check unavailable")
-		return
 	}
 
 	pinnedImage, ok := s.resolveImageRef(w, r, imageRef, projectID)
@@ -257,10 +299,10 @@ func (s *Server) createServer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	request := &controlplanev1.SubmitWorkloadRequest{
-		RequestId: uuid.NewString(),
+		RequestId: requestID,
 		Image:     pinnedImage,
 		Definition: &sharedv1.WorkloadDefinition{
-			WorkloadId: uuid.NewString(),
+			WorkloadId: workloadID,
 			// COMPUTE_INTENSIVE: the same arbitrary-but-valid placeholder
 			// internal/dashboard's submitMyWorkload already uses -- Nova's
 			// wire protocol has no workload-profile concept for this
@@ -297,6 +339,20 @@ func (s *Server) createServer(w http.ResponseWriter, r *http.Request) {
 		VALUES ($1,$2,$3,$4) ON CONFLICT (workload_id) DO NOTHING`,
 		response.WorkloadId, name, flavor.ID, metadataJSON); insertErr != nil {
 		slog.Error("nova: server metadata could not be recorded", "workload_id", response.WorkloadId, "error", insertErr)
+	}
+	if keyed {
+		// Two different creates sent at once with one key can both pass the check above. The record that was
+		// written first is the server; the other call is refused. With no record, the client repeats the call.
+		recorded, same, sameErr := s.sameServerCreate(r.Context(), response.WorkloadId, name, flavor.ID, body.Server.Metadata)
+		if sameErr != nil || !recorded {
+			slog.Error("nova: keyed create could not be compared", "workload_id", response.WorkloadId, "error", sameErr)
+			writeNovaError(w, http.StatusServiceUnavailable, "computeFault", "server creation could not be confirmed; repeat it with the same Idempotency-Key")
+			return
+		}
+		if !same {
+			writeNovaError(w, http.StatusConflict, "conflictingRequest", keyReusedMessage)
+			return
+		}
 	}
 
 	writeJSON(w, http.StatusAccepted, map[string]any{"server": map[string]any{
@@ -450,4 +506,30 @@ func (s *Server) serverMetadata(w http.ResponseWriter, r *http.Request) {
 		metadata = meta.Metadata
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"metadata": metadata})
+}
+
+// keyReusedMessage is the refusal of an Idempotency-Key that already named another create.
+const keyReusedMessage = "Idempotency-Key was already used for another server create; send a new key for a changed request"
+
+// sameServerCreate reports whether a server is recorded for workloadID, and whether it has this create's name,
+// flavor and metadata.
+func (s *Server) sameServerCreate(ctx context.Context, workloadID, name, flavorID string, metadata map[string]string) (recorded, same bool, err error) {
+	var storedName, storedFlavor string
+	var storedMetadata []byte
+	err = s.pool.QueryRow(ctx, `SELECT name, flavor_id, metadata FROM nova_server_metadata WHERE workload_id = $1`, workloadID).
+		Scan(&storedName, &storedFlavor, &storedMetadata)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	var stored map[string]string
+	if err := json.Unmarshal(storedMetadata, &stored); err != nil {
+		return false, false, err
+	}
+	if metadata == nil {
+		metadata = map[string]string{}
+	}
+	return true, storedName == name && storedFlavor == flavorID && reflect.DeepEqual(stored, metadata), nil
 }

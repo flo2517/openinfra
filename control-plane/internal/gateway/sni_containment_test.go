@@ -100,4 +100,13 @@ func TestTheListenerRefusesAnOpenFileLimitBelowItsConnections(t *testing.T) {
 	if err := checkOpenFiles(need-1, cfg); !errors.Is(err, ErrOpenFileLimit) {
 		t.Fatalf("a limit of %d: got %v, want ErrOpenFileLimit", need-1, err)
 	}
+	// The customers' intakes and routes count too, each intake with its listener.
+	cfg.CustomerIntakes, cfg.Mailboxes = MaxCustomers, 3
+	more := need + MaxCustomers*(customerMaxConns+1+8*(3+1))
+	if err := checkOpenFiles(more, cfg); err != nil {
+		t.Fatalf("a limit of %d holds the customers' intakes too: %v", more, err)
+	}
+	if err := checkOpenFiles(more-1, cfg); !errors.Is(err, ErrOpenFileLimit) {
+		t.Fatalf("a limit of %d: got %v, want ErrOpenFileLimit", more-1, err)
+	}
 }

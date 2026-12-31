@@ -115,6 +115,22 @@ func mergeForTest(listings []tenantlogs.NodeListing) tenantlogs.Union {
 	return tenantlogs.Merge(listings)
 }
 
+// A node that did not answer the listing says why: the reason is kept, not only the node's name.
+func TestAnUnansweredNodeKeepsItsReason(t *testing.T) {
+	lister := fakeLister{names: map[string][]string{"a:1": nil}}
+	nodes := []tenantobjects.NodeAddress{node("a:1"), node("c:1")}
+	_, unanswered, reasons, err := listLeaseCopiesWithReasons(context.Background(), lister, nodes, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unanswered) != 1 || unanswered[0] != "c:1" {
+		t.Fatalf("unanswered = %v, want [c:1]", unanswered)
+	}
+	if !strings.Contains(reasons["c:1"], "no answer") {
+		t.Fatalf("the reason for c:1 is %q, want the node's own error", reasons["c:1"])
+	}
+}
+
 // With no name listed, the read exits 6 only when it cannot rule out a copy: no node answered, or at least the
 // write quorum did not. Fewer silent nodes than the quorum cannot hide a name that has a quorum of copies.
 func TestZeroNamesExitsSixOnlyWhenACopyCannotBeRuledOut(t *testing.T) {

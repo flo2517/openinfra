@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 
+	"github.com/openinfra/network/internal/blockchainbridge"
 	"golang.org/x/crypto/blake2b"
 )
 
@@ -17,6 +18,7 @@ const (
 	QueueRegisterCallIndex         = 0
 	QueueUpdateCommitmentCallIndex = 1
 	QueueRetireCallIndex           = 2
+	QueueRemoveCallIndex           = 3
 )
 
 // EncodeQueueRegisterCall encodes register(queue_id_hash, commitment): pallet
@@ -50,6 +52,58 @@ func EncodeQueueUpdateCommitmentCall(queueIDHash, commitment [32]byte) []byte {
 // the caller checks the Queues entry on the finalized head.
 func (c *Client) UpdateQueueCommitment(ctx context.Context, queueIDHash, commitment [32]byte) (string, error) {
 	return c.submitQueueCall(ctx, EncodeQueueUpdateCommitmentCall(queueIDHash, commitment), "update the queue commitment")
+}
+
+// EncodeQueueRetireCall encodes retire(queue_id_hash).
+func EncodeQueueRetireCall(queueIDHash [32]byte) []byte {
+	return append([]byte{QueueRegistryPalletIndex, QueueRetireCallIndex}, queueIDHash[:]...)
+}
+
+// RetireQueue signs and submits retire as the owner. The queue takes nothing any more, for good.
+func (c *Client) RetireQueue(ctx context.Context, queueIDHash [32]byte) (string, error) {
+	return c.submitQueueCall(ctx, EncodeQueueRetireCall(queueIDHash), "retire the queue")
+}
+
+// EncodeQueueRemoveCall encodes remove(queue_id_hash).
+func EncodeQueueRemoveCall(queueIDHash [32]byte) []byte {
+	return append([]byte{QueueRegistryPalletIndex, QueueRemoveCallIndex}, queueIDHash[:]...)
+}
+
+// RemoveQueue signs and submits remove as the owner of a retired queue: the record goes, and what was held for it
+// comes back (ADR-073 Amendment 4).
+func (c *Client) RemoveQueue(ctx context.Context, queueIDHash [32]byte) (string, error) {
+	return c.submitQueueCall(ctx, EncodeQueueRemoveCall(queueIDHash), "remove the queue")
+}
+
+// QueueDeposit is what the chain holds for a new queue, from its own constants.
+func (c *Client) QueueDeposit(ctx context.Context) (uint64, error) {
+	deposit, err := c.rpc.IntegerConstant(ctx, "QueueRegistry", "QueueDeposit")
+	if err != nil {
+		return 0, fmt.Errorf("read the deposit of a queue: %w", err)
+	}
+	return deposit, nil
+}
+
+// QueueDepositHeld is what the finalized chain holds for this account's queue: zero for one registered before there
+// were deposits.
+func (c *Client) QueueDepositHeld(ctx context.Context, queueIDHash [32]byte) (uint64, error) {
+	head, err := c.rpc.FinalizedHead(ctx)
+	if err != nil {
+		return 0, err
+	}
+	account := c.Account()
+	key := blockchainbridge.DoubleMapStorageKey("QueueRegistry", "QueueDeposits", account[:], queueIDHash[:])
+	value, found, err := c.rpc.Storage(ctx, key, head)
+	if err != nil {
+		return 0, fmt.Errorf("read the queue's deposit: %w", err)
+	}
+	if !found {
+		return 0, nil
+	}
+	if len(value) != 8 {
+		return 0, fmt.Errorf("the queue's deposit is %d bytes, want 8", len(value))
+	}
+	return binary.LittleEndian.Uint64(value), nil
 }
 
 // submitQueueCall signs a pallet-queue-registry call as this account and submits it.

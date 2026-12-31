@@ -45,6 +45,7 @@ import (
 type escrowFundRequest struct {
 	wallet      string
 	chain       string
+	trustRPC    bool
 	lease       uint64
 	provider    [32]byte
 	maxCharge   uint64
@@ -74,11 +75,11 @@ func runEscrow(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		}
 		return runEscrowRefund(context.Background(), req, stdin, stdout)
 	case "status":
-		chain, lease, err := parseEscrowStatus(args[1:], stderr)
+		chain, lease, trust, err := parseEscrowStatus(args[1:], stderr)
 		if err != nil {
 			return err
 		}
-		return runEscrowStatus(context.Background(), chain, lease, stdout)
+		return runEscrowStatus(context.Background(), chain, lease, trust, stdout)
 	default:
 		return fmt.Errorf("unknown escrow command %q (want fund or status)", args[0])
 	}
@@ -92,6 +93,7 @@ func parseEscrowFund(args []string, stderr io.Writer) (escrowFundRequest, error)
 	var limitCPU, limitRAM, limitStorage, limitNetwork string
 	fs.StringVar(&req.wallet, "wallet", "", "tenant wallet seed (the payer)")
 	fs.StringVar(&req.chain, "chain", "", "chain RPC endpoint")
+	fs.BoolVar(&req.trustRPC, "trust-rpc", false, "accept a non-loopback --chain endpoint (ADR-062 §4 Stage A; prints a warning on every run)")
 	fs.StringVar(&lease, "lease", "", "lease id (u64)")
 	fs.StringVar(&provider, "provider", "", "provider account, 64 hex characters (the lease's provider)")
 	fs.StringVar(&maxCharge, "max-charge", "", "most the escrow may pay out, in chain units (u64)")
@@ -174,23 +176,25 @@ func parseEscrowFund(args []string, stderr io.Writer) (escrowFundRequest, error)
 	return req, nil
 }
 
-func parseEscrowStatus(args []string, stderr io.Writer) (string, uint64, error) {
+func parseEscrowStatus(args []string, stderr io.Writer) (string, uint64, bool, error) {
 	fs := flag.NewFlagSet("escrow status", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var chain, lease string
+	var trustRPC bool
 	fs.StringVar(&chain, "chain", "", "chain RPC endpoint")
 	fs.StringVar(&lease, "lease", "", "lease id (u64)")
+	fs.BoolVar(&trustRPC, "trust-rpc", false, "accept a non-loopback --chain endpoint (ADR-062 §4 Stage A; prints a warning on every run)")
 	if err := fs.Parse(args); err != nil {
-		return "", 0, err
+		return "", 0, false, err
 	}
 	if chain == "" || lease == "" {
-		return "", 0, errors.New("escrow status: --chain and --lease are required")
+		return "", 0, false, errors.New("escrow status: --chain and --lease are required")
 	}
 	id, err := strconv.ParseUint(lease, 10, 64)
 	if err != nil {
-		return "", 0, fmt.Errorf("--lease %q is not a u64", lease)
+		return "", 0, false, fmt.Errorf("--lease %q is not a u64", lease)
 	}
-	return chain, id, nil
+	return chain, id, trustRPC, nil
 }
 
 // leaseStateName names pallet-lease's LeaseState variants, in declaration order.
@@ -255,6 +259,9 @@ func confirmEscrowFund(stdin io.Reader, stdout io.Writer) (bool, error) {
 }
 
 func runEscrowFund(ctx context.Context, req escrowFundRequest, stdin io.Reader, stdout io.Writer) error {
+	if err := checkChainFlag(req.chain, req.trustRPC); err != nil {
+		return err
+	}
 	seed, err := loadWalletSeed(req.wallet)
 	if err != nil {
 		return fmt.Errorf("load wallet: %w", err)
@@ -373,7 +380,10 @@ func runEscrowFund(ctx context.Context, req escrowFundRequest, stdin io.Reader, 
 	}
 }
 
-func runEscrowStatus(ctx context.Context, chain string, lease uint64, stdout io.Writer) error {
+func runEscrowStatus(ctx context.Context, chain string, lease uint64, trustRPC bool, stdout io.Writer) error {
+	if err := checkChainFlag(chain, trustRPC); err != nil {
+		return err
+	}
 	rpc, err := blockchainbridge.NewRPCClient(chain, &http.Client{Timeout: 30 * time.Second})
 	if err != nil {
 		return err

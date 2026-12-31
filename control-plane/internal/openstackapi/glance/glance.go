@@ -24,6 +24,8 @@ package glance
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -34,6 +36,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/openinfra/network/internal/openstackapi/createkey"
 	"github.com/openinfra/network/internal/openstackapi/osauth"
 )
 
@@ -93,6 +96,8 @@ type Repository interface {
 	// internal/projects.CreateProject precedent) and returning the
 	// row's assigned CreatedAt/UpdatedAt.
 	CreateImage(ctx context.Context, image Image) (Image, error)
+	// CreateImageWithKey is CreateImage under an Idempotency-Key (ADR-087): see PostgresRepository.CreateImageWithKey.
+	CreateImageWithKey(ctx context.Context, image Image, key, requestHash string) (Image, bool, error)
 	// GetImage returns ErrNotFound unless imageID names a row this
 	// projectID may see: its own (any visibility) or another project's
 	// public one.
@@ -239,14 +244,39 @@ func (s *Server) createImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	image, err := s.repository.CreateImage(ctx, Image{
+	want := Image{
 		ProjectID:    *identity.ProjectID,
 		Name:         name,
 		SourceRef:    sourceRef,
 		DigestSHA256: request.OSHashValue,
 		SizeBytes:    request.Size,
 		Visibility:   visibility,
-	})
+	}
+	var image Image
+	var err error
+	if key := strings.TrimSpace(r.Header.Get("Idempotency-Key")); key != "" {
+		parsed, parseErr := uuid.Parse(key)
+		if parseErr != nil {
+			osauth.WriteError(w, http.StatusBadRequest, "Bad Request", "Idempotency-Key must be a UUID")
+			return
+		}
+		requestHash, hashErr := createRequestHash(want)
+		if hashErr != nil {
+			osauth.WriteError(w, http.StatusServiceUnavailable, "Service Unavailable", "image creation unavailable")
+			return
+		}
+		image, _, err = s.repository.CreateImageWithKey(ctx, want, parsed.String(), requestHash)
+		if errors.Is(err, createkey.ErrConflict) {
+			osauth.WriteError(w, http.StatusConflict, "Conflict", "Idempotency-Key was already used for another image; send a new key for a changed request")
+			return
+		}
+		if errors.Is(err, createkey.ErrSpent) {
+			osauth.WriteError(w, http.StatusConflict, "Conflict", "the image made with this Idempotency-Key was deleted; send a new key for a new one")
+			return
+		}
+	} else {
+		image, err = s.repository.CreateImage(ctx, want)
+	}
 	if err != nil {
 		slog.Error("glance: image creation failed", "error", err)
 		s.audit(ctx, identity.UserID, "openstack.image.create", "image", "", "error")
@@ -342,4 +372,18 @@ func (s *Server) deleteImage(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(ctx, identity.UserID, "openstack.image.delete", "image", imageID, "success")
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// createRequestHash is the hash a keyed create compares: the image's own fields, in a fixed order. Two requests with
+// the same key are the same request when this hash is the same.
+func createRequestHash(image Image) (string, error) {
+	encoded, err := json.Marshal(struct {
+		Name, SourceRef, DigestSHA256, Visibility string
+		SizeBytes                                 *int64
+	}{image.Name, image.SourceRef, image.DigestSHA256, image.Visibility, image.SizeBytes})
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:]), nil
 }

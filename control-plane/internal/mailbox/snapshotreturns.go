@@ -478,12 +478,21 @@ func (s *Server) putSnapshotReturn(w http.ResponseWriter, r *http.Request, rest 
 		writeError(w, http.StatusBadRequest, "mailbox: the record names another lease than the path")
 		return
 	}
-	head, err := s.returns.mesh.AtHead(r.Context())
+	// The genesis is a constant of the route: a record for another chain is refused before any read.
+	if rec.genesis != s.returns.genesis {
+		writeError(w, http.StatusForbidden, "mailbox: the record names another chain")
+		return
+	}
+	ctx, proven, ok := s.provePut(w, r, leaseID)
+	if !ok {
+		return
+	}
+	head, err := s.returns.mesh.AtHead(ctx)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "mailbox: the finalized chain is unavailable; refusing")
 		return
 	}
-	facts, exists, err := head.Lease(r.Context(), leaseID)
+	facts, exists, err := head.Lease(ctx, leaseID)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "mailbox: the finalized chain is unavailable; refusing")
 		return
@@ -496,11 +505,7 @@ func (s *Server) putSnapshotReturn(w http.ResponseWriter, r *http.Request, rest 
 		writeError(w, http.StatusConflict, ErrReturnNotStarted.Error())
 		return
 	}
-	if rec.genesis != s.returns.genesis {
-		writeError(w, http.StatusForbidden, "mailbox: the record names another chain")
-		return
-	}
-	present, err := head.PresentKey(r.Context(), facts.Provider)
+	present, err := head.PresentKey(ctx, facts.Provider)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "mailbox: the provider's present key is unavailable; refusing")
 		return
@@ -509,6 +514,7 @@ func (s *Server) putSnapshotReturn(w http.ResponseWriter, r *http.Request, rest 
 		writeError(w, http.StatusForbidden, err.Error())
 		return
 	}
+	proven()
 	err = s.admit(len(body), func() error {
 		return s.returns.store.Put(leaseID, rec.sequence, body, facts.Provider, uint64(facts.End), head.FinalizedBlock())
 	})
@@ -545,13 +551,21 @@ func (s *Server) getSnapshotReturn(w http.ResponseWriter, r *http.Request, rest 
 		writeError(w, http.StatusBadRequest, "mailbox: sequence must be a decimal number")
 		return
 	}
-	head, err := s.returns.mesh.AtHead(r.Context())
+	// The store is asked first: a lease it does not hold costs no chain read.
+	raw, ok := s.returns.store.Get(leaseID, sequence)
+	if !ok {
+		writeError(w, http.StatusNotFound, "mailbox holds no snapshot return at this lease and sequence")
+		return
+	}
+	// A held entry may have passed its window. The cached finalized head sweeps the store, then the entry is
+	// read again, so an ended window is still refused.
+	finalized, err := s.validator.FinalizedBlock(r.Context())
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "mailbox: the finalized chain is unavailable; refusing")
 		return
 	}
-	s.returns.store.SweepAt(head.FinalizedBlock())
-	raw, ok := s.returns.store.Get(leaseID, sequence)
+	s.returns.store.SweepAt(finalized)
+	raw, ok = s.returns.store.Get(leaseID, sequence)
 	if !ok {
 		writeError(w, http.StatusNotFound, "mailbox holds no snapshot return at this lease and sequence")
 		return

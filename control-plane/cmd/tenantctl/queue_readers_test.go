@@ -186,7 +186,7 @@ func newReadersRun(t *testing.T) *readersRun {
 		var result any
 		switch body.Method {
 		case "state_getRuntimeVersion":
-			result = map[string]any{"specVersion": 49, "transactionVersion": 30}
+			result = map[string]any{"specVersion": 50, "transactionVersion": 31}
 		case "system_accountNextIndex":
 			result = 0
 		case "state_getStorage":

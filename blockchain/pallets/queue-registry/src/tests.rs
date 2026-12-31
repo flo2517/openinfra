@@ -1,5 +1,8 @@
-use crate::{mock::*, Error, Event, OwnerQueueCount, Queues};
-use frame_support::{assert_noop, assert_ok};
+use crate::{mock::*, Error, Event, HoldReason, OwnerQueueCount, QueueDeposits, Queues};
+use frame_support::{
+    assert_noop, assert_ok,
+    traits::fungible::{Inspect, InspectHold},
+};
 
 const Q1: [u8; 32] = [1; 32];
 const Q2: [u8; 32] = [2; 32];
@@ -114,5 +117,126 @@ fn events_are_emitted() {
             }
             .into(),
         );
+    });
+}
+
+fn held(who: u64) -> u64 {
+    Balances::balance_on_hold(&HoldReason::QueueRecord.into(), &who)
+}
+
+#[test]
+fn a_record_holds_a_deposit_that_its_owner_gets_back() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        assert_noop!(
+            QueueRegistry::register(RuntimeOrigin::signed(3), Q1, C1),
+            Error::<Test>::InsufficientFreeBalance
+        );
+        assert_ok!(QueueRegistry::register(RuntimeOrigin::signed(1), Q1, C1));
+        assert_ok!(QueueRegistry::register(RuntimeOrigin::signed(1), Q2, C1));
+        assert_ok!(QueueRegistry::update_commitment(
+            RuntimeOrigin::signed(1),
+            Q1,
+            C2
+        ));
+        assert_noop!(
+            QueueRegistry::remove(RuntimeOrigin::signed(1), Q1),
+            Error::<Test>::NotRetired
+        );
+        assert_ok!(QueueRegistry::retire(RuntimeOrigin::signed(1), Q1));
+        assert_eq!((held(1), Balances::balance(&1)), (20, 80));
+        assert_noop!(
+            QueueRegistry::remove(RuntimeOrigin::signed(2), Q1),
+            Error::<Test>::NotFound
+        );
+        // A later amount changes nothing for what is held.
+        QueueDeposit::set(50);
+        assert_ok!(QueueRegistry::remove(RuntimeOrigin::signed(1), Q1));
+        System::assert_last_event(
+            Event::Removed {
+                owner: 1,
+                queue_id_hash: Q1,
+                returned: 10,
+            }
+            .into(),
+        );
+        assert_eq!((held(1), Balances::balance(&1)), (10, 90));
+        assert!(Queues::<Test>::get(1, Q1).is_none());
+        assert!(QueueDeposits::<Test>::get(1, Q1).is_none());
+        assert_noop!(
+            QueueRegistry::remove(RuntimeOrigin::signed(1), Q1),
+            Error::<Test>::NotFound
+        );
+        // The place is free, and the id comes back above the version it had.
+        QueueDeposit::set(10);
+        assert_ok!(QueueRegistry::register(RuntimeOrigin::signed(1), Q1, C1));
+        assert_eq!(Queues::<Test>::get(1, Q1).unwrap().version, 3);
+        assert_eq!(OwnerQueueCount::<Test>::get(1), 2);
+    });
+}
+
+/// A queue registered before there were deposits.
+#[test]
+fn a_record_without_a_deposit_is_removed_and_gives_nothing() {
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        Queues::<Test>::insert(
+            1,
+            Q1,
+            crate::QueueRecord {
+                commitment: C1,
+                version: 1,
+                retired: false,
+            },
+        );
+        OwnerQueueCount::<Test>::insert(1, 1);
+        assert_ok!(QueueRegistry::register(RuntimeOrigin::signed(1), Q2, C1));
+        assert_ok!(QueueRegistry::retire(RuntimeOrigin::signed(1), Q1));
+        assert_ok!(QueueRegistry::remove(RuntimeOrigin::signed(1), Q1));
+        System::assert_last_event(
+            Event::Removed {
+                owner: 1,
+                queue_id_hash: Q1,
+                returned: 0,
+            }
+            .into(),
+        );
+        assert_eq!(held(1), 10, "the other queue's");
+        assert_ok!(QueueRegistry::retire(RuntimeOrigin::signed(1), Q2));
+        assert_ok!(QueueRegistry::remove(RuntimeOrigin::signed(1), Q2));
+        assert_eq!((held(1), Balances::balance(&1)), (0, 100));
+        assert!(!OwnerQueueCount::<Test>::contains_key(1));
+    });
+}
+
+#[test]
+fn no_id_comes_back_under_a_version_it_had() {
+    new_test_ext().execute_with(|| {
+        let version = |owner, id| Queues::<Test>::get(owner, id).unwrap().version;
+        let removed = |owner, id| {
+            assert_ok!(QueueRegistry::retire(RuntimeOrigin::signed(owner), id));
+            assert_ok!(QueueRegistry::remove(RuntimeOrigin::signed(owner), id));
+        };
+        for (owner, id) in [(1, Q1), (2, Q1), (2, Q2)] {
+            assert_ok!(QueueRegistry::register(
+                RuntimeOrigin::signed(owner),
+                id,
+                C1
+            ));
+            assert_eq!(version(owner, id), 1);
+        }
+        for _ in 0..4 {
+            assert_ok!(QueueRegistry::update_commitment(
+                RuntimeOrigin::signed(2),
+                Q1,
+                C2
+            ));
+        }
+        // The higher one goes first: the lower one does not bring the number down.
+        removed(2, Q1);
+        removed(1, Q1);
+        assert_eq!(version(2, Q2), 1, "a queue that stays keeps its version");
+        assert_ok!(QueueRegistry::register(RuntimeOrigin::signed(1), Q1, C1));
+        assert_eq!(version(1, Q1), 6);
     });
 }

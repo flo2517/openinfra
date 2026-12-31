@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/openinfra/network/internal/blockchainbridge"
 	meshv1 "github.com/openinfra/network/protocol/generated/go/mesh/v1"
@@ -120,8 +121,12 @@ type rpcHead struct {
 	number uint64
 }
 
-// AtHead reads the finalized head once; what follows is read at that block.
+// AtHead reads the finalized head once; what follows is read at that block. On a route validator
+// (NewRouteValidator) the read takes one lookup from the route's bound, and is refused when none is left.
 func (v *RPCValidator) AtHead(ctx context.Context) (MeshHead, error) {
+	if v.headsBounded && !v.lookups.take(time.Now(), ctx.Value(knownSourceKey{}) != nil) {
+		return nil, ErrTooManyLookups
+	}
 	hash, number, err := v.finalized(ctx)
 	if err != nil {
 		return nil, err
