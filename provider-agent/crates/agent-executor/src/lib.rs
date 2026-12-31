@@ -258,6 +258,7 @@ pub type ContainerExits = futures_util::stream::BoxStream<'static, Result<String
 
 /// The label of the helper that gives a new volume to its image's user, and where it mounts the volume.
 const VOLUME_OWNER_HELPER_LABEL: &str = "openinfra.helper=volume-owner";
+const VOLUME_OWNER_HELPER_NAME: &str = "openinfra-volume-owner-";
 const VOLUME_OWNER_MOUNT: &str = "/mnt";
 const VOLUME_OWNER_PIDS_LIMIT: i64 = 32;
 const VOLUME_OWNER_MEMORY_BYTES: i64 = 64 * 1024 * 1024;
@@ -533,13 +534,21 @@ pub trait ContainerEngine: Send + Sync {
         Ok(String::new())
     }
     /// Gives a volume the Agent has just created to `owner`, through a short helper container
-    /// (see `volume_owner`). The default does nothing.
+    /// (see `volume_owner`). An engine that cannot do this answers an error, so a volume is never
+    /// taken for given.
     async fn give_volume_to_owner(
         &self,
         _name: &str,
         _owner: volume_owner::VolumeOwner,
         _helper_image: &str,
     ) -> Result<(), ExecutorError> {
+        Err(ExecutorError::Engine(
+            "this engine cannot set the owner of a volume".to_string(),
+        ))
+    }
+    /// Removes the helpers of `give_volume_to_owner` that a crash left. Such a helper names its
+    /// volume, which would then count as used and could not be deleted.
+    async fn remove_volume_owner_helpers(&self) -> Result<(), ExecutorError> {
         Ok(())
     }
     /// ADR-034 §6: securely deletes the named Docker volume -- overwrites
@@ -2588,35 +2597,8 @@ impl ContainerEngine for BollardEngine {
                 "the image's user id is out of bounds".to_string(),
             ));
         }
-        // A helper left by a crash is removed first: it is labelled, and only this function makes one.
-        let leftovers = self
-            .docker
-            .list_containers(Some(bollard::container::ListContainersOptions::<String> {
-                all: true,
-                filters: HashMap::from([(
-                    "label".to_string(),
-                    vec![VOLUME_OWNER_HELPER_LABEL.to_string()],
-                )]),
-                ..Default::default()
-            }))
-            .await
-            .map_err(engine_error)?;
-        for leftover in leftovers {
-            if let Some(leftover_id) = leftover.id {
-                let _ = self
-                    .docker
-                    .remove_container(
-                        &leftover_id,
-                        Some(RemoveContainerOptions {
-                            force: true,
-                            ..Default::default()
-                        }),
-                    )
-                    .await;
-            }
-        }
         let options = CreateContainerOptions {
-            name: format!("openinfra-volume-owner-{}", uuid::Uuid::new_v4()),
+            name: format!("{VOLUME_OWNER_HELPER_NAME}{}", uuid::Uuid::new_v4()),
             platform: None,
         };
         // The helper runs chown and nothing else: root in the helper only, no network, a read-only root,
@@ -2658,20 +2640,17 @@ impl ContainerEngine for BollardEngine {
             ..Default::default()
         };
         let id = match self
-            .docker
-            .create_container(Some(options.clone()), config.clone())
-            .await
+            .create_checked(options.clone(), config.clone(), Writes::Nothing)
+            .await?
         {
-            Ok(created) => created.id,
+            Ok(id) => id,
             Err(bollard::errors::Error::DockerResponseServerError {
                 status_code: 404, ..
             }) => {
                 self.pull_image(helper_image).await?;
-                self.docker
-                    .create_container(Some(options), config)
-                    .await
+                self.create_checked(options, config, Writes::Nothing)
+                    .await?
                     .map_err(engine_error)?
-                    .id
             }
             Err(error) => return Err(engine_error(error)),
         };
@@ -2699,17 +2678,56 @@ impl ContainerEngine for BollardEngine {
             }
         }
         .await;
-        let _ = self
-            .docker
-            .remove_container(
-                &id,
-                Some(RemoveContainerOptions {
-                    force: true,
-                    ..Default::default()
-                }),
-            )
-            .await;
+        if let Err(error) = self.remove_volume_owner_helpers().await {
+            warn!(container_id = %id, %error, "a volume owner helper is not removed yet");
+        }
         outcome
+    }
+
+    async fn remove_volume_owner_helpers(&self) -> Result<(), ExecutorError> {
+        let engine_error = |error: bollard::errors::Error| ExecutorError::Engine(error.to_string());
+        let helpers = self
+            .docker
+            .list_containers(Some(bollard::container::ListContainersOptions::<String> {
+                all: true,
+                filters: HashMap::from([(
+                    "label".to_string(),
+                    vec![VOLUME_OWNER_HELPER_LABEL.to_string()],
+                )]),
+                ..Default::default()
+            }))
+            .await
+            .map_err(engine_error)?;
+        // An image can carry a label too: only a container with a helper's name is one.
+        for id in helpers
+            .into_iter()
+            .filter(|helper| {
+                helper.names.iter().flatten().any(|name| {
+                    name.trim_start_matches('/')
+                        .starts_with(VOLUME_OWNER_HELPER_NAME)
+                })
+            })
+            .filter_map(|helper| helper.id)
+        {
+            match self
+                .docker
+                .remove_container(
+                    &id,
+                    Some(RemoveContainerOptions {
+                        force: true,
+                        ..Default::default()
+                    }),
+                )
+                .await
+            {
+                Ok(())
+                | Err(bollard::errors::Error::DockerResponseServerError {
+                    status_code: 404, ..
+                }) => {}
+                Err(error) => return Err(engine_error(error)),
+            }
+        }
+        Ok(())
     }
 
     async fn image_user_uid(&self, image: &str, user: &str) -> Result<Option<u32>, ExecutorError> {
@@ -6352,6 +6370,9 @@ impl DockerExecutor {
     }
 
     async fn recover(&self) -> Result<(), ExecutorError> {
+        if let Err(error) = self.engine.remove_volume_owner_helpers().await {
+            warn!(%error, "a volume owner helper left by a crash is not removed yet");
+        }
         // the containers of managed databases. Their records are left to the database's start loop.
         let database_containers = self.database_container_ids()?;
         for mut record in self.state.workloads()? {
@@ -9037,6 +9058,8 @@ impl DockerExecutor {
         if !self.state.volume_owner_is_pending(volume)? {
             return Ok(());
         }
+        // Deploys run one at a time, so any helper here was left by a crash. It holds the volume.
+        self.engine.remove_volume_owner_helpers().await?;
         if self.engine.volume_in_use(volume).await? {
             // A container got the volume first, so its owner is not changed now.
             self.state.clear_volume_owner_pending(volume)?;
@@ -9062,10 +9085,16 @@ impl DockerExecutor {
             ConfiguredUser::Unset => return Ok(None),
             ConfiguredUser::Numeric { uid, gid } => VolumeOwner { uid, gid },
             ConfiguredUser::Named { user } => {
-                let uid = self.engine.image_user_uid(image, user).await?;
-                let gid = self.engine.image_user_gid(image, user).await?;
+                let uid = self.engine.image_user_uid(image, user).await;
+                let gid = self.engine.image_user_gid(image, user).await;
                 match (uid, gid) {
-                    (Some(uid), Some(gid)) => VolumeOwner { uid, gid },
+                    (Ok(Some(uid)), Ok(Some(gid))) => VolumeOwner { uid, gid },
+                    // A name or a passwd file this reader does not take is no reason to refuse an
+                    // image that Docker runs.
+                    (Err(error), _) | (_, Err(error)) => {
+                        warn!(%error, "the image's user cannot be read: its volume stays with root");
+                        return Ok(None);
+                    }
                     _ => {
                         warn!("the image's user is not in its passwd: its volume stays with root");
                         return Ok(None);
@@ -9870,6 +9899,11 @@ mod tests {
 
     #[derive(Default)]
     struct FakeEngine {
+        // The image's configured user, and the owners given to volumes, in order.
+        image_user: StdMutex<String>,
+        owners_given: StdMutex<Vec<(String, volume_owner::VolumeOwner)>>,
+        // A volume that a helper left by a crash still names.
+        left_helper: StdMutex<Option<String>>,
         // DP124: volumes whose only holder is a stopped database container of this Agent.
         stopped_database_holders: StdMutex<Vec<String>>,
         // The image pulls in order, and the images whose pull never answers.
@@ -10497,12 +10531,36 @@ mod tests {
         }
 
         async fn volume_in_use(&self, name: &str) -> Result<bool, ExecutorError> {
-            Ok(self
-                .volumes_in_use
+            let left = self.left_helper.lock().expect("left helper");
+            Ok(left.as_deref() == Some(name)
+                || self
+                    .volumes_in_use
+                    .lock()
+                    .expect("in use lock")
+                    .iter()
+                    .any(|used| used == name))
+        }
+
+        async fn image_configured_user(&self, _image: &str) -> Result<String, ExecutorError> {
+            Ok(self.image_user.lock().expect("image user").clone())
+        }
+
+        async fn give_volume_to_owner(
+            &self,
+            name: &str,
+            owner: volume_owner::VolumeOwner,
+            _helper_image: &str,
+        ) -> Result<(), ExecutorError> {
+            self.owners_given
                 .lock()
-                .expect("in use lock")
-                .iter()
-                .any(|used| used == name))
+                .expect("owners")
+                .push((name.to_string(), owner));
+            Ok(())
+        }
+
+        async fn remove_volume_owner_helpers(&self) -> Result<(), ExecutorError> {
+            *self.left_helper.lock().expect("left helper") = None;
+            Ok(())
         }
 
         async fn volume_blocked_for_erase(&self, name: &str) -> Result<bool, ExecutorError> {
@@ -14042,13 +14100,10 @@ mod tests {
         assert_eq!(
             found,
             vec![
-                // `create_checked`, which every path goes through, and the two containers of the
-                // image user lookup (never started: network none, nothing of the image runs), and
-                // the volume owner helper (`give_volume_to_owner`: `chown` only, CAP_CHOWN only, no
-                // network, created twice only when its image must be pulled first). Security
-                // reviews the helper (ADR-034 owner change).
-                (engine.clone(), "create_container", 5),
-                // The probe, and `start`, and the volume owner helper's one start.
+                // `create_checked`, which every started container goes through, and the two creates
+                // of the image user lookup (never started: network none, nothing of the image runs).
+                (engine.clone(), "create_container", 3),
+                // The probe, `start`, and the volume owner helper.
                 (engine, "start_container", 3),
             ]
         );
@@ -15086,6 +15141,37 @@ mod tests {
         state
             .mark_volume_owner_pending(&volume)
             .expect("mark the volume");
+        // The helper that the crash left still names the volume.
+        docker
+            .create_container(
+                Some(CreateContainerOptions {
+                    name: format!("{VOLUME_OWNER_HELPER_NAME}{}", Uuid::new_v4()),
+                    platform: None,
+                }),
+                Config {
+                    image: Some(request.image.clone()),
+                    labels: Some(HashMap::from([(
+                        "openinfra.helper".to_string(),
+                        "volume-owner".to_string(),
+                    )])),
+                    host_config: Some(HostConfig {
+                        mounts: Some(vec![bollard::models::Mount {
+                            target: Some(VOLUME_OWNER_MOUNT.to_string()),
+                            source: Some(volume.clone()),
+                            typ: Some(bollard::models::MountTypeEnum::VOLUME),
+                            volume_options: Some(bollard::models::MountVolumeOptions {
+                                no_copy: Some(true),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create the helper");
 
         let container_id = executor.deploy(request.clone()).await.expect("deploy");
         let (code, output) = run_script(&docker, &container_id, None, OWNED_BY_IMAGE_USER).await;
@@ -18007,6 +18093,60 @@ mod tests {
     // not just `BollardEngine::create` in isolation, so this proves the
     // full `deployment()` -> `ContainerSpec.volume_mounts` ->
     // `WorkloadRecord.volume_mounts` path, not only one half of it.
+    #[tokio::test]
+    async fn only_a_new_volume_is_given_to_the_image_user() {
+        let owner = volume_owner::VolumeOwner { uid: 101, gid: 7 };
+        // (exists already, marked by a crash, helper left by the crash, image's user) -> given
+        for (exists, marked, helper, user, given) in [
+            (false, false, false, "101:7", true),
+            (true, false, false, "101:7", false),
+            (true, true, false, "101:7", true),
+            (true, true, true, "101:7", true),
+            (false, false, false, "", false),
+            (false, false, false, "0", false),
+            // The fake engine cannot read a name: the deploy goes on.
+            (false, false, false, "node.js", false),
+        ] {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            *engine.image_user.lock().expect("image user") = user.to_string();
+            let request = volume_request("/data");
+            let volume = docker_volume_name(&request.volumes[0].volume_id);
+            let executor = executor(engine.clone(), directory.path(), 1);
+            if exists {
+                engine
+                    .volumes
+                    .lock()
+                    .expect("volumes")
+                    .insert(volume.clone());
+            }
+            if marked {
+                executor
+                    .state
+                    .mark_volume_owner_pending(&volume)
+                    .expect("mark");
+            }
+            if helper {
+                *engine.left_helper.lock().expect("left helper") = Some(volume.clone());
+            }
+            executor.deploy(request).await.expect("deploy");
+            let expected = if given {
+                vec![(volume.clone(), owner)]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(
+                *engine.owners_given.lock().expect("owners"),
+                expected,
+                "{exists} {marked} {helper} {user:?}"
+            );
+            assert!(!executor
+                .state
+                .volume_owner_is_pending(&volume)
+                .expect("read the mark"));
+        }
+    }
+
     #[tokio::test]
     async fn deploy_creates_and_mounts_an_attached_volume() {
         let directory = tempfile::tempdir().expect("directory");
