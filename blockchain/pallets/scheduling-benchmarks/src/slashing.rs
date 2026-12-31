@@ -53,14 +53,21 @@ mod suite {
         );
     }
 
+    /// An open appeal of `provider`, with its deposit held.
+    fn appealed<T: Config>(provider: &T::AccountId) {
+        T::endow_account(provider, BENCH_ENDOWMENT);
+        pending::<T>(provider, SlashState::Proposed);
+        pallet_provider_slashing::Pallet::<T>::appeal_slash(
+            RawOrigin::Signed(provider.clone()).into(),
+            provider.clone(),
+            DIMENSION,
+        )
+        .expect("inside the window, with the deposit");
+    }
+
     fn suspended<T: Config>(provider: &T::AccountId) -> bool {
         pallet_provider_registry::Providers::<T>::get(provider)
             .is_some_and(|record| record.status == ProviderStatus::Suspended)
-    }
-
-    fn pass_appeal_window<T: Config>() {
-        let window = <T as pallet_provider_slashing::Config>::SlashAppealWindow::get();
-        frame_system::Pallet::<T>::set_block_number(window + 10u32.into());
     }
 
     #[benchmark]
@@ -117,6 +124,7 @@ mod suite {
     #[benchmark]
     fn appeal_slash() {
         let provider: T::AccountId = account("provider", 0, 0);
+        T::endow_account(&provider, BENCH_ENDOWMENT);
         pending::<T>(&provider, SlashState::Proposed);
 
         #[extrinsic_call]
@@ -132,11 +140,11 @@ mod suite {
         );
     }
 
-    /// Rejecting the appeal, which slashes.
+    /// Rejecting the appeal, which slashes the bond and burns the deposit.
     #[benchmark]
     fn resolve_slash_appeal() {
         let provider = bonded_provider::<T>();
-        pending::<T>(&provider, SlashState::Appealed);
+        appealed::<T>(&provider);
         let origin = T::governance_origin();
 
         #[extrinsic_call]
@@ -150,11 +158,14 @@ mod suite {
         assert!(suspended::<T>(&provider));
     }
 
+    /// After an appeal nobody answered: the deposit goes back as well.
     #[benchmark]
     fn execute_slash() {
         let provider = bonded_provider::<T>();
-        pending::<T>(&provider, SlashState::Proposed);
-        pass_appeal_window::<T>();
+        appealed::<T>(&provider);
+        let lapses = <T as pallet_provider_slashing::Config>::SlashAppealWindow::get()
+            + <T as pallet_provider_slashing::Config>::AppealResolutionPeriod::get();
+        frame_system::Pallet::<T>::set_block_number(lapses + 10u32.into());
         let anyone: T::AccountId = account("anyone", 0, 0);
 
         #[extrinsic_call]

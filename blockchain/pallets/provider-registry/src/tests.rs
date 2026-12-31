@@ -51,6 +51,7 @@ thread_local! {
         const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
     static PENDING_SLASHES: std::cell::RefCell<std::collections::BTreeSet<u64>> =
         const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+    static NEW_BONDS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub struct TestEscrowInspector;
@@ -71,6 +72,9 @@ pub struct TestSlashInspector;
 impl crate::ProviderSlashInspector<u64> for TestSlashInspector {
     fn has_pending_slash(provider: &u64) -> bool {
         PENDING_SLASHES.with(|set| set.borrow().contains(provider))
+    }
+    fn newly_bonded(provider: &u64) {
+        NEW_BONDS.with(|list| list.borrow_mut().push(*provider));
     }
 }
 
@@ -152,6 +156,7 @@ fn new_test_ext() -> sp_io::TestExternalities {
     OPEN_ESCROW_PAYERS.with(|set| set.borrow_mut().clear());
     REGISTERED_VALIDATORS.with(|set| set.borrow_mut().clear());
     PENDING_SLASHES.with(|set| set.borrow_mut().clear());
+    NEW_BONDS.with(|list| list.borrow_mut().clear());
 
     let mut storage = frame_system::GenesisConfig::<Test>::default()
         .build_storage()
@@ -361,6 +366,34 @@ fn bond_stake_top_up_allows_any_amount_once_bonded() {
         let bond = ProviderRegistry::provider_bonds(PROVIDER).expect("bond exists");
         assert_eq!(bond.stake, MinStake::get() + 1);
         assert_eq!(bond.status, BondStatus::Active);
+    });
+}
+
+/// ADR-036 Amendment 2: a new bond answers for the rounds that follow it, so the
+/// slashing pallet hears of it. A top-up is not a new bond.
+#[test]
+fn only_a_new_bond_is_announced_as_one() {
+    new_test_ext().execute_with(|| {
+        let new_bonds = || NEW_BONDS.with(|list| list.borrow().clone());
+        let signed = RuntimeOrigin::signed(1);
+        assert_ok!(ProviderRegistry::register_provider(signed.clone(), [1; 32]));
+        assert_noop!(
+            ProviderRegistry::bond_stake(signed.clone(), MinStake::get() - 1),
+            crate::Error::<Test>::InsufficientStake
+        );
+        assert!(new_bonds().is_empty());
+        assert_ok!(ProviderRegistry::bond_stake(
+            signed.clone(),
+            MinStake::get()
+        ));
+        assert_ok!(ProviderRegistry::bond_stake(signed.clone(), 1));
+        assert_eq!(new_bonds(), vec![1]);
+
+        assert_ok!(ProviderRegistry::request_unbond(signed.clone()));
+        System::set_block_number(System::block_number() + UnbondingPeriod::get());
+        assert_ok!(ProviderRegistry::withdraw_unbonded(signed.clone()));
+        assert_ok!(ProviderRegistry::bond_stake(signed, MinStake::get()));
+        assert_eq!(new_bonds(), vec![1, 1]);
     });
 }
 

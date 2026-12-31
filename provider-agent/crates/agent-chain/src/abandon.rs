@@ -36,10 +36,10 @@
 //! - **What it does**: releases exactly the reserved capacity to the
 //!   record's provider -- this Agent, because the watcher only ever
 //!   abandons leases naming its own account -- removes the `ScheduledLeases`
-//!   record, and emits `LeaseAbandoned`. The pallet-lease entry is
-//!   untouched: its natural end (expiry / terminal transition) is
-//!   pallet-lease's own lifecycle, whose terminal hook releases capacity
-//!   through a saturating, first-write-wins-guarded path. The watcher never
+//!   record, and emits `LeaseAbandoned`. The lease ends with it: a `Created`
+//!   one can no longer be activated, and an `Active` one is `Completed`
+//!   (ADR-045 Amendment 13: only its provider, this Agent, may do that). The
+//!   capacity is released once in both cases. The watcher never
 //!   abandons a terminal or disputed lease (its state guard lives in
 //!   `pull.rs`), so the two release paths cannot double-dip.
 //!
