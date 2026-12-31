@@ -440,10 +440,15 @@ func (s *Server) deleteVolume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// What happens after the dispatch must not depend on the request: a client that hangs up, or a dispatch that runs
+	// past the request's own deadline, must still finish the row. It gets its own time-out.
+	finishCtx, finishCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
+	defer finishCancel()
+
 	if volume.ProviderID != nil {
 		if s.dispatcher == nil {
 			slog.Error("cinder: volume has provider-bound state but no VolumeDispatcher is configured; secure deletion cannot run", "volume_id", volumeID, "provider_id", *volume.ProviderID)
-			s.abortDelete(ctx, volumeID)
+			s.abortDelete(finishCtx, volumeID)
 			s.audit(ctx, identity.UserID, "openstack.volume.delete", "volume", volumeID, "error")
 			writeCinderError(w, http.StatusServiceUnavailable, "volumeFault", "volume deletion unavailable: cannot reach the owning provider right now")
 			return
@@ -453,21 +458,44 @@ func (s *Server) deleteVolume(w http.ResponseWriter, r *http.Request) {
 		deleteCancel()
 		if err != nil {
 			slog.Error("cinder: Agent-side secure deletion failed", "volume_id", volumeID, "provider_id", *volume.ProviderID, "error", err)
-			s.abortDelete(ctx, volumeID)
-			s.audit(ctx, identity.UserID, "openstack.volume.delete", "volume", volumeID, "error")
+			// Only the Agent's own refusal means nothing was wiped, so only it puts the volume back to 'available'. Any
+			// other failure may leave the Agent wiping in its own task: the row stays 'deleting', and a repeated DELETE
+			// dispatches again (the Agent's deletion is idempotent).
+			if agentRefused(err) {
+				s.abortDelete(finishCtx, volumeID)
+			}
+			s.audit(finishCtx, identity.UserID, "openstack.volume.delete", "volume", volumeID, "error")
 			writeCinderError(w, http.StatusServiceUnavailable, "volumeFault", "volume deletion unavailable: the owning provider could not securely delete it")
 			return
 		}
 	}
 
-	if err := s.repository.FinishDelete(ctx, volumeID); err != nil {
+	if err := s.repository.FinishDelete(finishCtx, volumeID); err != nil {
 		slog.Error("cinder: volume delete finalization failed", "error", err)
-		s.audit(ctx, identity.UserID, "openstack.volume.delete", "volume", volumeID, "error")
+		s.audit(finishCtx, identity.UserID, "openstack.volume.delete", "volume", volumeID, "error")
 		writeCinderError(w, http.StatusServiceUnavailable, "volumeFault", "volume deletion unavailable")
 		return
 	}
-	s.audit(ctx, identity.UserID, "openstack.volume.delete", "volume", volumeID, "success")
+	s.audit(finishCtx, identity.UserID, "openstack.volume.delete", "volume", volumeID, "success")
 	w.WriteHeader(http.StatusAccepted)
+}
+
+// mayHaveContainer reports whether a workload in this state may have a container on its provider: it is being
+// deployed, it runs, or it is being stopped. A stopped, completed or failed workload has none that a volume needs
+// unmounted (a failed one is not wiped: its record stays, as the lease does).
+func mayHaveContainer(state string) bool {
+	switch state {
+	case "DEPLOYING", "RUNNING", "STOPPING":
+		return true
+	}
+	return false
+}
+
+// agentRefused reports whether a dispatch error is the Agent's own refusal (a VolumeRefusedError). It checks by the
+// method, so this package does not import the Agent client.
+func agentRefused(err error) bool {
+	var refusal interface{ Refused() bool }
+	return errors.As(err, &refusal) && refusal.Refused()
 }
 
 func (s *Server) abortDelete(ctx context.Context, volumeID string) {
@@ -554,6 +582,12 @@ func (s *Server) attachVolume(w http.ResponseWriter, r *http.Request, identity o
 		writeCinderError(w, http.StatusBadRequest, "badRequest", "instance "+instanceUUID+" is not yet scheduled to a provider")
 		return
 	}
+	// A volume attached to a started server mounts nothing, so the attach is refused until the server is stopped.
+	if mayHaveContainer(workload.State) {
+		s.audit(ctx, identity.UserID, "openstack.volume.attach", "volume", volumeID, "denied")
+		writeCinderError(w, http.StatusConflict, "conflictingRequest", "instance "+instanceUUID+" is running: stop the server first.")
+		return
+	}
 
 	volume, err := s.repository.AttachVolume(ctx, volumeID, projectID, workload.ProviderID, instanceUUID, mountPath, readOnly)
 	switch {
@@ -592,6 +626,20 @@ func (s *Server) detachVolume(w http.ResponseWriter, r *http.Request, identity o
 	if existing.AttachedWorkloadID == nil {
 		s.audit(ctx, identity.UserID, "openstack.volume.detach", "volume", volumeID, "denied")
 		writeCinderError(w, http.StatusBadRequest, "badRequest", "Volume "+volumeID+" is not attached to any instance.")
+		return
+	}
+	// A volume detached from a started server unmounts nothing, so the detach is refused until the server is stopped.
+	attached, err := s.workloads.GetByProject(ctx, *existing.AttachedWorkloadID, projectID)
+	switch {
+	case errors.Is(err, workloadapi.ErrNotFound):
+		// The server is gone: nothing to unmount.
+	case err != nil:
+		slog.Error("cinder: workload lookup for detach failed", "error", err)
+		writeCinderError(w, http.StatusServiceUnavailable, "volumeFault", "volume detach unavailable")
+		return
+	case mayHaveContainer(attached.State):
+		s.audit(ctx, identity.UserID, "openstack.volume.detach", "volume", volumeID, "denied")
+		writeCinderError(w, http.StatusConflict, "conflictingRequest", "instance "+*existing.AttachedWorkloadID+" is running: stop the server first.")
 		return
 	}
 

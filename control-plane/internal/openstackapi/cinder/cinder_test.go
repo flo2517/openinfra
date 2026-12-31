@@ -629,8 +629,8 @@ func TestDeleteVolumeFailsClosedAndRecoversWhenDispatchFails(t *testing.T) {
 		t.Fatalf("volume must still exist after a failed delete dispatch; get status = %d", getRecorder.Code)
 	}
 	stillThere := decodeVolume(t, getRecorder.Body.Bytes())
-	if stillThere.Status != "available" {
-		t.Fatalf("status = %q, want 'available' (rolled back, not stuck in 'deleting')", stillThere.Status)
+	if stillThere.Status != "deleting" {
+		t.Fatalf("status = %q, want 'deleting': an unknown outcome must not put the volume back to 'available'", stillThere.Status)
 	}
 
 	// Not permanently stranded: the provider recovers, and a retried
@@ -669,5 +669,46 @@ func TestDeleteVolumeFailsClosedWithNoDispatcherConfigured(t *testing.T) {
 	getRecorder := doRequest(t, s, http.MethodGet, "/v3/"+actor.projectID+"/volumes/"+volumeID, actor.token, nil)
 	if getRecorder.Code != http.StatusOK {
 		t.Fatalf("volume must still exist; get status = %d", getRecorder.Code)
+	}
+}
+
+// refusedByAgent is the Agent's own refusal, as the dispatcher reports it: the Agent answered that it did not delete.
+type refusedByAgent struct{}
+
+func (refusedByAgent) Error() string { return "Agent rejected volume deletion: busy" }
+func (refusedByAgent) Refused() bool { return true }
+
+// The Agent's refusal is the only answer that puts a volume back to 'available'.
+func TestDeleteVolumeRefusedByTheAgentIsRolledBackToAvailable(t *testing.T) {
+	ctx, s := newTestServer(t)
+	actor := newProjectActor(t, ctx, s, "alpha")
+	volumeID, _ := attachVolume(t, ctx, s, actor, "provider-1")
+	doRequest(t, s, http.MethodPost, "/v3/"+actor.projectID+"/volumes/"+volumeID+"/action", actor.token, detachActionBody())
+
+	s.dispatcher.fail = refusedByAgent{}
+	if recorder := doRequest(t, s, http.MethodDelete, "/v3/"+actor.projectID+"/volumes/"+volumeID, actor.token, nil); recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("refused delete: status = %d, want %d", recorder.Code, http.StatusServiceUnavailable)
+	}
+	got := decodeVolume(t, doRequest(t, s, http.MethodGet, "/v3/"+actor.projectID+"/volumes/"+volumeID, actor.token, nil).Body.Bytes())
+	if got.Status != "available" {
+		t.Fatalf("status after the Agent's refusal = %q, want 'available'", got.Status)
+	}
+}
+
+// A repeated DELETE of a volume left 'deleting' by an unknown outcome is accepted, and dispatches again.
+func TestDeleteVolumeRepeatedFromDeletingDispatchesAgain(t *testing.T) {
+	ctx, s := newTestServer(t)
+	actor := newProjectActor(t, ctx, s, "alpha")
+	volumeID, _ := attachVolume(t, ctx, s, actor, "provider-1")
+	doRequest(t, s, http.MethodPost, "/v3/"+actor.projectID+"/volumes/"+volumeID+"/action", actor.token, detachActionBody())
+
+	s.dispatcher.fail = fmt.Errorf("deadline exceeded")
+	doRequest(t, s, http.MethodDelete, "/v3/"+actor.projectID+"/volumes/"+volumeID, actor.token, nil)
+	s.dispatcher.fail = nil
+	if recorder := doRequest(t, s, http.MethodDelete, "/v3/"+actor.projectID+"/volumes/"+volumeID, actor.token, nil); recorder.Code != http.StatusAccepted {
+		t.Fatalf("repeated delete from 'deleting': status = %d, want %d; body=%s", recorder.Code, http.StatusAccepted, recorder.Body.String())
+	}
+	if n := s.dispatcher.callCount(); n != 2 {
+		t.Fatalf("dispatch count = %d, want 2 (the repeat dispatches again)", n)
 	}
 }

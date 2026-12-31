@@ -187,10 +187,19 @@ func (c *Client) DeleteVolume(ctx context.Context, provider RegisteredProvider, 
 		return fmt.Errorf("delete volume on Agent: %w", err)
 	}
 	if !response.Success {
-		return fmt.Errorf("Agent rejected volume deletion: %s", response.Error)
+		return &VolumeRefusedError{Reason: response.Error}
 	}
 	return nil
 }
+
+// VolumeRefusedError is the Agent's own answer that it did not delete the volume. Only this answer means nothing
+// was done; any other failure of the call leaves the outcome unknown, because the Agent may still be wiping.
+type VolumeRefusedError struct{ Reason string }
+
+func (e *VolumeRefusedError) Error() string { return "Agent rejected volume deletion: " + e.Reason }
+
+// Refused reports that the Agent refused the deletion (see cinder's agentRefused, which checks it by this method).
+func (e *VolumeRefusedError) Refused() bool { return true }
 
 // VolumeDeleteDispatcher adapts a Client + ProviderLookup into the
 // (providerID, volumeID string) error shape

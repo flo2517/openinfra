@@ -277,7 +277,7 @@ func (r *PostgresRepository) BeginDelete(ctx context.Context, volumeID, projectI
 	row := r.pool.QueryRow(ctx, `
 		UPDATE cinder_volumes
 		SET state = 'deleting'
-		WHERE volume_id = $1 AND project_id = $2 AND deleted_at IS NULL AND state = 'available'
+		WHERE volume_id = $1 AND project_id = $2 AND deleted_at IS NULL AND state IN ('available', 'deleting')
 		RETURNING volume_id, project_id, name, size_gb, state, provider_id, attached_workload_id, mount_path, read_only, encrypted, created_at`,
 		volumeID, projectID)
 	volume, err := scanVolume(row)
