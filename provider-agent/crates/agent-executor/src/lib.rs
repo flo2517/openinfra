@@ -13776,6 +13776,58 @@ mod tests {
             .contains(&volume));
     }
 
+    /// ADR-075 Amendment 1: a retained database whose deadline passed while the Agent was down is swept
+    /// once the chain has agreed to it. The first pass after the restart only records the chain's date.
+    #[tokio::test]
+    async fn a_retained_database_past_its_deadline_at_a_restart_is_swept_after_it() {
+        let directory = tempfile::tempdir().expect("directory");
+        let secrets = tempfile::tempdir().expect("secrets");
+        let engine = Arc::new(FakeEngine::default());
+        let (tenant, database, _container, before) = tenant_with_a_database_sharing_its_container(
+            secrets.path(),
+            directory.path(),
+            engine.clone(),
+        )
+        .await;
+        before.stop(&tenant).await.expect("tenant stop");
+        let volume = retained_volume_name(&before, &database);
+        let deadline = retained_until(&before, &database).expect("deadline");
+        drop(before);
+
+        let mut restarted = executor(engine.clone(), directory.path(), 1);
+        restarted.recover().await.expect("recover");
+        let clock = chain_clock_at_the_end(deadline);
+        restarted.chain_clock = Some(clock.clone());
+        let host_now = deadline + 1;
+        assert!(
+            restarted
+                .sweep_expired_database_volumes_at(host_now)
+                .await
+                .expect("anchor")
+                .is_empty(),
+            "the first pass after the restart only records the chain's date"
+        );
+        assert!(
+            engine.removed_volumes.lock().expect("removed").is_empty(),
+            "nothing is deleted before the chain agrees"
+        );
+
+        clock.set(Some(deadline));
+        assert_eq!(
+            restarted
+                .sweep_expired_database_volumes_at(host_now)
+                .await
+                .expect("sweep"),
+            vec![database.clone()],
+            "the volume past its deadline is swept on the next pass"
+        );
+        assert!(engine
+            .removed_volumes
+            .lock()
+            .expect("removed")
+            .contains(&volume));
+    }
+
     /// a database still in use keeps its volume past its deadline.
     /// a database still in use keeps its volume past the retention, on the chain's clock too.
     #[tokio::test]

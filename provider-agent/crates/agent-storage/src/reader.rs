@@ -295,14 +295,14 @@ impl Group {
     }
 }
 
-/// The sources of one image, one per holder, in the order the fetch tries them. Each holder gets
-/// `image_budget / holders` of time for the whole image.
 /// A holder's share of the image's budget: the budget split evenly and rounded down, so the shares
 /// never add up to more than the budget. No holders is one share of the whole budget.
 fn holder_share(image_budget: Duration, holders: usize) -> Duration {
     image_budget / holders.max(1) as u32
 }
 
+/// The sources of one image, one per holder, in the order the fetch tries them. Each holder gets
+/// `image_budget / holders` of time for the whole image.
 pub fn holder_sources(
     plans: Vec<HolderPlan>,
     image_budget: Duration,
