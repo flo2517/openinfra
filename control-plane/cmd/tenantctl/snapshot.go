@@ -148,6 +148,14 @@ func snapshotRun(command string, args []string, stdout, stderr io.Writer) error 
 	if command == "prune" && keepLast < 1 {
 		return errors.New("prune needs --keep-last N with N of at least 1")
 	}
+	if command == "create" {
+		// Refused here, before anything is uploaded and paid for.
+		if _, err := os.Lstat(anchorOut); err == nil {
+			return fmt.Errorf("--anchor-out: %s already exists and may be the only pointer to an earlier snapshot; name another file", anchorOut)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("--anchor-out: %w", err)
+		}
+	}
 	keepGiven := false
 	flags.Visit(func(f *flag.Flag) {
 		if f.Name == "keep-last" {
@@ -409,12 +417,32 @@ func snapshotCreate(ctx context.Context, a snapshotCreateArgs) (snapshotAnchor, 
 	}, nil
 }
 
+// writeAnchor writes the anchor to a new file. An existing file is refused,
+// not replaced: it may be the only pointer to an earlier snapshot. The upload
+// is already done when this runs, so an error carries the whole anchor, which
+// holds no secret: without it the uploaded snapshot could not be read again.
 func writeAnchor(path string, anchor snapshotAnchor) error {
 	encoded, err := json.MarshalIndent(anchor, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(encoded, '\n'), 0o600)
+	failed := func(err error) error {
+		return fmt.Errorf("snapshot %s is uploaded, but its anchor is not written: %w\nsave this anchor to a file, it is the only pointer to the snapshot:\n%s",
+			anchor.SnapshotID, err, encoded)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return failed(err)
+	}
+	_, err = f.Write(append(encoded, '\n'))
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(path)
+		return failed(err)
+	}
+	return nil
 }
 
 // readAnchor loads an anchor file and the snapshot's DEK from the vault.
