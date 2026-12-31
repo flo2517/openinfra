@@ -135,6 +135,7 @@ wait_until 180 5 "the pull Agent's on-chain resource offer" \
 log "the pull Agent is up as $provider_id"
 
 # The workload image is the pause image every suite uses, pinned by its digest as the Agent requires.
+docker pull -q registry.k8s.io/pause:3.9 >/dev/null || fail "could not pull the pause image"
 workload_image="$(docker inspect --format='{{index .RepoDigests 0}}' registry.k8s.io/pause:3.9)" \
   || fail "the pause image is not pulled: run docker pull registry.k8s.io/pause:3.9 once"
 [[ "$workload_image" == *@sha256:* ]] || fail "no digest for the pause image"
