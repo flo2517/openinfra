@@ -427,6 +427,9 @@ elif ! "$stack_dir/tenantctl" escrow fund --wallet "$tenant_seed" --chain "$chai
     --schema 1 --cpu-millicores 500 --ram-mb 128 --storage-gb 1 --network-mb-per-second 0 --yes >"$stack_dir/escrow3.out" 2>&1; then
   row_result 8 "suffix refusal" "FAIL: the tenant could not fund the escrow of lease $lease3 (see escrow3.out)"
 elif ! wait_until 300 5 "lease $lease3 to be Active" lease_is_active "$lease3"; then
+  # The Agent's own refusals and fee status since the order: a refused order is logged there, never on chain.
+  echo "=== Agent fee status and refusals (start.log) for lease $lease3 ===" >&2
+  grep -iE "units free|kept to|takes (new )?orders|refus|lease $lease3|$lease3" "$agent_dir/start.log" 2>/dev/null | tail -n 60 >&2 || true
   row_result 8 "suffix refusal" "FAIL: lease $lease3 never became Active"
 else
   r8_1="$(r8_declare)" && r8_rc1=0 || r8_rc1=$?
