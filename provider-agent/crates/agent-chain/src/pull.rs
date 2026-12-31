@@ -97,7 +97,7 @@ use std::time::Duration;
 
 use agent_core::local_state::{LocalState, LocalStateError, WorkloadPhase};
 use async_trait::async_trait;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::abandon::AbandonSubmitter;
 use crate::codec::{self, LeaseState, SchedulingRecord};
@@ -180,6 +180,10 @@ struct WatcherState {
     /// PQ13: the scheduled lease the last pass handled; the next pass starts after it, so the same
     /// leases are not always first in line for a deploy task.
     last_scheduled_served: Option<u64>,
+    /// The lease whose delivery the pass is asking for now.
+    delivering: Option<u64>,
+    /// Leases whose delivery ended in a panic: not asked for again. The deployment timeout still abandons them.
+    not_delivered: HashSet<u64>,
     /// Lease id to the next restart of its kept container.
     restarts: HashMap<u64, RestartBackoff>,
     /// The finalized block number of the last completed scan.
@@ -360,7 +364,7 @@ impl PullWatcher {
             actions,
             state: Mutex::new(WatcherState::default()),
         };
-        tokio::spawn(async move { watcher.run().await })
+        tokio::spawn(Arc::new(watcher).run())
     }
 
     /// True when `TerminalLeaseBlocks[lease_id]` is set at the finalized head
@@ -563,14 +567,25 @@ impl PullWatcher {
     /// The watch loop: poll at the block cadence, scan on every new
     /// finalized head, log every cycle's actions. A failed cycle is logged
     /// and retried -- never fatal, never silent.
-    async fn run(self) {
+    ///
+    /// Each half of a pass runs in a task of its own, so a panic in one ends neither the watcher nor the
+    /// other half. The lease whose delivery panicked is not delivered again by this process.
+    async fn run(self: Arc<Self>) {
         info!(
             "pull watcher started (chain_mode = pull): watching finalized ScheduledLeases + \
              Leases for leases naming this Agent's account (ADR-044 §4)"
         );
         loop {
             tokio::time::sleep(WATCH_POLL_INTERVAL).await;
-            match self.scan_once().await {
+            let watcher = Arc::clone(&self);
+            let scan = tokio::spawn(async move { watcher.scan_once().await }).await;
+            match scan.unwrap_or_else(|error| {
+                let mut state = self.lock_state();
+                let lease_id = state.delivering.take();
+                state.not_delivered.extend(lease_id);
+                error!(?lease_id, %error, "pull watcher: a scan ended in a panic; its lease is not delivered again");
+                Ok(ScanOutcome::default())
+            }) {
                 Ok(outcome) if !outcome.is_quiet() => {
                     info!(
                         scheduled_seen = outcome.scheduled_seen,
@@ -592,8 +607,15 @@ impl PullWatcher {
                     );
                 }
             }
-            if let Err(error) = self.stop_finished_leases().await {
-                warn!(%error, "pull watcher: terminal-lease sweep failed; retrying next cycle");
+            let watcher = Arc::clone(&self);
+            match tokio::spawn(async move { watcher.stop_finished_leases().await }).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    warn!(%error, "pull watcher: terminal-lease sweep failed; retrying next cycle");
+                }
+                Err(error) => {
+                    error!(%error, "pull watcher: a terminal-lease sweep ended in a panic; retrying next cycle");
+                }
             }
         }
     }
@@ -646,7 +668,7 @@ impl PullWatcher {
         if head.number <= self.lock_state().last_scanned {
             return Ok(outcome);
         }
-        self.sweep_kept_layers().await;
+        self.sweep_kept_layers(head.number).await;
 
         // -- Bounded enumeration of both maps (awaits; no state lock held).
         let (scheduled_keys, scheduled_truncated) =
@@ -900,18 +922,23 @@ impl PullWatcher {
         // Nothing new starts while a change of chain waits for the operator:
         // `chain_records` says so in the log.
         // The same for an order the account can't pay to the end (Amendment 11).
-        let takes_work = match self.local_state.check_new_order(&lease_id.to_string()) {
-            Ok(()) => true,
-            Err(error @ LocalStateError::NotEnoughForFees(_)) => {
-                if self.mark_once(&WatcherSetsRef::DeliveryRefused, lease_id) {
-                    warn!(lease_id, %error, "pull watcher: order not taken");
+        let refused_here = self.lock_state().not_delivered.contains(&lease_id);
+        let takes_work = !refused_here
+            && match self.local_state.check_new_order(&lease_id.to_string()) {
+                Ok(()) => true,
+                Err(error @ LocalStateError::NotEnoughForFees(_)) => {
+                    if self.mark_once(&WatcherSetsRef::DeliveryRefused, lease_id) {
+                        warn!(lease_id, %error, "pull watcher: order not taken");
+                    }
+                    false
                 }
-                false
-            }
-            Err(_) => false,
-        };
+                Err(_) => false,
+            };
         if let Some(delivery) = self.delivery.as_ref().filter(|_| takes_work) {
-            match delivery.try_deliver(lease_id).await {
+            self.lock_state().delivering = Some(lease_id);
+            let delivered = delivery.try_deliver(lease_id).await;
+            self.lock_state().delivering = None;
+            match delivered {
                 Ok(DeliveryOutcome::Handed) => {
                     // PQ4: the deploy runs in its own task; the lease is settled when that task ends.
                     // PQ19: only a hand-off moves the scan's start. A lease that waits for a slot
@@ -1174,13 +1201,17 @@ impl PullWatcher {
     /// IL7b: a lease whose layers the delivery kept, and that ended without a ScheduledLeases
     /// record this watcher saw (cancelled by its tenant, or abandoned by someone else), gives them
     /// back. Only a lease that is gone or completed or expired counts: a disputed one stays reserved.
-    async fn sweep_kept_layers(&self) {
+    async fn sweep_kept_layers(&self, head_number: u64) {
         let Some(delivery) = self.delivery.clone() else {
             return;
         };
         for lease_id in delivery.kept_leases().await {
             let ended = match self.verifier.read_lease(lease_id).await {
                 Ok(None) => true,
+                // A lease ended before it started stays Created, and its `end` moves to that block.
+                Ok(Some(lease)) if lease.state == LeaseState::Created => {
+                    head_number >= u64::from(lease.end)
+                }
                 Ok(Some(lease)) => {
                     matches!(lease.state, LeaseState::Completed | LeaseState::Expired)
                 }
@@ -3215,6 +3246,65 @@ mod tests {
         assert_eq!(outcome.abandon_enqueued, 1, "the timeout still abandons");
     }
 
+    /// Panics on one name, refuses the others, and records what it was asked.
+    struct PanickingResolver(Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl crate::delivery::HostResolver for PanickingResolver {
+        async fn resolve(&self, host: &str, _port: u16) -> Result<Vec<std::net::IpAddr>, String> {
+            self.0.lock().unwrap().push(host.to_string());
+            assert_ne!(host, "panics.example", "the panic of this test");
+            Err("no such host".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panic_in_one_lease_stops_neither_the_watcher_nor_the_other_leases() {
+        let mut fx = fixture(0x18);
+        for (lease_id, host) in [(7, "panics.example"), (8, "other.example")] {
+            let mut lease = active_lease(fx.account);
+            lease.state = LeaseState::Created;
+            fx.chain.with_lease(lease_id, &lease);
+            fx.chain
+                .with_scheduled(lease_id, &scheduled_record(fx.account, 90));
+            let mut value = codec::compact_encode(1);
+            let mut locator = [0u8; 128];
+            let url = format!("http://{host}");
+            locator[..url.len()].copy_from_slice(url.as_bytes());
+            value.extend_from_slice(&locator);
+            fx.chain
+                .storage
+                .lock()
+                .unwrap()
+                .insert(codec::delivery_locators_storage_key(lease_id), value);
+        }
+        let resolver = Arc::new(PanickingResolver(Mutex::new(Vec::new())));
+        let delivery = crate::delivery::SpecDelivery::with_options(
+            Arc::clone(&fx.chain) as Arc<dyn ChainVerifier>,
+            crate::hybridkem::PrivateKey::from_seed(&[0x18; 32]).expect("test seed"),
+            Vec::new(),
+            Arc::new(KeptHandler {
+                kept: Mutex::new(Vec::new()),
+                abandoned: Mutex::new(Vec::new()),
+            }),
+            crate::delivery::DeliveryOptions {
+                resolver: Some(Arc::clone(&resolver) as Arc<dyn crate::delivery::HostResolver>),
+                ..Default::default()
+            },
+        )
+        .expect("delivery");
+        fx.watcher.delivery = Some(Arc::new(delivery));
+        tokio::time::pause();
+        let run = tokio::spawn(Arc::new(fx.watcher).run());
+        tokio::time::sleep(WATCH_POLL_INTERVAL * 5).await;
+        assert!(!run.is_finished(), "the watcher ended");
+        run.abort();
+        let asked = resolver.0.lock().unwrap().clone();
+        let count = |name: &str| asked.iter().filter(|host| *host == name).count();
+        assert_eq!(count("panics.example"), 1, "{asked:?}");
+        assert!(count("other.example") >= 1, "{asked:?}");
+    }
+
     /// IL7b: records what the sweep reports and what the delivery gives back.
     struct KeptHandler {
         kept: Mutex<Vec<u64>>,
@@ -3244,8 +3334,14 @@ mod tests {
     async fn il7b_a_kept_lease_that_ended_by_another_way_gives_its_layers_back() {
         let mut fx = fixture(0x17);
         fx.chain.with_lease(10, &active_lease(fx.account));
+        // Ended by its customer before it started: it stays Created, and its end is that block.
+        let mut cancelled = active_lease(fx.account);
+        (cancelled.state, cancelled.end) = (LeaseState::Created, 50);
+        fx.chain.with_lease(11, &cancelled);
+        cancelled.end = 51;
+        fx.chain.with_lease(12, &cancelled);
         let handler = Arc::new(KeptHandler {
-            kept: Mutex::new(vec![9, 10]),
+            kept: Mutex::new(vec![9, 10, 11, 12]),
             abandoned: Mutex::new(Vec::new()),
         });
         let private = crate::hybridkem::PrivateKey::from_seed(&[0x17; 32]).expect("test seed");
@@ -3260,14 +3356,16 @@ mod tests {
             .expect("delivery"),
         );
         fx.watcher.delivery = Some(delivery);
-        fx.watcher.sweep_kept_layers().await;
+        fx.watcher.sweep_kept_layers(50).await;
         // The release is spawned; give it a moment to run.
         for _ in 0..50 {
-            if !handler.abandoned.lock().unwrap().is_empty() {
+            if handler.abandoned.lock().unwrap().len() >= 2 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(*handler.abandoned.lock().unwrap(), vec![9]);
+        let mut released = handler.abandoned.lock().unwrap().clone();
+        released.sort_unstable();
+        assert_eq!(released, vec![9, 11]);
     }
 }
