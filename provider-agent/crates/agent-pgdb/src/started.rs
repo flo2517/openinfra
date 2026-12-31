@@ -14,7 +14,7 @@ use agent_core::local_state::SecurityGroupRule;
 use agent_core::TenantAccount;
 use agent_executor::{
     ContainerCounters, ContainerEngine, ContainerObservation, ContainerSpec, ExecutorError,
-    TenantNetwork, TenantNetworkGrant, WorkloadBandwidth,
+    SetupContainer, TenantNetwork, TenantNetworkGrant, WorkloadBandwidth,
 };
 
 /// What runs after a database container has started and is observed running: the tenant's security
@@ -248,6 +248,18 @@ impl ContainerEngine for GuardedEngine {
     async fn volume_exists(&self, name: &str) -> Result<bool, ExecutorError> {
         self.inner.volume_exists(name).await
     }
+
+    async fn database_setup_containers(&self) -> Result<Vec<SetupContainer>, ExecutorError> {
+        self.inner.database_setup_containers().await
+    }
+
+    async fn volume_is_managed(&self, name: &str) -> Result<bool, ExecutorError> {
+        self.inner.volume_is_managed(name).await
+    }
+
+    async fn log_tail(&self, container_id: &str, lines: usize) -> Result<String, ExecutorError> {
+        self.inner.log_tail(container_id, lines).await
+    }
 }
 
 #[cfg(test)]
@@ -283,6 +295,9 @@ mod tests {
                 return Err(ExecutorError::Engine("the start errored".into()));
             }
             Ok(())
+        }
+        async fn database_setup_containers(&self) -> Result<Vec<SetupContainer>, ExecutorError> {
+            Ok(Vec::new())
         }
         async fn network_mode(&self, id: &str) -> Result<String, ExecutorError> {
             Ok(if id.starts_with("setup") {
@@ -328,6 +343,17 @@ mod tests {
         async fn rate_limit(&self, _id: &str, _mbps: i32) -> Result<(), ExecutorError> {
             Ok(())
         }
+    }
+
+    /// The recovery of a database whose setup is complete lists the containers through this wrapper.
+    #[tokio::test]
+    async fn the_wrapper_lists_the_setup_containers_of_the_engine_under_it() {
+        let engine = GuardedEngine::new(Arc::new(Recording::default()), None);
+        assert!(engine
+            .database_setup_containers()
+            .await
+            .expect("the list of the engine under it")
+            .is_empty());
     }
 
     /// The step the executor runs in production: records its call in the same log as the engine.

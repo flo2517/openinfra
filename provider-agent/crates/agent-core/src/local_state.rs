@@ -909,6 +909,8 @@ pub struct LocalState {
     gate_stops: sled::Tree,
     group_claims: sled::Tree,
     workload_lock: Mutex<()>,
+    /// The workload each lease was last verified for, in this process.
+    expected: Mutex<std::collections::HashMap<String, String>>,
     fees: crate::fees::FeeReserve,
 }
 
@@ -1000,6 +1002,7 @@ impl LocalState {
             gate_stops,
             group_claims,
             workload_lock: Mutex::new(()),
+            expected: Mutex::default(),
             fees: crate::fees::FeeReserve::default(),
         })
     }
@@ -1246,12 +1249,26 @@ impl LocalState {
 
     /// Keeps what a verified lease commits to, before its workload is deployed.
     /// A record that exists already is left as it is: it may be of another lease.
+    /// A lease is for one workload: a second one is refused, also while the first
+    /// has no record yet.
     pub fn expect_workload(
         &self,
         workload_id: &str,
         lease_id: &str,
         commitment: [u8; 32],
     ) -> Result<(), LocalStateError> {
+        {
+            let mut expected = self
+                .expected
+                .lock()
+                .map_err(|_| LocalStateError::LockPoisoned)?;
+            let first = expected
+                .entry(lease_id.to_string())
+                .or_insert_with(|| workload_id.to_string());
+            if first != workload_id {
+                return Err(LocalStateError::WorkloadConflict(workload_id.to_string()));
+            }
+        }
         match self.workload(workload_id) {
             Ok(record) if record.lease_id == lease_id => return Ok(()),
             Ok(_) | Err(LocalStateError::WorkloadNotFound(_)) => {}
@@ -3910,6 +3927,21 @@ mod tests {
             state.reserve_workload(&conflicting, 1),
             Err(LocalStateError::WorkloadConflict(_))
         ));
+    }
+
+    #[test]
+    fn a_lease_expects_one_workload_only() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let state = LocalState::open(directory.path()).expect("open state");
+        state.expect_workload("w1", "7", [1; 32]).expect("first");
+        state.expect_workload("w1", "7", [1; 32]).expect("a retry");
+        assert!(matches!(
+            state.expect_workload("w2", "7", [1; 32]),
+            Err(LocalStateError::WorkloadConflict(_))
+        ));
+        state
+            .expect_workload("w2", "8", [1; 32])
+            .expect("another lease");
     }
 
     #[test]
