@@ -312,17 +312,26 @@ A VM host needs `network-policy apply --watch` as a permanent service that resta
 running VMs are shut down and their disks are kept; a VM start is refused with a message that names the
 missing table, and the start is retried.
 
-## Amendment 3: stop the workloads when isolation is gone (Proposed)
+## Amendment 3: stop the workloads when isolation is gone (Accepted)
 
 Section 2 says the Agent never loads the policy, and it has no privilege to. While a workload runs, the
 Agent therefore needs another way to act on a policy that is no longer in place.
 
-The watch pass now probes default isolation every 60 seconds while a workload runs (section 3's probe).
-The Agent stops every running workload, keeping its data, only after three proofs in a row that the
-policy is gone. A proof is the probe's own answer that the policy is not loaded. A check that times
-out, or gets no answer at all, is an error in the log and counts neither way. A check that holds
-starts the count again. The Agent never changes the rules itself.
+The Agent now probes default isolation every 60 seconds while a container workload runs (section 3's
+probe), and every 20 seconds after a proof that the policy is gone. After three proofs in a row it stops
+the running workloads that it can start again. A proof is one answer only: the host itself accepted or
+refused the probe on its port 9, which the policy never lets it do. A probe that times out, is killed or
+cannot run, and a silence that may be another firewall's, are errors in the log and count neither way: a
+loaded machine, or a Docker that restarts, stops nothing. A check that holds starts the count again. The policy's service loads it
+every 10 seconds, in one transaction, so it has at least four chances before anything stops. On a host
+whose own firewall drops the probe in silence, a lost policy is only reported.
 
-Tests: three proofs in a row stop the workloads on the third; two proofs then a held check do not; checks
-with no answer never stop them; only the probe's own answer is a proof; a running workload's data is kept
-when it is stopped.
+The lease, the container, its data and its secrets stay. To start the workloads again, the operator loads
+the policy (`network-policy apply --watch`): every start asks for it first, and the pull watcher then starts
+each kept container again on its own, with growing waits between tries. Only what can start again this way
+is stopped: a workload that was not delivered by a verified spec, and a managed database, keep running and
+are reported at each check. VMs keep the check of Amendment 2. The Agent never changes the rules itself.
+
+Tests: three proofs in a row stop, two then a check that holds do not, and anything but the host's own
+answer never does; the probe's script, for each answer; a stopped workload is refused while the policy is
+gone and starts again, with its container, once it is back.

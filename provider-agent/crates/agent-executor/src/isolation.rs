@@ -292,15 +292,22 @@ pub fn legacy_vm_range(
     Ok(if own_table_loaded? { None } else { Some(range) })
 }
 
+/// The probe's exit code when the host itself answered on [`PROBE_PORT`], open or refused. The policy refuses
+/// that port before anything else can answer, so this proves that it is not loaded. Every other failure, a
+/// silence or a probe that was killed included, proves nothing.
+pub const POLICY_GONE_EXIT: i64 = 4;
+
 /// What the probe container runs. Exit 0 means both chains refused it the way
 /// this policy does: an open port, a closed one ("refused"), a silent drop by
 /// some other firewall or a missing route ("network is unreachable") all fail.
 pub fn probe_script() -> String {
     format!(
         "gw=$(ip route | awk '/^default/{{print $3; exit}}'); [ -n \"$gw\" ] || exit 3; \
-         for t in {FORWARD_CANARY} \"$gw\"; do \
+         for t in \"$gw\" {FORWARD_CANARY}; do \
          case \"$(nc -v -w 3 \"$t\" {PROBE_PORT} </dev/null 2>&1)\" in \
-         *'No route to host'*|*'Host is unreachable'*) ;; *) exit 1 ;; esac; done"
+         *'No route to host'*|*'Host is unreachable'*) ;; \
+         *'Connection refused'*|*' open'*) [ \"$t\" != \"$gw\" ] || exit {POLICY_GONE_EXIT}; exit 1 ;; \
+         *) exit 1 ;; esac; done"
     )
 }
 
