@@ -493,8 +493,10 @@ jobs:
           set -uo pipefail
           echo "kernel: $(uname -r)"; echo "image: ${ImageOS:-?} ${ImageVersion:-?}"; cat /etc/os-release | head -2
           tc -V || true; ip -V || true; docker version --format 'docker server {{.Server.Version}}' || true
-          docker pull -q alpine:3.20
-          export OPENINFRA_TEST_DOCKER_IMAGE="$(docker image inspect --format '{{index .RepoDigests 0}}' alpine:3.20)"
+          # The same image as the real row: alpine's shell ends at once, so it cannot tell the causes apart.
+          image=nginxinc/nginx-unprivileged:1.27-alpine
+          docker pull -q "$image"
+          export OPENINFRA_TEST_DOCKER_IMAGE="$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")"
           sudo ./target/debug/agent-cli network-policy apply || true
           for i in $(seq 1 40); do
             if ! CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' cargo test --locked -p agent-executor --lib \
@@ -509,6 +511,10 @@ jobs:
                 sudo tc -s filter show dev "$dev" || true
               done
               sudo tc -s qdisc show || true
+              docker ps -a --format 'container {{.ID}} {{.Status}} {{.Image}}' | head -20
+              for c in $(docker ps -aq); do
+                docker inspect --format 'state={{.State.Status}} exit={{.State.ExitCode}} restarts={{.RestartCount}} started={{.State.StartedAt}} finished={{.State.FinishedAt}} nets={{json .NetworkSettings.Networks}}' "$c" || true
+              done
               sudo dmesg 2>/dev/null | tail -150 || sudo journalctl -k --no-pager | tail -150 || true
               exit 1
             fi
