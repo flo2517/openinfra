@@ -3059,7 +3059,7 @@ impl pallet_queue_registry::WeightInfo for QueueRegistryWeightInfo {
     }
 
     fn remove() -> Weight {
-        measured(80_000_000, 4_000, 8, 7)
+        measured(80_000_000, 4_100, 9, 7)
     }
 }
 
