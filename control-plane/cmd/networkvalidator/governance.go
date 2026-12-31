@@ -261,11 +261,15 @@ func runGovernance(ctx context.Context, chain *blockchainbridge.RPCClient, regis
 		if opts.dryRun {
 			return nil
 		}
-		included, err := registrar.ExecuteGovernanceProposal(ctx, id, p.Proposal.Call, false)
+		execution, err := registrar.ExecuteGovernanceProposalReport(ctx, id, p.Proposal.Call, false)
 		if err != nil {
 			return fmt.Errorf("execute proposal %d: %w", id, err)
 		}
-		return printIncluded(fmt.Sprintf("proposal %d executed, and the chain shows its effect", id), included)
+		if execution.RecordFound && execution.Outcome == blockchainbridge.GovernanceExecuted {
+			return printIncluded(fmt.Sprintf("proposal %d executed, and the chain shows its effect", id), execution.Included)
+		}
+		// The result record is not kept any more, so only the state is known: say that, and not "executed".
+		return printIncluded(fmt.Sprintf("proposal %d: the chain shows the voted state; its result record is no longer kept, so the execution is not confirmed", id), execution.Included)
 
 	case "show":
 		if len(rest) < 2 || len(rest) > 3 {
