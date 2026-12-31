@@ -75,12 +75,42 @@ impl TestChain {
         self
     }
 
+    /// The chain numbers the leases it places one by one: the numbers below this
+    /// one that are free become another provider's ended leases, and
+    /// `NextLeaseId` goes past it.
     pub fn with_scheduled(&self, lease_id: u64, record: &SchedulingRecord) -> &Self {
-        self.storage.lock().unwrap().insert(
+        let next = self.next_lease_id();
+        let first = if lease_id >= codec::LEASE_ID_SPACE_BASE {
+            next.max(codec::LEASE_ID_SPACE_BASE)
+        } else {
+            next
+        };
+        let foreign = self.lease([0xfe; 32], LeaseState::Completed).encode();
+        let mut storage = self.storage.lock().unwrap();
+        for id in first..lease_id {
+            storage
+                .entry(codec::leases_storage_key(id))
+                .or_insert_with(|| foreign.clone());
+        }
+        storage.insert(
             codec::scheduled_leases_storage_key(lease_id),
             record.encode(),
         );
+        storage.insert(
+            codec::next_lease_id_storage_key(),
+            next.max(lease_id + 1).to_le_bytes().to_vec(),
+        );
+        drop(storage);
         self
+    }
+
+    fn next_lease_id(&self) -> u64 {
+        let storage = self.storage.lock().unwrap();
+        storage
+            .get(&codec::next_lease_id_storage_key())
+            .map_or(0, |bytes| {
+                u64::from_le_bytes(bytes.as_slice().try_into().expect("u64"))
+            })
     }
 
     pub fn with_confirmation(&self, lease_id: u64, block: u32) -> &Self {

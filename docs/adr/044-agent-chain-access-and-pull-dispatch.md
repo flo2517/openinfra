@@ -149,6 +149,7 @@ the Agent.
 | Storage | Used for |
 |---|---|
 | `pallet-lease::Leases[lease_id]` | provider, consumer, `resource_hash`, `start`/`end`, `state` |
+| `pallet-scheduling::NextLeaseId` (Amendment 12, Proposed) | how far to read `ScheduledLeases` by number |
 | `pallet-scheduling::ScheduledLeases[lease_id]` | committed `cpu`/`ram`/`storage` for on-chain-scheduled leases |
 | `pallet-scheduling::DeployConfirmations[lease_id]` | whether a confirmation was already recorded |
 | `pallet-scheduling` `WorkloadScheduled` events (Phase B) | discovering new leases naming this provider |
@@ -830,3 +831,57 @@ runtime's own prices.
 - What a lease still needs follows its escrow, its hold, its state and the closing tries left.
 - A partial statement is not sent from the reserve.
 - The fees equal those of the runtime.
+
+## Amendment 12 — the Agent reads placed leases by their number (Proposed, 2026-12-31)
+
+Status: Proposed. It merges with the code that uses it, once accepted.
+
+**Why.** The watcher (§4) finds its leases in two maps of the chain, `ScheduledLeases` and `Leases`. The runtime never
+removes a lease, so both only grow, and their keys follow no useful order. The chain numbers the leases it places one
+after the other, so an Agent that keeps the last number it read needs only the new ones.
+
+**Change to §2 (reads).** Add one row:
+
+| Storage | Used for |
+|---|---|
+| `pallet-scheduling::NextLeaseId` | how far to read `ScheduledLeases` by number |
+
+**Rule.**
+1. **Placed leases.** The numbers start at 2^32. Each pass reads the leases from the first unread number up to
+   `NextLeaseId`, each one once: a lease's provider never changes, so another provider's lease is never read again.
+2. **Open leases.** The Agent's own leases are kept in a list and read again at each new finalized head. One leaves
+   the list when nothing is left to do for it: it is completed or expired, its placement was withdrawn, or it is
+   confirmed and past its end. A disputed lease stays.
+3. **Leases created without the chain's placement** have numbers below 2^32, in no order. The Agent walks the `Leases`
+   map for them, one page of 256 per pass, and starts over at its end.
+4. **What is saved.** The first unread number, the open leases and the walk's position are kept in the Agent's local
+   state, per chain (genesis hash). They are saved after the read, never before. Without them, or when they can't be
+   read, the Agent reads everything again.
+5. **A number is passed over only once it was read.** When neither the placement nor the lease is there yet, the read
+   saw an older head: the Agent stops at that number and tries again.
+6. **Fewer leases than were read before** mean that the chain started over or that the node is behind. The Agent says
+   so in its log and reads from the first number again.
+7. **Time limits per pass.** 10 seconds for new leases, 20 for the open ones and 5 for the walk, checked before each
+   lease. A pass that reaches one goes on at the next poll, without waiting for a new head, and starts with the first
+   open lease it had no time for.
+8. **One lease that can't be read** delays neither the next ones nor the open ones.
+9. **The stop of finished workloads** runs in a loop of its own. It never waits for the reading of leases or for a
+   delivery.
+
+**What does not change.** Finalized state only, behind §5's readiness gate. No new write. No lease is removed from the
+chain: its record is what a statement, a dispute or a proof refers to.
+
+**Limits.** The first start on a chain with many leases reads them one by one: 10 seconds of each pass until it has
+caught up, longer with the light client, whose reads are slower. A lease created without placement is found at the
+latest after one whole walk of the map.
+
+**Tests required.**
+- In a list of 5,000 placed leases, those of this Agent are found at the start, in the middle and at the end. Another
+  provider's lease is read once, also after a restart, and a new lease is found without reading the list again.
+- A lease leaves the open list only in the cases of rule 2.
+- With mailboxes that never answer, a pass ends within its limit, and every open lease gets its turn.
+- A lease that is not there yet is not passed over, and a chain that started over is read from its first lease.
+- A record that can't be decoded hides no other lease.
+- The walk covers the whole map page by page, also after a restart.
+- A finished workload is stopped while the reading of leases waits.
+- The numbers' first value and the storage item are those of the pallets' source.

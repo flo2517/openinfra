@@ -477,6 +477,22 @@ pub trait ChainVerifier: Send + Sync {
             .map_err(ChainError::Decode)
     }
 
+    /// `pallet_scheduling::NextLeaseId` at the finalized head: every lease the
+    /// chain placed has a lower number. An absent key is 0.
+    async fn read_next_lease_id(&self) -> Result<u64, ChainError> {
+        let value = self
+            .read_storage_finalized(&crate::codec::next_lease_id_storage_key())
+            .await?;
+        let Some(bytes) = value else { return Ok(0) };
+        let bytes = <[u8; 8]>::try_from(bytes.as_slice()).map_err(|_| {
+            crate::codec::CodecError::InvalidFormat(format!(
+                "NextLeaseId value is {} bytes, expected 8",
+                bytes.len()
+            ))
+        })?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
     /// `pallet_scheduling::ScheduledGpus[lease_id]` at the finalized head:
     /// the whole GPUs the chain reserved. An absent key is 0.
     async fn read_scheduled_gpus(&self, lease_id: u64) -> Result<u8, ChainError> {
