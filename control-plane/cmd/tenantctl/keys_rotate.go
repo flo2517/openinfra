@@ -440,24 +440,15 @@ func readRotationMarker(newPath string) (*rotationMarker, error) {
 	return &m, nil
 }
 
+// writeRotationMarker replaces the marker as a whole: the new file is synced
+// before the rename, so a crash leaves the old marker or the new one, never a
+// truncated record that would block reruns.
 func writeRotationMarker(newPath string, m rotationMarker) error {
 	raw, err := json.Marshal(m)
 	if err != nil {
 		return err
 	}
-	f, err := os.OpenFile(rotationMarkerPath(newPath), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(raw); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	return f.Close()
+	return writeFileDurable(rotationMarkerPath(newPath), raw)
 }
 
 // pendingQueue names one queue whose send is pending in the wallet's state.

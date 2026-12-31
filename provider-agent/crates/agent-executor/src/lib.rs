@@ -6413,6 +6413,9 @@ impl DockerExecutor {
                 if let Err(error) = self.restore_missing_rules().await {
                     error!(%error, "could not check the security rules of the running workloads");
                 }
+                if let Err(error) = self.restore_missing_rate_limits().await {
+                    error!(%error, "could not check the outgoing limits of the running workloads");
+                }
             }
         }
     }
@@ -6600,6 +6603,43 @@ impl DockerExecutor {
                 record.phase = WorkloadPhase::Starting;
             }
             self.save_workload(&record)?;
+        }
+        Ok(())
+    }
+
+    /// Puts back the outgoing limit of running workloads that lack it. A `tc` call
+    /// that failed while the container ran is otherwise retried only by the next
+    /// deploy or restart, so the workload runs unlimited until then. Each record is
+    /// read again under the operation lock, as `restore_missing_rules` does, so a
+    /// stop under way is not undone.
+    async fn restore_missing_rate_limits(&self) -> Result<()> {
+        let unlimited = |record: &WorkloadRecord| {
+            record.egress_mbps > 0
+                && !record.rate_limited
+                && record.phase == WorkloadPhase::Running
+                && record.container_id.is_some()
+        };
+        let mut candidates = self.state.workloads()?;
+        candidates.retain(unlimited);
+        for seen in candidates {
+            let _guard = self.operation_lock.lock().await;
+            let mut record = match self.state.workload(&seen.workload_id) {
+                Ok(record) if unlimited(&record) => record,
+                Ok(_) | Err(LocalStateError::WorkloadNotFound(_)) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let Some(container) = record.container_id.clone() else {
+                continue;
+            };
+            if !matches!(self.engine.inspect(&container).await, Ok(seen) if seen.running) {
+                continue;
+            }
+            self.apply_rate_limit_if_needed(&mut record, &container)
+                .await;
+            if record.rate_limited {
+                warn!(workload_id = %record.workload_id, "the outgoing limit was missing; it is back");
+                self.save_workload(&record)?;
+            }
         }
         Ok(())
     }
@@ -16722,70 +16762,121 @@ mod tests {
     /// Against a real daemon and kernel: an order that declares no outgoing limit gets the provider's
     /// default on its interface, and a declared one keeps its own rate. Runs in CI as root, with
     /// OPENINFRA_TEST_DOCKER_IMAGE; without that variable it returns, and CI then fails on the missing `limit:` line.
+    /// The text a tracing subscriber wrote, shared between the test and its writer.
+    #[derive(Clone, Default)]
+    struct LogCapture(std::sync::Arc<StdMutex<Vec<u8>>>);
+
+    impl LogCapture {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().expect("log lock")).into_owned()
+        }
+    }
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+        type Writer = LogCapture;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
     #[tokio::test]
     async fn docker_integration_an_order_without_a_declared_limit_gets_the_default() {
         let Ok(image) = std::env::var("OPENINFRA_TEST_DOCKER_IMAGE") else {
             return;
         };
-        let directory = tempfile::tempdir().expect("directory");
-        let settings = ExecutorSettings {
-            max_workloads: 2,
-            max_cpu_cores: 1.0,
-            max_memory_mb: 256,
-            max_container_disk_mb: 16,
-            max_volume_disk_mb: 16,
-            // The runner's Docker has no XFS pquota, so it cannot enforce the disk
-            // quota. The row is about egress, so it runs with the development waiver.
-            allow_unenforced_disk_quota_dev: true,
-            ..Default::default()
-        };
-        let default = settings.default_egress_mbps;
-        let executor = DockerExecutor::connect(open_local_state(directory.path()), settings)
-            .await
-            .expect("connect Docker");
-        let engine = BollardEngine::connect().expect("connect Docker");
-        let run = |program: &str, args: &[&str]| {
-            let output = std::process::Command::new(program)
-                .args(args)
-                .output()
-                .expect("run");
-            String::from_utf8_lossy(&output.stdout).into_owned()
-        };
-        let rate_on = |id: String, egress: i32| {
-            let engine = &engine;
-            async move {
-                let pid = engine.container_pid(&id).await.expect("running");
-                let veth = bandwidth::resolve_veth_name(std::path::Path::new("/"), pid)
-                    .expect("interface");
-                let filters = run("tc", &["filter", "show", "dev", &veth, "parent", "ffff:"]);
-                assert!(
-                    filters.contains(&format!("rate {egress}Mbit")),
-                    "an order with egress {egress} must have that rate on {veth}: {filters}"
-                );
-            }
-        };
-
-        for (egress, expected) in [(0, default), (50, 50)] {
-            let mut request = request_with_security_context(
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                Some(agent_api::proto::PortSecurityContext { rules: vec![] }),
-            );
-            request.image = image.clone();
-            request.limits = Some(ResourceLimits {
-                cpu_cores: 0.25,
-                memory_mb: 64,
-                egress_mbps: egress,
-                gpu_count: 0,
-            });
-            let id = executor
-                .deploy_for_tenant(request.clone(), tenant(1))
+        // The Agent only warns when a limit is not applied, so the warning, with tc's error in it, is
+        // kept and printed when the row fails.
+        let agent_log = LogCapture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(agent_log.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        use tracing::instrument::WithSubscriber;
+        async {
+            let directory = tempfile::tempdir().expect("directory");
+            let settings = ExecutorSettings {
+                max_workloads: 2,
+                max_cpu_cores: 1.0,
+                max_memory_mb: 256,
+                max_container_disk_mb: 16,
+                max_volume_disk_mb: 16,
+                // The runner's Docker has no XFS pquota, so it cannot enforce the disk
+                // quota. The row is about egress, so it runs with the development waiver.
+                allow_unenforced_disk_quota_dev: true,
+                ..Default::default()
+            };
+            let default = settings.default_egress_mbps;
+            let executor = DockerExecutor::connect(open_local_state(directory.path()), settings)
                 .await
-                .expect("deploy");
-            rate_on(id.clone(), expected).await;
-            executor.stop(&request.workload_id).await.expect("stop");
+                .expect("connect Docker");
+            let engine = BollardEngine::connect().expect("connect Docker");
+            let run = |program: &str, args: &[&str]| {
+                let output = std::process::Command::new(program)
+                    .args(args)
+                    .output()
+                    .expect("run");
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            };
+            let rate_on = |id: String, egress: i32| {
+                let engine = &engine;
+                let agent_log = &agent_log;
+                async move {
+                    let pid = engine.container_pid(&id).await.expect("running");
+                    let veth = bandwidth::resolve_veth_name(std::path::Path::new("/"), pid)
+                        .expect("interface");
+                    let filters = run("tc", &["filter", "show", "dev", &veth, "parent", "ffff:"]);
+                    let qdiscs = run("tc", &["qdisc", "show", "dev", &veth]);
+                    assert!(
+                        filters.contains(&format!("rate {egress}Mbit")),
+                        "an order with egress {egress} must have that rate on {veth}\n\
+                     tc filters: {filters}\ntc qdiscs: {qdiscs}\n\
+                     the Agent's log:\n{}",
+                        agent_log.text()
+                    );
+                }
+            };
+
+            for (egress, expected) in [(0, default), (50, 50)] {
+                let mut request = request_with_security_context(
+                    Uuid::new_v4(),
+                    Uuid::new_v4(),
+                    Some(agent_api::proto::PortSecurityContext { rules: vec![] }),
+                );
+                request.image = image.clone();
+                request.limits = Some(ResourceLimits {
+                    cpu_cores: 0.25,
+                    memory_mb: 64,
+                    egress_mbps: egress,
+                    gpu_count: 0,
+                });
+                let id = executor
+                    .deploy_for_tenant(request.clone(), tenant(1))
+                    .await
+                    .expect("deploy");
+                rate_on(id.clone(), expected).await;
+                executor.stop(&request.workload_id).await.expect("stop");
+            }
+            println!("limit: no declared limit gets {default} Mbit/s, a declared 50 keeps 50");
         }
-        println!("limit: no declared limit gets {default} Mbit/s, a declared 50 keeps 50");
+        .with_subscriber(subscriber)
+        .await;
     }
 
     /// Against a real daemon: what `never_started` reads is what Docker writes.
@@ -18876,6 +18967,81 @@ mod tests {
         assert!(
             second_result.is_err(),
             "capacity must still be held by the degraded-but-running workload: {second_result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_outgoing_limit_is_put_back_without_a_new_call() {
+        // A tc call that fails while the container runs must not leave the workload
+        // unlimited until the next deploy or restart: the watch pass puts it back.
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        engine
+            .rate_limit_failures
+            .lock()
+            .expect("rate limit failures lock")
+            .insert(
+                "container-1".to_string(),
+                "tc: RTNETLINK answers: Permission denied".to_string(),
+            );
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let mut request = request(Uuid::new_v4(), Uuid::new_v4());
+        request.limits.as_mut().expect("limits").egress_mbps = 50;
+        let workload_id = request.workload_id.clone();
+        executor
+            .deploy(request)
+            .await
+            .expect("deploy succeeds despite the tc failure");
+        assert!(
+            !executor
+                .state
+                .workload(&workload_id)
+                .expect("record")
+                .rate_limited,
+            "the failed limit is not recorded as applied"
+        );
+
+        // The backend answers again; no deploy and no restart happens in between.
+        engine
+            .rate_limit_failures
+            .lock()
+            .expect("rate limit failures lock")
+            .remove("container-1");
+        executor
+            .restore_missing_rate_limits()
+            .await
+            .expect("watch pass");
+
+        let calls = engine
+            .rate_limit_calls
+            .lock()
+            .expect("rate limit calls lock")
+            .len();
+        assert_eq!(
+            calls, 2,
+            "the watch pass applies the missing limit once more"
+        );
+        assert!(
+            executor
+                .state
+                .workload(&workload_id)
+                .expect("record")
+                .rate_limited,
+            "the restored limit is recorded and saved"
+        );
+        // A second pass has nothing to do.
+        executor
+            .restore_missing_rate_limits()
+            .await
+            .expect("watch pass");
+        assert_eq!(
+            engine
+                .rate_limit_calls
+                .lock()
+                .expect("rate limit calls lock")
+                .len(),
+            2,
+            "a limit already in place is not applied again"
         );
     }
 
