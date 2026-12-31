@@ -296,6 +296,18 @@ pub(crate) fn fail_after_last_attempt(
     Ok(())
 }
 
+/// Whether the tenant record that names `container` still says Starting. Records that cannot be read
+/// say no: a database that runs is left alone.
+fn start_unfinished(state: &agent_core::local_state::LocalState, container: &str) -> bool {
+    state.workloads().is_ok_and(|records| {
+        records.iter().any(|r| {
+            !agent_core::local_state::is_database_record_id(&r.workload_id)
+                && r.container_id.as_deref() == Some(container)
+                && r.phase == agent_core::local_state::WorkloadPhase::Starting
+        })
+    })
+}
+
 /// Attempts the start loop makes on one database before it leaves it alone.
 pub const START_ATTEMPTS: u32 = 10;
 
@@ -314,8 +326,10 @@ pub struct StartPass {
     pub refused: Vec<(String, String)>,
 }
 
-/// A start needs the lease Active on the finalized chain and its end block still ahead of the
-/// finalized head. A failed read, no lease, or an ended lease refuses it.
+/// A start needs the lease live on the finalized chain and its end block still ahead of the
+/// finalized head. Live is Active, or Created: the first start is what confirms the lease (ADR-058
+/// Amendment 7), so a rule that waited for Active would never start a new database. A failed read,
+/// no lease, or an ended lease refuses it.
 pub fn lease_allows_start(
     read: Result<agent_core::layer_liveness::LeaseRead, String>,
 ) -> Result<(), String> {
@@ -323,8 +337,12 @@ pub fn lease_allows_start(
     let (view, end) = read
         .lease
         .ok_or_else(|| "the lease is not on the finalized chain".to_string())?;
-    if view.state != agent_core::callerauth::LeaseViewState::Active {
-        return Err("the lease is not Active on the finalized chain".to_string());
+    if !matches!(
+        view.state,
+        agent_core::callerauth::LeaseViewState::Created
+            | agent_core::callerauth::LeaseViewState::Active
+    ) {
+        return Err("the lease is not live on the finalized chain".to_string());
     }
     if u64::from(end) <= read.head {
         return Err(format!(
@@ -487,8 +505,17 @@ impl PgDatabaseAdmission {
             let Some(container) = record.container_id.clone() else {
                 continue;
             };
+            // A container that runs while the TENANT record that names it is still Starting is a start the Agent
+            // did not finish (a crash between the container's start and that record): the start is run again, so
+            // the security-group step and the first-start confirmation are done (ADR-058 Amendment 7). The
+            // database's own record cannot tell: it says Starting for as long as the database runs well.
             match self.engine.inspect(&container).await {
-                Ok(observation) if observation.running => continue,
+                Ok(observation)
+                    if observation.running
+                        && !start_unfinished(self.state.as_ref(), &container) =>
+                {
+                    continue
+                }
                 Ok(_) => {}
                 Err(_) => continue,
             }
@@ -1421,11 +1448,13 @@ mod start_loop_tests {
         })
     }
 
-    /// start loop: only an Active lease whose end block is still ahead starts a database.
+    /// start loop: only a live lease whose end block is still ahead starts a database. Created is live:
+    /// the first start is what makes the lease Active.
     #[test]
-    fn an_active_lease_ahead_of_the_head_starts_and_nothing_else_does() {
+    fn a_live_lease_ahead_of_the_head_starts_and_nothing_else_does() {
         assert!(lease_allows_start(read(LeaseViewState::Active, 500, 100)).is_ok());
-        assert!(lease_allows_start(read(LeaseViewState::Created, 500, 100)).is_err());
+        assert!(lease_allows_start(read(LeaseViewState::Created, 500, 100)).is_ok());
+        assert!(lease_allows_start(read(LeaseViewState::Created, 100, 100)).is_err());
         assert!(lease_allows_start(read(LeaseViewState::Ended, 500, 100)).is_err());
         // The end block is reached: the lease is over even if the state still says Active.
         assert!(lease_allows_start(read(LeaseViewState::Active, 100, 100)).is_err());

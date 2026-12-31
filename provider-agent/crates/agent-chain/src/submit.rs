@@ -349,9 +349,30 @@ impl ConfirmationSubmitter {
     /// answer, which is an explicit refusal, never a silent pass.
     pub async fn rescan(&self, local_state: &LocalState) -> Result<usize, RescanError> {
         let records = local_state.chain_workloads()?;
+        // ADR-058 Amendment 7: a managed database's lease is confirmed at its first start, not at
+        // placement. Its record is still Provisioning or Starting until then, and is not confirmed here.
+        let database_leases: std::collections::HashSet<String> = local_state
+            .workloads()?
+            .into_iter()
+            .filter(|r| agent_core::local_state::is_database_record_id(&r.workload_id))
+            .map(|r| r.lease_id)
+            .collect();
         let mut enqueued = 0;
         for record in records {
             if !record.phase.consumes_capacity() {
+                continue;
+            }
+            if database_leases.contains(&record.lease_id)
+                && matches!(
+                    record.phase,
+                    agent_core::local_state::WorkloadPhase::Provisioning
+                        | agent_core::local_state::WorkloadPhase::Starting
+                )
+            {
+                info!(
+                    workload_id = %record.workload_id,
+                    "restart rescan: the database has not started yet; its lease is not confirmed"
+                );
                 continue;
             }
             let lease_id: u64 = match record.lease_id.parse() {
@@ -1516,6 +1537,56 @@ mod tests {
         assert_eq!(chain.nonce.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 
+    /// A confirmation that stays pending is queued again once the submitted
+    /// nonce window has ended, so a lost extrinsic does not wait for a restart.
+    #[tokio::test(start_paused = true)]
+    async fn a_pending_confirmation_is_queued_again_once_the_nonce_window_ends() {
+        let (identity, account, _dir) = test_identity(0x34);
+        let chain = Arc::new(MockChain {
+            confirm_on_submit: false,
+            ..MockChain::new()
+        });
+        chain.with_lease(7, &chain.active_lease(account, [0x34; 32]));
+        // The finality wait is measured on std's clock, which paused tokio time
+        // does not move, so it is zero here: each attempt ends at once.
+        let timing = SubmitTiming {
+            max_attempts: 3,
+            finality_wait: Duration::ZERO,
+            ..fast_timing()
+        };
+        let submitter = ConfirmationSubmitter::with_timing(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            identity,
+            account,
+            timing,
+        );
+        submitter.enqueue(7);
+        wait_drained(&submitter).await;
+        assert_eq!(chain.submission_count(), 3, "the first round: max_attempts");
+
+        // Nothing is queued again before the window has ended.
+        tokio::time::sleep(super::SUBMITTED_NONCE_TTL / 2).await;
+        assert_eq!(
+            chain.submission_count(),
+            3,
+            "no second round inside the nonce window"
+        );
+
+        // After the window, the worker's own queue runs the second round.
+        tokio::time::sleep(super::SUBMITTED_NONCE_TTL).await;
+        for _ in 0..500 {
+            if chain.submission_count() >= 6 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            chain.submission_count(),
+            6,
+            "the second round runs once the nonce window has ended"
+        );
+    }
+
     // --- ADR-045 Amendment 2: the provider activates the lease first ------
 
     #[tokio::test]
@@ -1887,6 +1958,87 @@ mod tests {
         assert_eq!(chain.submitted_calls(), vec![activate_lease_call(13)]);
         assert_eq!(chain.lease_state(13), Some(codec::LeaseState::Active));
         assert_eq!(chain.confirmation(13), 0);
+    }
+
+    #[tokio::test]
+    async fn a_database_that_never_started_is_not_confirmed_by_the_rescan() {
+        // ADR-058 Amendment 7: placed, never started, Created on chain: the restart rescan leaves it alone.
+        let (identity, account, _dir) = test_identity(0x59);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_state =
+            Arc::new(agent_core::local_state::LocalState::open(dir.path()).expect("open state"));
+        local_state
+            .reserve_workload(
+                &test_record(
+                    "pgdb-59",
+                    "59",
+                    agent_core::local_state::WorkloadPhase::Provisioning,
+                ),
+                8,
+            )
+            .expect("reserve database");
+        local_state
+            .reserve_workload(
+                &test_record(
+                    "workload-59",
+                    "59",
+                    agent_core::local_state::WorkloadPhase::Provisioning,
+                ),
+                8,
+            )
+            .expect("reserve workload");
+        let chain = Arc::new(MockChain::new());
+        chain.with_lease(59, &chain.created_lease(account, [0x59; 32]));
+        let submitter = ConfirmationSubmitter::with_timing(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            identity,
+            account,
+            fast_timing(),
+        );
+        assert_eq!(submitter.rescan(&local_state).await.expect("rescan"), 0);
+        wait_drained(&submitter).await;
+        assert!(chain.submitted_calls().is_empty());
+        assert_eq!(chain.lease_state(59), Some(codec::LeaseState::Created));
+    }
+
+    #[tokio::test]
+    async fn a_database_that_started_before_a_restart_is_confirmed_by_the_rescan() {
+        // ADR-058 Amendment 7: its first start was recorded on disk before the restart, so the rescan confirms it.
+        let (identity, account, _dir) = test_identity(0x5a);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_state =
+            Arc::new(agent_core::local_state::LocalState::open(dir.path()).expect("open state"));
+        local_state
+            .reserve_workload(
+                &test_record(
+                    "pgdb-5a",
+                    "90",
+                    agent_core::local_state::WorkloadPhase::Running,
+                ),
+                8,
+            )
+            .expect("reserve database");
+        local_state
+            .reserve_workload(
+                &test_record(
+                    "workload-5a",
+                    "90",
+                    agent_core::local_state::WorkloadPhase::Running,
+                ),
+                8,
+            )
+            .expect("reserve workload");
+        let chain = Arc::new(MockChain::new());
+        chain.with_lease(90, &chain.created_lease(account, [0x5a; 32]));
+        let submitter = ConfirmationSubmitter::with_timing(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            identity,
+            account,
+            fast_timing(),
+        );
+        assert_eq!(submitter.rescan(&local_state).await.expect("rescan"), 1);
+        wait_drained(&submitter).await;
+        assert_eq!(chain.lease_state(90), Some(codec::LeaseState::Active));
     }
 
     #[tokio::test]

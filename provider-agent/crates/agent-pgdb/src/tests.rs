@@ -6392,6 +6392,82 @@ mod start_pass_tests {
         assert_eq!(pass.started, vec![DATABASE_ID.to_string()]);
     }
 
+    /// The tenant record that names the database's container, in `phase`.
+    fn store_tenant_record(h: &Harness, phase: WorkloadPhase) {
+        let mut record = h.state.workload(DATABASE_ID).expect("record");
+        record.workload_id = "6f1d2c3e-0000-4000-8000-000000000001".to_string();
+        record.phase = phase;
+        h.state
+            .reserve_workload(&record, 10)
+            .expect("reserve the tenant record");
+        h.state.store_workload(&record).expect("tenant record");
+    }
+
+    /// ADR-058 Amendment 7: a new database's lease is Created until its first start confirms it, so the
+    /// start pass starts it from that state.
+    #[tokio::test]
+    async fn a_new_database_is_started_while_its_lease_is_still_created() {
+        let mut lease = active_lease(10_000);
+        lease.state = LeaseState::Created;
+        let h = harness(LeaseChain {
+            lease: Some(lease),
+            head: 100,
+            fail: false,
+            hang: false,
+        });
+        let mut record = h.state.workload(DATABASE_ID).expect("record");
+        record.phase = WorkloadPhase::Starting;
+        h.state.store_workload(&record).expect("store Starting");
+        store_tenant_record(&h, WorkloadPhase::Starting);
+        let pass = h
+            .admission
+            .start_pass(&mut Default::default(), &gate_allowing(), Instant::now())
+            .await;
+        assert_eq!(pass.started, vec![DATABASE_ID.to_string()], "{pass:?}");
+        assert_eq!(starts(&h.engine), 1);
+    }
+
+    /// ADR-058 Amendment 7: the Agent stopped between the container's start and the saved Running record. The
+    /// container runs, the tenant record is still Starting: the start pass runs the start again, which applies
+    /// the groups, saves Running and confirms the lease. A database that runs well is left alone, although
+    /// its own record says Starting for as long as it runs.
+    #[tokio::test]
+    async fn a_crash_between_the_container_start_and_its_record_is_finished_by_the_start_pass() {
+        let h = harness(LeaseChain {
+            lease: Some(active_lease(10_000)),
+            head: 100,
+            fail: false,
+            hang: false,
+        });
+        let mut record = h.state.workload(DATABASE_ID).expect("record");
+        record.phase = WorkloadPhase::Starting;
+        h.state.store_workload(&record).expect("store Starting");
+        h.engine
+            .report_running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        store_tenant_record(&h, WorkloadPhase::Running);
+        let mut memory = Default::default();
+        let pass = h
+            .admission
+            .start_pass(&mut memory, &gate_allowing(), Instant::now())
+            .await;
+        assert_eq!(
+            starts(&h.engine),
+            0,
+            "a running database is not started again"
+        );
+        assert!(pass.started.is_empty());
+
+        store_tenant_record(&h, WorkloadPhase::Starting);
+        let pass = h
+            .admission
+            .start_pass(&mut memory, &gate_allowing(), Instant::now())
+            .await;
+        assert_eq!(starts(&h.engine), 1, "the interrupted start is run again");
+        assert_eq!(pass.started, vec![DATABASE_ID.to_string()]);
+    }
+
     /// DP50: a start pass whose chain read never answers does not hold the fence up: the fence pass finishes
     /// on time while the start pass is still waiting.
     #[tokio::test]
@@ -6706,7 +6782,7 @@ mod start_pass_tests {
     async fn dp50_a_refused_lease_waits_a_minute_and_a_failed_read_starts_nothing() {
         let h = harness(LeaseChain {
             lease: Some(Lease {
-                state: LeaseState::Created,
+                state: LeaseState::Completed,
                 ..active_lease(10_000)
             }),
             head: 100,
