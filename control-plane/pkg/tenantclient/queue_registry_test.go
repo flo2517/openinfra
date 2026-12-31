@@ -25,12 +25,22 @@ func TestEncodeQueueRegisterCallBytes(t *testing.T) {
 }
 
 // TestQueueCallIndexesMatchPallet pins the call indexes to the pallet's
-// #[pallet::call_index] values (register 0, update_commitment 1, retire 2).
+// #[pallet::call_index] values (register 0, update_commitment 1, retire 2, remove 3).
 func TestQueueCallIndexesMatchPallet(t *testing.T) {
 	if QueueRegistryPalletIndex != 24 {
 		t.Fatalf("pallet index = %d, want 24", QueueRegistryPalletIndex)
 	}
-	if QueueRegisterCallIndex != 0 || QueueUpdateCommitmentCallIndex != 1 || QueueRetireCallIndex != 2 {
+	if QueueRegisterCallIndex != 0 || QueueUpdateCommitmentCallIndex != 1 || QueueRetireCallIndex != 2 || QueueRemoveCallIndex != 3 {
 		t.Fatalf("call indexes drifted from the pallet")
+	}
+}
+
+func TestTheTwoLastCallsOfAQueueNameOnlyItsID(t *testing.T) {
+	id := [32]byte{1, 2, 3}
+	if got := EncodeQueueRetireCall(id); !bytes.Equal(got, append([]byte{24, 2}, id[:]...)) {
+		t.Fatalf("retire = %x", got)
+	}
+	if got := EncodeQueueRemoveCall(id); !bytes.Equal(got, append([]byte{24, 3}, id[:]...)) {
+		t.Fatalf("remove = %x", got)
 	}
 }

@@ -104,7 +104,11 @@ func (n *stalledNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		n.pendingNonces++
 		answer["result"] = 3
 	case "state_getKeysPaged":
-		answer["result"] = n.keys
+		keys := n.keys
+		if keys == nil {
+			keys = []string{}
+		}
+		answer["result"] = keys
 	case "state_getStorage":
 		key, _ := request.Params[0].(string)
 		block, _ := request.Params[1].(string)

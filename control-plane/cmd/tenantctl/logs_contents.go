@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"sort"
@@ -127,6 +128,9 @@ type leaseContents struct {
 	Unread []string
 	// Rejections are the copies that failed the check, with the reason (SG91).
 	Rejections []string
+	// Refusals are the copies a node refused to give, with its reason: a customer can tell a refusal from a
+	// copy that is not there. They do not change the exit (the node is already named as unserved).
+	Refusals []string
 }
 
 // incompleteReasons lists what keeps this read from being complete. Each is a piece the reader did not
@@ -158,52 +162,67 @@ func (c leaseContents) incompleteReasons() []string {
 // the grammar, fails, or runs out of time is not answered, and the other nodes are still listed (SG91,
 // SG93, SG94).
 func listLeaseCopies(ctx context.Context, lister nodeLister, nodes []tenantobjects.NodeAddress, leaseID uint64) ([]leaseCopy, []string, error) {
+	copies, unanswered, _, err := listLeaseCopiesWithReasons(ctx, lister, nodes, leaseID)
+	return copies, unanswered, err
+}
+
+// listLeaseCopiesWithReasons is listLeaseCopies, and also says why each unanswered node did not answer,
+// so that a customer can tell a refusal from a node that is down.
+func listLeaseCopiesWithReasons(ctx context.Context, lister nodeLister, nodes []tenantobjects.NodeAddress, leaseID uint64) ([]leaseCopy, []string, map[string]string, error) {
 	var copies []leaseCopy
 	var unanswered []string
+	reasons := map[string]string{}
 	for _, node := range nodes {
-		mine, ok := listOneNode(ctx, lister, node, leaseID)
-		if !ok {
+		mine, err := listOneNode(ctx, lister, node, leaseID)
+		if err != nil {
 			unanswered = append(unanswered, node.HostPort)
+			reasons[node.HostPort] = storageWords(err)
 			continue
 		}
 		copies = append(copies, mine...)
 	}
-	return copies, unanswered, nil
+	return copies, unanswered, reasons, nil
 }
 
-// listOneNode pages through one node's listing. It reports false unless the listing ends.
-func listOneNode(ctx context.Context, lister nodeLister, node tenantobjects.NodeAddress, leaseID uint64) ([]leaseCopy, bool) {
+// storageWords is a storage node's refusal as it is printed. The node is another party, so its text comes out as one
+// short line of printable characters, in quotes: it cannot move the cursor or pass for a line of this report.
+func storageWords(err error) string {
+	return `"` + strings.ReplaceAll(gatewayWords([]byte(err.Error())), `"`, "'") + `"`
+}
+
+// listOneNode pages through one node's listing. It returns the reason when the listing does not end.
+func listOneNode(ctx context.Context, lister nodeLister, node tenantobjects.NodeAddress, leaseID uint64) ([]leaseCopy, error) {
 	prefix := fmt.Sprintf("observation/%d/", leaseID)
 	var mine []leaseCopy
 	var after string
 	for page := 0; page < maxListPages; page++ {
 		lctx, done, ok := nodeCall(ctx, node.HostPort)
 		if !ok {
-			return nil, false
+			return nil, errors.New("no time left for this node")
 		}
 		p, err := retryBusy(lctx, func() (tenantobjects.NamedPage, error) {
 			return lister.ListNamed(lctx, node, prefix, after)
 		})
 		done()
 		if err != nil {
-			return nil, false
+			return nil, err
 		}
 		for _, o := range p.Objects {
 			if err := tenantlogs.ValidName(o.Name, leaseID); err != nil {
-				return nil, false
+				return nil, err
 			}
 			mine = append(mine, leaseCopy{Node: node.HostPort, Address: node, Name: o.Name, BlobID: o.BlobID, Size: o.Size})
 			after = o.Name
 		}
 		if !p.More {
-			return mine, true
+			return mine, nil
 		}
 		if len(p.Objects) == 0 {
-			return nil, false
+			return nil, errors.New("the node pages without names")
 		}
 	}
 	// The page bound was reached without the listing ending: the node is not answered (SG94).
-	return nil, false
+	return nil, errors.New("the listing does not end within the page limit")
 }
 
 // busyAttempts bounds the tries of a read or a listing that a node refuses as busy. busyPace is the wait
@@ -300,6 +319,7 @@ func fetchCheckedContents(ctx context.Context, reader rawReader, copies []leaseC
 			done()
 			if err != nil {
 				named.Unserved = append(named.Unserved, c.Node)
+				out.Refusals = append(out.Refusals, fmt.Sprintf("%s from %s: %s", name, c.Node, storageWords(err)))
 				continue
 			}
 			if accept != nil {
@@ -363,6 +383,9 @@ func reportLeaseContents(out io.Writer, contents leaseContents) {
 		for _, node := range named.Rejected {
 			fmt.Fprintf(out, "  %s gave a copy of %s that failed its check: not used\n", node, named.Name)
 		}
+	}
+	for _, refusal := range contents.Refusals {
+		fmt.Fprintf(out, "refused: %s\n", refusal)
 	}
 	for _, r := range contents.Rejections {
 		fmt.Fprintf(out, "rejected: %s\n", r)

@@ -573,3 +573,58 @@ BEGIN;
 DROP TABLE IF EXISTS final_statement_windows;
 COMMIT;
 ```
+
+## 000049_cinder_create_keys.sql
+
+Rolling back forgets which volume each Idempotency-Key made: a client that repeats a create after it makes a second
+volume. The volumes themselves stay. Roll the Control Plane back in the same step: the later one cannot create a volume
+with a key without this table.
+
+```sql
+BEGIN;
+DROP TABLE IF EXISTS cinder_create_keys;
+COMMIT;
+```
+
+## 000050_openstack_create_keys.sql
+
+Rolling back forgets the idempotency keys of the other OpenStack-style creates (networks, subnets, ports, security
+groups, rules and images). Resources already made stay as they are. A client that repeats a keyed create after the
+rollback gets a new resource, so a rollback during a retry storm can create a second one. Roll the Control Plane back
+to a version from before this table in the same step: the later one reads the table on every keyed create.
+
+```sql
+BEGIN;
+DROP TABLE IF EXISTS openstack_create_keys;
+COMMIT;
+```
+
+## 000051_network_object_cap.sql
+
+Rolling back removes the per-project cap on networking objects. Objects already created stay as they are, and the
+creates no longer refuse at a cap. Roll the Control Plane back in the same step: the later one reads the column on
+every networking create.
+
+```sql
+BEGIN;
+ALTER TABLE project_quotas DROP COLUMN IF EXISTS max_network_objects;
+COMMIT;
+```
+
+## 000052_chain_order_sent.sql
+
+Rolling back removes the record of the orders sent to the chain's scheduler. An order whose workload ended before its
+lease was recorded is then no longer looked up: its lease stays on the chain until the provider's Agent abandons it,
+about 3 h 25 after the scheduling. Before the rollback, wait until this query counts no row, and roll the Control Plane
+back in the same step, since the later one writes the column on every order:
+
+```sql
+SELECT count(*) FROM workloads WHERE state IN ('STOPPED', 'FAILED') AND lease_id IS NULL
+  AND chain_order_sent_at IS NOT NULL AND lease_released_at IS NULL;
+```
+
+```sql
+BEGIN;
+ALTER TABLE workloads DROP COLUMN IF EXISTS chain_order_expires_after, DROP COLUMN IF EXISTS chain_order_sent_at;
+COMMIT;
+```

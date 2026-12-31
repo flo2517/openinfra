@@ -639,7 +639,10 @@ prepare_agent_for_bonded_join() {
     log "agent-cli account did not print a 64-hex account: '$agent_account'"
     return 1
   fi
-  if ! fund_output="$(SUBSTRATE_RPC_URL="$substrate_rpc_url" \
+  # Joining costs about 41 units, an order 19, and each partial statement 8 (sdk/vectors/provider-fees.json):
+  # suite 108 alone sends more than the script's default float of 100 pays for. 1,000 is what the installation
+  # plan gives a first provider.
+  if ! fund_output="$(SUBSTRATE_RPC_URL="$substrate_rpc_url" FEE_FLOAT="${E2E_AGENT_FEE_FLOAT:-1000}" \
       "$repo_root/deployments/scripts/fund-dev-providers.sh" "$agent_account:$label" 2>&1)"; then
     log "fund-dev-providers.sh failed for the $label agent in $work_dir: $fund_output"
     return 1
@@ -780,6 +783,13 @@ start_provider_agent() {
   if [[ -n "${E2E_AGENT_CHAIN_SPEC:-}" ]]; then
     sed -i "s|^  chain_spec_path: .*|  chain_spec_path: ${E2E_AGENT_CHAIN_SPEC}|" "$work_dir/config.yaml"
     grep -q "^  chain_spec_path: ${E2E_AGENT_CHAIN_SPEC}$" "$work_dir/config.yaml" \
+      || { log "config.yaml: chain_spec_path was not set"; return 1; }
+  elif [[ -n "${E2E_AGENT_CHAIN_MODE:-}" && -z "${E2E_AGENT_PAYMENT:-}" ]]; then
+    # An Agent that reads the chain and asks no price starts on a development chain only, and the
+    # chain spec is what says so. The chain itself is read from the operator node, not from this file.
+    printf '%s\n' '{"name": "E2E", "id": "openinfra-dev", "chainType": "Development", "bootNodes": [], "genesis": {"raw": {}}}' >"$work_dir/chain-spec-type.json"
+    sed -i "s|^  chain_spec_path: .*|  chain_spec_path: ${work_dir}/chain-spec-type.json|" "$work_dir/config.yaml"
+    grep -q "^  chain_spec_path: ${work_dir}/chain-spec-type.json$" "$work_dir/config.yaml" \
       || { log "config.yaml: chain_spec_path was not set"; return 1; }
   fi
 
@@ -1297,7 +1307,10 @@ start_chain_mode_agent() {
     log "agent-cli account did not print a 64-hex account: '$agent_account'"
     return 1
   fi
+  # The same float as in prepare_agent_for_bonded_join: the Agent keeps the fees that end its open orders and takes
+  # no new one below that (ADR-044 Amendment 11), so the script's default of 100 stops a suite at its fourth order.
   if ! fund_output="$(SUBSTRATE_RPC_URL="${SUBSTRATE_RPC_URL:-http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)}" \
+      FEE_FLOAT="${E2E_AGENT_FEE_FLOAT:-1000}" \
       "$repo_root/deployments/scripts/fund-dev-providers.sh" "$agent_account:${mode}-agent" 2>&1)"; then
     log "fund-dev-providers.sh failed for the ${mode} agent in $work_dir: $fund_output"
     return 1

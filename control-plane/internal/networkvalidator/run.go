@@ -238,6 +238,9 @@ func tick(ctx context.Context, cfg LoopConfig, self [32]byte, done map[roundKey]
 	if err == nil && cfg.Challenger != nil && cfg.Challenger.config.Records != nil {
 		cfg.Challenger.config.Records.SetSigningKeys(liveList)
 	}
+	if err == nil && cfg.Challenger != nil {
+		cfg.Challenger.SetSigningKeys(liveList)
+	}
 
 	// A validator that asked to leave, or was removed, is still a candidate of
 	// the rounds in flight. Agents admit the active set only and refuse it, and

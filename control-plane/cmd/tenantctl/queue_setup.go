@@ -157,6 +157,9 @@ func runQueueSetup(args []string, out io.Writer) error {
 		if prev.Policy.Owner != owner {
 			return errors.New("--out holds a bundle of another owner: refusing to replace it")
 		}
+		if err := refuseOtherQueueBundle(prev, queueID); err != nil {
+			return err
+		}
 		// The owner's earlier bundle may be signed by a key replaced since. It is only compared with here, never
 		// trusted: it must be whole under the key it names, and it is signed again unless that key is in force.
 		var prevKey [32]byte
@@ -196,6 +199,15 @@ func runQueueSetup(args []string, out io.Writer) error {
 
 // sameBundleContent compares what the owner decided, not the signature, which
 // differs between signings.
+// refuseOtherQueueBundle refuses to replace the bundle of another queue of the same owner, whatever its version: a
+// lower version is not the same policy, and a higher one would replace the other queue's file.
+func refuseOtherQueueBundle(prev *queueregistry.Bundle, queueID []byte) error {
+	if !bytes.Equal(prev.QueueID, queueID) {
+		return errors.New("--out holds the bundle of another queue: refusing to replace it")
+	}
+	return nil
+}
+
 func sameBundleContent(prev *queueregistry.Bundle, queueID []byte, policy tenantclient.QueuePolicy, replicaSet [32]byte) bool {
 	if !bytes.Equal(prev.QueueID, queueID) || prev.ReplicaSet != replicaSet {
 		return false

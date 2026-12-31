@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/openinfra/network/internal/eventlog"
 	"github.com/openinfra/network/internal/pki"
@@ -104,6 +105,8 @@ func (s *Service) SubmitProviderEvent(ctx context.Context, request *controlplane
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	ctx, cancel := context.WithTimeout(ctx, submitEventTimeout)
+	defer cancel()
 	// The key in force is checked by the event log below, against the signer of the entry. A signer that is not the
 	// key in force is refused there, so this lookup only needs the identity and the refresh it may cause.
 	identity, _, err := s.identityWithRefresh(ctx, peerProviderID, func(publicKey []byte) bool {
@@ -138,6 +141,14 @@ func (s *Service) SubmitProviderEvent(ctx context.Context, request *controlplane
 	return &controlplanev1.SubmitProviderEventResponse{EventId: hex.EncodeToString(entry.EventID[:])}, nil
 }
 
+const (
+	// submitEventTimeout bounds one submission, whatever deadline its caller set or left out.
+	submitEventTimeout = 30 * time.Second
+	// The longest names an entry may carry. A subject is "<provider id>:<workload id or commitment>".
+	maxEventSubjectBytes = 256
+	maxEventNameBytes    = 64
+)
+
 // envelopeToEntry is the inverse of entryToEnvelope (subscribeevents.go)
 // for the fields an Agent must supply. It fails closed on any wrong length
 // or malformed value. It does not verify the signature or hash chain. The
@@ -155,6 +166,9 @@ func envelopeToEntry(envelope *sharedv1.EventEnvelope) (eventlog.Entry, error) {
 	entry.SubjectType = eventlog.SubjectType(envelope.GetSubjectType())
 	if entry.SubjectType == "" || len(envelope.GetSubjectId()) == 0 {
 		return entry, errors.New("subject_type and subject_id are required")
+	}
+	if len(envelope.GetSubjectId()) > maxEventSubjectBytes || len(envelope.GetSubjectType()) > maxEventNameBytes || len(envelope.GetEventType()) > maxEventNameBytes {
+		return entry, errors.New("subject_id, subject_type or event_type is too long")
 	}
 	entry.SubjectID = append([]byte(nil), envelope.GetSubjectId()...)
 	if envelope.GetSequence() == 0 {

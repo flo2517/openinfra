@@ -149,6 +149,7 @@ the Agent.
 | Storage | Used for |
 |---|---|
 | `pallet-lease::Leases[lease_id]` | provider, consumer, `resource_hash`, `start`/`end`, `state` |
+| `pallet-scheduling::NextLeaseId` (Amendment 12) | how far to read `ScheduledLeases` by number |
 | `pallet-scheduling::ScheduledLeases[lease_id]` | committed `cpu`/`ram`/`storage` for on-chain-scheduled leases |
 | `pallet-scheduling::DeployConfirmations[lease_id]` | whether a confirmation was already recorded |
 | `pallet-scheduling` `WorkloadScheduled` events (Phase B) | discovering new leases naming this provider |
@@ -785,3 +786,126 @@ Status: Accepted by the repository owner on 2026-12-30. This text merges with th
 - A layers part and a spec are accepted while the lease is `Created`; no delivery is accepted for a lease that is over or names another Agent.
 
 **Effect on the rest of this ADR (on acceptance).** Amendment 9's rule for function calls is unchanged. This amendment adds the deliveries of ADR-045 Amendment 12 to §2.
+
+## Amendment 11 — the Agent keeps the fees that end its open orders (Accepted, 2026-12-31)
+
+Status: Accepted by the coordinator under the repository owner's delegation for technical decisions.
+
+**Why.** Closing an order and collecting its pay are signed calls, and the chain refuses a call when the account can't
+pay its fee. The Agent reported a low balance (ADR-046 §2) and went on taking orders. An Agent that spends its last
+units on new orders does the work, then can neither close it nor be paid.
+
+**Rule.**
+1. **The reserve.** It is the most that it can cost to close and collect every open order the Agent holds: 15 units
+   for an open escrow (closing 10, collecting 5), 5 for a charge that is only held, nothing for a lease without an
+   escrow of its own. An escrow the Agent can't close (its lease ended without starting, its workload failed before the
+   lease started, or every try is spent) counts for nothing, so a tenant that leaves one there takes no units from the reserve.
+2. **A new order** is taken only while the free units cover the reserve and the new order's own fees, 19 units from
+   its start to its pay. Below that, a pushed order is refused with `not_enough_for_fees` and the figures, and an order
+   placed on chain is not fetched: its deployment timeout releases it.
+3. **The offer goes.** `remove_offer` may now also be signed in this case, and only if the units left still cover the
+   reserve after it. Amendment 7's rule 2 is unchanged for a pause. The heartbeat reports nothing free, with unchanged
+   totals.
+4. **Back by itself.** Once the free units reach the need plus 20, the offer is published again and orders are taken.
+   The margin keeps the Agent from paying for a withdrawal and a new offer again and again.
+5. **What is open goes on.** A stop, a closing, a payout, and a repeated deployment of an order that is already here
+   never read the reserve. Only a partial statement does: it is skipped when its fee would come out of the reserve, and
+   the closing statement charges the same usage.
+6. **The operator is told.** One error in the log when orders stop being taken, one line when they are taken again,
+   and a `Fees:` line in `agent-cli doctor` with the free units, the reserve and the need.
+
+**What does not change.** No new call and no new storage item: the balance, the leases, the escrows and the held
+charges are read already. Without a chain source, and until the first successful reading, nothing is refused. A failed
+reading keeps the last one. The fees come from `sdk/vectors/provider-fees.json`, which a runtime test compares with the
+runtime's own prices.
+
+**Limit.** The balance is read once a minute. Every order taken since the last reading counts with all its fees.
+
+**Tests required.**
+- A new order is refused by name one unit below the need and taken at the need; a deployment that is already here is
+  not refused.
+- An order placed on chain is not fetched while the account is short, is fetched once it is funded, and is abandoned at
+  its timeout.
+- The offer is withdrawn once, not when the withdrawal can't be paid from outside the reserve, and is published again
+  once the account is funded.
+- What a lease still needs follows its escrow, its hold, its state and the closing tries left.
+- A partial statement is not sent from the reserve.
+- The fees equal those of the runtime.
+
+## Amendment 12 — the Agent reads placed leases by their number (Accepted, 2026-12-31)
+
+Status: Accepted by the coordinator under the repository owner's delegation for technical decisions, after the
+security review.
+
+**Why.** The watcher (§4) finds its leases in two maps of the chain, `ScheduledLeases` and `Leases`. The runtime never
+removes a lease, so both only grow, and their keys follow no useful order. The chain numbers the leases it places one
+after the other, so an Agent that keeps the last number it read needs only the new ones.
+
+**Change to §2 (reads).** Add one row:
+
+| Storage | Used for |
+|---|---|
+| `pallet-scheduling::NextLeaseId` | how far to read `ScheduledLeases` by number |
+
+**Rule.**
+1. **Placed leases.** The numbers start at 2^32. Each pass reads the leases from the first unread number up to
+   `NextLeaseId`, 256 per request, each one once: a lease's provider never changes, so another provider's lease is
+   never read again.
+2. **Open leases.** The Agent's own leases are kept in a list and read again at each new finalized head. One leaves
+   the list when nothing is left to do for it: it is completed or expired, its placement was withdrawn and its term
+   ended with it, or it is confirmed and past its end. A disputed lease stays. So does a lease that still runs, when a
+   read doesn't show its placement.
+3. **Leases created without the chain's placement** have numbers below 2^32, in no order. The Agent walks the `Leases`
+   map for them, one page of 256 per pass, and starts over at its end. Such a lease holds no capacity on chain, and its
+   order reaches the Agent by the push path: the walk only records that the lease exists.
+   On a chain with more than 4,096 placed leases, the walk goes through the map in slices, by the first bytes of the
+   key. The light client fetches every key under the prefix it is asked for, whatever the page size.
+4. **What is saved.** The first unread number, the open leases and the walk's position are kept in the Agent's local
+   state, per chain (genesis hash). They are saved after the read, never before. Without them, or when they can't be
+   read, the Agent reads everything again.
+5. **A number is passed over only once it was read.** When neither the placement nor the lease is there yet, the read
+   saw an older head: the Agent stops at that number and tries again.
+6. **Fewer leases than were read before** mean that the chain started over or that the node is behind. The Agent says
+   so in its log and reads from the first number again.
+7. **Time limits per pass.** 10 seconds for new leases and 20 for the open ones, checked before each request or lease.
+   The walk reads one page. A pass that reaches a limit goes on at the next poll, without waiting for a new head, and
+   starts with the first open lease it had no time for.
+8. **One lease that can't be read** delays neither the next ones nor the open ones.
+9. **The stop of finished workloads** runs in a loop of its own. It never waits for the reading of leases or for a
+   delivery.
+
+**What does not change.** Finalized state only, behind §5's readiness gate. No new write. No lease is removed from the
+chain: its record is what a statement, a dispute or a proof refers to.
+
+**The first reading of a chain with many leases.** Measured on a test chain with 100,000 placed leases, a tenth of them
+released, the chain and the Agent on one machine:
+
+| Source | One lease per request | 256 leases per request |
+|---|---|---|
+| the operator's own node | about 80 seconds | 3 seconds |
+| the light client | about 2 minutes | 5 to 7 seconds |
+
+Over a network, each request also waits for one round trip. At 100 ms, that adds about 80 seconds to the 782 requests
+above, and nearly 3 hours to 100,000 single ones. This is why the reads are grouped. With the pauses between passes,
+the Agent has then caught up in about 2 minutes.
+
+Leases are read in the order of their numbers, so **a new order waits until the Agent has caught up**: a few seconds to
+about 2 minutes on such a chain, once, at the first start or when the saved state is lost. The chain keeps the order
+for `DeploymentTimeout` (4,096 blocks, over 3 hours), so the wait doesn't lose it. Open leases already found are served
+at each pass, and finished workloads are stopped meanwhile.
+
+**Limit.** The walk of 100,000 leases takes about 25 minutes, one page per block. This delays only the record that a lease
+without placement exists.
+
+**Tests required.**
+- In a list of 5,000 placed leases, those of this Agent are found at the start, in the middle and at the end. Another
+  provider's lease is read once, also after a restart, and a new lease is found without reading the list again.
+- A lease leaves the open list only in the cases of rule 2.
+- With mailboxes that never answer, a pass ends within its limit, and every open lease gets its turn.
+- A lease that is not there yet is not passed over, and a chain that started over is read from its first lease.
+- A record that can't be decoded hides no other lease.
+- The walk covers the whole map page by page, also after a restart, and in slices on a chain with many leases.
+- Leases are read 256 per request, and an answer that leaves out a key is an error, never an absent lease.
+- A lease that still runs is neither passed over nor dropped when its placement isn't seen.
+- A finished workload is stopped while the reading of leases waits.
+- The numbers' first value and the storage item are those of the pallets' source.

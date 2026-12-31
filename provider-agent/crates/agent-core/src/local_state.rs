@@ -44,6 +44,7 @@ fn leaf_key(portal: Option<[u8; 32]>) -> Vec<u8> {
 const BOND_SATISFIED_KEY_PREFIX: &[u8] = b"bond_satisfied_observed/genesis/";
 // Pre-#331 unkeyed key. Read only by legacy_bond_satisfied_marker_present (#355).
 const LEGACY_BOND_SATISFIED_KEY: &[u8] = b"bond_satisfied_observed";
+const LEASE_INDEX_KEY_PREFIX: &[u8] = b"lease_index/genesis/";
 const WORKLOAD_TREE: &str = "workloads-v1";
 const EVENT_HEAD_TREE: &str = "event_heads";
 const PENDING_ATTESTATION_TREE: &str = "pending_attestations";
@@ -144,6 +145,8 @@ pub enum LocalStateError {
     Storage(#[from] sled::Error),
     #[error("stored heartbeat sequence is corrupt")]
     CorruptSequence,
+    #[error("a stored {0} account is not 32 bytes long: the record is damaged")]
+    CorruptAccount(&'static str),
     #[error("heartbeat sequence overflow")]
     SequenceOverflow,
     #[error("stored event-log head for {0} is corrupt")]
@@ -179,6 +182,8 @@ pub enum LocalStateError {
          operator runs `agent-cli confirm-chain`"
     )]
     ChainUnconfirmed,
+    #[error("this Agent takes no new order until its account is funded: {0}")]
+    NotEnoughForFees(crate::fees::FeeStatus),
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -847,9 +852,18 @@ pub struct VolumeDeadline {
     pub wall_until: i64,
 }
 
-/// A stored account. One of another length is not one: it names nobody.
-fn account(stored: Option<sled::IVec>) -> Result<Option<[u8; 32]>, LocalStateError> {
-    Ok(stored.map(|bytes| <[u8; 32]>::try_from(&bytes[..]).unwrap_or_default()))
+/// A stored account. A value of another length is damaged, so it is an error, never a key: the all-zero
+/// key is a real key in both signature schemes, so it cannot stand for "nobody".
+fn account(
+    stored: Option<sled::IVec>,
+    what: &'static str,
+) -> Result<Option<[u8; 32]>, LocalStateError> {
+    match stored {
+        None => Ok(None),
+        Some(bytes) => <[u8; 32]>::try_from(&bytes[..])
+            .map(Some)
+            .map_err(|_| LocalStateError::CorruptAccount(what)),
+    }
 }
 
 pub struct LocalState {
@@ -896,6 +910,7 @@ pub struct LocalState {
     isolation_stops: sled::Tree,
     group_claims: sled::Tree,
     workload_lock: Mutex<()>,
+    fees: crate::fees::FeeReserve,
 }
 
 fn commitment_key(record: &WorkloadRecord) -> String {
@@ -988,6 +1003,7 @@ impl LocalState {
             isolation_stops,
             group_claims,
             workload_lock: Mutex::new(()),
+            fees: crate::fees::FeeReserve::default(),
         })
     }
 
@@ -1161,6 +1177,47 @@ impl LocalState {
             Some(_) => Err(LocalStateError::ChainUnconfirmed),
             None => Ok(()),
         }
+    }
+
+    /// A new order: none before a change of chain is confirmed, and none the
+    /// account can't pay to the end beside those it holds
+    /// ([`crate::fees`]). A lease that has a workload here is not new.
+    pub fn check_new_order(&self, lease_id: &str) -> Result<(), LocalStateError> {
+        self.check_new_work()?;
+        if lease_id.parse::<u64>().is_err() || !self.workloads_for_lease(lease_id)?.is_empty() {
+            return Ok(());
+        }
+        match self.fee_status()? {
+            Some(status) if !status.takes_orders => Err(LocalStateError::NotEnoughForFees(status)),
+            _ => Ok(()),
+        }
+    }
+
+    /// The account against the open orders. `None` until the chain was read.
+    pub fn fee_status(&self) -> Result<Option<crate::fees::FeeStatus>, LocalStateError> {
+        match self.chain_leases() {
+            Ok(leases) => Ok(self.fees.status(leases)),
+            Err(LocalStateError::ChainUnknown) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Records what the chain says: the free units, and what each lease still
+    /// needs. `true` when orders stop or start being taken.
+    pub fn record_fees(
+        &self,
+        free: u64,
+        owed: std::collections::BTreeMap<u64, u64>,
+    ) -> Result<(crate::fees::FeeStatus, bool), LocalStateError> {
+        Ok(self.fees.record(free, owed, self.chain_leases()?))
+    }
+
+    fn chain_leases(&self) -> Result<std::collections::BTreeSet<u64>, LocalStateError> {
+        Ok(self
+            .chain_workloads()?
+            .iter()
+            .filter_map(|record| record.lease_id.parse().ok())
+            .collect())
     }
 
     /// Until when the data of a stopped workload of another chain is kept.
@@ -1909,7 +1966,7 @@ impl LocalState {
 
     /// The consumer account a volume was created for.
     pub fn volume_consumer(&self, volume_name: &str) -> Result<Option<[u8; 32]>, LocalStateError> {
-        account(self.volume_consumers.get(volume_name.as_bytes())?)
+        account(self.volume_consumers.get(volume_name.as_bytes())?, "volume")
     }
 
     /// Records `consumer` as the volume's account, unless it has one. Returns
@@ -2053,10 +2110,17 @@ impl LocalState {
         }
     }
 
-    /// The account a workload is held for, when it is known.
+    /// The account a workload is held for, when it is known. A damaged one is not known: the workload's
+    /// event entries then wait in their own place, and hold no other workload's.
     pub fn workload_account(&self, workload_id: &str) -> Result<Option<[u8; 32]>, LocalStateError> {
         match self.workload(workload_id) {
-            Ok(record) => self.record_account(&record),
+            Ok(record) => match self.record_account(&record) {
+                Err(LocalStateError::CorruptAccount(what)) => {
+                    tracing::warn!(workload = %workload_id, what, "a workload record has a damaged account");
+                    Ok(None)
+                }
+                account => account,
+            },
             Err(LocalStateError::WorkloadNotFound(_)) => Ok(None),
             Err(error) => Err(error),
         }
@@ -2070,8 +2134,20 @@ impl LocalState {
     ) -> Result<std::collections::HashSet<String>, LocalStateError> {
         let mut ids = std::collections::HashSet::new();
         for record in self.workloads()? {
-            if self.record_account(&record)? == Some(account) {
-                ids.insert(record.workload_id);
+            match self.record_account(&record) {
+                Ok(Some(held)) if held == account => {
+                    ids.insert(record.workload_id);
+                }
+                Ok(_) => {}
+                // One damaged record must not hide every other customer's workloads: skip it and say so.
+                Err(LocalStateError::CorruptAccount(what)) => {
+                    tracing::warn!(
+                        workload = %record.workload_id,
+                        what,
+                        "skipping a workload record with a damaged account"
+                    );
+                }
+                Err(error) => return Err(error),
             }
         }
         Ok(ids)
@@ -2081,6 +2157,7 @@ impl LocalState {
         account(
             self.lease_consumers
                 .get(self.lease_key(lease_id.as_bytes())?)?,
+            "lease",
         )
     }
 
@@ -2403,7 +2480,7 @@ impl LocalState {
             }
             return Ok(Reservation::Existing);
         }
-        self.check_new_work()?;
+        self.check_new_order(&candidate.lease_id)?;
         self.check_capacity(candidate.runtime, max_active)?;
         self.note_running(candidate)?;
         self.workloads.insert(
@@ -3013,6 +3090,33 @@ impl LocalState {
         Ok(serde_json::from_slice(&encoded)?)
     }
 
+    /// Marks a workload stopped if its record still says that it runs or stops. Nothing
+    /// else of the record changes, and a phase that whoever stopped it wrote stays. A
+    /// database keeps its volume for its retention, so its phase is `Retained`.
+    pub fn note_stopped(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let mut record = self.workload(workload_id)?;
+        if !matches!(
+            record.phase,
+            WorkloadPhase::Running | WorkloadPhase::Stopping
+        ) {
+            return Ok(());
+        }
+        record.phase = if is_database_record_id(workload_id) {
+            WorkloadPhase::Retained
+        } else {
+            WorkloadPhase::Stopped
+        };
+        self.note_running(&record)?;
+        self.workloads
+            .insert(workload_id.as_bytes(), serde_json::to_vec(&record)?)?;
+        self.workloads.flush()?;
+        Ok(())
+    }
+
     pub fn store_workload(&self, record: &WorkloadRecord) -> Result<(), LocalStateError> {
         let _guard = self
             .workload_lock
@@ -3272,6 +3376,47 @@ impl LocalState {
     }
 }
 
+/// What the pull watcher has read of one chain's leases, so that it reads each
+/// of them once (ADR-044 Amendment 12). Only a saving: without it, everything is
+/// read again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LeaseIndex {
+    /// The lowest lease number placed by the chain that is not read yet.
+    pub next_unread: u64,
+    /// This Agent's leases below it that may still need something.
+    pub open: std::collections::BTreeSet<u64>,
+    /// Where the walk of the `Leases` map goes on, exclusive; `None` starts it over.
+    pub map_cursor: Option<Vec<u8>>,
+}
+
+impl LocalState {
+    /// What was read of this chain's leases, if anything was saved.
+    pub fn lease_index(
+        &self,
+        genesis_hash: &[u8; 32],
+    ) -> Result<Option<LeaseIndex>, LocalStateError> {
+        let stored = self
+            .database
+            .get([LEASE_INDEX_KEY_PREFIX, genesis_hash].concat())?;
+        Ok(stored
+            .map(|bytes| serde_json::from_slice(&bytes))
+            .transpose()?)
+    }
+
+    pub fn store_lease_index(
+        &self,
+        genesis_hash: &[u8; 32],
+        index: &LeaseIndex,
+    ) -> Result<(), LocalStateError> {
+        self.database.insert(
+            [LEASE_INDEX_KEY_PREFIX, genesis_hash].concat(),
+            serde_json::to_vec(index)?,
+        )?;
+        self.database.flush()?;
+        Ok(())
+    }
+}
+
 /// The genesis-keyed marker key (issue #331): `prefix ++ genesis_hash`.
 fn bond_satisfied_key(genesis_hash: &[u8; 32]) -> Vec<u8> {
     let mut key = Vec::with_capacity(BOND_SATISFIED_KEY_PREFIX.len() + 32);
@@ -3481,6 +3626,30 @@ mod tests {
         }
         let state = open_local_state(directory.path());
         assert_eq!(state.next_heartbeat_sequence().expect("second sequence"), 2);
+    }
+
+    #[test]
+    fn a_damaged_stored_account_is_an_error_and_never_the_zero_key() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let state = open_local_state(directory.path());
+        state
+            .lease_consumers
+            .insert(state.lease_key(b"7").expect("key"), &[1u8; 5][..])
+            .expect("insert");
+        state
+            .volume_consumers
+            .insert(b"vol-1", &[2u8; 31][..])
+            .expect("insert");
+        assert!(matches!(
+            state.lease_consumer("7"),
+            Err(LocalStateError::CorruptAccount("lease"))
+        ));
+        assert!(matches!(
+            state.volume_consumer("vol-1"),
+            Err(LocalStateError::CorruptAccount("volume"))
+        ));
+        state.note_lease_consumer("8", [3u8; 32]).expect("note");
+        assert_eq!(state.lease_consumer("8").expect("read"), Some([3u8; 32]));
     }
 
     #[test]
@@ -4529,6 +4698,26 @@ mod event_head_tests {
         assert_eq!(end(&state), Some(1_500));
     }
 
+    #[test]
+    fn a_damaged_account_names_nobody_and_hides_no_other_workload() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = LocalState::open(directory.path()).unwrap();
+        for (workload, lease) in [("damaged", "7"), ("whole", "8")] {
+            state.reserve_workload(&leased(workload, lease), 8).unwrap();
+        }
+        let key = state.lease_key(b"7").unwrap();
+        state.lease_consumers.insert(key, &[1u8; 5][..]).unwrap();
+        state.note_lease_consumer("8", [3; 32]).unwrap();
+
+        assert_eq!(state.workload_account("damaged").unwrap(), None);
+        assert_eq!(state.workload_account("whole").unwrap(), Some([3; 32]));
+        assert_eq!(
+            state.workload_ids_of([3; 32]).unwrap(),
+            ["whole".to_string()].into()
+        );
+        assert!(state.workload_ids_of([0; 32]).unwrap().is_empty());
+    }
+
     fn leased(workload_id: &str, lease_id: &str) -> WorkloadRecord {
         WorkloadRecord {
             tenant: None,
@@ -4554,6 +4743,33 @@ mod event_head_tests {
             verified_deploy: None,
             chain: None,
         }
+    }
+
+    /// Only a record that still says that it runs changes, and only its phase.
+    #[test]
+    fn noting_a_stop_changes_the_phase_alone_and_keeps_one_already_written() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let state = LocalState::open(directory.path()).expect("open");
+        for (id, before, after) in [
+            ("w1", WorkloadPhase::Running, WorkloadPhase::Stopped),
+            ("w2", WorkloadPhase::Stopping, WorkloadPhase::Stopped),
+            ("w3", WorkloadPhase::Failed, WorkloadPhase::Failed),
+            ("pgdb-1", WorkloadPhase::Running, WorkloadPhase::Retained),
+            ("pgdb-2", WorkloadPhase::Retained, WorkloadPhase::Retained),
+        ] {
+            assert_eq!(id.starts_with("pgdb-"), is_database_record_id(id));
+            let mut record = leased(id, "7");
+            state.reserve_workload(&record, 8).expect("reserve");
+            record.phase = before;
+            state.store_workload(&record).expect("store");
+            state.note_stopped(id).expect("note");
+            record.phase = after;
+            assert_eq!(state.workload(id).expect("record"), record, "{id}");
+        }
+        assert!(matches!(
+            state.note_stopped("unknown"),
+            Err(LocalStateError::WorkloadNotFound(_))
+        ));
     }
 
     fn function(lease_id: u64) -> StoredFunction {
@@ -5145,5 +5361,89 @@ mod setup_record_tests {
         assert!(st.note_setup_started(id, &g, 9).is_err());
         st.forget_setup_record(id).unwrap();
         assert!(st.setup_record(id).unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod retained_volume_capacity_tests {
+    use super::*;
+
+    #[test]
+    fn a_retained_volume_takes_no_workload_slot() {
+        // A retained database holds only its disk: every phase that runs or can run again takes a slot,
+        // and the phases that are over do not.
+        for phase in [
+            WorkloadPhase::Provisioning,
+            WorkloadPhase::Starting,
+            WorkloadPhase::Running,
+            WorkloadPhase::Stopping,
+            WorkloadPhase::Fenced,
+        ] {
+            assert!(phase.consumes_capacity(), "{phase:?} takes a slot");
+        }
+        for phase in [
+            WorkloadPhase::Stopped,
+            WorkloadPhase::Failed,
+            WorkloadPhase::Lost,
+            WorkloadPhase::Retained,
+        ] {
+            assert!(!phase.consumes_capacity(), "{phase:?} takes no slot");
+        }
+    }
+
+    #[test]
+    fn retained_bytes_count_only_volumes_that_reached_a_deadline() {
+        const GIB: i64 = 1024 * 1024 * 1024;
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let state = LocalState::open(directory.path()).expect("open state");
+        let volume = |name: &str, retained_until: Option<i64>, volume_bytes: i64| VolumeRetention {
+            tenant: [9; 32],
+            volume_name: name.to_string(),
+            retained_until,
+            volume_bytes,
+            chain_period_secs: 0,
+            chain_until: None,
+        };
+        state
+            .begin_volume_retention("pending-db", &volume("vol-pending", None, GIB))
+            .expect("pending retention");
+        state
+            .begin_volume_retention("kept-db", &volume("vol-kept", Some(42), 2 * GIB))
+            .expect("kept retention");
+
+        assert_eq!(
+            state.retained_volume_bytes().expect("retained bytes"),
+            2 * GIB
+        );
+        assert_eq!(
+            state.database_volume_bytes_held().expect("held bytes"),
+            3 * GIB,
+            "a pending placement is promised its bytes, though not yet retained"
+        );
+        state.end_volume_retention("kept-db").expect("wiped");
+        assert_eq!(state.retained_volume_bytes().expect("retained bytes"), 0);
+    }
+}
+
+#[cfg(test)]
+mod lease_index_tests {
+    use super::*;
+
+    #[test]
+    fn a_lease_index_is_kept_for_its_own_chain_across_a_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let index = LeaseIndex {
+            next_unread: 12,
+            open: [3, 11].into(),
+            map_cursor: Some(vec![7; 56]),
+        };
+        {
+            let state = LocalState::open(dir.path()).expect("open");
+            assert_eq!(state.lease_index(&[1; 32]).expect("read"), None);
+            state.store_lease_index(&[1; 32], &index).expect("store");
+        }
+        let state = LocalState::open(dir.path()).expect("reopen");
+        assert_eq!(state.lease_index(&[1; 32]).expect("read"), Some(index));
+        assert_eq!(state.lease_index(&[2; 32]).expect("read"), None);
     }
 }

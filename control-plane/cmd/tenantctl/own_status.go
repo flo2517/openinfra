@@ -87,6 +87,9 @@ func runOwnGatewayStatus(f *ownFlags, out io.Writer) error {
 
 // postOwnStatus sends one signed status request to the gateway's intake.
 func postOwnStatus(base string, body []byte) (int, string, error) {
+	if err := checkHTTPSOrLoopback(strings.TrimRight(base, "/")); err != nil {
+		return 0, "", errors.New("the intake must be https, or loopback http for tests")
+	}
 	url := strings.TrimRight(base, "/") + "/v2/status"
 	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Post(url, "application/json", bytes.NewReader(body))

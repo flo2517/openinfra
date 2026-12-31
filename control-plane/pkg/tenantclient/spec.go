@@ -188,6 +188,10 @@ func ValidateDatabase(d DatabaseInputs) error {
 	if d.StorageBytes == 0 || d.MemoryBytes <= 0 || d.NanoCPUs <= 0 || d.PidsLimit <= 0 {
 		return fmt.Errorf("tenantclient: the database limits must be positive")
 	}
+	// The bounds every Agent holds an order to, so that none is paid for and then refused.
+	if d.StorageBytes < 1<<30 || d.NanoCPUs < 10_000_000 || d.PidsLimit > 512 {
+		return fmt.Errorf("tenantclient: a database takes at least 1 GiB of storage and 0.01 core, and 512 processes at most")
+	}
 	return nil
 }
 
@@ -421,13 +425,13 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("tenantclient: encode the spec payload: %w", err)
 	}
-	if len(inputs.Secrets) > 0 {
-		// The sealed envelope is the encapsulation (1120) plus the AEAD tag
-		// (16) plus the plaintext -- the spec bytes.
-		sealed := hybridkem.EncapsulationSize + hybridkem.TagSize + SaltLen + len(payload)
-		if sealed > tenantsecrets.MaxEnvelopeBytes {
-			return nil, fmt.Errorf("%w: %d bytes sealed, the bound is %d", ErrSpecTooLarge, sealed, tenantsecrets.MaxEnvelopeBytes)
-		}
+	// The sealed envelope is the encapsulation (1120) plus the AEAD tag
+	// (16) plus the plaintext -- the spec bytes. Every spec is sealed, with or
+	// without secrets, so the bound applies to every spec: a spec the mailbox
+	// would refuse is refused before it is signed and paid for.
+	sealed := hybridkem.EncapsulationSize + hybridkem.TagSize + SaltLen + len(payload)
+	if sealed > tenantsecrets.MaxEnvelopeBytes {
+		return nil, fmt.Errorf("%w: %d bytes sealed, the bound is %d", ErrSpecTooLarge, sealed, tenantsecrets.MaxEnvelopeBytes)
 	}
 	specBytes := make([]byte, 0, SaltLen+len(payload))
 	specBytes = append(specBytes, salt...)

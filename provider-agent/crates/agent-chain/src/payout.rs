@@ -678,7 +678,7 @@ pub enum ReleaseOutcome {
     Unconfirmed,
 }
 
-async fn read_hold(
+pub(crate) async fn read_hold(
     verifier: &dyn ChainVerifier,
     lease_id: u64,
 ) -> Result<Option<PayoutHold>, ReleaseError> {

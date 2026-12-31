@@ -350,6 +350,10 @@ impl ContainerEngine for FakeEngine {
     async fn bandwidth(&self, _id: &str) -> Result<WorkloadBandwidth, ExecutorError> {
         Err(ExecutorError::Engine("not used".into()))
     }
+    async fn rate_limit_applied(&self, _id: &str, _mbps: i32) -> Result<bool, ExecutorError> {
+        Ok(true)
+    }
+
     async fn rate_limit(&self, _id: &str, _mbps: i32) -> Result<(), ExecutorError> {
         Ok(())
     }
@@ -3362,6 +3366,40 @@ mod caller_tests {
         assert!(spec_from_block(&b, Uuid::new_v4(), 1 << 30).is_ok());
     }
 
+    /// A database takes the same smallest CPU order as any container.
+    #[test]
+    fn a_block_below_the_smallest_cpu_order_is_refused() {
+        let mut b = block();
+        for (nano_cpus, accepted) in [(1, false), (9_999_999, false), (10_000_000, true)] {
+            b.nano_cpus = nano_cpus;
+            assert_eq!(
+                spec_from_block(&b, Uuid::new_v4(), 1 << 30).is_ok(),
+                accepted,
+                "{nano_cpus}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_block_outside_the_storage_and_process_bounds_is_refused() {
+        for (storage_bytes, pids_limit, accepted) in [
+            (1, 256, false),
+            ((1 << 30) - 1, 256, false),
+            (1 << 30, 256, true),
+            (1 << 30, 512, true),
+            (1 << 30, 513, false),
+            (1 << 30, i64::MAX, false),
+        ] {
+            let mut b = block();
+            (b.storage_bytes, b.pids_limit) = (storage_bytes, pids_limit);
+            assert_eq!(
+                spec_from_block(&b, Uuid::new_v4(), 1 << 30).is_ok(),
+                accepted,
+                "{storage_bytes} bytes, {pids_limit} processes"
+            );
+        }
+    }
+
     /// ADR-075 Amendment 2: a second database with the same tenant and group id is refused, and a
     /// withdrawn database frees its group id.
     #[tokio::test]
@@ -5027,6 +5065,10 @@ mod caller_tests {
             std::path::PathBuf::from("/tmp/x"),
             &format!("openinfra-pgmarker-check-{uuid}"),
             "999:999",
+            agent_executor::DiskQuota {
+                container_bytes: 1 << 30,
+                volume_bytes: 1 << 30,
+            },
         );
         assert_eq!(
             spec.labels.get("openinfra.kind").map(String::as_str),
@@ -8199,6 +8241,10 @@ mod stop_matrix_tests {
         async fn bandwidth(&self, _: &str) -> Result<WorkloadBandwidth, ExecutorError> {
             Err(err("no"))
         }
+        async fn rate_limit_applied(&self, _: &str, _: i32) -> Result<bool, ExecutorError> {
+            Ok(true)
+        }
+
         async fn rate_limit(&self, _: &str, _: i32) -> Result<(), ExecutorError> {
             Ok(())
         }

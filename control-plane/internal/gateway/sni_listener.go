@@ -39,11 +39,20 @@ type SNIConfig struct {
 	// and per source (SN2, SN5). Zero means 128 and 4: sixteen sources can hold at
 	// most 64 of the 128 slots, so they cannot keep every hello slot busy.
 	MaxHellos, MaxHellosPerSource int
+	// MaxHellosPerWide bounds connections that have not finished their hello from one IPv6 /48, so
+	// many /64s of one site cannot take the hello slots. Zero means 16.
+	MaxHellosPerWide int
 	// MaxConns bounds live connections in total and per source. Zero means 256 and 16.
 	MaxConns, MaxConnsPerSource int
 	// OtherConns is how many proxied connections the other listeners of this process may hold
 	// (Gateway.MaxConns): they count in the open-file limit too.
 	OtherConns int
+	// CustomerIntakes is how many customers' intakes this process may run (MaxCustomers with a customer
+	// list): their connections and listeners count in the open-file limit too.
+	CustomerIntakes int
+	// Mailboxes is how many mailboxes each customer's route reads its records from: those reads and the
+	// route's proofs count in the open-file limit too.
+	Mailboxes int
 	// MaxConnsPerName bounds live connections to one name. Zero means 64.
 	MaxConnsPerName int
 	// MaxConnsPerCustomer bounds live connections of one customer over all its names: the names
@@ -141,11 +150,12 @@ type SNIListener struct {
 	// liveByCustomer counts live connections per customer over all its names.
 	liveByCustomer map[[32]byte]int
 	// customerNew counts new connections per customer a second; nowFn is the clock (tests set it).
-	customerNew map[string]*sniWindow
-	nowFn       func() time.Time
-	hellos      int
-	hellosBySrc map[string]int
-	liveByWide  map[string]int
+	customerNew  map[string]*sniWindow
+	nowFn        func() time.Time
+	hellos       int
+	hellosBySrc  map[string]int
+	hellosByWide map[string]int
+	liveByWide   map[string]int
 	// srcNew, wideNew and totalNew count new connections per second.
 	srcNew   map[string]*sniWindow
 	wideNew  map[string]*sniWindow
@@ -177,6 +187,9 @@ func NewSNIListener(cfg SNIConfig) (*SNIListener, error) {
 	}
 	if cfg.MaxHellosPerSource == 0 {
 		cfg.MaxHellosPerSource = 4
+	}
+	if cfg.MaxHellosPerWide == 0 {
+		cfg.MaxHellosPerWide = 16
 	}
 	if cfg.MaxConns == 0 {
 		cfg.MaxConns = 256
@@ -229,6 +242,7 @@ func NewSNIListener(cfg SNIConfig) (*SNIListener, error) {
 		routes:         map[string]*sniRoute{},
 		liveBySrc:      map[string]int{},
 		hellosBySrc:    map[string]int{},
+		hellosByWide:   map[string]int{},
 		liveByCustomer: map[[32]byte]int{},
 		customerNew:    map[string]*sniWindow{},
 		nowFn:          time.Now,
@@ -243,10 +257,10 @@ func NewSNIListener(cfg SNIConfig) (*SNIListener, error) {
 // intakes, with a margin.
 func checkOpenFiles(limit uint64, cfg SNIConfig) error {
 	conns := cfg.MaxConns + cfg.OtherConns
-	intakes := intakeListeners * intakeMaxConns
+	intakes := intakeListeners*intakeMaxConns + cfg.CustomerIntakes*(customerMaxConns+1+customerRouteConns(cfg.Mailboxes))
 	need := uint64(2*conns + cfg.MaxHellos + intakes + openFilesMargin)
 	if limit < need {
-		return fmt.Errorf("%w: the limit is %d, the gateway needs %d (2 x %d connections + %d hellos + %d on the intakes + %d)",
+		return fmt.Errorf("%w: the limit is %d, the gateway needs %d (2 x %d connections + %d hellos + %d on the intakes and customers' routes + %d)",
 			ErrOpenFileLimit, limit, need, conns, cfg.MaxHellos, intakes, openFilesMargin)
 	}
 	return nil
@@ -481,9 +495,16 @@ func (l *SNIListener) stop() {
 // closed after the lock is released.
 func (l *SNIListener) admitHello(src string, client net.Conn) (*helloSlot, bool) {
 	var evicted []*helloSlot
+	wide := wideKey(src)
 	l.mu.Lock()
 	if l.hellosBySrc[src] >= l.cfg.MaxHellosPerSource {
 		if v := l.oldestHello(src); v != nil {
+			l.dropHello(v)
+			evicted = append(evicted, v)
+		}
+	}
+	if l.hellosByWide[wide] >= l.cfg.MaxHellosPerWide {
+		if v := l.oldestHelloWide(wide); v != nil {
 			l.dropHello(v)
 			evicted = append(evicted, v)
 		}
@@ -498,6 +519,7 @@ func (l *SNIListener) admitHello(src string, client net.Conn) (*helloSlot, bool)
 	l.helloQ = append(l.helloQ, slot)
 	l.hellos++
 	l.hellosBySrc[src]++
+	l.hellosByWide[wide]++
 	l.mu.Unlock()
 	for _, v := range evicted {
 		_ = v.client.Close()
@@ -516,6 +538,17 @@ func (l *SNIListener) oldestHello(src string) *helloSlot {
 	return nil
 }
 
+// oldestHelloWide returns the oldest unfinished hello from one IPv6 /48 (or one IPv4 address). Callers
+// hold l.mu.
+func (l *SNIListener) oldestHelloWide(wide string) *helloSlot {
+	for _, h := range l.helloQ {
+		if wideKey(h.src) == wide {
+			return h
+		}
+	}
+	return nil
+}
+
 // dropHello removes an unfinished hello from the queue and its counts. Callers hold l.mu.
 func (l *SNIListener) dropHello(h *helloSlot) {
 	for i, q := range l.helloQ {
@@ -528,6 +561,10 @@ func (l *SNIListener) dropHello(h *helloSlot) {
 	l.hellos--
 	if l.hellosBySrc[h.src]--; l.hellosBySrc[h.src] == 0 {
 		delete(l.hellosBySrc, h.src)
+	}
+	wide := wideKey(h.src)
+	if l.hellosByWide[wide]--; l.hellosByWide[wide] == 0 {
+		delete(l.hellosByWide, wide)
 	}
 }
 

@@ -57,6 +57,8 @@ use uuid::Uuid;
 
 const MIB: i64 = 1024 * 1024;
 const NANOS_PER_CPU: f64 = 1_000_000_000.0;
+/// The smallest CPU order, 0.01 core: the smallest limit that the kernel takes.
+pub const MIN_NANO_CPUS: i64 = 10_000_000;
 
 /// Every workload container is attached to this dedicated bridge network,
 /// never to Docker's default bridge. Inter-container communication is disabled
@@ -411,6 +413,13 @@ pub trait ContainerEngine: Send + Sync {
     /// comment) -- `DockerExecutor::deploy` is the single call site and
     /// already guards on that.
     async fn rate_limit(&self, container_id: &str, egress_mbps: i32) -> Result<(), ExecutorError>;
+    /// Whether the outgoing limit is on the container's interface now, read from the interface itself
+    /// and not from the Agent's own record. `Err` when it cannot be read.
+    async fn rate_limit_applied(
+        &self,
+        container_id: &str,
+        egress_mbps: i32,
+    ) -> Result<bool, ExecutorError>;
     /// ADR-035 §3: applies `rules` as a host-side nftables ruleset
     /// against this workload's veth (see `security_group.rs` for the
     /// full mechanism and its fail-closed-default reasoning). Callers
@@ -3158,6 +3167,16 @@ impl ContainerEngine for BollardEngine {
         self.rate_limiter.apply(Path::new("/"), pid, egress_mbps)
     }
 
+    async fn rate_limit_applied(
+        &self,
+        container_id: &str,
+        egress_mbps: i32,
+    ) -> Result<bool, ExecutorError> {
+        let pid = self.container_pid(container_id).await?;
+        let veth = bandwidth::resolve_veth_name(Path::new("/"), pid)?;
+        self.rate_limiter.is_applied(&veth, egress_mbps)
+    }
+
     async fn apply_security_groups(
         &self,
         container_id: &str,
@@ -5127,6 +5146,9 @@ impl DockerExecutor {
                 return Ok(true);
             }
             WorkloadPhase::Failed | WorkloadPhase::Lost => {}
+            // A stopped database whose volume is kept: over once its container is down. Its volume follows
+            // its retention record, not the close.
+            WorkloadPhase::Retained => {}
             _ => return Ok(false),
         }
         // Nothing of it may be running once it is final.
@@ -5135,7 +5157,7 @@ impl DockerExecutor {
                 Ok(seen) if seen.running => {
                     // Lost means the container could not be read. One that
                     // answers and runs is not lost: leave it.
-                    if record.phase == WorkloadPhase::Lost {
+                    if matches!(record.phase, WorkloadPhase::Lost | WorkloadPhase::Retained) {
                         return Ok(false);
                     }
                     self.engine.stop(container_id).await?;
@@ -5150,7 +5172,7 @@ impl DockerExecutor {
             }
         }
         self.state.retire_workload(workload_id)?;
-        info!(%workload_id, "made a failed or lost workload final before closing its lease");
+        info!(%workload_id, phase = ?record.phase, "made a workload final before closing its lease");
         Ok(true)
     }
 
@@ -6069,6 +6091,11 @@ impl DockerExecutor {
             ));
         }
         let nano_cpus = nano_cpus as i64;
+        if nano_cpus < MIN_NANO_CPUS {
+            return Err(ExecutorError::InvalidRequest(
+                "cpu_cores must be at least 0.01".to_string(),
+            ));
+        }
         let mut hasher = Sha256::new();
         hasher.update(request.lease_id.as_bytes());
         hasher.update([0]);
@@ -6750,18 +6777,19 @@ impl DockerExecutor {
     /// read again under the operation lock, as `restore_missing_rules` does, so a
     /// stop under way is not undone.
     async fn restore_missing_rate_limits(&self) -> Result<()> {
-        let unlimited = |record: &WorkloadRecord| {
+        // Every running workload with a declared limit is checked against its interface, not only the ones
+        // the record calls unlimited: a limit can leave a running container without the record knowing.
+        let limited = |record: &WorkloadRecord| {
             record.egress_mbps > 0
-                && !record.rate_limited
                 && record.phase == WorkloadPhase::Running
                 && record.container_id.is_some()
         };
         let mut candidates = self.state.workloads()?;
-        candidates.retain(unlimited);
+        candidates.retain(limited);
         for seen in candidates {
             let _guard = self.operation_lock.lock().await;
             let mut record = match self.state.workload(&seen.workload_id) {
-                Ok(record) if unlimited(&record) => record,
+                Ok(record) if limited(&record) => record,
                 Ok(_) | Err(LocalStateError::WorkloadNotFound(_)) => continue,
                 Err(error) => return Err(error.into()),
             };
@@ -6771,6 +6799,28 @@ impl DockerExecutor {
             if !matches!(self.engine.inspect(&container).await, Ok(seen) if seen.running) {
                 continue;
             }
+            let applied = match self
+                .engine
+                .rate_limit_applied(&container, record.egress_mbps)
+                .await
+            {
+                Ok(applied) => applied,
+                Err(error) => {
+                    // Applying again is safe (the rule is replaced, not added), so an unreadable interface
+                    // gets the limit rather than none.
+                    warn!(workload_id = %record.workload_id, %error, "cannot read the outgoing limit; applying it again");
+                    false
+                }
+            };
+            if applied {
+                if !record.rate_limited {
+                    record.rate_limited = true;
+                    self.save_workload(&record)?;
+                }
+                continue;
+            }
+            // The record may still say "limited": what matters is what the interface has now.
+            record.rate_limited = false;
             self.apply_rate_limit_if_needed(&mut record, &container)
                 .await;
             if record.rate_limited {
@@ -7284,7 +7334,11 @@ impl DockerExecutor {
             for mount in &record.volume_mounts {
                 let name = &mount.volume_name;
                 if name.starts_with(VOLUME_NAME_PREFIX) && !kept.contains(name) {
-                    let owner = self.consumer_of(&record.lease_id, record.tenant)?;
+                    // A damaged account names nobody: the volume counts, and other accounts still deploy.
+                    let owner = match self.consumer_of(&record.lease_id, record.tenant) {
+                        Err(ExecutorError::State(LocalStateError::CorruptAccount(_))) => None,
+                        owner => owner?,
+                    };
                     pending.insert(name.clone(), owner);
                 }
             }
@@ -9720,6 +9774,8 @@ mod tests {
         // deploy() invoked it with exactly the right target and rate (or
         // not at all).
         rate_limit_calls: StdMutex<Vec<(String, i32)>>,
+        // The containers whose outgoing limit is on their interface now (a test can take it away).
+        limits_on: StdMutex<Vec<String>>,
         // Per-container_id configured failure for rate_limit(); absent
         // means succeed.
         rate_limit_failures: StdMutex<HashMap<String, String>>,
@@ -10171,6 +10227,19 @@ mod tests {
             }
         }
 
+        async fn rate_limit_applied(
+            &self,
+            container_id: &str,
+            _egress_mbps: i32,
+        ) -> Result<bool, ExecutorError> {
+            Ok(self
+                .limits_on
+                .lock()
+                .expect("limits on lock")
+                .iter()
+                .any(|id| id == container_id))
+        }
+
         async fn rate_limit(
             &self,
             container_id: &str,
@@ -10187,6 +10256,10 @@ mod tests {
                 .get(container_id)
             {
                 return Err(ExecutorError::Engine(reason.clone()));
+            }
+            let mut on = self.limits_on.lock().expect("limits on lock");
+            if !on.iter().any(|id| id == container_id) {
+                on.push(container_id.to_string());
             }
             self.limited
                 .lock()
@@ -12106,6 +12179,84 @@ mod tests {
         );
     }
 
+    /// An honest image that takes 18 minutes to pull finishes while hostile pulls wait in line. Cut at ten
+    /// minutes because others wait, it keeps the place on its long turn, which runs to the end inside the
+    /// twenty-minute limit, so it is not failed.
+    #[tokio::test(start_paused = true)]
+    async fn an_honest_eighteen_minute_image_finishes_on_its_long_turn_while_others_wait() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = Arc::new(executor(engine.clone(), directory.path(), 8));
+        let honest = request_with_image(Uuid::new_v4(), '9');
+        engine.trickle_pulls_of(&honest.image, 1024 * 1024, 18 * 60 * 1024 * 1024);
+        let honest_task = {
+            let executor = executor.clone();
+            let honest = honest.clone();
+            tokio::spawn(async move {
+                let started = tokio::time::Instant::now();
+                loop {
+                    match executor
+                        .deploy_pulling_outside_lock(honest.clone(), Some(tenant(1)))
+                        .await
+                    {
+                        Ok(_) => return Ok(started.elapsed()),
+                        Err(error) => {
+                            if error.downcast_ref::<agent_api::BusyRefusal>().is_none() {
+                                return Err(format!("the honest image is never failed: {error:#}"));
+                            }
+                            if started.elapsed() >= Duration::from_secs(30 * 60) {
+                                return Err(format!("still busy after {:?}", started.elapsed()));
+                            }
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                    }
+                }
+            })
+        };
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // Hostile accounts whose pulls never end, asking whenever refused, so they wait in line.
+        let mut hostile = Vec::new();
+        for owner in 2..=5u8 {
+            let req = request_with_image(Uuid::new_v4(), char::from(b'0' + owner));
+            engine.trickle_pulls_of(&req.image, 300 * 1024, 1024 * 1024 * 1024);
+            let executor = executor.clone();
+            hostile.push(tokio::spawn(async move {
+                loop {
+                    match executor
+                        .deploy_pulling_outside_lock(req.clone(), Some(tenant(owner)))
+                        .await
+                    {
+                        Ok(_) => return Ok(()),
+                        Err(error) => {
+                            if error.downcast_ref::<agent_api::BusyRefusal>().is_none()
+                                && !format!("{error:#}")
+                                    .contains("did not finish within 20 minutes")
+                            {
+                                return Err(error);
+                            }
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                    }
+                }
+            }));
+        }
+        let took = honest_task
+            .await
+            .expect("the task ends")
+            .expect("the honest image finishes");
+        assert!(
+            took >= Duration::from_secs(18 * 60) && took < Duration::from_secs(20 * 60),
+            "finished inside its long turn, not before or after it: {took:?}"
+        );
+        for task in hostile {
+            assert!(
+                !task.is_finished(),
+                "no hostile pull ends with a counted failure"
+            );
+            task.abort();
+        }
+    }
+
     /// CP13 (4), chain path: five hostile accounts, each with a pull that moves 300 KiB a second and never
     /// ends, asking again whenever refused. An honest account starts within twelve minutes, and no hostile
     /// pull ends with a counted failure.
@@ -13239,6 +13390,65 @@ mod tests {
             "the entry is still there"
         );
     }
+    /// ADR-075 Amendment 1: a retained database's deadline survives an Agent restart. After the restart the
+    /// sweep keeps the volume before the deadline and deletes it at the deadline.
+    #[tokio::test]
+    async fn a_retained_databases_deadline_survives_an_agent_restart() {
+        let directory = tempfile::tempdir().expect("directory");
+        let secrets = tempfile::tempdir().expect("secrets");
+        let engine = Arc::new(FakeEngine::default());
+        let (tenant, database, _container, before) = tenant_with_a_database_sharing_its_container(
+            secrets.path(),
+            directory.path(),
+            engine.clone(),
+        )
+        .await;
+        before.stop(&tenant).await.expect("tenant stop");
+        let volume = retained_volume_name(&before, &database);
+        let deadline = retained_until(&before, &database).expect("deadline");
+        drop(before);
+
+        let mut restarted = executor(engine.clone(), directory.path(), 1);
+        restarted.recover().await.expect("recover");
+        assert_eq!(phase(&restarted, &database), WorkloadPhase::Retained);
+        assert_eq!(
+            retained_until(&restarted, &database),
+            Some(deadline),
+            "the deadline is kept across the restart"
+        );
+        let clock = chain_clock_at_the_end(deadline);
+        restarted.chain_clock = Some(clock.clone());
+        assert!(restarted
+            .sweep_expired_database_volumes_at(deadline)
+            .await
+            .expect("anchor")
+            .is_empty());
+
+        clock.set(Some(deadline - 1));
+        assert!(
+            restarted
+                .sweep_expired_database_volumes_at(deadline - 1)
+                .await
+                .expect("sweep")
+                .is_empty(),
+            "the volume is kept before its deadline"
+        );
+
+        clock.set(Some(deadline));
+        assert_eq!(
+            restarted
+                .sweep_expired_database_volumes_at(deadline)
+                .await
+                .expect("sweep"),
+            vec![database.clone()]
+        );
+        assert!(engine
+            .removed_volumes
+            .lock()
+            .expect("removed")
+            .contains(&volume));
+    }
+
     /// a database still in use keeps its volume past its deadline.
     /// a database still in use keeps its volume past the retention, on the chain's clock too.
     #[tokio::test]
@@ -13458,6 +13668,44 @@ mod tests {
             retained_until(&executor, &database).is_some(),
             "a database that ran lost its volume at the close"
         );
+    }
+
+    /// A tenant's stop lets the lease of a managed database close: its records are final, and its volume
+    /// stays for its retention period.
+    #[tokio::test]
+    async fn a_stopped_databases_lease_can_close_and_its_volume_stays() {
+        let directory = tempfile::tempdir().expect("directory");
+        let secrets = tempfile::tempdir().expect("secrets");
+        let engine = Arc::new(FakeEngine::default());
+        let (tenant, database, container, executor) = tenant_with_a_database_sharing_its_container(
+            secrets.path(),
+            directory.path(),
+            engine.clone(),
+        )
+        .await;
+        executor.stop(&tenant).await.expect("tenant stop");
+        let kept = retained_until(&executor, &database);
+        assert!(kept.is_some());
+
+        // Not while a container of it still runs.
+        observe(&engine, &container, true);
+        assert!(!executor.retire(&database).await.expect("still runs"));
+        observe(&engine, &container, false);
+        for id in [&tenant, &database] {
+            assert!(executor.retire(id).await.expect("retire"), "{id}");
+            executor.remove_retired(id).await.expect("remove retired");
+        }
+
+        assert_eq!(
+            executor.state.workload(&database).expect("db").phase,
+            WorkloadPhase::Retained
+        );
+        assert_eq!(retained_until(&executor, &database), kept);
+        assert!(engine
+            .volumes
+            .lock()
+            .expect("volumes")
+            .contains(&format!("openinfra-pgdata-{database}")));
     }
 
     /// a database that a tenant's stop or a lease's end has retained keeps its keys only until
@@ -14714,6 +14962,7 @@ mod tests {
             .expect("mark"));
     }
 
+    /// ADR-079: a host that does not enforce the network policy runs nothing.
     #[tokio::test]
     async fn isolation_is_checked_only_while_a_workload_runs() {
         let directory = tempfile::tempdir().expect("directory");
@@ -14744,7 +14993,6 @@ mod tests {
             .expect("the workload is stopped, so nothing is checked");
     }
 
-    /// ADR-079: a host that does not enforce the network policy runs nothing.
     #[tokio::test]
     async fn a_host_without_the_network_policy_refuses_the_deploy() {
         let directory = tempfile::tempdir().expect("directory");
@@ -17360,6 +17608,13 @@ mod tests {
         let mut invalid = request(Uuid::new_v4(), Uuid::new_v4());
         invalid.limits.as_mut().expect("limits").cpu_cores = f32::NAN;
         assert!(executor.deploy(invalid).await.is_err());
+        // Below the smallest order.
+        for cores in [0.000_000_000_1, 0.000_009, 0.009] {
+            let mut small = request(Uuid::new_v4(), Uuid::new_v4());
+            small.limits.as_mut().expect("limits").cpu_cores = cores;
+            let error = executor.deploy(small).await.expect_err("below 0.01 core");
+            assert!(error.to_string().contains("at least 0.01"), "{error}");
+        }
 
         let first = request(Uuid::new_v4(), Uuid::new_v4());
         executor.deploy(first.clone()).await.expect("first");
@@ -19284,6 +19539,58 @@ mod tests {
             second_result.is_err(),
             "capacity must still be held by the degraded-but-running workload: {second_result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_limit_that_left_a_running_container_is_put_back_by_the_watch_pass() {
+        // The limit was applied, then its interface lost it while the container runs: the Agent's own
+        // record still says "limited", so only the interface itself shows the loss.
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let mut request = request(Uuid::new_v4(), Uuid::new_v4());
+        request.limits.as_mut().expect("limits").egress_mbps = 50;
+        let workload_id = request.workload_id.clone();
+        executor.deploy(request).await.expect("deploy");
+        engine
+            .limits_on
+            .lock()
+            .expect("limits on lock")
+            .retain(|id| id != "container-1");
+
+        executor
+            .restore_missing_rate_limits()
+            .await
+            .expect("watch pass");
+
+        let calls = engine.rate_limit_calls.lock().expect("calls").len();
+        assert_eq!(calls, 2, "the watch pass applies the lost limit again");
+        assert!(
+            executor
+                .state
+                .workload(&workload_id)
+                .expect("record")
+                .rate_limited,
+            "the restored limit is recorded"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_limit_still_on_a_running_container_is_not_applied_again() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let mut request = request(Uuid::new_v4(), Uuid::new_v4());
+        request.limits.as_mut().expect("limits").egress_mbps = 50;
+        executor.deploy(request).await.expect("deploy");
+
+        executor
+            .restore_missing_rate_limits()
+            .await
+            .expect("watch pass");
+
+        let calls = engine.rate_limit_calls.lock().expect("calls").len();
+        assert_eq!(calls, 1, "a limit that is on its interface is not touched");
     }
 
     #[tokio::test]

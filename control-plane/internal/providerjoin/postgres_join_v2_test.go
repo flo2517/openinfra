@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -190,5 +191,28 @@ func TestAJoinWhoseKeyIsHeldByAnotherProviderIsRefusedClearly(t *testing.T) {
 	}
 	if count != 0 {
 		t.Fatalf("a refused join left %d rows for the account", count)
+	}
+}
+
+// Keys cost nothing, so anyone can take every place for providers that were never active. A provider registered on the
+// chain still joins then, and one that is not is told to register first, in the words the Agent acts on by itself.
+func TestAProviderRegisteredOnTheChainJoinsWhenEveryPlaceIsTaken(t *testing.T) {
+	ctx, pool := newTestPool(t)
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO providers (provider_id, public_key, protocol_version, agent_version, capabilities, status, registered_at)
+		SELECT 'never-' || g, decode(lpad(to_hex(g), 64, '0'), 'hex'), 'v', 'v', decode('00', 'hex'), $2, now()
+		FROM generate_series(1, $1::int) AS g`, providerjoin.MaxNeverActiveProviders, int16(sharedv1.NodeStatus_NODE_STATUS_PENDING)); err != nil {
+		t.Fatal(err)
+	}
+	account, accountKey := newJoinKeyPair(t)
+	chain := &stateChain{state: blockchainbridge.JoinChainState{Block: 7}}
+	service := newStateService(providerjoin.NewPostgresRepository(pool), chain)
+	_, err := joinAs(t, ctx, service, account, accountKey, 0, nil)
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(status.Convert(err).Message(), "own register_provider") {
+		t.Fatalf("a join with every place taken: %v; want the Agent sent to its own registration", err)
+	}
+	chain.state.Registered = true
+	if _, err := joinAs(t, ctx, service, account, accountKey, 0, nil); err != nil {
+		t.Fatalf("a provider registered on the chain was refused: %v", err)
 	}
 }

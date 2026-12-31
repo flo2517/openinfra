@@ -1,5 +1,6 @@
 // Read-only view of a queue record (ADR-060, pallet QueueRegistry, runtime 38): the
 // commitment an owner published for one queue, its version and whether it is retired.
+// A record exists until its owner removes the retired queue (runtime 50).
 // Nothing is signed. Pure except for the injected rpc(method, params).
 //
 // Layouts follow blockchain/pallets/queue-registry/src/lib.rs and the runtime 38

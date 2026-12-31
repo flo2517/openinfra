@@ -357,12 +357,11 @@ type submitWorkloadRequestBody struct {
 // unmodified, exactly as they would for a `workloadctl submit` call or
 // any other direct gRPC caller.
 //
-// workload_id and request_id are minted server-side rather than taken
-// from the caller, for the same reason stopMyWorkload's stop-request
-// idempotency key is: a browser has no way to keep a stable value across
-// a page reload, and (unlike a stop, which must not be repeated) a
-// duplicate POST here should simply mint a second, independent workload
-// rather than needing an idempotency key from the caller at all.
+// request_id is optional. A caller that sends one gets an idempotent
+// submission (see submitWorkloadRequestBody); the workload_id is then
+// derived from the owner and that id. A caller that sends none gets a
+// fresh request_id and workload_id minted here, so each POST creates a
+// new workload, as before.
 //
 // The authenticated user_id is attached to ctx with userauth.WithUserID
 // -- the exact context key/value shape the gRPC unary interceptor
@@ -452,9 +451,9 @@ func (s *Server) submitMyWorkload(w http.ResponseWriter, r *http.Request) {
 // message passed through: validateSubmission's messages name exactly
 // which field is wrong and contain nothing tenant-secret), AlreadyExists
 // is CreateOrGet's idempotency-conflict case surfaced with a fixed,
-// generic message (a colliding request_id can only happen here from a
-// UUID collision, not a legitimate retry, since this handler always
-// mints a fresh one), and everything else -- including a bare non-status
+// generic message (a caller's request_id that was used before for another
+// order or by another owner; the same owner and order is a replay and
+// never reaches here), and everything else -- including a bare non-status
 // error -- is treated as unavailable rather than guessed at.
 func submitWorkloadError(err error) (int, string) {
 	s, ok := status.FromError(err)

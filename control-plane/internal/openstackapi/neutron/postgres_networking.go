@@ -3,7 +3,10 @@ package neutron
 import (
 	"context"
 	"errors"
+	"github.com/google/uuid"
+	"github.com/openinfra/network/internal/openstackapi/createkey"
 	"net"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -28,16 +31,39 @@ func NewPostgresNetworkRepository(pool *pgxpool.Pool) *PostgresNetworkRepository
 }
 
 func (r *PostgresNetworkRepository) CreateNetwork(ctx context.Context, network Network) (Network, error) {
-	err := r.pool.QueryRow(ctx, `
+	if err := inTx(ctx, r.pool, func(q createkey.Querier) error { return insertNetwork(ctx, q, &network) }); err != nil {
+		return Network{}, err
+	}
+	return network, nil
+}
+
+// CreateNetworkWithKey creates a network under an Idempotency-Key (ADR-087, see createkey).
+func (r *PostgresNetworkRepository) CreateNetworkWithKey(ctx context.Context, network Network, key, requestHash string) (Network, bool, error) {
+	id, replayed, err := createkey.Run(ctx, r.pool, "neutron.network", network.ProjectID, key, requestHash, uuid.NewString,
+		func(ctx context.Context, q createkey.Querier, id string) error {
+			network.NetworkID = id
+			return insertNetwork(ctx, q, &network)
+		})
+	if err != nil {
+		return Network{}, false, err
+	}
+	if replayed {
+		stored, err := r.GetNetwork(ctx, id, network.ProjectID)
+		return createkey.Stored(stored, err, ErrNetworkNotFound)
+	}
+	return network, false, nil
+}
+
+func insertNetwork(ctx context.Context, q createkey.Querier, network *Network) error {
+	if err := reserveNetworkObject(ctx, q, network.ProjectID); err != nil {
+		return err
+	}
+	return q.QueryRow(ctx, `
 		INSERT INTO neutron_networks (network_id, project_id, name, shared)
 		VALUES ($1, $2, $3, $4)
 		RETURNING created_at`,
 		network.NetworkID, network.ProjectID, network.Name, network.Shared,
 	).Scan(&network.CreatedAt)
-	if err != nil {
-		return Network{}, err
-	}
-	return network, nil
 }
 
 func (r *PostgresNetworkRepository) GetNetwork(ctx context.Context, networkID, projectID string) (Network, error) {
@@ -125,31 +151,59 @@ func (r *PostgresNetworkRepository) DeleteNetwork(ctx context.Context, networkID
 // another's) -- flagged explicitly rather than silently accepted, per the
 // task's own instruction to flag every judgment call.
 func (r *PostgresNetworkRepository) CreateSubnet(ctx context.Context, subnet Subnet) (Subnet, error) {
-	if _, _, err := net.ParseCIDR(subnet.CIDR); err != nil {
-		return Subnet{}, ErrInvalidCIDR
-	}
-	rows, err := r.pool.Query(ctx, `SELECT cidr FROM neutron_subnets WHERE deleted_at IS NULL`)
-	if err != nil {
+	if err := inTx(ctx, r.pool, func(q createkey.Querier) error { return createSubnetIn(ctx, q, &subnet) }); err != nil {
 		return Subnet{}, err
+	}
+	return subnet, nil
+}
+
+// CreateSubnetWithKey creates a subnet under an Idempotency-Key (ADR-087, see createkey).
+func (r *PostgresNetworkRepository) CreateSubnetWithKey(ctx context.Context, subnet Subnet, key, requestHash string) (Subnet, bool, error) {
+	id, replayed, err := createkey.Run(ctx, r.pool, "neutron.subnet", subnet.ProjectID, key, requestHash, uuid.NewString,
+		func(ctx context.Context, q createkey.Querier, id string) error {
+			subnet.SubnetID = id
+			return createSubnetIn(ctx, q, &subnet)
+		})
+	if err != nil {
+		return Subnet{}, false, err
+	}
+	if replayed {
+		stored, err := r.GetSubnet(ctx, id, subnet.ProjectID)
+		return createkey.Stored(stored, err, ErrSubnetNotFound)
+	}
+	return subnet, false, nil
+}
+
+// createSubnetIn checks the CIDR against the live subnets and inserts the subnet, in the querier it is given.
+func createSubnetIn(ctx context.Context, q createkey.Querier, subnet *Subnet) error {
+	if _, _, err := net.ParseCIDR(subnet.CIDR); err != nil {
+		return ErrInvalidCIDR
+	}
+	if err := reserveNetworkObject(ctx, q, subnet.ProjectID); err != nil {
+		return err
+	}
+	rows, err := q.Query(ctx, `SELECT cidr FROM neutron_subnets WHERE deleted_at IS NULL`)
+	if err != nil {
+		return err
 	}
 	var existingCIDRs []string
 	for rows.Next() {
 		var cidr string
 		if err := rows.Scan(&cidr); err != nil {
 			rows.Close()
-			return Subnet{}, err
+			return err
 		}
 		existingCIDRs = append(existingCIDRs, cidr)
 	}
 	if err := rows.Err(); err != nil {
-		return Subnet{}, err
+		return err
 	}
 	for _, existing := range existingCIDRs {
 		if cidrsOverlap(subnet.CIDR, existing) {
-			return Subnet{}, ErrSubnetCIDRInUse
+			return ErrSubnetCIDRInUse
 		}
 	}
-	err = r.pool.QueryRow(ctx, `
+	err = q.QueryRow(ctx, `
 		INSERT INTO neutron_subnets (subnet_id, network_id, project_id, cidr, gateway_ip)
 		VALUES ($1, $2, $3, $4, $5)
 		RETURNING created_at`,
@@ -157,11 +211,11 @@ func (r *PostgresNetworkRepository) CreateSubnet(ctx context.Context, subnet Sub
 	).Scan(&subnet.CreatedAt)
 	if err != nil {
 		if isUniqueViolation(err) {
-			return Subnet{}, ErrSubnetCIDRInUse
+			return ErrSubnetCIDRInUse
 		}
-		return Subnet{}, err
+		return err
 	}
-	return subnet, nil
+	return nil
 }
 
 // cidrsOverlap reports whether a and b (both already-validated CIDR
@@ -213,8 +267,25 @@ func (r *PostgresNetworkRepository) ListSubnets(ctx context.Context, networkID, 
 	return subnets, rows.Err()
 }
 
+// DeleteSubnet takes the same advisory lock on the subnet that createPortIn takes, so a port being created in this
+// subnet commits first (and this delete sees it), or waits for this delete and then finds the subnet gone.
 func (r *PostgresNetworkRepository) DeleteSubnet(ctx context.Context, subnetID, projectID string) error {
-	tag, err := r.pool.Exec(ctx, `
+	// The lock is taken on the text of the id, and an id has several spellings: both sides use the one the database gives.
+	parsed, err := uuid.Parse(subnetID)
+	if err != nil {
+		return ErrSubnetNotFound
+	}
+	subnetID = parsed.String()
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, subnetID); err != nil {
+		return err
+	}
+	// A second statement: it takes its snapshot after the lock is granted, so it sees the ports committed while waiting.
+	tag, err := tx.Exec(ctx, `
 		UPDATE neutron_subnets SET deleted_at = now()
 		WHERE subnet_id = $1 AND project_id = $2 AND deleted_at IS NULL
 		  AND NOT EXISTS (SELECT 1 FROM neutron_ports p WHERE p.subnet_id = neutron_subnets.subnet_id AND p.deleted_at IS NULL)`,
@@ -223,12 +294,14 @@ func (r *PostgresNetworkRepository) DeleteSubnet(ctx context.Context, subnetID, 
 		return err
 	}
 	if tag.RowsAffected() == 1 {
-		return nil
+		return tx.Commit(ctx)
 	}
-	if _, err := r.GetSubnet(ctx, subnetID, projectID); errors.Is(err, ErrSubnetNotFound) {
-		return ErrSubnetNotFound
-	} else if err != nil {
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM neutron_subnets WHERE subnet_id = $1 AND project_id = $2 AND deleted_at IS NULL)`, subnetID, projectID).Scan(&exists); err != nil {
 		return err
+	}
+	if !exists {
+		return ErrSubnetNotFound
 	}
 	return ErrSubnetHasPorts
 }
@@ -254,67 +327,124 @@ func NewPostgresPortRepository(pool *pgxpool.Pool) *PostgresPortRepository {
 // of in one process's memory, since CreatePort must be safe across
 // multiple Control Plane replicas sharing one Postgres instance, not just
 // multiple goroutines in one process.
-func (r *PostgresPortRepository) CreatePort(ctx context.Context, port Port) (Port, error) {
+func (r *PostgresPortRepository) CreatePort(ctx context.Context, port Port, groupIDs []string) (Port, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return Port{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-
-	var lockKey int64
-	if err := tx.QueryRow(ctx, `SELECT hashtextextended($1, 0)`, port.SubnetID).Scan(&lockKey); err != nil {
+	if err := createPortIn(ctx, tx, &port); err != nil {
 		return Port{}, err
 	}
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, lockKey); err != nil {
-		return Port{}, err
-	}
-
-	var cidr string
-	var gatewayIP *string
-	err = tx.QueryRow(ctx, `SELECT cidr, gateway_ip FROM neutron_subnets WHERE subnet_id = $1 AND deleted_at IS NULL`, port.SubnetID).Scan(&cidr, &gatewayIP)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Port{}, ErrSubnetNotFound
-	}
-	if err != nil {
-		return Port{}, err
-	}
-
-	rows, err := tx.Query(ctx, `SELECT fixed_ip FROM neutron_ports WHERE subnet_id = $1 AND deleted_at IS NULL`, port.SubnetID)
-	if err != nil {
-		return Port{}, err
-	}
-	taken := make(map[string]struct{})
-	for rows.Next() {
-		var fixedIP string
-		if err := rows.Scan(&fixedIP); err != nil {
-			rows.Close()
-			return Port{}, err
-		}
-		taken[fixedIP] = struct{}{}
-	}
-	if err := rows.Err(); err != nil {
-		return Port{}, err
-	}
-
-	fixedIP, err := allocateFromPool(cidr, gatewayIP, taken)
-	if err != nil {
-		return Port{}, err
-	}
-	port.FixedIP = fixedIP
-
-	err = tx.QueryRow(ctx, `
-		INSERT INTO neutron_ports (port_id, network_id, subnet_id, project_id, fixed_ip)
-		VALUES ($1, $2, $3, $4, $5)
-		RETURNING created_at`,
-		port.PortID, port.NetworkID, port.SubnetID, port.ProjectID, fixedIP,
-	).Scan(&port.CreatedAt)
-	if err != nil {
+	if err := attachGroupsIn(ctx, tx, port.PortID, port.ProjectID, groupIDs); err != nil {
 		return Port{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return Port{}, err
 	}
 	return port, nil
+}
+
+// CreatePortWithKey creates a port under an Idempotency-Key (ADR-087, see createkey).
+func (r *PostgresPortRepository) CreatePortWithKey(ctx context.Context, port Port, groupIDs []string, key, requestHash string) (Port, bool, error) {
+	id, replayed, err := createkey.Run(ctx, r.pool, "neutron.port", port.ProjectID, key, requestHash, uuid.NewString,
+		func(ctx context.Context, q createkey.Querier, id string) error {
+			port.PortID = id
+			if err := createPortIn(ctx, q, &port); err != nil {
+				return err
+			}
+			return attachGroupsIn(ctx, q, id, port.ProjectID, groupIDs)
+		})
+	if err != nil {
+		return Port{}, false, err
+	}
+	if replayed {
+		stored, err := r.GetPort(ctx, id, port.ProjectID)
+		return createkey.Stored(stored, err, ErrPortNotFound)
+	}
+	return port, false, nil
+}
+
+// attachGroupsIn attaches the named security groups to a port in the querier it is given. Every group must be a live
+// group of the port's project; the caller's transaction makes a refusal leave the port uncreated. Attaching a group
+// twice is a no-op.
+func attachGroupsIn(ctx context.Context, q createkey.Querier, portID, projectID string, groupIDs []string) error {
+	for _, groupID := range groupIDs {
+		// The group's row is held to the end of the transaction, so a delete of the group waits and then sees this port.
+		var one int
+		err := q.QueryRow(ctx, `SELECT 1 FROM neutron_security_groups WHERE security_group_id=$1 AND project_id=$2 AND deleted_at IS NULL FOR SHARE`, groupID, projectID).Scan(&one)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrSecurityGroupNotFound
+		}
+		if err != nil {
+			return err
+		}
+	}
+	for _, groupID := range groupIDs {
+		if _, err := q.Exec(ctx, `INSERT INTO neutron_port_security_groups (port_id, security_group_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, portID, groupID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// createPortIn allocates a fixed IP under the subnet's advisory lock and inserts the port, in the querier it is given.
+func createPortIn(ctx context.Context, q createkey.Querier, port *Port) error {
+	if err := reserveNetworkObject(ctx, q, port.ProjectID); err != nil {
+		return err
+	}
+	var err error
+	var lockKey int64
+	if err := q.QueryRow(ctx, `SELECT hashtextextended($1, 0)`, port.SubnetID).Scan(&lockKey); err != nil {
+		return err
+	}
+	if _, err := q.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, lockKey); err != nil {
+		return err
+	}
+
+	var cidr string
+	var gatewayIP *string
+	err = q.QueryRow(ctx, `SELECT cidr, gateway_ip FROM neutron_subnets WHERE subnet_id = $1 AND deleted_at IS NULL`, port.SubnetID).Scan(&cidr, &gatewayIP)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrSubnetNotFound
+	}
+	if err != nil {
+		return err
+	}
+
+	rows, err := q.Query(ctx, `SELECT fixed_ip FROM neutron_ports WHERE subnet_id = $1 AND deleted_at IS NULL`, port.SubnetID)
+	if err != nil {
+		return err
+	}
+	taken := make(map[string]struct{})
+	for rows.Next() {
+		var fixedIP string
+		if err := rows.Scan(&fixedIP); err != nil {
+			rows.Close()
+			return err
+		}
+		taken[fixedIP] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	fixedIP, err := allocateFromPool(cidr, gatewayIP, taken)
+	if err != nil {
+		return err
+	}
+	port.FixedIP = fixedIP
+
+	err = q.QueryRow(ctx, `
+		INSERT INTO neutron_ports (port_id, network_id, subnet_id, project_id, fixed_ip)
+		VALUES ($1, $2, $3, $4, $5)
+		RETURNING created_at`,
+		port.PortID, port.NetworkID, port.SubnetID, port.ProjectID, fixedIP,
+	).Scan(&port.CreatedAt)
+	if err != nil {
+		return err
+	}
+	return nil
 }
 
 func (r *PostgresPortRepository) GetPort(ctx context.Context, portID, projectID string) (Port, error) {
@@ -444,16 +574,39 @@ func NewPostgresSecurityGroupRepository(pool *pgxpool.Pool) *PostgresSecurityGro
 }
 
 func (r *PostgresSecurityGroupRepository) CreateSecurityGroup(ctx context.Context, group SecurityGroup) (SecurityGroup, error) {
-	err := r.pool.QueryRow(ctx, `
+	if err := inTx(ctx, r.pool, func(q createkey.Querier) error { return insertSecurityGroup(ctx, q, &group) }); err != nil {
+		return SecurityGroup{}, err
+	}
+	return group, nil
+}
+
+// CreateSecurityGroupWithKey creates a security group under an Idempotency-Key (ADR-087, see createkey).
+func (r *PostgresSecurityGroupRepository) CreateSecurityGroupWithKey(ctx context.Context, group SecurityGroup, key, requestHash string) (SecurityGroup, bool, error) {
+	id, replayed, err := createkey.Run(ctx, r.pool, "neutron.security_group", group.ProjectID, key, requestHash, uuid.NewString,
+		func(ctx context.Context, q createkey.Querier, id string) error {
+			group.SecurityGroupID = id
+			return insertSecurityGroup(ctx, q, &group)
+		})
+	if err != nil {
+		return SecurityGroup{}, false, err
+	}
+	if replayed {
+		stored, err := r.GetSecurityGroup(ctx, id, group.ProjectID)
+		return createkey.Stored(stored, err, ErrSecurityGroupNotFound)
+	}
+	return group, false, nil
+}
+
+func insertSecurityGroup(ctx context.Context, q createkey.Querier, group *SecurityGroup) error {
+	if err := reserveNetworkObject(ctx, q, group.ProjectID); err != nil {
+		return err
+	}
+	return q.QueryRow(ctx, `
 		INSERT INTO neutron_security_groups (security_group_id, project_id, name, description)
 		VALUES ($1, $2, $3, $4)
 		RETURNING created_at`,
 		group.SecurityGroupID, group.ProjectID, group.Name, group.Description,
 	).Scan(&group.CreatedAt)
-	if err != nil {
-		return SecurityGroup{}, err
-	}
-	return group, nil
 }
 
 func (r *PostgresSecurityGroupRepository) GetSecurityGroup(ctx context.Context, groupID, projectID string) (SecurityGroup, error) {
@@ -494,8 +647,24 @@ func (r *PostgresSecurityGroupRepository) ListSecurityGroups(ctx context.Context
 	return groups, rows.Err()
 }
 
+// DeleteSecurityGroup locks the group row first. ReplacePortGroups takes that row FOR SHARE, so an attach that holds it
+// commits before this delete reads, and an attach that comes second waits and then finds the group deleted. The
+// NOT EXISTS is a second statement: it sees the attachments committed while the lock was waited for.
 func (r *PostgresSecurityGroupRepository) DeleteSecurityGroup(ctx context.Context, groupID, projectID string) error {
-	tag, err := r.pool.Exec(ctx, `
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var lockedID string
+	err = tx.QueryRow(ctx, `SELECT security_group_id FROM neutron_security_groups WHERE security_group_id = $1 AND project_id = $2 AND deleted_at IS NULL FOR UPDATE`, groupID, projectID).Scan(&lockedID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrSecurityGroupNotFound
+	}
+	if err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `
 		UPDATE neutron_security_groups SET deleted_at = now()
 		WHERE security_group_id = $1 AND project_id = $2 AND deleted_at IS NULL
 		  AND NOT EXISTS (
@@ -507,29 +676,48 @@ func (r *PostgresSecurityGroupRepository) DeleteSecurityGroup(ctx context.Contex
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 1 {
-		return nil
+	if tag.RowsAffected() != 1 {
+		return ErrSecurityGroupInUse
 	}
-	if _, err := r.GetSecurityGroup(ctx, groupID, projectID); errors.Is(err, ErrSecurityGroupNotFound) {
-		return ErrSecurityGroupNotFound
-	} else if err != nil {
-		return err
-	}
-	return ErrSecurityGroupInUse
+	return tx.Commit(ctx)
 }
 
 func (r *PostgresSecurityGroupRepository) CreateRule(ctx context.Context, rule SecurityGroupRule) (SecurityGroupRule, error) {
-	_, err := r.pool.Exec(ctx, `
-		INSERT INTO neutron_security_group_rules (rule_id, security_group_id, project_id, direction, protocol, port_range_min, port_range_max, remote_ip_prefix)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-		rule.RuleID, rule.SecurityGroupID, rule.ProjectID, rule.Direction, rule.Protocol, rule.PortRangeMin, rule.PortRangeMax, rule.RemoteIPPrefix)
-	if err != nil {
-		if isUniqueViolation(err) {
-			return SecurityGroupRule{}, ErrDuplicateRule
-		}
+	if err := inTx(ctx, r.pool, func(q createkey.Querier) error { return insertRule(ctx, q, rule) }); err != nil {
 		return SecurityGroupRule{}, err
 	}
 	return rule, nil
+}
+
+// CreateRuleWithKey creates a security group rule under an Idempotency-Key (ADR-087, see createkey).
+func (r *PostgresSecurityGroupRepository) CreateRuleWithKey(ctx context.Context, rule SecurityGroupRule, key, requestHash string) (SecurityGroupRule, bool, error) {
+	id, replayed, err := createkey.Run(ctx, r.pool, "neutron.security_group_rule", rule.ProjectID, key, requestHash, uuid.NewString,
+		func(ctx context.Context, q createkey.Querier, id string) error {
+			rule.RuleID = id
+			return insertRule(ctx, q, rule)
+		})
+	if err != nil {
+		return SecurityGroupRule{}, false, err
+	}
+	if replayed {
+		stored, err := r.GetRule(ctx, id, rule.ProjectID)
+		return createkey.Stored(stored, err, ErrRuleNotFound)
+	}
+	return rule, false, nil
+}
+
+func insertRule(ctx context.Context, q createkey.Querier, rule SecurityGroupRule) error {
+	if err := reserveNetworkObject(ctx, q, rule.ProjectID); err != nil {
+		return err
+	}
+	_, err := q.Exec(ctx, `
+		INSERT INTO neutron_security_group_rules (rule_id, security_group_id, project_id, direction, protocol, port_range_min, port_range_max, remote_ip_prefix)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+		rule.RuleID, rule.SecurityGroupID, rule.ProjectID, rule.Direction, rule.Protocol, rule.PortRangeMin, rule.PortRangeMax, rule.RemoteIPPrefix)
+	if err != nil && isUniqueViolation(err) {
+		return ErrDuplicateRule
+	}
+	return err
 }
 
 func (r *PostgresSecurityGroupRepository) GetRule(ctx context.Context, ruleID, projectID string) (SecurityGroupRule, error) {
@@ -594,26 +782,44 @@ func (r *PostgresSecurityGroupRepository) ReplacePortGroups(ctx context.Context,
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var portExists bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM neutron_ports WHERE port_id=$1 AND project_id=$2 AND deleted_at IS NULL)`, portID, projectID).Scan(&portExists); err != nil {
-		return err
-	}
-	if !portExists {
+	// The port row is locked first: two replaces of one port run one after the other, so the port ends with one of the
+	// two sets and never with both.
+	var lockedID string
+	err = tx.QueryRow(ctx, `SELECT port_id FROM neutron_ports WHERE port_id=$1 AND project_id=$2 AND deleted_at IS NULL FOR UPDATE`, portID, projectID).Scan(&lockedID)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrPortNotFound
 	}
-	for _, groupID := range groupIDs {
-		var groupExists bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM neutron_security_groups WHERE security_group_id=$1 AND project_id=$2 AND deleted_at IS NULL)`, groupID, projectID).Scan(&groupExists); err != nil {
+	if err != nil {
+		return err
+	}
+	// Every requested group is locked FOR SHARE, in id order (the order DeleteSecurityGroup's lock would also use), so
+	// a concurrent delete of one of them waits for this replace and a delete that already committed is seen here.
+	ids, err := uniqueSortedIDs(groupIDs)
+	if err != nil {
+		return ErrSecurityGroupNotFound
+	}
+	if len(ids) > 0 {
+		rows, err := tx.Query(ctx, `SELECT security_group_id FROM neutron_security_groups WHERE project_id = $1 AND deleted_at IS NULL AND security_group_id = ANY($2) ORDER BY security_group_id FOR SHARE`, projectID, ids)
+		if err != nil {
 			return err
 		}
-		if !groupExists {
+		found := 0
+		for rows.Next() {
+			found++
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return err
+		}
+		if found != len(ids) {
 			return ErrSecurityGroupNotFound
 		}
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM neutron_port_security_groups WHERE port_id = $1`, portID); err != nil {
 		return err
 	}
-	for _, groupID := range groupIDs {
+	for _, groupID := range ids {
 		if _, err := tx.Exec(ctx, `INSERT INTO neutron_port_security_groups (port_id, security_group_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, portID, groupID); err != nil {
 			return err
 		}
@@ -669,4 +875,18 @@ func (r *PostgresSecurityGroupRepository) ListGroupIDsForPort(ctx context.Contex
 		groupIDs = append(groupIDs, groupID)
 	}
 	return groupIDs, rows.Err()
+}
+
+// uniqueSortedIDs returns ids in their one canonical spelling, without duplicates, in ascending order.
+func uniqueSortedIDs(ids []string) ([]string, error) {
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		parsed, err := uuid.Parse(id)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, parsed.String())
+	}
+	slices.Sort(out)
+	return slices.Compact(out), nil
 }

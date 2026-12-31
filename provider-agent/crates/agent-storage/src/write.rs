@@ -30,6 +30,9 @@ const VERSION: u8 = 1;
 const STREAMS: [(&str, u8); 3] = [("stdout", 1), ("stderr", 2), ("metrics", 4)];
 const SEGMENT_HEX: usize = 32;
 const COUNTER_DIGITS: usize = 20;
+const DIGEST_HEX: usize = 64;
+/// The most bytes a provider key statement holds.
+pub const MAX_STATEMENT_BYTES: u64 = 8 * 1024;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum WriteError {
@@ -45,6 +48,8 @@ pub enum WriteError {
     BadSignature,
     #[error("the name is not one this grant covers")]
     Name,
+    #[error("a provider key statement holds at most 8 KiB")]
+    StatementSize,
 }
 
 impl WriteError {
@@ -273,6 +278,32 @@ pub(crate) fn lease_of(prefix: &str) -> Option<(u64, &str)> {
     (number.to_string() == lease).then_some((number, rest))
 }
 
+/// The rest of a provider key statement's name after the lease:
+/// `provider-key/<20 digits>-<64 lowercase hex>.statement`.
+fn is_statement(rest: &str) -> bool {
+    rest.strip_prefix("provider-key/")
+        .and_then(|leaf| leaf.strip_suffix(".statement"))
+        .and_then(|leaf| leaf.split_once('-'))
+        .is_some_and(|(height, digest)| {
+            digits(height)
+                && digest.len() == DIGEST_HEX
+                && digest
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
+/// Checks the size a covered name announces: a provider key statement is small.
+/// The other names are bounded by the grant's limits alone.
+pub fn check_size(name: &str, size: u64) -> Result<(), WriteError> {
+    match lease_of(name) {
+        Some((_, rest)) if is_statement(rest) && size > MAX_STATEMENT_BYTES => {
+            Err(WriteError::StatementSize)
+        }
+        _ => Ok(()),
+    }
+}
+
 fn digits(text: &str) -> bool {
     text.len() == COUNTER_DIGITS && text.bytes().all(|b| b.is_ascii_digit())
 }
@@ -280,9 +311,14 @@ fn digits(text: &str) -> bool {
 /// Checks that `name` is an object the grant covers:
 /// `observation/<lease>/<stream>/<segment>/<leaf>`, where the leaf is a batch,
 /// `<20 digits>.sealed`, or a head, `head-<20 digits>-<20 digits|none>.head`.
+/// A provider key statement is of no stream: any grant with a stream covers it,
+/// and it counts in the same limits.
 pub fn check_name(terms: &Terms, name: &str) -> Result<(), WriteError> {
     let allowed = || -> Option<bool> {
         let (lease, rest) = lease_of(name)?;
+        if is_statement(rest) {
+            return Some(lease == terms.lease && terms.streams != 0);
+        }
         let mut parts = rest.split('/');
         let (stream, segment, leaf) = (parts.next()?, parts.next()?, parts.next()?);
         let bit = STREAMS.iter().find(|(known, _)| *known == stream)?.1;
@@ -329,6 +365,46 @@ mod tests {
             max_total_bytes: 0,
             expiry_height: 0,
         }
+    }
+
+    #[test]
+    fn a_provider_key_statement_leaf_is_covered_with_a_stream_only() {
+        let digest = "ab".repeat(32);
+        let name = format!("observation/42/provider-key/00000000000000000007-{digest}.statement");
+        assert_eq!(check_name(&terms(), &name), Ok(()));
+        let none = Terms {
+            streams: 0,
+            ..terms()
+        };
+        assert_eq!(check_name(&none, &name), Err(WriteError::Name));
+        for bad in [
+            format!("observation/43/provider-key/00000000000000000007-{digest}.statement"),
+            format!("observation/42/provider-key/7-{digest}.statement"),
+            format!(
+                "observation/42/provider-key/00000000000000000007-{}.statement",
+                "AB".repeat(32)
+            ),
+            "observation/42/provider-key/statement-v1.bin".to_string(),
+            format!("observation/42/provider-key/x/00000000000000000007-{digest}.statement"),
+            // As long as a good name, with a letter of two bytes where it is cut.
+            format!(
+                "observation/42/provider-key/0000000000000000000é{}.statement",
+                "a".repeat(64)
+            ),
+            format!(
+                "observation/42/provider-key/00000000000000000007é{}.statement",
+                "a".repeat(63)
+            ),
+        ] {
+            assert_eq!(check_name(&terms(), &bad), Err(WriteError::Name), "{bad}");
+        }
+        assert_eq!(check_size(&name, MAX_STATEMENT_BYTES), Ok(()));
+        assert_eq!(
+            check_size(&name, MAX_STATEMENT_BYTES + 1),
+            Err(WriteError::StatementSize)
+        );
+        let batch = format!("observation/42/stdout/{}/{:020}.sealed", "01".repeat(16), 7);
+        assert_eq!(check_size(&batch, MAX_STATEMENT_BYTES + 1), Ok(()));
     }
 
     #[test]

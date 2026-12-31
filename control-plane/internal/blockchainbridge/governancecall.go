@@ -120,27 +120,109 @@ func (r *Registrar) VoteGovernanceProposal(ctx context.Context, id uint32, call 
 }
 
 // ExecuteGovernanceProposal executes approved proposal id, which must carry
-// call, with this account, and checks that the call took effect. The caller
-// checks the window (ExecutableAt, ExpiresAt) against finalized state before
-// signing; the chain refuses a call outside it.
+// call, with this account, and checks what the chain recorded for it. The
+// caller checks the window (ExecutableAt, ExpiresAt) against finalized state
+// before signing; the chain refuses a call outside it.
 func (r *Registrar) ExecuteGovernanceProposal(ctx context.Context, id uint32, call []byte, finalityStalled bool) (Included, error) {
+	execution, err := r.ExecuteGovernanceProposalReport(ctx, id, call, finalityStalled)
+	return execution.Included, err
+}
+
+// GovernanceExecution is what the chain recorded for one execution, read at the block that holds it.
+type GovernanceExecution struct {
+	Included Included
+	// RecordFound is false when the ended-proposal record is no longer kept (the ring has moved on, or the runtime
+	// is older). Then only the state of the call is known.
+	RecordFound bool
+	// Outcome is the recorded result when RecordFound is true.
+	Outcome GovernanceOutcome
+	// StateHolds is true when the call's effect is in the state at the block that holds the execution.
+	StateHolds bool
+}
+
+// errCallFailed: the execution was included and its call returned an error.
+var errCallFailed = errors.New("the executed call failed")
+
+// errNotExecuted: the record of the included execution says something other than an execution.
+var errNotExecuted = errors.New("the record does not show an execution")
+
+// ExecuteGovernanceProposalReport is ExecuteGovernanceProposal, and says what the chain recorded: the result of the
+// call from the ended-proposal record, and whether its state holds. A failure is an error that names the failure
+// and says whether the state already holds.
+func (r *Registrar) ExecuteGovernanceProposalReport(ctx context.Context, id uint32, call []byte, finalityStalled bool) (GovernanceExecution, error) {
 	if _, err := DescribeGovernanceCall(call); err != nil {
-		return Included{}, err
+		return GovernanceExecution{}, err
 	}
 	included, err := r.submitChecked(ctx, encodeGovernanceExecuteCall(id, executeWeightBound(call)), finalityStalled, r.holdsCall(id, call))
 	if err != nil {
-		return Included{}, err
+		return GovernanceExecution{}, err
 	}
-	// The proposal is consumed whatever its call did, so what the chain now
-	// stores is what counts.
-	done, err := r.callTookEffect(ctx, call, included.at.hash)
+	// The proposal is consumed whatever its call did. The record of this execution, at the block that holds it, is
+	// the chain's own account of the result; the state is read at the same block.
+	holds, err := r.callTookEffect(ctx, call, included.at.hash)
 	if err != nil {
-		return Included{}, fmt.Errorf("block %d holds the execution, but its effect could not be read: %w", included.Block, err)
+		return GovernanceExecution{}, fmt.Errorf("block %d holds the execution, but its effect could not be read: %w", included.Block, err)
 	}
-	if !done {
-		return Included{}, fmt.Errorf("%w: block %d holds the execution and proposal %d is used up, but the chain does not show its effect (see the Governance.Executed event)", errEffectMissing, included.Block, id)
+	ended, found, err := r.endedProposalAt(ctx, id, included.at.hash)
+	if err != nil {
+		return GovernanceExecution{}, fmt.Errorf("block %d holds the execution, but its result could not be read: %w", included.Block, err)
 	}
-	return included, nil
+	execution := GovernanceExecution{Included: included, RecordFound: found, StateHolds: holds}
+	if found {
+		execution.Outcome = ended.Outcome
+	}
+	return execution, judgeExecution(execution, ended.Error, included.Block, id)
+}
+
+// judgeExecution turns what the chain recorded into the result of ExecuteGovernanceProposalReport. Only a
+// recorded success is reported as executed; a record that is not kept is reported as the state the chain shows.
+func judgeExecution(execution GovernanceExecution, callError string, block uint64, id uint32) error {
+	switch {
+	case execution.RecordFound && execution.Outcome == GovernanceFailed:
+		return fmt.Errorf("%w: block %d holds the execution of proposal %d, and the call failed: %s; the chain state %s",
+			errCallFailed, block, id, callError, holdsWord(execution.StateHolds))
+	case execution.RecordFound && execution.Outcome != GovernanceExecuted:
+		return fmt.Errorf("%w: block %d holds the execution of proposal %d, but the record says %s", errNotExecuted, block, id, execution.Outcome)
+	case !execution.StateHolds:
+		return fmt.Errorf("%w: block %d holds the execution and proposal %d is used up, but the chain does not show its effect (see the Governance.Executed event)", errEffectMissing, block, id)
+	}
+	return nil
+}
+
+func holdsWord(holds bool) string {
+	if holds {
+		return "already holds"
+	}
+	return "does not hold"
+}
+
+// endedProposalAt looks proposal id up in the ended-proposal record at blockHash. Both halves of the ring are
+// searched by the proposal's own id, never by slot. found is false when the record is no longer kept.
+func (r *Registrar) endedProposalAt(ctx context.Context, id uint32, blockHash string) (EndedGovernanceProposal, bool, error) {
+	version, err := r.rpc.RuntimeVersionAt(ctx, blockHash)
+	if err != nil {
+		return EndedGovernanceProposal{}, false, err
+	}
+	if version.SpecVersion < GovernanceHistorySpec {
+		return EndedGovernanceProposal{}, false, nil
+	}
+	var found EndedGovernanceProposal
+	ok := false
+	err = r.rpc.eachGovernanceEntry(ctx, "EndedProposals", 5, blockHash, func(key, value []byte) error {
+		ended, err := decodeEndedGovernanceProposal(value, errorNamer(uint32(version.SpecVersion)))
+		if err != nil {
+			return fmt.Errorf("decode Governance.EndedProposals[%x]: %w", key, err)
+		}
+		if ended.ID == id {
+			ended.Approved = key[0] == 1
+			found, ok = ended, true
+		}
+		return nil
+	})
+	if err != nil {
+		return EndedGovernanceProposal{}, false, err
+	}
+	return found, ok, nil
 }
 
 // callTookEffect reads, in blockHash, what a call DescribeGovernanceCall

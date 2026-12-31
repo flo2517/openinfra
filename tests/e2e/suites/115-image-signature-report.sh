@@ -68,11 +68,17 @@ for repository in public.ecr.aws/docker/library/busybox mirror.gcr.io/library/bu
   echo "busybox: $repository refused the pull: $(tail -n 1 <<<"$output")" >&2
 done
 [[ -n "$busybox_source" ]] || fail "no registry gave busybox (not a product fault)"
-docker tag "$busybox_source" "127.0.0.1:${registry_port}/suite115/busybox:shared" || fail "could not tag busybox"
-push_out="$(docker push "127.0.0.1:${registry_port}/suite115/busybox:shared" 2>&1)" || { printf '%s\n' "$push_out" >&2; fail "could not push busybox"; }
+# busybox's own command exits at once: whether the Agent still sees such a container running is a matter of
+# timing, so the workload gets a derived image that stays up (as in suite 116).
+sleeper_ref="127.0.0.1:${registry_port}/suite115/sleeper:shared"
+docker build -q -t "$sleeper_ref" - >/dev/null <<EOF_DOCKERFILE || fail "could not build the sleeping workload image"
+FROM ${busybox_source}
+CMD ["sleep", "3600"]
+EOF_DOCKERFILE
+push_out="$(docker push "$sleeper_ref" 2>&1)" || { printf '%s\n' "$push_out" >&2; fail "could not push the sleeping workload image"; }
 digest="$(printf '%s\n' "$push_out" | sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\).*/\1/p' | head -1)"
 [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { printf '%s\n' "$push_out" >&2; fail "no digest from the push"; }
-image="127.0.0.1:${registry_port}/suite115/busybox@${digest}"
+image="127.0.0.1:${registry_port}/suite115/sleeper@${digest}"
 log "the workload image is $image"
 
 # --- the tenant's image key (separate from the wallet) ------------------------------------------

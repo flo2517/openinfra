@@ -229,8 +229,9 @@ impl FinalityTracker {
 /// 46 -> 47: what a signed call costs (ADR-046 Amendment 3).
 /// 47 -> 48: rules corrected after a review; no call changes.
 /// 48 -> 49 / 29 -> 30: pallet-authorities (ADR-085); the Agent signs none of its calls.
-pub const EXPECTED_SPEC_VERSION: u32 = 49;
-pub const EXPECTED_TRANSACTION_VERSION: u32 = 30;
+/// 49 -> 50 / 30 -> 31: a deposit for each queue record (ADR-073 Amendment 4); the Agent signs no queue call.
+pub const EXPECTED_SPEC_VERSION: u32 = 50;
+pub const EXPECTED_TRANSACTION_VERSION: u32 = 31;
 
 /// The runtime version pair an Agent build was compiled for (see
 /// [`EXPECTED_SPEC_VERSION`]/[`EXPECTED_TRANSACTION_VERSION`]): what a source
@@ -318,6 +319,58 @@ pub fn check_finality(
         }
     }
     Ok(())
+}
+
+/// The parameters of `state_queryStorageAt(keys, hash)`.
+pub(crate) fn query_storage_params(keys: &[Vec<u8>], head: &FinalizedHead) -> serde_json::Value {
+    let keys: Vec<String> = keys
+        .iter()
+        .map(|key| format!("0x{}", hex::encode(key)))
+        .collect();
+    serde_json::json!([keys, format!("0x{}", hex::encode(head.hash))])
+}
+
+/// The answer to `state_queryStorageAt`: one change set, of the asked block, with
+/// `[key, value or null]` pairs in any order. A key it leaves out is an error,
+/// never an absent value.
+pub(crate) fn parse_query_storage_response(
+    keys: &[Vec<u8>],
+    head: &FinalizedHead,
+    value: &serde_json::Value,
+) -> Result<Vec<Option<Vec<u8>>>, ChainError> {
+    let malformed =
+        |what: &str| ChainError::MalformedResponse(format!("state_queryStorageAt: {what}"));
+    let bytes = |value: &serde_json::Value| {
+        let text = value.as_str().ok_or_else(|| malformed("expected hex"))?;
+        hex::decode(text.strip_prefix("0x").unwrap_or(text))
+            .map_err(|error| malformed(&error.to_string()))
+    };
+    let set = match value.as_array().map(Vec::as_slice) {
+        Some([set]) => set,
+        _ => return Err(malformed("expected one change set")),
+    };
+    if bytes(&set["block"])? != head.hash {
+        return Err(malformed("the answer is of another block"));
+    }
+    let changes = set["changes"]
+        .as_array()
+        .ok_or_else(|| malformed("no changes"))?;
+    let mut found = std::collections::HashMap::with_capacity(changes.len());
+    for change in changes {
+        let value = match &change[1] {
+            serde_json::Value::Null => None,
+            value => Some(bytes(value)?),
+        };
+        found.insert(bytes(&change[0])?, value);
+    }
+    keys.iter()
+        .map(|key| {
+            found
+                .get(key)
+                .cloned()
+                .ok_or_else(|| malformed("a key has no answer"))
+        })
+        .collect()
 }
 
 /// Parses a `state_getKeysPaged` JSON-RPC result: an array of `0x`-prefixed
@@ -436,6 +489,19 @@ pub trait ChainVerifier: Send + Sync {
         Ok(keys)
     }
 
+    /// The values of several storage keys, in the order of `keys`, all read at one
+    /// finalized head. The sources answer with one request (`state_queryStorageAt`).
+    async fn read_storage_many_finalized(
+        &self,
+        keys: &[Vec<u8>],
+    ) -> Result<Vec<Option<Vec<u8>>>, ChainError> {
+        let mut values = Vec::with_capacity(keys.len());
+        for key in keys {
+            values.push(self.read_storage_finalized(key).await?);
+        }
+        Ok(values)
+    }
+
     /// Enumerate storage keys under a prefix at the verified finalized head
     /// (`state_getKeysPaged`), at most `count` per call, optionally resuming
     /// after `start_key` (the pagination seam; `None` = from the beginning of
@@ -474,6 +540,22 @@ pub trait ChainVerifier: Send + Sync {
             .map(|bytes| SchedulingRecord::decode(&bytes))
             .transpose()
             .map_err(ChainError::Decode)
+    }
+
+    /// `pallet_scheduling::NextLeaseId` at the finalized head: every lease the
+    /// chain placed has a lower number. An absent key is 0.
+    async fn read_next_lease_id(&self) -> Result<u64, ChainError> {
+        let value = self
+            .read_storage_finalized(&crate::codec::next_lease_id_storage_key())
+            .await?;
+        let Some(bytes) = value else { return Ok(0) };
+        let bytes = <[u8; 8]>::try_from(bytes.as_slice()).map_err(|_| {
+            crate::codec::CodecError::InvalidFormat(format!(
+                "NextLeaseId value is {} bytes, expected 8",
+                bytes.len()
+            ))
+        })?;
+        Ok(u64::from_le_bytes(bytes))
     }
 
     /// `pallet_scheduling::ScheduledGpus[lease_id]` at the finalized head:
@@ -930,6 +1012,40 @@ mod tests {
     fn finality_tracker_staleness_is_none_before_the_first_observation() {
         let tracker = FinalityTracker::new();
         assert_eq!(tracker.staleness(Instant::now()), None);
+    }
+
+    #[test]
+    fn an_answer_for_several_keys_follows_their_order_and_leaves_none_out() {
+        let head = FinalizedHead {
+            hash: [7; 32],
+            number: 9,
+        };
+        let keys = vec![vec![1u8], vec![2], vec![3]];
+        assert_eq!(
+            query_storage_params(&keys, &head),
+            serde_json::json!([["0x01", "0x02", "0x03"], format!("0x{}", "07".repeat(32))])
+        );
+        let block = format!("0x{}", "07".repeat(32));
+        let answer = serde_json::json!([{
+            "block": block,
+            "changes": [["0x03", "0xaabb"], ["0x01", null], ["0x02", "0x"]]
+        }]);
+        assert_eq!(
+            parse_query_storage_response(&keys, &head, &answer).expect("complete"),
+            [None, Some(vec![]), Some(vec![0xaa, 0xbb])]
+        );
+        for wrong in [
+            serde_json::json!(null),
+            serde_json::json!([]),
+            serde_json::json!([{ "block": block, "changes": [["0x01", null], ["0x02", null]] }]),
+            serde_json::json!([{ "block": block, "changes": [["0x01", 5], ["0x02", null], ["0x03", null]] }]),
+            serde_json::json!([{ "block": format!("0x{}", "08".repeat(32)), "changes": [["0x01", null], ["0x02", null], ["0x03", null]] }]),
+        ] {
+            assert!(
+                parse_query_storage_response(&keys, &head, &wrong).is_err(),
+                "{wrong}"
+            );
+        }
     }
 
     /// A source like the light one: `genesis_hash` answers None, and the post-sync

@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"fmt"
+	"github.com/openinfra/network/internal/blockchainbridge"
 	"math"
 	"net"
 	"net/http"
@@ -74,6 +75,9 @@ func TestTheDashboardAnswersWhenNoRecordIsHeld(t *testing.T) {
 	dash := dashboardFor(t, account, "198.51.100.1:7443", &dashboardHits)
 
 	client := clientFor(t, dash.URL, readerAt(t, rrNow, box.URL))
+	// The dashboard's answer is dialed only when the chain's key for the account is known: the list lists no key for
+	// it, so the account is its key, the key the dashboard names here.
+	client.SetSigningKeys(blockchainbridge.LiveList{Head: 1})
 	ep, err := client.endpointFor(context.Background(), providerIDHex(account), &account, true)
 	if err != nil {
 		t.Fatal(err)

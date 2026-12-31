@@ -3,13 +3,19 @@
 //! Stores, per owner account and `queue_id_hash`, a 32-byte commitment and a
 //! version. The key holds the owner, so no other account can take a queue id
 //! before its owner registers it (Amendment 2). It never stores a queue name, message, endpoint or tenant data
-//! (ADR-060 §5, R-Q3). `register` takes no deposit, so a record stays
-//! for good; economics are open (ADR-059, ADR-060 Q11).
+//! (ADR-060 §5, R-Q3). `register` holds a deposit, given back when the owner
+//! removes the retired queue (Amendment 4).
 #![cfg_attr(not(feature = "std"), no_std)]
 
 pub use pallet::*;
 
-use frame_support::pallet_prelude::*;
+use frame_support::{
+    pallet_prelude::*,
+    traits::{
+        fungible::{Inspect, MutateHold},
+        tokens::Precision,
+    },
+};
 use frame_system::pallet_prelude::*;
 
 pub type Commitment = [u8; 32];
@@ -22,6 +28,10 @@ pub const RUNTIME_PALLET_INDEX: u8 = 24;
 pub const CALL_REGISTER: u8 = 0;
 pub const CALL_UPDATE_COMMITMENT: u8 = 1;
 pub const CALL_RETIRE: u8 = 2;
+pub const CALL_REMOVE: u8 = 3;
+
+pub type BalanceOf<T> =
+    <<T as Config>::Currency as Inspect<<T as frame_system::Config>::AccountId>>::Balance;
 
 #[derive(Clone, Encode, Decode, Eq, PartialEq, Debug, TypeInfo, MaxEncodedLen)]
 pub struct QueueRecord {
@@ -34,6 +44,7 @@ pub trait WeightInfo {
     fn register() -> Weight;
     fn update_commitment() -> Weight;
     fn retire() -> Weight;
+    fn remove() -> Weight;
 }
 
 impl WeightInfo for () {
@@ -44,6 +55,9 @@ impl WeightInfo for () {
         Weight::from_parts(10_000, 0)
     }
     fn retire() -> Weight {
+        Weight::from_parts(10_000, 0)
+    }
+    fn remove() -> Weight {
         Weight::from_parts(10_000, 0)
     }
 }
@@ -58,11 +72,22 @@ pub mod pallet {
     #[pallet::storage_version(STORAGE_VERSION)]
     pub struct Pallet<T>(_);
 
+    #[pallet::composite_enum]
+    pub enum HoldReason {
+        /// The deposit of a queue record (ADR-073 Amendment 4).
+        QueueRecord,
+    }
+
     #[pallet::config]
     pub trait Config: frame_system::Config<RuntimeEvent: From<Event<Self>>> {
         /// Maximum queues one owner may hold, retired ones included (R-Q4).
         #[pallet::constant]
         type MaxQueuesPerOwner: Get<u32>;
+        type Currency: MutateHold<Self::AccountId, Reason = Self::RuntimeHoldReason>;
+        type RuntimeHoldReason: From<HoldReason>;
+        /// Held from the owner for as long as the record is stored.
+        #[pallet::constant]
+        type QueueDeposit: Get<BalanceOf<Self>>;
         type WeightInfo: WeightInfo;
     }
 
@@ -81,6 +106,23 @@ pub mod pallet {
     pub type OwnerQueueCount<T: Config> =
         StorageMap<_, Blake2_128Concat, T::AccountId, u32, ValueQuery>;
 
+    /// What is held for a record. A queue registered before spec 50 has none.
+    #[pallet::storage]
+    pub type QueueDeposits<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        T::AccountId,
+        Blake2_128Concat,
+        [u8; 32],
+        BalanceOf<T>,
+        OptionQuery,
+    >;
+
+    /// The highest version of any record removed. A new record starts above it, so
+    /// no id ever comes back under a version it had.
+    #[pallet::storage]
+    pub type HighestRemovedVersion<T: Config> = StorageValue<_, u32, ValueQuery>;
+
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
     pub enum Event<T: Config> {
@@ -97,6 +139,12 @@ pub mod pallet {
             owner: T::AccountId,
             queue_id_hash: [u8; 32],
         },
+        /// The record is gone and `returned` was given back.
+        Removed {
+            owner: T::AccountId,
+            queue_id_hash: [u8; 32],
+            returned: BalanceOf<T>,
+        },
     }
 
     #[pallet::error]
@@ -106,11 +154,16 @@ pub mod pallet {
         NotFound,
         Retired,
         TooManyQueues,
+        /// The owner cannot pay [`Config::QueueDeposit`].
+        InsufficientFreeBalance,
+        /// Only a retired queue can be removed.
+        NotRetired,
     }
 
     #[pallet::call]
     impl<T: Config> Pallet<T> {
         /// Register a queue. The signer becomes its owner. R-Q4 bounds the count.
+        /// [`Config::QueueDeposit`] is held until the owner removes the record.
         #[pallet::call_index(0)]
         #[pallet::weight(T::WeightInfo::register())]
         pub fn register(
@@ -128,13 +181,17 @@ pub mod pallet {
                 count < T::MaxQueuesPerOwner::get(),
                 Error::<T>::TooManyQueues
             );
+            let deposit = T::QueueDeposit::get();
+            T::Currency::hold(&HoldReason::QueueRecord.into(), &owner, deposit)
+                .map_err(|_| Error::<T>::InsufficientFreeBalance)?;
+            QueueDeposits::<T>::insert(&owner, queue_id_hash, deposit);
             OwnerQueueCount::<T>::insert(&owner, count.saturating_add(1));
             Queues::<T>::insert(
                 &owner,
                 queue_id_hash,
                 QueueRecord {
                     commitment,
-                    version: 1,
+                    version: HighestRemovedVersion::<T>::get().saturating_add(1),
                     retired: false,
                 },
             );
@@ -173,7 +230,8 @@ pub mod pallet {
             Ok(())
         }
 
-        /// Retire a queue (owner only, R-Q2). The record stays readable for audit.
+        /// Retire a queue (owner only, R-Q2), for good. The record stays readable
+        /// until its owner removes it.
         #[pallet::call_index(2)]
         #[pallet::weight(T::WeightInfo::retire())]
         pub fn retire(origin: OriginFor<T>, queue_id_hash: [u8; 32]) -> DispatchResult {
@@ -187,6 +245,38 @@ pub mod pallet {
             Self::deposit_event(Event::Retired {
                 owner,
                 queue_id_hash,
+            });
+            Ok(())
+        }
+
+        /// Delete the record of a retired queue (owner only). What was held for it
+        /// comes back, and its place counts no more (Amendment 4).
+        #[pallet::call_index(3)]
+        #[pallet::weight(T::WeightInfo::remove())]
+        pub fn remove(origin: OriginFor<T>, queue_id_hash: [u8; 32]) -> DispatchResult {
+            let owner = ensure_signed(origin)?;
+            let record = Queues::<T>::take(&owner, queue_id_hash).ok_or(Error::<T>::NotFound)?;
+            ensure!(record.retired, Error::<T>::NotRetired);
+            HighestRemovedVersion::<T>::mutate(|highest| *highest = (*highest).max(record.version));
+            OwnerQueueCount::<T>::mutate_exists(&owner, |count| {
+                *count = count
+                    .unwrap_or_default()
+                    .checked_sub(1)
+                    .filter(|left| *left > 0);
+            });
+            let returned = match QueueDeposits::<T>::take(&owner, queue_id_hash) {
+                Some(deposit) => T::Currency::release(
+                    &HoldReason::QueueRecord.into(),
+                    &owner,
+                    deposit,
+                    Precision::BestEffort,
+                )?,
+                None => Default::default(),
+            };
+            Self::deposit_event(Event::Removed {
+                owner,
+                queue_id_hash,
+                returned,
             });
             Ok(())
         }

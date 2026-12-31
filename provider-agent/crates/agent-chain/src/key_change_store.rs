@@ -10,11 +10,12 @@
 //! The chain never gives a replaced key back to an account. So a read that shows one comes from an older
 //! head than the last read, and is an error: taken as a change, it would start a second period for that key.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use serde::{Deserialize, Serialize};
+use tracing::info;
 
 use crate::key_change_period::{self, KeyChange, Period, PERIOD_BLOCKS};
 
@@ -22,11 +23,15 @@ use crate::key_change_period::{self, KeyChange, Period, PERIOD_BLOCKS};
 struct AccountRecord {
     /// The key in force as last seen. Empty means no key has been seen yet.
     current_key: Option<[u8; 32]>,
-    /// Digests of the deliveries applied under `current_key`.
-    applied_under_current: BTreeSet<[u8; 32]>,
+    /// Digests of the deliveries applied under `current_key`, at most [`APPLIED_LIMIT`]. The ones
+    /// used last come last.
+    applied_under_current: Vec<[u8; 32]>,
     /// Replaced keys, each with its period and, while that is open, its applied digests.
     changes: Vec<KeyChange>,
 }
+
+/// The most deliveries remembered per account. A new one takes the place of the one used longest ago.
+const APPLIED_LIMIT: usize = 1_024;
 
 /// Whether a key may still sign what it signed, as seen at a finalized head.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,7 +150,17 @@ impl KeyChangeStore {
             }
             Some(current) if current != *key_in_force => {
                 let mut change = KeyChange::first_seen(*account, current, head, now);
-                change.applied = std::mem::take(&mut record.applied_under_current);
+                change.applied = std::mem::take(&mut record.applied_under_current)
+                    .into_iter()
+                    .collect();
+                info!(
+                    account = %hex_of(account),
+                    old_key = %hex_of(&current),
+                    changed_at_block = head,
+                    period_seconds = key_change_period::period_seconds(),
+                    period_blocks = PERIOD_BLOCKS,
+                    "key change period started: the replaced key keeps its deliveries until the period ends"
+                );
                 record.changes.push(change);
                 record.current_key = Some(*key_in_force);
                 dirty = true;
@@ -157,9 +172,20 @@ impl KeyChangeStore {
             let before = change.high_water_unix;
             if change.observe(now, head) == Period::Open {
                 open.push(change.clone());
-            } else if !change.applied.is_empty() {
-                change.applied.clear();
-                dirty = true;
+            } else {
+                if !change.applied.is_empty() {
+                    change.applied.clear();
+                    dirty = true;
+                }
+                if !change.closed_logged {
+                    change.closed_logged = true;
+                    dirty = true;
+                    info!(
+                        account = %hex_of(account),
+                        old_key = %hex_of(&change.old_key),
+                        "key change period ended: the replaced key no longer signs anything here"
+                    );
+                }
             }
             dirty |= change.high_water_unix != before;
         }
@@ -181,14 +207,26 @@ impl KeyChangeStore {
         if record.current_key != Some(*key_in_force) {
             return Err("the key in force moved while the delivery was read".into());
         }
-        if record
-            .applied_under_current
-            .insert(key_in_force_digest(frame))
-        {
-            self.save(account, &record)?;
+        let digest = key_in_force_digest(frame);
+        let applied = &mut record.applied_under_current;
+        match applied.iter().position(|known| *known == digest) {
+            // Among the last half: no write is needed to keep it.
+            Some(position) if position + APPLIED_LIMIT / 2 >= applied.len() => return Ok(()),
+            Some(position) => {
+                applied.remove(position);
+            }
+            None => {
+                let over = (applied.len() + 1).saturating_sub(APPLIED_LIMIT);
+                applied.drain(..over);
+            }
         }
-        Ok(())
+        applied.push(digest);
+        self.save(account, &record)
     }
+}
+
+fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn key_in_force_digest(frame: &[u8]) -> [u8; 32] {
@@ -229,6 +267,27 @@ mod tests {
         assert!(open[0]
             .applied
             .contains(&key_change_period::digest(b"layers part")));
+    }
+
+    /// The record stays bounded, and a delivery still in use is not the one that goes.
+    #[test]
+    fn the_deliveries_remembered_are_bounded_and_the_ones_in_use_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = KeyChangeStore::new(dir.path());
+        store.observe(&ACCOUNT, &OLD, 500, T0).unwrap();
+        let apply = |frame: &[u8]| store.record_applied(&ACCOUNT, &OLD, frame).unwrap();
+        apply(b"never used again");
+        apply(b"in use");
+        for n in 0..APPLIED_LIMIT as u32 {
+            apply(&n.to_be_bytes());
+            apply(b"in use");
+        }
+        let open = store.observe(&ACCOUNT, &NEW, 510, T0 + 5).unwrap();
+        let known = |frame: &[u8]| open[0].applied.contains(&key_change_period::digest(frame));
+        assert_eq!(open[0].applied.len(), APPLIED_LIMIT);
+        assert!(known(b"in use"));
+        assert!(known(&(APPLIED_LIMIT as u32 - 1).to_be_bytes()));
+        assert!(!known(b"never used again"));
     }
 
     #[test]

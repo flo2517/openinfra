@@ -1922,6 +1922,9 @@ enum PreDeployRefusal {
     /// this Agent -- one lease <-> one workload; a violation is forgery or
     /// state corruption (design §3.3).
     LeaseAlreadyDeployed(String),
+    /// ADR-044 Amendment 11: the account can't pay the fees of a new order and
+    /// still end the open ones.
+    NotEnoughForFees(String),
 }
 
 impl PreDeployRefusal {
@@ -1940,6 +1943,7 @@ impl PreDeployRefusal {
             Self::LimitsExceedCommitment(_) => "limits_exceed_commitment",
             Self::ConfirmationWithoutLocalRecord => "confirmation_without_local_record",
             Self::LeaseAlreadyDeployed(_) => "lease_already_deployed",
+            Self::NotEnoughForFees(_) => "not_enough_for_fees",
         }
     }
 
@@ -1973,6 +1977,7 @@ impl PreDeployRefusal {
                     .to_string()
             }
             Self::LeaseAlreadyDeployed(reason) => reason.clone(),
+            Self::NotEnoughForFees(reason) => reason.clone(),
         }
     }
 
@@ -2322,8 +2327,13 @@ async fn run_predeploy_verification(
         .any(|record| record.workload_id == req.workload_id)
     {
         local_state
-            .check_new_work()
-            .map_err(|error| PreDeployRefusal::ChainReadiness(error.to_string()))?;
+            .check_new_order(&req.lease_id)
+            .map_err(|error| match error {
+                LocalStateError::NotEnoughForFees(_) => {
+                    PreDeployRefusal::NotEnoughForFees(error.to_string())
+                }
+                error => PreDeployRefusal::ChainReadiness(error.to_string()),
+            })?;
     }
     // Local uniqueness: at most one workload per lease. A push whose
     // workload_id differs from the record already bound to this lease_id is
@@ -5406,6 +5416,50 @@ mod tests {
             "lease_already_deployed",
         )
         .await;
+    }
+
+    /// ADR-044 Amendment 11: a new order is refused while the account can't pay
+    /// its end; an order that is already here is not.
+    #[tokio::test]
+    async fn an_order_the_account_cannot_pay_to_the_end_is_refused_by_name() {
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let definition = definition(2.0, 4096, None);
+        let image =
+            "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        let chain = Arc::new(MockChain::new());
+        for lease in [7, 8] {
+            chain.with_lease(lease, &lease_for(account, &definition, image));
+        }
+        let (server, _receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(Arc::clone(&chain) as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        server
+            .local_state
+            .reserve_workload(
+                &workload_record("workload-7", "7", WorkloadPhase::Running),
+                8,
+            )
+            .expect("reserve");
+        server
+            .local_state
+            .record_fees(33, [(7, agent_core::fees::OPEN_ORDER_FEES)].into())
+            .expect("reading");
+        let order =
+            |id: &str, lease: &str| deploy_request(id, lease, image, definition.clone(), None);
+        expect_named_refusal(
+            &server,
+            Request::new(order("workload-8", "8")),
+            "not_enough_for_fees",
+        )
+        .await;
+        let known = order("workload-7", "7");
+        run_predeploy_verification(&*chain, &server.local_state, &known, &account)
+            .await
+            .expect("an order that is here already goes on");
     }
 
     // --- The idempotent retry (design §3.3 check 4's legitimate case) -------

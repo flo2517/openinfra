@@ -1026,6 +1026,7 @@ pub(crate) async fn create_database_stepped<'a>(
             expected_dir,
             &format!("openinfra-pgmarker-{}", spec.workload_id),
             &run_as,
+            spec.disk_limits,
         );
         let written = marker::write(engine, &write, &spec.volume_name).await;
         let _ = store.erase(&database_marker_secret_key(spec.workload_id));

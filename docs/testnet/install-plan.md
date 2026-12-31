@@ -109,17 +109,77 @@ Rules:
 
 1. Build the chain from the same tree as the Control Plane. The node and the Control Plane
    must come from one commit.
+
+   **Two source folders, never mixed.** The programs and three tools come from different commits:
+
+   - `/home/openinfra/src-f69b109a`, the image's commit
+     (`f69b109a4c3ed6283a5cd1c606a792e9d40bdbba`): the node image, the Control Plane,
+     `controlplane-admin`, the Agent and `tenantctl`. The compose files, `make-material.sh`,
+     `export-spec.sh` and the governance scripts are used from here too, and `material/` and
+     `.env` live here: the compose files build from the folder they are in, so from the other
+     folder `--build` would build the programs of `main`.
+
+     ```bash
+     git clone https://github.com/flo2517/openinfra /home/openinfra/src-f69b109a
+     git -C /home/openinfra/src-f69b109a checkout --detach f69b109a4c3ed6283a5cd1c606a792e9d40bdbba
+     ```
+
+   - `/home/openinfra/scripts-main`: only the known-key check
+     (`scripts/check-no-known-keys.py`) and the files of `deployments/testnet/vm/`, which the
+     image's commit does not have or has in an older version. They come from `9726a3b80f201bfd7a855a43bebbb2b2134cb635`, a
+     commit of `main` whose wipe also removes the Agent's folder. The operator writes that hash
+     here. Until then, neither the wipe nor the check runs.
+
+     ```bash
+     git clone https://github.com/flo2517/openinfra /home/openinfra/scripts-main
+     git -C /home/openinfra/scripts-main checkout --detach 9726a3b80f201bfd7a855a43bebbb2b2134cb635
+     cd /home/openinfra/scripts-main/deployments/testnet
+     test -f scripts/check-no-known-keys.py && grep -q '^main "\$@"$' vm/rehearsal-wipe.sh && echo 'right scripts'
+     ```
+
+     It must print `right scripts`.
+
+   Before using either folder, check `git -C <folder> rev-parse HEAD` (the hash above) and
+   `git -C <folder> status --porcelain` (empty). The wipe of a rehearsal removes both folders:
+   clone them again afterwards.
+
+   **The image already built is the one that runs.** The compose files name it
+   `openinfra-node:testnet`, and `--build` would compile the node again for hours, without the
+   commit in its version. Check the image, give it that name, take the node's program out of it
+   for the next steps, and build only the Control Plane's image, which the faucet uses too:
+
+   ```bash
+   cd /home/openinfra/src-f69b109a/deployments/testnet
+   docker run --rm --entrypoint openinfra-node openinfra-node:testnet-50 --version   # must show f69b109a4c3
+   docker tag openinfra-node:testnet-50 openinfra-node:testnet
+   mkdir -p ../../blockchain/target/release
+   id=$(docker create openinfra-node:testnet)
+   docker cp "$id":/usr/local/bin/openinfra-node ../../blockchain/target/release/openinfra-node
+   docker rm "$id"
+   docker build -f ../../control-plane/Dockerfile -t openinfra-control-plane:testnet ../..
+   ```
 2. Read the boot node's peer id from its key (`openinfra-node key inspect-node-key --file
    material/bootnode.key`), then write the chain spec with
-   `deployments/testnet/scripts/export-spec.sh` (README step 2) and record the hash it
-   prints in the operator's notes.
+   `deployments/testnet/scripts/export-spec.sh` (README step 2). The files of keys hold bare
+   hex, without the `0x` that `openinfra-node key generate` prints: the export refuses it. Then
+   check that no key everyone knows (the development accounts, the all-zero key) is in them:
+
+   ```bash
+   cd /home/openinfra/src-f69b109a/deployments/testnet/material
+   python3 /home/openinfra/scripts-main/deployments/testnet/scripts/check-no-known-keys.py chain-spec.json authorities.txt \
+     governance-members.txt allocation.txt "$TREASURY"
+   ```
+
+   It must end with status 0. Only then record the hash of the spec in the operator's notes and
+   publish it. Do not search the spec by hand instead: the runtime's own code holds two of these
+   keys as constants, which gives nobody any right, and zeros are ordinary empty fields there.
 3. Create `.env` from `.env.example` (mode 0600), fill in the passwords and
    `OPENINFRA_TESTNET_BOOTNODE=/dns4/bootnode/tcp/30333/ws/p2p/<peer id>`, then start the chain:
-   `docker compose -f docker-compose.yml up -d --build --wait`. Go on only when the boot node
+   `docker compose -f docker-compose.yml up -d --no-build --scale faucet=0 --wait`. Go on only when the boot node
    counts its three peers (`system_health`) and the finalized head moves
    (`chain_getFinalizedHead`, twice, a minute apart).
 4. Start the Control Plane layer:
-   `docker compose -f docker-compose.yml -f control-plane.yml up -d --build --wait`.
+   `docker compose -f docker-compose.yml -f control-plane.yml up -d --no-build --scale faucet=0 --wait`.
    PostgreSQL, Redis and IPFS are on the `data` network only, and the Control Plane is
    the only container that joins it.
 5. Check: the two commands of section 1, point 4; `docker network inspect` shows
@@ -138,12 +198,47 @@ mailboxes. The files of `deployments/testnet/` do not start it.
    installs (`docker info` shows `overlayfs`), accepts the limit and ignores it there too. Follow
    "Disk quota" in `deployments/provider-agent.md`, and keep the log settings of section 1 in the
    same `daemon.json`. What Docker already holds is hidden by the new mount, so do this first.
-2. **Network isolation.** Run `openinfra-agent network-policy apply --watch 10` as root, as a
-   service that starts after Docker and always restarts (`Restart=always` in systemd). Loading the
-   rules once is not enough: a firewall reload can remove them, and containers that already run
-   would then reach the VM's own services.
+2. **Network isolation.** Run the watcher as a systemd unit, `/etc/systemd/system/openinfra-network-policy.service`,
+   enabled at boot, which runs `openinfra-agent network-policy apply --watch 10` as root. It loads the rules before
+   Docker starts, it does not stop when Docker does, and it never gives up:
+
+   ```ini
+   [Unit]
+   Description=OpenInfra workload network policy
+   After=nftables.service
+   Before=docker.service
+   StartLimitIntervalSec=0
+
+   [Service]
+   ExecStartPre=/usr/local/bin/openinfra-agent network-policy apply
+   ExecStart=/usr/local/bin/openinfra-agent network-policy apply --watch 10
+   Restart=always
+   RestartSec=2
+
+   [Install]
+   WantedBy=multi-user.target
+   ```
+
+   `sudo systemctl daemon-reload`, then `sudo systemctl enable --now openinfra-network-policy.service`. Root runs
+   `/usr/local/bin/openinfra-agent`, so that file belongs to root and the Agent's user cannot write to it. The Agent is started only
+   after the checks of point 5 pass. If the Agent is a unit too, give it `After=` and `Wants=` on this one. Loading
+   the rules once is not enough: a firewall reload can remove them, and containers that already run would then reach
+   the VM's own services.
 3. **State folder.** On a new chain the Agent starts with no `.openinfra-state`. If one is there
-   from another chain, move it aside first.
+   from another chain, move it aside first. The Agent's folder goes on the data disk, the one
+   Docker uses (`/srv/docker`), not on the system disk: the Agent announces the size of the disk
+   that holds its folder, and the quota is enforced on the data disk. `/srv/docker` belongs to
+   root, and the folder holds the Agent's private keys: create it for the user that runs the
+   Agent, closed to everyone else, and run the Agent from there:
+
+   ```bash
+   sudo install -d -m 0700 -o openinfra -g openinfra /srv/docker/openinfra-agent
+   [ "$(stat -c %d "$(docker info -f '{{.DockerRootDir}}')")" = "$(stat -c %d /srv/docker/openinfra-agent)" ] && echo 'same disk'
+   ```
+
+   The second command must print `same disk`. Never put the folder inside Docker's own root
+   (`docker info -f '{{.DockerRootDir}}'`, which is `/srv/docker/data` on this VM). If the Agent is a systemd unit, give it
+   `RequiresMountsFor=/srv/docker/openinfra-agent`.
 4. **Configuration** (`config.yaml`, `chain:`): `mailboxes` lists both local mailboxes, and
    `payment` holds the provider's prices.
 5. **Checks**, from the Agent's folder, as the user that runs it. Start the Agent only when all pass:
@@ -155,9 +250,14 @@ grep -Eq '^    min_price_[a-z_]+: [1-9]' config.yaml || fail 'chain.payment is m
 report=$(openinfra-agent doctor) || fail 'doctor did not run'
 grep -qx 'Network isolation: OK' <<<"$report" || fail 'network isolation is not in place'
 grep -qx 'Disk quota: OK' <<<"$report" || fail 'the disk quota is not enforced'
+systemctl is-enabled --quiet openinfra-network-policy.service || fail 'the network policy watcher is not enabled at boot'
+systemctl is-active --quiet openinfra-network-policy.service || fail 'the network policy watcher is not running'
 ```
 
-The `Payment:` line of `doctor` only looks at `chain_mode`: it says OK without `chain.payment`.
+`doctor` checks the rules at that moment; the two `systemctl` lines check the watcher that keeps them loaded
+(it loads them again every 10 seconds; the Agent checks them before it starts a container, not while one runs).
+Without a price above zero in `chain.payment`, the `Payment:` line of `doctor` says `NOT CHECKED`, and the
+Agent refuses to start on this chain.
 The disk quota check matters most here: the Agent ignores the development waiver only when a Control
 Plane is not local, and on one VM it is local. Never set the waiver on this network.
 
@@ -192,7 +292,9 @@ Plane is not local, and on one VM it is local. Never set the waiver on this netw
 - Remove the containers, keep the data: `... down`.
 - Remove everything of this network: `... down -v`, then delete `material/` and `.env`
   (and the encrypted backups only when the operator says so), then
-  `docker image rm openinfra-node:testnet openinfra-control-plane:testnet`.
+  `docker image rm openinfra-node:testnet openinfra-control-plane:testnet`. The Agent's folder
+  (`/srv/docker/openinfra-agent`) isn't in a volume: stop the Agent, then delete it too, since it
+  holds the provider's keys.
 - Deleting a file does not erase it from the VM's virtual disk. The keys are gone only once
   the disk itself is destroyed, so none of them is ever used again.
 - Removing the VM itself is the operator's decision and is not part of this repository.
@@ -236,7 +338,14 @@ and the data services in Docker. Findings, in the order a new operator meets the
    client starts but never gets a finalized head. Found and fixed in the rehearsal.
    `export-spec.sh` refuses a list that is not WebSocket.
 4b. **The provider's account must be funded** before its registration, with
-   `controlplane-admin fund-account <account-hex> <amount>`. The Agent's account is the public
+   `controlplane-admin fund-account <account-hex> <amount>` (this binary is built from the
+   image's commit: `fund-account` and `set-escrow-pause` are in `controlplane-admin`, not in
+   the node image, and they take no `--expect-genesis` flag until a later commit adds it; when
+   it does, the plan adds the flag with that build). Every binary built from the repository for
+   the installation (`controlplane-admin`, the Agent, `tenantctl`) comes from the image's commit,
+   `f69b109a4c3ed6283a5cd1c606a792e9d40bdbba`, never from the current `main`. Check it before
+   using any of them: `git -C <source tree> rev-parse HEAD` must print that hash, and
+   `git -C <source tree> status --porcelain` must print nothing.) The Agent's account is the public
    half of its `identity.key`. That file is the private seed: never copy or print it.
 4c. **A provider is verified by the validators** before its join completes (a governance
    proposal, two thirds of the active validators, then a delay). The governance members must
@@ -250,7 +359,10 @@ and the data services in Docker. Findings, in the order a new operator meets the
    Timing on the public runtime: voting lasts 3 hours of blocks, then the proposal waits one
    day (execution delay). Plan one day.
 6. **Fees and the new runtime.** Runtime 47 changes the fees (about 210 units free for an
-   order) and gives a new key 250 units. The real network must start on runtime 47.
+   order). Joining costs about 41 units and each order about 19 (read from the runtime code), so a
+   provider needs its bond plus fees for many orders before it earns anything. The real network starts on
+   the runtime of its image (50 at `f69b109a`), and these figures were read on 47: read the balance after
+   the join and after the first order.
 
 ## Commissioning on the real network (what the code says, 30 December)
 
@@ -291,8 +403,11 @@ accounts (the faucet and the bridge are in `allocation.txt`). Add one more there
 to fund other accounts, with its key off the VM. The first provider's account is funded from it
 with `controlplane-admin fund-account <account-hex> <amount>`. Do not use the bridge's or the
 faucet's key: a running service signs with it, and the two would take each other's place in
-the queue. Fund enough for the bond (`MinStake`) and the fees (about 250 units
-for a new key under runtime 47). Do this before the provider's `register_provider`.
+the queue. The first provider gets its bond (1,000 units) plus 1,000 units for fees,
+so 2,000 in all: at about 41 units to join and about 19 per order, the fees cover some 50 orders before income.
+These two figures are estimates: read the account's balance after the first order.
+A provider with no units left can neither close an order nor collect. Do this before the provider's
+`register_provider`.
 
 **Rehearsal difference, stated plainly.** The spec export refuses a node built with
 `fast-governance` (blockchain/node/src/chain_spec.rs, `refuse_test_clocks`): by design, a
@@ -367,9 +482,9 @@ Every step below is one the installation must reproduce or check.
    loopback, and never relies on a tenant's locator. The Agent accepts `http://` for any address
    given there, so the operator keeps it to loopback; mailboxes on other machines use `https://`. This is not a weakening: the operator
    chooses the mailbox, the tenant does not. Level (a) cannot pass without this setting.
-3. **`chain.payment` is mandatory.** Without it the Agent starts leases without checking they are
-   paid (only a warning in its log). The installation sets it, and the check in section 3a fails when it
-   is missing. The rehearsal used price floors of 0 with `min_funded_secs: 3600`; an operator sets
+3. **`chain.payment` is mandatory.** Without it, or with every price at 0, the Agent refuses to start
+   on a chain that is not a development one. The installation sets it, and the check in section 3a fails
+   when it is missing. The rehearsal used price floors of 0 with `min_funded_secs: 3600`; an operator sets
    real prices.
 4. **Network isolation must be loaded before any container starts.** Without it the deploy is
    refused ("network isolation is not in place on the Docker host"). On the VM it is a permanent

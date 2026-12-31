@@ -109,6 +109,8 @@ type Subnet struct {
 // visibility rule.
 type NetworkRepository interface {
 	CreateNetwork(ctx context.Context, network Network) (Network, error)
+	// CreateNetworkWithKey is CreateNetwork under an Idempotency-Key (ADR-087).
+	CreateNetworkWithKey(ctx context.Context, network Network, key, requestHash string) (Network, bool, error)
 	// GetNetwork returns ErrNetworkNotFound unless networkID names a live
 	// row that is either owned by projectID or shared.
 	GetNetwork(ctx context.Context, networkID, projectID string) (Network, error)
@@ -129,6 +131,8 @@ type NetworkRepository interface {
 	// ErrSubnetOverlapsReservedRange or ErrSubnetCIDRInUse for the two
 	// collision cases ADR-035 §2 names.
 	CreateSubnet(ctx context.Context, subnet Subnet) (Subnet, error)
+	// CreateSubnetWithKey is CreateSubnet under an Idempotency-Key (ADR-087).
+	CreateSubnetWithKey(ctx context.Context, subnet Subnet, key, requestHash string) (Subnet, bool, error)
 	// GetSubnet returns ErrSubnetNotFound unless subnetID names a live row
 	// owned by projectID.
 	GetSubnet(ctx context.Context, subnetID, projectID string) (Subnet, error)
@@ -168,7 +172,31 @@ func (s *Server) createNetwork(w http.ResponseWriter, r *http.Request) {
 	if body.Network.Shared && !osauth.RequireOperatorAdmin(w, r, "only an operator may create a shared network") {
 		return
 	}
-	network, err := s.networks.CreateNetwork(ctx, Network{NetworkID: uuid.NewString(), ProjectID: identity, Name: name, Shared: body.Network.Shared})
+	key, keyOK := idempotencyKey(w, r)
+	if !keyOK {
+		return
+	}
+	var network Network
+	var err error
+	if key != "" {
+		hash, hashErr := requestHash(struct {
+			Name   string `json:"name"`
+			Shared bool   `json:"shared"`
+		}{name, body.Network.Shared})
+		if hashErr != nil {
+			osauth.WriteError(w, http.StatusServiceUnavailable, "Service Unavailable", "network creation unavailable")
+			return
+		}
+		network, _, err = s.networks.CreateNetworkWithKey(ctx, Network{ProjectID: identity, Name: name, Shared: body.Network.Shared}, key, hash)
+		if writeKeyRefusal(w, err, "network") {
+			return
+		}
+	} else {
+		network, err = s.networks.CreateNetwork(ctx, Network{NetworkID: uuid.NewString(), ProjectID: identity, Name: name, Shared: body.Network.Shared})
+	}
+	if writeCapRefusal(w, err) {
+		return
+	}
 	if err != nil {
 		slog.Error("neutron: network creation failed", "error", err)
 		osauth.WriteError(w, http.StatusServiceUnavailable, "Service Unavailable", "network creation unavailable")
@@ -280,12 +308,35 @@ func (s *Server) createSubnet(w http.ResponseWriter, r *http.Request) {
 		osauth.WriteError(w, http.StatusBadRequest, "Bad Request", err.Error())
 		return
 	}
-	subnet, err := s.networks.CreateSubnet(ctx, Subnet{SubnetID: uuid.NewString(), NetworkID: network.NetworkID, ProjectID: identity, CIDR: cidr, GatewayIP: gatewayIP})
+	subnetKey, subnetKeyOK := idempotencyKey(w, r)
+	if !subnetKeyOK {
+		return
+	}
+	var subnet Subnet
+	if subnetKey != "" {
+		hash, hashErr := requestHash(struct {
+			NetworkID string  `json:"network_id"`
+			CIDR      string  `json:"cidr"`
+			GatewayIP *string `json:"gateway_ip"`
+		}{network.NetworkID, cidr, gatewayIP})
+		if hashErr != nil {
+			osauth.WriteError(w, http.StatusServiceUnavailable, "Service Unavailable", "subnet creation unavailable")
+			return
+		}
+		subnet, _, err = s.networks.CreateSubnetWithKey(ctx, Subnet{NetworkID: network.NetworkID, ProjectID: identity, CIDR: cidr, GatewayIP: gatewayIP}, subnetKey, hash)
+		if writeKeyRefusal(w, err, "subnet") {
+			return
+		}
+	} else {
+		subnet, err = s.networks.CreateSubnet(ctx, Subnet{SubnetID: uuid.NewString(), NetworkID: network.NetworkID, ProjectID: identity, CIDR: cidr, GatewayIP: gatewayIP})
+	}
 	switch {
 	case errors.Is(err, ErrSubnetOverlapsReservedRange):
 		osauth.WriteError(w, http.StatusBadRequest, "Bad Request", ErrSubnetOverlapsReservedRange.Error())
 	case errors.Is(err, ErrSubnetCIDRInUse):
 		osauth.WriteError(w, http.StatusConflict, "Conflict", ErrSubnetCIDRInUse.Error())
+	case writeCapRefusal(w, err):
+		return
 	case err != nil:
 		slog.Error("neutron: subnet creation failed", "error", err)
 		osauth.WriteError(w, http.StatusServiceUnavailable, "Service Unavailable", "subnet creation unavailable")

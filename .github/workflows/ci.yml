@@ -752,7 +752,7 @@ jobs:
         # .env and a live chain.
         run: |
           set -euo pipefail
-          for t in tests/e2e/lib/genesis_gate_test.sh tests/e2e/lib/line_sequence_test.sh \
+          for t in tests/e2e/lib/genesis_gate_test.sh tests/e2e/lib/line_sequence_test.sh tests/e2e/lib/quota_docker_rules_test.sh \
                    tests/e2e/lib/probe_image_test.sh tests/e2e/lib/test_k67_results.sh; do
             bash "$t"
           done

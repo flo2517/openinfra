@@ -68,6 +68,9 @@
 
 use agent_chain::verifier::{ChainError, ChainVerifier};
 use agent_core::float::{FloatState, FloatTransition};
+use agent_core::local_state::LocalState;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, info, warn};
@@ -151,17 +154,35 @@ pub async fn read_free_balance(
 /// the source of truth, and no failure path here is silent.
 pub fn spawn_monitor(
     verifier: Arc<dyn ChainVerifier>,
-    account: [u8; 32],
+    payer: [u8; 32],
     threshold: u64,
+    provider: [u8; 32],
+    local_state: Arc<LocalState>,
+    state_path: PathBuf,
 ) -> FloatState {
     let state = FloatState::new();
     let shared = state.clone(); // FloatState is an Arc-backed handle: clones share one state
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(FLOAT_CHECK_INTERVAL);
+        let mut over = BTreeSet::new();
         loop {
             interval.tick().await;
-            match read_free_balance(verifier.as_ref(), &account).await {
+            match read_free_balance(verifier.as_ref(), &payer).await {
                 Ok(free) => {
+                    match agent_chain::fee_reserve::owed_fees(
+                        verifier.as_ref(),
+                        &provider,
+                        &local_state,
+                        &mut over,
+                    )
+                    .await
+                    {
+                        Ok(owed) => record_reserve(&local_state, &state_path, free, owed),
+                        Err(err) => warn!(
+                            %err,
+                            "the fees of the open orders could not be read; last known need kept"
+                        ),
+                    }
                     if let Some(transition) = shared.record_balance(free, threshold) {
                         match transition {
                             FloatTransition::Below => error!(
@@ -199,6 +220,36 @@ pub fn spawn_monitor(
         }
     });
     state
+}
+
+/// Records one reading of the reserve (ADR-044 Amendment 11), says when orders
+/// stop or start being taken, and leaves it for `doctor` and the heartbeat.
+fn record_reserve(
+    local_state: &LocalState,
+    state_path: &Path,
+    free: u64,
+    owed: BTreeMap<u64, u64>,
+) {
+    let (status, changed) = match local_state.record_fees(free, owed) {
+        Ok(recorded) => recorded,
+        Err(err) => {
+            warn!(%err, "the fee reserve could not be computed; last known need kept");
+            return;
+        }
+    };
+    if changed && status.takes_orders {
+        info!(%status, "the account is funded again: new orders are taken");
+    } else if changed {
+        error!(
+            %status,
+            "NO NEW ORDER IS TAKEN (ADR-044 Amendment 11): the account can't pay the fees of one \
+             more order and still close those that are open. What runs goes on, and is closed and \
+             collected as usual. Fund this account to take orders again"
+        );
+    }
+    if let Err(err) = agent_core::fees::write_status(state_path, &status) {
+        warn!(%err, "the fee status could not be written; `doctor` can't show it");
+    }
 }
 
 #[cfg(test)]

@@ -593,6 +593,9 @@ pub const OFFER_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 /// Nothing is published either until `can_start` is true: until then a new
 /// workload would not start on this host. An offer that already stands is left
 /// as it is, so a restart while a registry is down takes nothing back.
+///
+/// With no storage left to offer, the offer is withdrawn: the pallet refuses an
+/// offer of 0 GB, and the larger one that stands would keep attracting orders.
 pub fn spawn_offer_loop(
     verifier: Arc<dyn ChainVerifier>,
     identity: Arc<dyn IdentityManager>,
@@ -632,10 +635,30 @@ pub fn spawn_offer_loop_live(
                 warn!(%error, "cannot tell whether the operator paused this Agent: nothing is published");
                 false
             });
+            // Short of fees, the offer goes too: it would draw orders that this
+            // Agent refuses. Not with the units that close its open orders. A pause
+            // withdraws it in every case (ADR-044 Amendment 11); the check below only
+            // gates publishing. A fee status that cannot be read publishes nothing.
+            let fee_read = local_state.fee_status();
+            if let Err(error) = &fee_read {
+                if !paused {
+                    warn!(%error, "cannot read this Agent's fees: no offer is published");
+                    tokio::time::sleep(OFFER_RETRY_INTERVAL).await;
+                    continue;
+                }
+            }
+            let fees = fee_read.ok().flatten().filter(|fees| !fees.takes_orders);
+            let can_withdraw = fees.is_some_and(|fees| {
+                fees.free
+                    >= fees
+                        .reserved
+                        .saturating_add(agent_core::fees::WITHDRAW_OFFER_FEE)
+            });
             if !paused
                 && (!agent_core::pause::takes_work(&state_path)
                     || local_state.awaits_chain()
-                    || local_state.check_new_work().is_err())
+                    || local_state.check_new_work().is_err()
+                    || (fees.is_some() && !can_withdraw))
             {
                 if last_quiet != Some("no_new_work") {
                     info!("the offer is not published while this Agent takes no new work");
@@ -644,7 +667,8 @@ pub fn spawn_offer_loop_live(
                 tokio::time::sleep(OFFER_RETRY_INTERVAL).await;
                 continue;
             }
-            if !paused && !*can_start.borrow() {
+            let withdraw = paused || can_withdraw;
+            if !withdraw && !*can_start.borrow() {
                 if last_quiet != Some("cannot_start") {
                     info!("no offer is published until this host can start a workload");
                     last_quiet = Some("cannot_start");
@@ -656,7 +680,8 @@ pub fn spawn_offer_loop_live(
             // at once by declare_offer_attributes), the short retry interval
             // while the offer is not yet published, the steady one when in sync.
             let desired = desired();
-            let wanted = (!paused).then_some(&desired);
+            let no_storage = desired.storage_gb == 0;
+            let wanted = (!withdraw && !no_storage).then_some(&desired);
             let next = match one_step(&*verifier, &*identity, &account, wanted, &timing).await {
                 // The short cadence, so that `resume` is seen within seconds.
                 Ok(OfferOutcome::InSync) if paused => {
@@ -665,6 +690,20 @@ pub fn spawn_offer_loop_live(
                         last_quiet = Some("paused");
                     }
                     OFFER_RETRY_INTERVAL
+                }
+                Ok(OfferOutcome::InSync) if withdraw => {
+                    if last_quiet != Some("short_of_fees") {
+                        info!("short of fees: no offer stands on the finalized chain until the account is funded");
+                        last_quiet = Some("short_of_fees");
+                    }
+                    OFFER_RETRY_INTERVAL
+                }
+                Ok(OfferOutcome::InSync) if no_storage => {
+                    if last_quiet != Some("no_storage") {
+                        warn!("no storage is left to offer: no offer stands on the finalized chain until some is free again");
+                        last_quiet = Some("no_storage");
+                    }
+                    OFFER_CHECK_INTERVAL
                 }
                 Ok(OfferOutcome::NotActive) => {
                     if last_quiet != Some("not_active") {
@@ -1164,6 +1203,130 @@ mod tests {
         let sent = chain.submitted_extrinsics();
         assert!(sent.len() > 1, "resumed, the Agent offers again");
         assert!(sent[1].ends_with(&announce_offer_call(&desired())));
+    }
+
+    /// ADR-044 Amendment 11: short of fees, the offer is withdrawn while the
+    /// units allow it, and comes back once the account is funded.
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_short_of_fees_withdraws_its_offer_until_it_is_funded() {
+        use agent_core::fees::{NEW_ORDER_FEES, WITHDRAW_OFFER_FEE};
+        let (identity, account, dir) = test_identity();
+        let state_path = dir.path().join("state");
+        let state = Arc::new(LocalState::open(&state_path).unwrap());
+        let chain = Arc::new(TestChain::new());
+        set_status(&chain, &account, 2);
+        chain.storage.lock().unwrap().insert(
+            offers_storage_key(&account),
+            offer_bytes(&desired(), "eu", true),
+        );
+        let fees = |free| state.record_fees(free, Default::default()).unwrap();
+        fees(WITHDRAW_OFFER_FEE - 1);
+        lands_the_removal(&chain, account, 1);
+        spawn_offer_loop(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            identity,
+            account,
+            desired(),
+            Arc::clone(&state),
+            state_path,
+            watch::channel(true).1,
+        );
+        tokio::time::sleep(2 * OFFER_RETRY_INTERVAL).await;
+        assert_eq!(chain.submission_count(), 0, "the withdrawal can't be paid");
+
+        fees(NEW_ORDER_FEES - 1);
+        tokio::time::sleep(10 * OFFER_CHECK_INTERVAL).await;
+        let sent = chain.submitted_extrinsics();
+        assert_eq!(sent.len(), 1, "withdrawn once, never announced");
+        assert!(sent[0].ends_with(&remove_offer_call()));
+
+        fees(1_000);
+        tokio::time::sleep(2 * OFFER_RETRY_INTERVAL).await;
+        let sent = chain.submitted_extrinsics();
+        assert!(sent.len() > 1);
+        assert!(sent[1].ends_with(&announce_offer_call(&desired())));
+    }
+
+    /// The chain refuses an offer of 0 GB, so an Agent with no storage left takes its offer back instead of
+    /// leaving the larger one up, and offers again once some is free.
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_with_no_storage_left_withdraws_its_offer_until_some_is_free() {
+        let (identity, account, dir) = test_identity();
+        let state_path = dir.path().join("state");
+        let state = Arc::new(LocalState::open(&state_path).unwrap());
+        let chain = Arc::new(TestChain::new());
+        set_status(&chain, &account, 2);
+        chain.storage.lock().unwrap().insert(
+            offers_storage_key(&account),
+            offer_bytes(&desired(), "eu", true),
+        );
+        lands_the_removal(&chain, account, 1);
+        let free = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let read = Arc::clone(&free);
+        spawn_offer_loop_live(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            identity,
+            account,
+            move || DesiredOffer {
+                storage_gb: read.load(std::sync::atomic::Ordering::SeqCst),
+                ..desired()
+            },
+            state,
+            state_path,
+            watch::channel(true).1,
+        );
+        tokio::time::sleep(10 * OFFER_CHECK_INTERVAL).await;
+        let sent = chain.submitted_extrinsics();
+        assert_eq!(sent.len(), 1, "withdrawn once, and nothing else is paid");
+        assert!(sent[0].ends_with(&remove_offer_call()));
+
+        free.store(100, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(2 * OFFER_CHECK_INTERVAL).await;
+        let sent = chain.submitted_extrinsics();
+        assert!(sent.len() > 1, "with storage again, the Agent offers again");
+        assert!(sent[1].ends_with(&announce_offer_call(&desired())));
+    }
+
+    /// Fees that can't be read say nothing: no offer is published on them, and one that stands stays. A
+    /// pause withdraws it all the same (ADR-044 Amendment 11).
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_that_cannot_read_its_fees_offers_nothing_and_still_withdraws_on_a_pause() {
+        for paused in [false, true] {
+            let (identity, account, dir) = test_identity();
+            let state_path = dir.path().join("state");
+            let state = Arc::new(LocalState::open(&state_path).unwrap());
+            // The fees are counted over the workloads.
+            state.drop_tree_for_tests("workloads-v1");
+            assert!(state.fee_status().is_err());
+            assert!(state.check_new_work().is_ok(), "only the fees stop it");
+            if paused {
+                agent_core::pause::pause(&state_path).unwrap();
+            }
+            let chain = Arc::new(TestChain::new());
+            set_status(&chain, &account, 2);
+            if paused {
+                chain.storage.lock().unwrap().insert(
+                    offers_storage_key(&account),
+                    offer_bytes(&desired(), "eu", true),
+                );
+                lands_the_removal(&chain, account, 1);
+            }
+            spawn_offer_loop(
+                Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+                identity,
+                account,
+                desired(),
+                state,
+                state_path,
+                watch::channel(true).1,
+            );
+            tokio::time::sleep(10 * OFFER_CHECK_INTERVAL).await;
+            let sent = chain.submitted_extrinsics();
+            assert_eq!(sent.len(), usize::from(paused), "paused: {paused}");
+            if paused {
+                assert!(sent[0].ends_with(&remove_offer_call()));
+            }
+        }
     }
 
     fn pallet_source() -> String {

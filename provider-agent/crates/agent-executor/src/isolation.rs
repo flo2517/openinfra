@@ -203,6 +203,28 @@ pub fn ruleset_with_legacy_vm_chain(
     )
 }
 
+/// The rule that keeps the workloads of the shared bridge apart whatever the host's bridge settings: the chains
+/// of [`ruleset`] see traffic inside one bridge only while the kernel hands bridged packets to them. It is a
+/// script of its own, since a kernel that cannot match a bridge's name refuses the whole script that asks for it.
+/// It comes after those chains, which answer "unreachable" where they can.
+pub fn shared_bridge_script() -> String {
+    format!(
+        "table bridge {TABLE_NAME}\ndelete table bridge {TABLE_NAME}\ntable bridge {TABLE_NAME} {{\n  \
+         chain forward {{\n    type filter hook forward priority 10; policy accept;\n    \
+         meta ibrname \"{BRIDGE_NAME}\" meta obrname \"{BRIDGE_NAME}\" drop\n  }}\n}}\n"
+    )
+}
+
+/// The same policy, whose first canary is dropped in silence: it protects as before, and the Agent's probe no
+/// longer confirms it, so no workload starts. For a host that does not keep neighbours apart.
+pub fn unconfirmed(ruleset: &str) -> String {
+    ruleset.replacen(
+        &format!("ip daddr {FORWARD_CANARY} reject with icmpx admin-prohibited"),
+        &format!("ip daddr {FORWARD_CANARY} drop"),
+        1,
+    )
+}
+
 /// The prefix of the table that holds one Agent's VM rule. Each table is named by its range, so
 /// two Agents of different ranges on one host keep separate rules.
 pub const VM_TABLE_PREFIX: &str = "openinfra_vm_";
@@ -420,7 +442,22 @@ look() {
   nsenter -t $workload2 -n python3 - "$1" <<'PY'
 import socket, sys, time
 found = []
-for name, address in (("neighbour", "172.30.0.3"), ("host", "172.30.0.1"), ("private", "10.9.0.2"), ("public", "8.9.9.9")):
+targets = (("neighbour", "172.30.0.3"), ("host", "172.30.0.1"), ("private", "10.9.0.2"), ("public", "8.9.9.9"))
+def answers(address):
+    try:
+        socket.create_connection((address, 8080), 1).close()
+        return True
+    except OSError:
+        return False
+if sys.argv[1] == "none":
+    # The baseline is taken only once every server answers: a server that starts late is not a missing target.
+    for name, address in targets:
+        end = time.time() + 30
+        while not answers(address) and time.time() < end:
+            time.sleep(0.1)
+        if not answers(address):
+            print(f"{name} did not answer on {address}:8080 within 30 s", file=sys.stderr)
+for name, address in targets:
     for _ in range(20 if sys.argv[1] == "none" else 1):
         try:
             socket.create_connection((address, 8080), 1).close()
@@ -436,12 +473,23 @@ nft -f "$POLICY"
 # As Docker sets it for a bridge whose containers are kept apart.
 echo 1 > /proc/sys/net/bridge/bridge-nf-call-iptables
 look on
+# The neighbours stay apart with that setting off too, where the kernel can match a bridge's name.
+echo 0 > /proc/sys/net/bridge/bridge-nf-call-iptables
+if nft -f "$BRIDGE" 2>/dev/null; then look off; else echo "off: not supported"; fi
+nft -f "$UNCONFIRMED"
+nft list table inet openinfra_isolation | grep -c 'ip daddr 192.0.2.1 drop'
 "#;
         let policy = tempfile::NamedTempFile::new().expect("file");
         std::fs::write(policy.path(), ruleset(&[], &[])).expect("write");
+        let bridge = tempfile::NamedTempFile::new().expect("file");
+        std::fs::write(bridge.path(), shared_bridge_script()).expect("write");
+        let silent = tempfile::NamedTempFile::new().expect("file");
+        std::fs::write(silent.path(), unconfirmed(&ruleset(&[], &[]))).expect("write");
         let output = std::process::Command::new("unshare")
             .args(["--mount", "--net", "bash", "-c", SCRIPT])
             .env("POLICY", policy.path())
+            .env("BRIDGE", bridge.path())
+            .env("UNCONFIRMED", silent.path())
             .output();
         let (seen, errors) = match &output {
             Ok(output) => (
@@ -459,8 +507,15 @@ look on
             eprintln!("skipped: no namespace of its own for the test: {errors}");
             return;
         }
+        let off = if seen.contains("off: not supported") {
+            eprintln!("this kernel cannot match a bridge's name: the setting alone keeps neighbours apart");
+            "off: not supported"
+        } else {
+            "off public"
+        };
         assert_eq!(
-            seen, "none neighbour host private public\non public\n",
+            seen,
+            format!("none neighbour host private public\non public\n{off}\n1\n"),
             "{errors}"
         );
     }

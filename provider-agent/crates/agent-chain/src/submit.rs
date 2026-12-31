@@ -563,6 +563,14 @@ async fn signer_and_call<'a>(
     Ok((present, Cow::Owned(act_as_call(account, call))))
 }
 
+/// The account whose nonce a call for `account` uses: the present key's own.
+pub(crate) async fn signing_account(
+    identity: &dyn IdentityManager,
+    account: &[u8; 32],
+) -> Result<[u8; 32], ChainError> {
+    Ok(signer_and_call(identity, account, &[]).await?.0)
+}
+
 /// How long a submitted nonce shadows the chain's view of the account's
 /// nonce. The mortal era lives 64 finalized-head blocks (about 3.5 minutes
 /// at the testnet's 3 s blocks), so past this window the extrinsic is dead
