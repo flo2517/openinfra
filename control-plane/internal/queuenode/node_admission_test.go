@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"sync/atomic"
 	"testing"
 
 	"github.com/openinfra/network/internal/compositesig"
@@ -99,4 +100,26 @@ func TestAppendWithUnreadableHeightRefused(t *testing.T) {
 	req, _ := f.appendReq(t, 1, [32]byte{}, []byte("ct"))
 	err := f.signed(t, PathAppend, req, &queuev1.AppendResponse{}, f.caller, 7)
 	wantCode(t, err, codes.Unavailable, "append with an unreadable height")
+}
+
+// A producer the owner did not list is refused before the admission
+// reads the chain. Every append from an unlisted caller used to cost one
+// finalized-height read, including the callers that proved nothing about
+// themselves beyond their signature.
+func TestAnUnlistedProducerCausesNoChainRead(t *testing.T) {
+	f := newFixture(t)
+	other, err := compositesig.GenerateKey(compositesig.Composite65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.admissions = admitFor(f.queueID, other.PublicKey(), f.account)
+	var reads atomic.Int32
+	f.registry = countingRegistry{fakeRegistry: fakeRegistry{height: 1}, reads: &reads}
+	f.start(t)
+	req, _ := f.appendReq(t, 1, [32]byte{}, []byte("ct"))
+	err = f.signed(t, PathAppend, req, &queuev1.AppendResponse{}, f.caller, 7)
+	wantCode(t, err, codes.PermissionDenied, "append from an unlisted producer")
+	if n := reads.Load(); n != 0 {
+		t.Fatalf("an unlisted producer caused %d chain reads; the list must be checked first", n)
+	}
 }

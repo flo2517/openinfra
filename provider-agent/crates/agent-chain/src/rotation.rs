@@ -51,16 +51,84 @@ pub enum RotationError {
     NotShownYet,
     #[error("the rotation marker could not be written or removed: {0}")]
     Marker(String),
-    #[error("the encryption key could not be replaced: {0}")]
+    #[error("the signing key is rotated, but the encryption key could not be replaced: {0}. Run rotate-key again to finish")]
     Encryption(String),
 }
 
 /// (#793): a rotation writes this marker before it adopts the next identity key, and removes it once the
-/// encryption key has been replaced. A marker left at start means a rotation was stopped in between.
+/// encryption key and the ML-DSA seed have been replaced. A marker left at start means a rotation was stopped
+/// in between.
+///
+/// It names the two keys to replace, by the hash of their public halves. A part is done when the file on disk
+/// holds another key than the one named, so a restart replaces each of them once, wherever the last run stopped.
 pub fn marker_path(key_path: &std::path::Path) -> std::path::PathBuf {
     let mut name = key_path.as_os_str().to_owned();
     name.push(".rotating");
     name.into()
+}
+
+const MARKER_TITLE: &str = "rotation in progress";
+const MARKER_ENCRYPTION: &str = "replaces encryption key ";
+const MARKER_MLDSA: &str = "replaces ML-DSA key ";
+
+/// The keys a rotation replaces besides the identity key. `None` for a key that did not exist.
+#[derive(Debug, PartialEq, Eq)]
+struct ReplacedKeys {
+    encryption: Option<[u8; 32]>,
+    mldsa: Option<[u8; 32]>,
+}
+
+impl ReplacedKeys {
+    fn on_disk(
+        identity: &Ed25519IdentityManager,
+        encryption_key_path: &std::path::Path,
+    ) -> Result<Self, RotationError> {
+        Ok(Self {
+            encryption: crate::encryption::key_pair_id(encryption_key_path)
+                .map_err(|error| RotationError::Encryption(error.to_string()))?,
+            mldsa: identity.mldsa_key_id()?,
+        })
+    }
+
+    fn to_text(&self) -> String {
+        let name = |key: &Option<[u8; 32]>| key.map_or("none".to_owned(), hex::encode);
+        format!(
+            "{MARKER_TITLE}\n{MARKER_ENCRYPTION}{}\n{MARKER_MLDSA}{}\n",
+            name(&self.encryption),
+            name(&self.mldsa)
+        )
+    }
+
+    /// `None` for the marker of an earlier version, which names no key.
+    fn from_text(text: &str) -> Result<Option<Self>, RotationError> {
+        let unreadable = || {
+            RotationError::Marker(
+                "it is not one this version wrote, and nothing was replaced".to_owned(),
+            )
+        };
+        let name = |value: &str| -> Result<Option<[u8; 32]>, RotationError> {
+            if value == "none" {
+                return Ok(None);
+            }
+            let mut key = [0; 32];
+            hex::decode_to_slice(value, &mut key).map_err(|_| unreadable())?;
+            Ok(Some(key))
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        match lines.as_slice() {
+            // An earlier version did not write it in one step: a power cut could leave it empty.
+            [] | [MARKER_TITLE] => Ok(None),
+            [MARKER_TITLE, encryption, mldsa] => Ok(Some(Self {
+                encryption: name(
+                    encryption
+                        .strip_prefix(MARKER_ENCRYPTION)
+                        .ok_or_else(unreadable)?,
+                )?,
+                mldsa: name(mldsa.strip_prefix(MARKER_MLDSA).ok_or_else(unreadable)?)?,
+            })),
+            _ => Err(unreadable()),
+        }
+    }
 }
 
 /// Whether a rotation was stopped part way.
@@ -68,24 +136,67 @@ pub fn marker_exists(key_path: &std::path::Path) -> bool {
     marker_path(key_path).exists()
 }
 
-/// Writes the marker, durably, before the identity key is adopted.
-pub fn write_marker(key_path: &std::path::Path) -> Result<(), RotationError> {
+/// Writes the marker, durably, before the identity key is adopted. A power cut leaves the old marker or the
+/// new one.
+fn write_marker(
+    identity: &Ed25519IdentityManager,
+    key_path: &std::path::Path,
+    encryption_key_path: &std::path::Path,
+) -> Result<ReplacedKeys, RotationError> {
+    use std::io::Write;
+    let replaced = ReplacedKeys::on_disk(identity, encryption_key_path)?;
     let path = marker_path(key_path);
-    std::fs::write(&path, b"rotation in progress\n")
-        .and_then(|()| std::fs::File::open(&path)?.sync_all())
-        .and_then(|()| {
-            // A bare file name has an empty parent, which opens as ENOENT: the current directory is the parent.
-            let dir = match path.parent() {
-                Some(dir) if !dir.as_os_str().is_empty() => dir,
-                _ => std::path::Path::new("."),
-            };
-            std::fs::File::open(dir)?.sync_all()
+    let mut staging = path.as_os_str().to_owned();
+    staging.push(".new");
+    std::fs::File::create(&staging)
+        .and_then(|mut file| {
+            file.write_all(replaced.to_text().as_bytes())?;
+            file.sync_all()
         })
-        .map_err(|error| RotationError::Marker(error.to_string()))
+        .and_then(|()| std::fs::rename(&staging, &path))
+        .and_then(|()| agent_core::keyfile::sync_directory_of(&path))
+        .map_err(|error| RotationError::Marker(error.to_string()))?;
+    Ok(replaced)
 }
 
-/// Removes the marker once the encryption key is replaced. A marker already gone is not an error.
-pub fn clear_marker(key_path: &std::path::Path) -> Result<(), RotationError> {
+/// Makes the next key this Agent's identity key, and replaces the two keys that go with it, under the marker
+/// (ADR-045 Amendment 9 §3, steps 3 to 5). Call it only once the finalized chain shows the next key.
+pub fn adopt(
+    identity: Ed25519IdentityManager,
+    key_path: &std::path::Path,
+    encryption_key_path: &std::path::Path,
+) -> Result<Ed25519IdentityManager, RotationError> {
+    write_marker(&identity, key_path, encryption_key_path)?;
+    finish_adopted(identity.adopt_next_key()?, key_path, encryption_key_path)
+}
+
+/// Steps 4 and 5: replaces what the marker names and is not replaced yet, then removes the marker.
+fn finish_adopted(
+    mut identity: Ed25519IdentityManager,
+    key_path: &std::path::Path,
+    encryption_key_path: &std::path::Path,
+) -> Result<Ed25519IdentityManager, RotationError> {
+    let text = std::fs::read_to_string(marker_path(key_path))
+        .map_err(|error| RotationError::Marker(error.to_string()))?;
+    let replaced = match ReplacedKeys::from_text(&text)? {
+        Some(replaced) => replaced,
+        None => write_marker(&identity, key_path, encryption_key_path)?,
+    };
+    // Whoever had the old identity key may have had these two.
+    let on_disk = ReplacedKeys::on_disk(&identity, encryption_key_path)?;
+    if on_disk.encryption == replaced.encryption {
+        crate::encryption::replace_key_pair(encryption_key_path)
+            .map_err(|error| RotationError::Encryption(error.to_string()))?;
+    }
+    if on_disk.mldsa == replaced.mldsa {
+        identity.replace_mldsa_seed()?;
+    }
+    clear_marker(key_path)?;
+    Ok(identity)
+}
+
+/// Removes the marker once both keys are replaced. A marker already gone is not an error.
+fn clear_marker(key_path: &std::path::Path) -> Result<(), RotationError> {
     let path = marker_path(key_path);
     match std::fs::remove_file(&path) {
         Ok(()) => {}
@@ -102,7 +213,7 @@ pub fn clear_marker(key_path: &std::path::Path) -> Result<(), RotationError> {
 pub const FINISH_POLL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Finishes a rotation stopped part way (#793). Returns `Ok(true)` when it finished one
-/// (the Agent's key or encryption key was replaced), `Ok(false)` when there was nothing to finish or the
+/// (a key of the Agent was replaced), `Ok(false)` when there was nothing to finish or the
 /// rotation can no longer land and the Agent goes on with the key in force.
 ///
 /// The chain is read head first, then the present key, so the deadline is judged at a head no later than
@@ -122,16 +233,14 @@ pub async fn finish_unfinished<V: ChainVerifier + ?Sized>(
             if !marker_exists(key_path) {
                 return Ok(false);
             }
-            finish_encryption(encryption_key_path, key_path)?;
+            finish_adopted(identity, key_path, encryption_key_path)?;
             return Ok(true);
         };
         let head = verifier.finalized_head().await?;
         let account = identity.account().await?;
         let present = present_key(verifier, &account).await?;
         if present == next.public_key() {
-            write_marker(key_path)?;
-            identity.adopt_next_key()?;
-            finish_encryption(encryption_key_path, key_path)?;
+            adopt(identity, key_path, encryption_key_path)?;
             return Ok(true);
         }
         if present != own_key(&identity).await? {
@@ -156,19 +265,9 @@ async fn own_key(identity: &Ed25519IdentityManager) -> Result<[u8; 32], Rotation
     Ok(own)
 }
 
-fn finish_encryption(
-    encryption_key_path: &std::path::Path,
-    key_path: &std::path::Path,
-) -> Result<(), RotationError> {
-    crate::encryption::replace_key_pair(encryption_key_path)
-        .map_err(|error| RotationError::Encryption(error.to_string()))?;
-    clear_marker(key_path)
-}
-
 /// Moves the provider to a new key: writes it to disk, submits the rotation
 /// signed by both keys and returns once the finalized chain shows it. The
-/// caller then makes it the identity key
-/// ([`Ed25519IdentityManager::adopt_next_key`]). A run that was interrupted
+/// caller then makes it the identity key ([`adopt`]). A run that was interrupted
 /// is finished by the next one.
 pub async fn rotate_once(
     verifier: &dyn ChainVerifier,
@@ -529,8 +628,11 @@ mod tests {
         }
         let key_path =
             std::path::PathBuf::from(format!("marker-bare-key-{}.key", std::process::id()));
-        let _cleanup = Removed(marker_path(&key_path));
-        write_marker(&key_path).expect("the marker is written for a bare key path");
+        let _cleanup = [Removed(marker_path(&key_path)), Removed(key_path.clone())];
+        let identity = Ed25519IdentityManager::generate(key_path.clone()).expect("generate");
+        let encryption = std::path::PathBuf::from("marker-bare-key-no-encryption.key");
+        write_marker(&identity, &key_path, &encryption)
+            .expect("the marker is written for a bare key path");
         assert!(marker_exists(&key_path));
         clear_marker(&key_path).expect("the marker is cleared");
         assert!(!marker_exists(&key_path));
@@ -579,7 +681,7 @@ mod tests {
             map_storage_key("Keys", "CurrentKey", &account),
             next.to_vec(),
         );
-        write_marker(&key_path).expect("the marker is written");
+        write_marker(&identity, &key_path, &encryption).expect("the marker is written");
         let submitted = chain.submission_count();
 
         assert!(finish_unfinished(
@@ -990,7 +1092,7 @@ mod tests {
             next.to_vec(),
         );
         let submitted = chain.submission_count();
-        write_marker(&key_path).expect("marker");
+        write_marker(&identity, &key_path, &encryption).expect("marker");
         identity.adopt_next_key().expect("adopted");
 
         assert!(finish_unfinished(
@@ -1007,5 +1109,182 @@ mod tests {
             submitted,
             "nothing is submitted again"
         );
+    }
+
+    /// An Agent with its three keys on disk, and a rotation the chain has taken.
+    struct Rotating {
+        _directory: tempfile::TempDir,
+        chain: TestChain,
+        key_path: std::path::PathBuf,
+        encryption: std::path::PathBuf,
+        identity: Ed25519IdentityManager,
+        before: ReplacedKeys,
+        composite: Vec<u8>,
+        old_encryption_seed: Vec<u8>,
+    }
+
+    async fn rotating() -> Rotating {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let key_path = directory.path().join("identity.key");
+        let encryption = directory.path().join("encryption.key");
+        let identity = Ed25519IdentityManager::generate(key_path.clone()).expect("generate");
+        let composite = identity
+            .composite_identity()
+            .expect("composite")
+            .public_key();
+        crate::encryption::load_or_generate_key_pair(&encryption).expect("encryption key");
+        let next = identity.generate_next_key(100).expect("next").public_key();
+        let account = identity.account().await.expect("account");
+        let chain = TestChain::new();
+        chain.storage.lock().unwrap().insert(
+            map_storage_key("Keys", "CurrentKey", &account),
+            next.to_vec(),
+        );
+        Rotating {
+            before: ReplacedKeys::on_disk(&identity, &encryption).expect("keys"),
+            old_encryption_seed: std::fs::read(&encryption).expect("seed"),
+            _directory: directory,
+            chain,
+            key_path,
+            encryption,
+            identity,
+            composite,
+        }
+    }
+
+    /// Both keys are new, the replaced encryption seed is kept once, and the marker is gone.
+    fn assert_each_key_replaced_once(
+        after: &ReplacedKeys,
+        before: &ReplacedKeys,
+        encryption: &std::path::Path,
+        old_encryption_seed: &[u8],
+        key_path: &std::path::Path,
+    ) {
+        assert!(after.encryption.is_some() && after.encryption != before.encryption);
+        assert!(after.mldsa.is_some() && after.mldsa != before.mldsa);
+        assert_eq!(
+            std::fs::read(crate::encryption::previous_key_path(encryption)).expect("previous"),
+            old_encryption_seed,
+            "only the seed in force before the rotation is kept"
+        );
+        assert!(!marker_exists(key_path));
+    }
+
+    #[tokio::test]
+    async fn a_rotation_replaces_the_encryption_key_and_the_ml_dsa_seed() {
+        let r = rotating().await;
+        let identity = adopt(r.identity, &r.key_path, &r.encryption).expect("adopted");
+        let after = ReplacedKeys::on_disk(&identity, &r.encryption).expect("keys");
+        assert_each_key_replaced_once(
+            &after,
+            &r.before,
+            &r.encryption,
+            &r.old_encryption_seed,
+            &r.key_path,
+        );
+        assert_eq!(
+            identity.retired_composite_keys().expect("history"),
+            vec![r.composite]
+        );
+    }
+
+    /// Wherever the last run stopped, the next start replaces what is left, and nothing a second time.
+    #[tokio::test]
+    async fn a_stop_after_any_step_replaces_each_key_once() {
+        for done in 0..=3 {
+            let r = rotating().await;
+            write_marker(&r.identity, &r.key_path, &r.encryption).expect("marker");
+            let mut reached = None;
+            if done >= 1 {
+                let mut identity = r.identity.adopt_next_key().expect("adopted");
+                if done >= 2 {
+                    crate::encryption::replace_key_pair(&r.encryption).expect("encryption");
+                }
+                if done >= 3 {
+                    identity.replace_mldsa_seed().expect("seed");
+                }
+                reached = Some(ReplacedKeys::on_disk(&identity, &r.encryption).expect("keys"));
+            }
+            assert!(finish_unfinished(
+                &r.chain,
+                &r.key_path,
+                &r.encryption,
+                std::time::Duration::from_millis(5)
+            )
+            .await
+            .expect("finished"));
+
+            let identity = Ed25519IdentityManager::new(r.key_path.clone()).expect("reload");
+            let after = ReplacedKeys::on_disk(&identity, &r.encryption).expect("keys");
+            assert_each_key_replaced_once(
+                &after,
+                &r.before,
+                &r.encryption,
+                &r.old_encryption_seed,
+                &r.key_path,
+            );
+            assert_eq!(
+                identity.retired_composite_keys().expect("history"),
+                vec![r.composite],
+                "stopped after step {done}"
+            );
+            if let Some(reached) = reached {
+                assert!(done < 2 || after.encryption == reached.encryption);
+                assert!(done < 3 || after.mldsa == reached.mldsa);
+            }
+        }
+    }
+
+    /// The marker of an earlier version names no key: both are replaced.
+    #[tokio::test]
+    async fn a_marker_that_names_no_key_replaces_both() {
+        for text in ["rotation in progress\n", ""] {
+            let r = rotating().await;
+            std::fs::write(marker_path(&r.key_path), text).expect("marker");
+            r.identity.adopt_next_key().expect("adopted");
+            assert!(finish_unfinished(
+                &r.chain,
+                &r.key_path,
+                &r.encryption,
+                std::time::Duration::from_millis(5)
+            )
+            .await
+            .expect("finished"));
+            let identity = Ed25519IdentityManager::new(r.key_path.clone()).expect("reload");
+            assert_each_key_replaced_once(
+                &ReplacedKeys::on_disk(&identity, &r.encryption).expect("keys"),
+                &r.before,
+                &r.encryption,
+                &r.old_encryption_seed,
+                &r.key_path,
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_marker_that_cannot_be_read_replaces_nothing_and_stays() {
+        let r = rotating().await;
+        std::fs::write(
+            marker_path(&r.key_path),
+            "rotation in progress\nreplaces encryption key 12\nreplaces ML-DSA key none\n",
+        )
+        .expect("marker");
+        r.identity.adopt_next_key().expect("adopted");
+        assert!(matches!(
+            finish_unfinished(
+                &r.chain,
+                &r.key_path,
+                &r.encryption,
+                std::time::Duration::from_millis(5)
+            )
+            .await,
+            Err(RotationError::Marker(_))
+        ));
+        let identity = Ed25519IdentityManager::new(r.key_path.clone()).expect("reload");
+        assert_eq!(
+            ReplacedKeys::on_disk(&identity, &r.encryption).expect("keys"),
+            r.before
+        );
+        assert!(marker_exists(&r.key_path));
     }
 }

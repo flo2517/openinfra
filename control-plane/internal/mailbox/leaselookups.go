@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 )
@@ -15,7 +16,8 @@ import (
 //   - what is read at a finalized head never changes, so a lease is read once per head, and requests
 //     that arrive together share the read of the head;
 //   - a source has a number of PUTs a minute that end without a valid signature;
-//   - the mailbox reads a bounded number of leases a second for all sources together.
+//   - the mailbox reads a bounded number of leases a second for all sources together. A part of it is
+//     kept for the sources that sent a PUT with a valid signature in the last day.
 
 const (
 	// DefaultUnprovenPutsPerSourcePerMinute is the default of the second bound.
@@ -25,6 +27,13 @@ const (
 
 	// lookupBurst is how many seconds of unused lookups can be used at once.
 	lookupBurst = 4
+	// Of every lookupParts lookups a second, reservedParts are kept for known sources.
+	lookupParts, reservedParts = 5, 2
+	// A source is known for knownFor after its last PUT with a valid signature. Anyone can send a signed
+	// PUT again from another address, so one lease makes at most sourcesPerLease sources known at a time.
+	knownFor        = 24 * time.Hour
+	sourcesPerLease = 4
+	maxKnownSources = 10000
 	// The IPv6 prefixes that count as one source are smaller here than for all PUTs: together, the
 	// sources of one /48 or one /32 must not use up the bound shared by everyone.
 	unprovenSourcesPer48 = 8
@@ -49,15 +58,94 @@ func (s *Server) ConfigureUnprovenPutLimit(perMinute int) error {
 }
 
 // provePut counts the PUT against its source's PUTs without a valid signature, before the chain is read
-// for it. The caller calls proven once the signature verifies: the PUT then counts no more. When the
-// source has none left, provePut answers 429 and ok is false.
-func (s *Server) provePut(w http.ResponseWriter, r *http.Request) (proven func(), ok bool) {
-	proven, ok = s.unproven.take(sourceOf(r))
+// for it. The caller reads the lease with ctx, and calls proven once the signature verifies: the PUT then
+// counts no more, and its source is known. When the source has none left, provePut answers 429 and ok is false.
+func (s *Server) provePut(w http.ResponseWriter, r *http.Request, leaseID uint64) (ctx context.Context, proven func(), ok bool) {
+	source := sourceOf(r)
+	giveBack, ok := s.unproven.take(source)
 	if !ok {
 		w.Header().Set("Retry-After", "60")
 		writeError(w, http.StatusTooManyRequests, "mailbox: too many PUTs without a valid signature from this source; retry in a minute")
+		return nil, nil, false
 	}
-	return proven, ok
+	ctx = r.Context()
+	if s.known.has(source, time.Now()) {
+		ctx = context.WithValue(ctx, knownSourceKey{}, true)
+	}
+	return ctx, func() {
+		giveBack()
+		s.known.add(source, leaseID, time.Now())
+	}, true
+}
+
+// knownSourceKey marks the context of a read made for a known source.
+type knownSourceKey struct{}
+
+// knownSources are the sources that sent a PUT with a valid signature, and the lease that made each known.
+type knownSources struct {
+	mu       sync.Mutex
+	sources  map[string]knownSource
+	perLease map[uint64][]string
+}
+
+type knownSource struct {
+	lease uint64
+	at    time.Time
+}
+
+func (k *knownSources) has(source string, now time.Time) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	held, ok := k.sources[source]
+	return ok && now.Sub(held.at) < knownFor
+}
+
+// add makes the source known from now. A source counts for the lease that first made it known. When a lease
+// has its number of sources, the one longest without a PUT makes room.
+func (k *knownSources) add(source string, lease uint64, now time.Time) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if held, ok := k.sources[source]; ok {
+		held.at = now
+		k.sources[source] = held
+		return
+	}
+	if k.sources == nil {
+		k.sources, k.perLease = map[string]knownSource{}, map[uint64][]string{}
+	}
+	if mine := k.perLease[lease]; len(mine) >= sourcesPerLease {
+		oldest := mine[0]
+		for _, other := range mine[1:] {
+			if k.sources[other].at.Before(k.sources[oldest].at) {
+				oldest = other
+			}
+		}
+		k.drop(oldest)
+	}
+	if len(k.sources) >= maxKnownSources {
+		for other, held := range k.sources {
+			if now.Sub(held.at) >= knownFor {
+				k.drop(other)
+			}
+		}
+		if len(k.sources) >= maxKnownSources {
+			return
+		}
+	}
+	k.sources[source] = knownSource{lease: lease, at: now}
+	k.perLease[lease] = append(k.perLease[lease], source)
+}
+
+// drop forgets a source. The caller holds mu.
+func (k *knownSources) drop(source string) {
+	lease := k.sources[source].lease
+	delete(k.sources, source)
+	left := slices.DeleteFunc(k.perLease[lease], func(other string) bool { return other == source })
+	if len(left) == 0 {
+		delete(k.perLease, lease)
+		return
+	}
+	k.perLease[lease] = left
 }
 
 // leaseLookups remembers what LeaseSigner read at the newest finalized head, and bounds its reads.
@@ -67,10 +155,39 @@ type leaseLookups struct {
 	mu     sync.Mutex
 	at     string
 	leases map[uint64]leaseSigner
-	// perSecond is the bound, 0 for none. left is what can be read now, as of refilled.
+	// bounded is false when the limit is off. open is for every source, reserved for the known ones.
+	bounded        bool
+	open, reserved lookupBucket
+}
+
+// lookupBucket holds what can be read now, as of refilled. It fills by perSecond, up to lookupBurst seconds.
+type lookupBucket struct {
 	perSecond int
 	left      float64
 	refilled  time.Time
+}
+
+func (b *lookupBucket) take(now time.Time) bool {
+	most := float64(b.perSecond * lookupBurst)
+	if b.refilled.IsZero() {
+		b.left = most
+	} else if since := now.Sub(b.refilled); since > 0 {
+		b.left = min(most, b.left+since.Seconds()*float64(b.perSecond))
+	}
+	b.refilled = now
+	if b.left < 1 {
+		return false
+	}
+	b.left--
+	return true
+}
+
+// limit sets the bound, 0 for none.
+func (l *leaseLookups) limit(perSecond int) {
+	reserved := perSecond * reservedParts / lookupParts
+	l.bounded = perSecond > 0
+	l.open = lookupBucket{perSecond: perSecond - reserved}
+	l.reserved = lookupBucket{perSecond: reserved}
 }
 
 type leaseSigner struct {
@@ -85,7 +202,7 @@ func (v *RPCValidator) SetLeaseLookupLimit(perSecond int) error {
 	if perSecond < 0 {
 		return errors.New("mailbox: the lease lookup limit must be 0 or more")
 	}
-	v.lookups.perSecond = perSecond
+	v.lookups.limit(perSecond)
 	return nil
 }
 
@@ -110,25 +227,11 @@ func (l *leaseLookups) keep(head string, leaseID uint64, read leaseSigner) {
 	l.leases[leaseID] = read
 }
 
-// take reports whether one more lease may be read now.
-func (l *leaseLookups) take(now time.Time) bool {
+// take reports whether one more lease may be read now. A known source uses the reserved part first.
+func (l *leaseLookups) take(now time.Time, known bool) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.perSecond == 0 {
-		return true
-	}
-	most := float64(l.perSecond * lookupBurst)
-	if l.refilled.IsZero() {
-		l.left = most
-	} else if since := now.Sub(l.refilled); since > 0 {
-		l.left = min(most, l.left+since.Seconds()*float64(l.perSecond))
-	}
-	l.refilled = now
-	if l.left < 1 {
-		return false
-	}
-	l.left--
-	return true
+	return !l.bounded || (known && l.reserved.take(now)) || l.open.take(now)
 }
 
 // sharedHead reads the finalized head for many callers. A caller only gets a head whose read started

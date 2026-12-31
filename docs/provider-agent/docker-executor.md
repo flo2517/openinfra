@@ -15,6 +15,14 @@ executor:
   pids_limit: 128
 ```
 
+An order that declares no outgoing limit gets `default_egress_mbps` (100 Mbit/s by default). It must be above 0, or the Agent refuses to start; a provider whose `max_egress_mbps` is lower gives its maximum instead. `OPENINFRA_AGENT_DEFAULT_EGRESS_MBPS` sets it too. A VM gets the same limit. A managed database's container gets its outgoing limit at each start, as a workload does. Customers are told the limit in [Outgoing limit](../guides/outgoing-limit.md).
+
+```yaml
+executor:
+  max_egress_mbps: 10000
+  default_egress_mbps: 100
+```
+
 Docker receives `NanoCpus`, memory and equal memory-swap limits, the PID limit, `no-new-privileges`, `cap-drop=ALL`, an init process, and exact OpenInfra ownership labels. Image references containing whitespace or a URL scheme are rejected.
 
 If the image isn't already present locally, `create()` pulls it once (bounded by a 3-minute timeout) on the first `404` and retries `create()` exactly once -- issue #154, confirmed live: a workload with a valid, correctly digest-pinned image reference got stuck retrying forever because nothing ever pulled it. A second `404` after a successful pull, or a pull failure/timeout, is surfaced as-is and not retried again here.
