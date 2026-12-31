@@ -176,7 +176,12 @@ mailboxes. The files of `deployments/testnet/` do not start it.
    the rules once is not enough: a firewall reload can remove them, and containers that already run would then reach
    the VM's own services.
 3. **State folder.** On a new chain the Agent starts with no `.openinfra-state`. If one is there
-   from another chain, move it aside first.
+   from another chain, move it aside first. The Agent's folder goes on the data disk, the one
+   Docker uses (`/srv/docker`), not on the system disk: the Agent announces the size of the disk
+   that holds its folder, and the quota is enforced on the data disk. Create it with
+   `mkdir -p /srv/docker/openinfra-agent` and run the Agent from there. Check that both are on
+   one device: `df --output=source /srv/docker /srv/docker/openinfra-agent` prints one line of
+   source, not two.
 4. **Configuration** (`config.yaml`, `chain:`): `mailboxes` lists both local mailboxes, and
    `payment` holds the provider's prices.
 5. **Checks**, from the Agent's folder, as the user that runs it. Start the Agent only when all pass:
@@ -274,7 +279,10 @@ and the data services in Docker. Findings, in the order a new operator meets the
    client starts but never gets a finalized head. Found and fixed in the rehearsal.
    `export-spec.sh` refuses a list that is not WebSocket.
 4b. **The provider's account must be funded** before its registration, with
-   `controlplane-admin fund-account <account-hex> <amount>`. The Agent's account is the public
+   `controlplane-admin fund-account <account-hex> <amount>` (this binary is built from the same
+   commit as the scripts: `fund-account` and `set-escrow-pause` are in `controlplane-admin`, not in
+   the node image, and they take no `--expect-genesis` flag until a later commit adds it; when
+   it does, the plan adds the flag with that build). The Agent's account is the public
    half of its `identity.key`. That file is the private seed: never copy or print it.
 4c. **A provider is verified by the validators** before its join completes (a governance
    proposal, two thirds of the active validators, then a delay). The governance members must
