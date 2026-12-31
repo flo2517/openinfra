@@ -1,54 +1,53 @@
-//! DP91: a database volume that no local record and no retention entry names is listed, and ended one at a
-//! time by its exact name, after the name is typed again. Nothing here runs on its own.
+//! The database volumes that this Agent keeps with no owner: it ended the database without a tenant and without
+//! a retention entry, noted the volume, and no sweep deletes it. An operator lists them, and ends them one at a
+//! time by the exact name, typed twice. Nothing here runs on its own.
+//!
+//! Only the Agent's own note names such a volume. A database volume that Docker holds and that this state does
+//! not know may belong to another Agent on this host, or to a customer whose record was lost: it is not touched.
 
 use crate::PgError;
-use agent_core::local_state::{database_volume_name, is_database_record_id, LocalState};
-use agent_executor::ContainerEngine;
-use std::collections::HashSet;
+use agent_core::local_state::{
+    database_volume_name, is_database_record_id, LocalState, LocalStateError, WorkloadPhase,
+};
+use agent_executor::{ContainerEngine, ExecutorError};
 
-/// The prefix every database volume carries (its name is `database_volume_name` of the record id).
-pub const DATABASE_VOLUME_PREFIX: &str = "openinfra-pgdata-";
-
-/// The kept database volumes that nothing on this Agent names: no database record (in any phase) and no
-/// retention entry maps to them. Such a volume is not counted anywhere, so it is listed for an operator.
-pub fn unowned_in(kept: &[String], state: &LocalState) -> Result<Vec<String>, PgError> {
-    let records = state
-        .workloads()
-        .map_err(|error| PgError::Refused(format!("the records cannot be read: {error}")))?;
-    let retentions = state.volume_retentions().map_err(|error| {
-        PgError::Refused(format!("the retention entries cannot be read: {error}"))
-    })?;
-    let mut owned: HashSet<String> = HashSet::new();
-    for record in records
-        .iter()
-        .filter(|r| is_database_record_id(&r.workload_id))
-    {
-        owned.insert(database_volume_name(&record.workload_id));
-    }
-    for (id, _) in &retentions {
-        owned.insert(database_volume_name(id));
-    }
-    Ok(kept
-        .iter()
-        .filter(|name| name.starts_with(DATABASE_VOLUME_PREFIX) && !owned.contains(*name))
-        .cloned()
-        .collect())
+fn unread(error: LocalStateError) -> PgError {
+    PgError::Refused(format!("the Agent's state cannot be read: {error}"))
 }
 
-/// The unowned database volumes on this host now.
-pub async fn list_unowned(
-    engine: &dyn ContainerEngine,
-    state: &LocalState,
-) -> Result<Vec<String>, PgError> {
-    let kept = engine
-        .kept_volumes()
-        .await
-        .map_err(|error| PgError::Refused(format!("Docker does not list the volumes: {error}")))?;
-    unowned_in(&kept, state)
+/// The noted volumes that nothing else owns now, as (record id, volume name): no retention entry, and either
+/// no record or the record of a database that has ended.
+pub fn list_unowned(state: &LocalState) -> Result<Vec<(String, String)>, PgError> {
+    let mut unowned = Vec::new();
+    let retentions = state.volume_retentions().map_err(unread)?;
+    for (id, name) in state.unowned_database_volumes().map_err(unread)? {
+        if !is_database_record_id(&id)
+            || name != database_volume_name(&id)
+            || retentions.iter().any(|(kept, _)| *kept == id)
+        {
+            continue;
+        }
+        let ended = match state.workload(&id) {
+            Ok(record) => matches!(
+                record.phase,
+                WorkloadPhase::Stopped
+                    | WorkloadPhase::Failed
+                    | WorkloadPhase::Lost
+                    | WorkloadPhase::Retained
+            ),
+            Err(LocalStateError::WorkloadNotFound(_)) => true,
+            Err(error) => return Err(unread(error)),
+        };
+        if ended {
+            unowned.push((id, name));
+        }
+    }
+    Ok(unowned)
 }
 
-/// Ends one unowned database volume, securely. `typed` must be the volume's exact name, and the volume must
-/// still be unowned when this runs. Anything else removes nothing.
+/// Ends one unowned database volume: its data is overwritten, the volume is removed, and the Agent's note goes.
+/// `typed` must be the volume's exact name. A volume that a container still uses, other than the stopped
+/// database's own, is kept. A volume that is already gone only loses its note.
 pub async fn end_unowned(
     engine: &dyn ContainerEngine,
     state: &LocalState,
@@ -60,87 +59,31 @@ pub async fn end_unowned(
             "the typed name is not the volume's name: nothing is removed".into(),
         ));
     }
-    if !list_unowned(engine, state).await?.iter().any(|v| v == name) {
+    let Some((id, _)) = list_unowned(state)?.into_iter().find(|(_, v)| v == name) else {
         return Err(PgError::Refused(
-            "the volume is not an unowned database volume now: nothing is removed".into(),
+            "this is not one of this Agent's unowned database volumes: nothing is removed".into(),
         ));
-    }
-    engine
-        .remove_volume_securely(name)
-        .await
-        .map_err(|error| PgError::Refused(format!("the volume is not removed: {error}")))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use agent_core::local_state::{WorkloadPhase, WorkloadRecord};
-
-    fn record(workload_id: &str) -> WorkloadRecord {
-        WorkloadRecord {
-            chain: None,
-            tenant: None,
-            tenant_network: false,
-            volume_uuid: None,
-            tenant_key: None,
-            gpu_devices: Vec::new(),
-            workload_id: workload_id.to_string(),
-            lease_id: "1".to_string(),
-            image: "example:tag".to_string(),
-            spec_hash: [1; 32],
-            container_id: None,
-            vm_handle: None,
-            runtime: Default::default(),
-            phase: WorkloadPhase::Stopped,
-            egress_mbps: 0,
-            rate_limited: false,
-            lease_end: None,
-            first_lease_end: None,
-            volume_mounts: Vec::new(),
-            security_group_rules: None,
-            security_groups_applied: false,
-            verified_deploy: None,
+    };
+    match engine.volume_is_managed(name).await {
+        Ok(true) => match engine.remove_volume_securely(name).await {
+            Ok(()) | Err(ExecutorError::NotFound(_)) => {}
+            Err(error) => return Err(error.into()),
+        },
+        Ok(false) => {
+            return Err(PgError::Refused(
+                "the volume does not carry the Agent's label: nothing is removed".into(),
+            ))
         }
+        Err(ExecutorError::NotFound(_)) => {}
+        Err(error) => return Err(error.into()),
     }
-
-    #[test]
-    fn a_volume_no_record_names_is_listed_and_an_owned_one_is_not() {
-        let dir = std::env::temp_dir().join(format!("pgdb-vol-{}", uuid::Uuid::new_v4()));
-        let state = LocalState::open(&dir).unwrap();
-        let owned_id = "pgdb-6f1d2c3e-0000-4000-8000-0000000000aa";
-        let free_id = "pgdb-6f1d2c3e-0000-4000-8000-0000000000bb";
-        state.reserve_workload(&record(owned_id), 4).unwrap();
-        let kept = vec![
-            database_volume_name(owned_id),
-            database_volume_name(free_id),
-            "openinfra-volume-other".to_string(),
-        ];
-        assert_eq!(
-            unowned_in(&kept, &state).unwrap(),
-            vec![database_volume_name(free_id)]
-        );
-    }
-
-    #[test]
-    fn a_volume_with_a_retention_entry_is_not_listed() {
-        let dir = std::env::temp_dir().join(format!("pgdb-vol-{}", uuid::Uuid::new_v4()));
-        let state = LocalState::open(&dir).unwrap();
-        let id = "pgdb-6f1d2c3e-0000-4000-8000-0000000000cc";
-        let kept = vec![database_volume_name(id)];
-        assert_eq!(unowned_in(&kept, &state).unwrap(), kept);
-        state
-            .begin_volume_retention(
-                id,
-                &agent_core::local_state::VolumeRetention {
-                    tenant: [7; 32],
-                    volume_name: database_volume_name(id),
-                    retained_until: Some(1),
-                    volume_bytes: 1,
-                    chain_period_secs: 0,
-                    chain_until: None,
-                },
-            )
-            .unwrap();
-        assert!(unowned_in(&kept, &state).unwrap().is_empty());
-    }
+    // The volume is gone, so nothing may claim it later. The note goes last: a run that stops here is run again.
+    let unwritten = |error: LocalStateError| {
+        PgError::Refused(format!(
+            "the volume is gone, but the Agent's state was not updated, run the command again: {error}"
+        ))
+    };
+    state.release_database_groups_of(&id).map_err(unwritten)?;
+    state.forget_container_created(&id).map_err(unwritten)?;
+    state.forget_unowned_database_volume(&id).map_err(unwritten)
 }

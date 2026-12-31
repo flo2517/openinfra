@@ -342,7 +342,7 @@ enum Commands {
     /// Control Plane, and clear a stop (ADR-039 Amendment 1, EA7).
     #[command(subcommand)]
     Attestation(AttestationCommand),
-    /// Database volumes that no record on this Agent names: list them, or end one by its exact name.
+    /// Database volumes this Agent keeps with no owner: list them, or end one by its exact name.
     /// Run while the Agent is stopped. Nothing is removed unless the name is typed again.
     #[command(subcommand)]
     DatabaseVolumes(DatabaseVolumesCommand),
@@ -350,9 +350,9 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum DatabaseVolumesCommand {
-    /// List the database volumes that no record or retention entry names.
+    /// List the database volumes that were kept because nothing names their customer.
     List,
-    /// Ends one unowned database volume securely. `--confirm` must repeat the volume's exact name.
+    /// End one of them: its data is overwritten, then the volume is removed. `--confirm` must repeat the volume's exact name.
     End {
         /// The volume's exact name, as `list` prints it.
         name: String,
@@ -744,39 +744,49 @@ fn spawn_left_offer_withdrawal(config: &AgentConfig, identity: Arc<Ed25519Identi
     });
 }
 
-/// ADR-044 Amendment 7: the pause is recorded first, so that it holds even if
-/// the chain cannot be reached now; a running Agent then withdraws the offer.
-/// DP91: lists or ends the unowned database volumes (agent-pgdb `volumes`). The local state is opened here,
-/// so the Agent must be stopped: a running Agent holds it.
+/// Lists or ends the unowned database volumes (agent-pgdb `volumes`). The Agent must be stopped: a running
+/// Agent holds the local state.
 async fn handle_database_volumes(command: DatabaseVolumesCommand) -> Result<()> {
     let config = load_config()?;
-    let state = LocalState::open(&config.executor.state_path).map_err(|error| {
+    let state_path = &config.executor.state_path;
+    // Opening makes an empty state where there is none, and an empty state names no volume.
+    if !state_path.is_dir() {
+        anyhow::bail!(
+            "there is no Agent state at {}: run this with the Agent's own configuration",
+            state_path.display()
+        );
+    }
+    let state = LocalState::open(state_path).map_err(|error| {
         anyhow::anyhow!("the local state cannot be opened (is the Agent stopped?): {error}")
     })?;
-    let engine = agent_executor::BollardEngine::connect_with_gate(agent_core::gate::Gate::new())
-        .map_err(|error| anyhow::anyhow!("connect to Docker: {error}"))?;
     match command {
         DatabaseVolumesCommand::List => {
-            let names = agent_pgdb::volumes::list_unowned(&engine, &state)
-                .await
-                .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-            if names.is_empty() {
+            let volumes = agent_pgdb::volumes::list_unowned(&state)?;
+            if volumes.is_empty() {
                 println!("No unowned database volume on this Agent.");
             }
-            for name in names {
+            for (_, name) in volumes {
                 println!("{name}");
             }
         }
         DatabaseVolumesCommand::End { name, confirm } => {
-            agent_pgdb::volumes::end_unowned(&engine, &state, &name, &confirm)
-                .await
-                .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            let engine = agent_executor::BollardEngine::connect()
+                .map_err(|error| anyhow::anyhow!("connect to Docker: {error}"))?;
+            if !engine.sees_volume_files(&name).await? {
+                anyhow::bail!(
+                    "the files of {name} cannot be read from here, so they would not be overwritten: \
+                     run this on the Docker host itself, as root"
+                );
+            }
+            agent_pgdb::volumes::end_unowned(&engine, &state, &name, &confirm).await?;
             println!("Ended the unowned database volume {name}.");
         }
     }
     Ok(())
 }
 
+/// ADR-044 Amendment 7: the pause is recorded first, so that it holds even if
+/// the chain cannot be reached now; a running Agent then withdraws the offer.
 async fn handle_pause() -> Result<()> {
     let config = load_config()?;
     let state_path = &config.executor.state_path;
