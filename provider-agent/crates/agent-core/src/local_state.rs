@@ -5448,6 +5448,38 @@ mod retained_volume_capacity_tests {
     }
 
     #[test]
+    fn a_retained_volume_keeps_its_deadline_across_a_restart() {
+        const GIB: i64 = 1024 * 1024 * 1024;
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let volume = VolumeRetention {
+            tenant: [9; 32],
+            volume_name: "vol-kept".to_string(),
+            retained_until: Some(42),
+            volume_bytes: 2 * GIB,
+            chain_period_secs: 0,
+            chain_until: None,
+        };
+        {
+            let state = LocalState::open(directory.path()).expect("open state");
+            state
+                .begin_volume_retention("kept-db", &volume)
+                .expect("retention");
+        }
+        let state = LocalState::open(directory.path()).expect("reopen state");
+        assert_eq!(
+            state.retained_volume_bytes().expect("retained bytes"),
+            2 * GIB,
+            "the volume is still retained after the restart"
+        );
+        let entries = state.volume_retention_entries().expect("entries");
+        let (_, kept) = entries
+            .iter()
+            .find(|(id, _)| id.as_str() == "kept-db")
+            .expect("the retained volume after the restart");
+        assert_eq!(kept.as_ref().expect("decodes").retained_until, Some(42));
+    }
+
+    #[test]
     fn retained_bytes_count_only_volumes_that_reached_a_deadline() {
         const GIB: i64 = 1024 * 1024 * 1024;
         let directory = tempfile::tempdir().expect("temporary directory");

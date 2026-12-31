@@ -297,13 +297,19 @@ impl Group {
 
 /// The sources of one image, one per holder, in the order the fetch tries them. Each holder gets
 /// `image_budget / holders` of time for the whole image.
+/// A holder's share of the image's budget: the budget split evenly and rounded down, so the shares
+/// never add up to more than the budget. No holders is one share of the whole budget.
+fn holder_share(image_budget: Duration, holders: usize) -> Duration {
+    image_budget / holders.max(1) as u32
+}
+
 pub fn holder_sources(
     plans: Vec<HolderPlan>,
     image_budget: Duration,
     timeouts: ReadTimeouts,
     runtime: tokio::runtime::Handle,
 ) -> Vec<SourceRef> {
-    let share = image_budget / plans.len().max(1) as u32;
+    let share = holder_share(image_budget, plans.len());
     let group = Arc::new(Group {
         health: plans
             .iter()
@@ -1406,6 +1412,23 @@ mod tests {
             IMAGE_READ_BUDGET,
         );
         assert!(source.open("sha256:00").unwrap().is_none());
+    }
+
+    #[test]
+    fn the_holders_shares_never_add_up_to_more_than_the_image_budget() {
+        let budget = Duration::from_millis(10_007);
+        for holders in 0..=9 {
+            let share = holder_share(budget, holders);
+            assert!(
+                share * holders.max(1) as u32 <= budget,
+                "{holders} holders: their shares exceed the budget"
+            );
+        }
+        assert_eq!(
+            holder_share(budget, 0),
+            budget,
+            "no holders is one share of the whole budget"
+        );
     }
 
     #[test]
