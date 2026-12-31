@@ -168,3 +168,44 @@ func TestLeaseProviderAtBlock(t *testing.T) {
 		t.Fatalf("short record: found=%v err=%v, want an error", found, err)
 	}
 }
+
+// prunedChain has only the finalized head's state left.
+type prunedChain struct {
+	*fakeAnchorChain
+	record []byte
+}
+
+func (c prunedChain) Storage(_ context.Context, key, blockHash string) ([]byte, bool, error) {
+	if blockHash != c.finalizedHash {
+		return nil, false, &RPCError{Code: 4003, Message: "State already discarded"}
+	}
+	return c.record, key == LeaseStorageKey(7), nil
+}
+
+// An anchor older than the states a node keeps is still checked, from the lease's own start.
+func TestChainAnchorOlderThanTheKeptStates(t *testing.T) {
+	provider := anchorHash(0xaa)
+	for name, c := range map[string]struct {
+		start byte
+		lease uint64
+		want  bool
+	}{
+		"created before the anchor": {start: 4, lease: 7, want: true},
+		"created at the anchor":     {start: 5, lease: 7, want: true},
+		"created after the anchor":  {start: 6, lease: 7},
+		"another lease":             {start: 4, lease: 99},
+	} {
+		chain, canonical5, _, forkAt3, _ := newAnchorFixture()
+		record := make([]byte, tenantcall.LeaseRecordLen)
+		copy(record, provider[:])
+		record[96] = c.start
+		verifier := NewChainAnchorVerifier(prunedChain{chain, record})
+		got, found, err := verifier.LeaseProviderAtBlock(c.lease, canonical5)
+		if err != nil || found != c.want || (found && got != provider) {
+			t.Errorf("%s: LeaseProviderAtBlock = %x, %v, %v; want found=%v", name, got, found, err, c.want)
+		}
+		if _, found, err := verifier.LeaseProviderAtBlock(c.lease, forkAt3); err != nil || found {
+			t.Errorf("%s: a fork's block: found=%v err=%v, want not found", name, found, err)
+		}
+	}
+}

@@ -3,6 +3,7 @@ package blockchainbridge
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -91,10 +92,34 @@ func (v *ChainAnchorVerifier) leaseAtBlock(leaseID uint64, blockHash [32]byte) (
 		return nil, false, nil
 	}
 	value, exists, err := v.chain.Storage(ctx, LeaseStorageKey(leaseID), hash)
+	var refused *RPCError
+	if errors.As(err, &refused) {
+		// The node answered but can't read that block's state: a node that prunes keeps only its last
+		// blocks' states. The chain never removes a lease and never changes its provider or its start,
+		// so the finalized record of a lease that had started to exist by that height answers the same.
+		return v.leaseSinceBlock(ctx, leaseID, height, finalizedHash)
+	}
 	if err != nil {
 		return nil, false, fmt.Errorf("read lease at anchor block: %w", err)
 	}
 	return value, exists && len(value) > 0, nil
+}
+
+// leaseSinceBlock reads the lease at the finalized head and accepts it only if it was created at or
+// before height.
+func (v *ChainAnchorVerifier) leaseSinceBlock(ctx context.Context, leaseID, height uint64, finalizedHash string) ([]byte, bool, error) {
+	value, exists, err := v.chain.Storage(ctx, LeaseStorageKey(leaseID), finalizedHash)
+	if err != nil {
+		return nil, false, fmt.Errorf("read lease at the finalized head: %w", err)
+	}
+	if !exists || len(value) == 0 {
+		return nil, false, nil
+	}
+	lease, err := tenantcall.DecodeLease(value)
+	if err != nil {
+		return nil, false, fmt.Errorf("decode lease at the finalized head: %w", err)
+	}
+	return value, uint64(lease.Start) <= height, nil
 }
 
 func parseHeight(number string) (uint64, error) {
