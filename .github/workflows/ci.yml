@@ -486,6 +486,39 @@ jobs:
             cargo test --locked -p agent-executor --lib \
             docker_integration_an_order_without_a_declared_limit_gets_the_default -- --nocapture | tee limit.log
           grep -q '^limit: ' limit.log
+      - name: Real-Docker security tests, which are ignored by a normal run
+        if: steps.guard.outputs.run == 'true'
+        working-directory: provider-agent
+        # The eight tests are #[ignore]d so a normal run shows them as ignored. Here they run with their images named;
+        # a missing image fails them. Built as this user, run as root: nft and tc need it.
+        run: |
+          set -euo pipefail
+          nginx=nginxinc/nginx-unprivileged:1.27-alpine
+          busybox=busybox:1.36
+          docker pull -q "$nginx"
+          docker pull -q "$busybox"
+          digest() { docker image inspect --format '{{index .RepoDigests 0}}' "$1"; }
+          export OPENINFRA_TEST_DOCKER_IMAGE="$(digest "$nginx")"
+          export OPENINFRA_TEST_QUOTA_IMAGE="$OPENINFRA_TEST_DOCKER_IMAGE"
+          export OPENINFRA_TEST_SERVER_IMAGE="$OPENINFRA_TEST_DOCKER_IMAGE"
+          export OPENINFRA_TEST_ISOLATION_PROBE_IMAGE="$(digest "$busybox")"
+          export OPENINFRA_TEST_DOCKER_NETWORK_TOOLS_IMAGE="$(digest "$busybox")"
+          # The runner's Docker has no XFS pquota, so it cannot enforce a disk quota.
+          export OPENINFRA_TEST_DISK_QUOTA=unenforced
+          cargo build --locked -p agent-cli
+          sudo ./target/debug/agent-cli network-policy apply
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' \
+            cargo test --locked -p agent-executor --lib -- --ignored \
+            docker_integration_measures_a_running_workload \
+            docker_integration_applies_mandatory_controls \
+            docker_integration_isolates_workload_containers_from_each_other \
+            docker_integration_veth_resolution_survives_the_isolated_network \
+            docker_integration_the_disk_probe_matches_the_host \
+            docker_integration_a_deployed_workload_cannot_write_past_its_quota \
+            docker_integration_only_a_tenants_own_workloads_reach_each_other \
+            docker_integration_the_probe_passes_only_with_the_policy \
+            --nocapture | tee security-real.log
+          grep -q 'test result: ok. 8 passed' security-real.log
       - name: Measure the egress limit of a workload in a network namespace (ADR-025)
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent

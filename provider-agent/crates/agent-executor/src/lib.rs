@@ -9584,6 +9584,13 @@ fn passwd_ids(archive: &[u8], user: &str) -> Result<Option<(u32, u32)>, String> 
 
 #[cfg(test)]
 mod tests {
+
+    /// The value of a variable that a real-Docker test needs. A missing one fails the test: a run that
+    /// names no image must not pass.
+    fn docker_env(name: &str) -> String {
+        std::env::var(name)
+            .unwrap_or_else(|_| panic!("{name} must name the image for this real-Docker test"))
+    }
     /// The provider's default outgoing limit must be set, or the Agent refuses to start with it. A
     /// provider whose maximum is below the default starts, and its maximum is the limit.
     #[test]
@@ -22409,11 +22416,9 @@ mod tests {
     /// From a container on the host's real Docker, whatever its version, to the
     /// usage a statement charges for.
     #[tokio::test]
+    #[ignore = "real Docker: CI's real-Docker step runs it with its images named"]
     async fn docker_integration_measures_a_running_workload() {
-        let image = match std::env::var("OPENINFRA_TEST_DOCKER_IMAGE") {
-            Ok(image) => image,
-            Err(_) => return,
-        };
+        let image = docker_env("OPENINFRA_TEST_DOCKER_IMAGE");
         let engine = BollardEngine::connect().expect("connect Docker");
         engine.report_version().await;
         let docker = engine.docker.clone();
@@ -22530,11 +22535,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "real Docker: CI's real-Docker step runs it with its images named"]
     async fn docker_integration_applies_mandatory_controls() {
-        let image = match std::env::var("OPENINFRA_TEST_DOCKER_IMAGE") {
-            Ok(image) => image,
-            Err(_) => return,
-        };
+        let image = docker_env("OPENINFRA_TEST_DOCKER_IMAGE");
         let directory = tempfile::tempdir().expect("directory");
         let settings = ExecutorSettings {
             max_workloads: 1,
@@ -22642,11 +22645,9 @@ mod tests {
     ///     ICC-disabled network `BollardEngine::create` now uses for
     ///     every workload.
     #[tokio::test]
+    #[ignore = "real Docker: CI's real-Docker step runs it with its images named"]
     async fn docker_integration_isolates_workload_containers_from_each_other() {
-        let image = match std::env::var("OPENINFRA_TEST_DOCKER_NETWORK_TOOLS_IMAGE") {
-            Ok(image) => image,
-            Err(_) => return,
-        };
+        let image = docker_env("OPENINFRA_TEST_DOCKER_NETWORK_TOOLS_IMAGE");
         let docker = Docker::connect_with_local_defaults().expect("Docker client");
         BollardEngine::ensure_workload_network(&docker)
             .await
@@ -22834,11 +22835,9 @@ mod tests {
     /// way `resolve_veth_name` does -- the exact algorithm, a
     /// permission-compatible source for its input.
     #[tokio::test]
+    #[ignore = "real Docker: CI's real-Docker step runs it with its images named"]
     async fn docker_integration_veth_resolution_survives_the_isolated_network() {
-        let image = match std::env::var("OPENINFRA_TEST_DOCKER_IMAGE") {
-            Ok(image) => image,
-            Err(_) => return,
-        };
+        let image = docker_env("OPENINFRA_TEST_DOCKER_IMAGE");
         let directory = tempfile::tempdir().expect("directory");
         let settings = ExecutorSettings {
             max_workloads: 1,
@@ -23002,13 +23001,10 @@ mod tests {
     /// Docker daemon, the probe image variable below, and
     /// `OPENINFRA_TEST_DISK_QUOTA` set to `enforced` or `unenforced`.
     #[tokio::test]
+    #[ignore = "real Docker: CI's real-Docker step runs it with its images named"]
     async fn docker_integration_the_disk_probe_matches_the_host() {
-        let (Ok(image), Ok(expected)) = (
-            std::env::var("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE"),
-            std::env::var("OPENINFRA_TEST_DISK_QUOTA"),
-        ) else {
-            return;
-        };
+        let image = docker_env("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE");
+        let expected = docker_env("OPENINFRA_TEST_DISK_QUOTA");
         let engine = BollardEngine::connect()
             .expect("connect Docker")
             .with_probe_image(image);
@@ -23024,13 +23020,10 @@ mod tests {
     /// and `dd`, a command that keeps running and `VOLUME /cache`. Needs the
     /// network policy loaded and the probe image variable below.
     #[tokio::test]
+    #[ignore = "real Docker: CI's real-Docker step runs it with its images named"]
     async fn docker_integration_a_deployed_workload_cannot_write_past_its_quota() {
-        let (Ok(image), Ok(probe_image)) = (
-            std::env::var("OPENINFRA_TEST_QUOTA_IMAGE"),
-            std::env::var("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE"),
-        ) else {
-            return;
-        };
+        let image = docker_env("OPENINFRA_TEST_QUOTA_IMAGE");
+        let probe_image = docker_env("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE");
         let directory = tempfile::tempdir().expect("directory");
         let settings = ExecutorSettings {
             max_workloads: 1,
@@ -23210,13 +23203,10 @@ mod tests {
     /// and the probe image variable below. Two tenants with two workloads
     /// each, and one workload with no verified tenant.
     #[tokio::test]
+    #[ignore = "real Docker: CI's real-Docker step runs it with its images named"]
     async fn docker_integration_only_a_tenants_own_workloads_reach_each_other() {
-        let (Ok(image), Ok(probe_image)) = (
-            std::env::var("OPENINFRA_TEST_SERVER_IMAGE"),
-            std::env::var("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE"),
-        ) else {
-            return;
-        };
+        let image = docker_env("OPENINFRA_TEST_SERVER_IMAGE");
+        let probe_image = docker_env("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE");
         let directory = tempfile::tempdir().expect("directory");
         let settings = ExecutorSettings {
             max_workloads: 8,
@@ -23326,10 +23316,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "real Docker: CI's real-Docker step runs it with its images named"]
     async fn docker_integration_the_probe_passes_only_with_the_policy() {
-        let Ok(image) = std::env::var("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE") else {
-            return;
-        };
+        let image = docker_env("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE");
         let engine = BollardEngine::connect()
             .expect("connect Docker")
             .with_probe_image(image);
