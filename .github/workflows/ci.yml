@@ -466,7 +466,7 @@ jobs:
             cargo test --locked -p agent-executor --lib \
             docker_integration_security_groups -- --nocapture | tee groups.log
           grep -q '^enforced: ' groups.log
-      - name: Outgoing limit of a workload with none declared, in a network namespace (SG196)
+      - name: Outgoing limit of a workload with none declared, in a network namespace
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent
         env:

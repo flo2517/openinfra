@@ -16657,7 +16657,7 @@ mod tests {
         executor.stop(&request.workload_id).await.expect("stop");
     }
 
-    /// SG196 against a real daemon and kernel: an order that declares no outgoing limit gets the provider's
+    /// Against a real daemon and kernel: an order that declares no outgoing limit gets the provider's
     /// default on its interface, and a declared one keeps its own rate. Runs in CI as root, with
     /// OPENINFRA_TEST_DOCKER_IMAGE; without that variable it returns, and CI then fails on the missing `limit:` line.
     #[tokio::test]
