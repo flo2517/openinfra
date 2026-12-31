@@ -528,6 +528,10 @@ func (g *Gateway) get(w http.ResponseWriter, r *http.Request, bucket, key string
 			return
 		}
 		if etag(current) != etag(object) {
+			if r.Header.Get("If-Match") != "" {
+				errPreconditionFailed.write(w, r)
+				return
+			}
 			g.fail(w, r, tenantobjects.ErrObjectChanged)
 			return
 		}
