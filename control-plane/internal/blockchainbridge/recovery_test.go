@@ -28,6 +28,7 @@ type stalledNode struct {
 	pendingNonces   int // calls to system_accountNextIndex
 	included        uint64
 	syncing         bool
+	finalizes       bool // finality follows the best block after the submission
 	// replaceOnce reorganises the block holding the call away once blocks stand
 	// on it, and includes the call again one block later.
 	replaceOnce bool
@@ -74,6 +75,9 @@ func (n *stalledNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "chain_getBlockHash":
 		answer["result"] = hashAt(uint64(request.Params[0].(float64)))
 	case "chain_getFinalizedHead":
+		if n.finalizes && n.included != 0 {
+			n.finalized = n.best
+		}
 		answer["result"] = blockHashHex(n.finalized)
 	case "chain_getHeader":
 		at := n.best
@@ -200,6 +204,24 @@ func TestWithoutTheFlagAStallIsNamed(t *testing.T) {
 		_, err := pause(t, node, false)
 		if !errors.Is(err, ErrFinalityStalled) {
 			t.Fatalf("error = %v, want ErrFinalityStalled", err)
+		}
+	}
+}
+
+func TestAFundingIsReportedOnlyFromAFinalizedBlock(t *testing.T) {
+	for _, finalizes := range []bool{true, false} {
+		node := &stalledNode{finalized: 199, best: 200, finalizes: finalizes}
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		block, err := stalledRegistrar(t, node).FundAccountFinalized(ctx, [32]byte{2}, 2000)
+		cancel()
+		if finalizes && (err != nil || block != 201) {
+			t.Fatalf("block = %d, %v, want block 201", block, err)
+		}
+		if !finalizes && err == nil {
+			t.Fatal("a transfer that no finalized block holds was reported as done")
+		}
+		if len(node.extrinsics) != 1 {
+			t.Fatalf("%d transfers were submitted, want 1", len(node.extrinsics))
 		}
 	}
 }

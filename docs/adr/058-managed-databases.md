@@ -459,7 +459,7 @@ Scope: the Stage 1 database only: one member, PostgreSQL 18, hybrid TLS group on
 ### 2. Image and TLS
 - PostgreSQL 18 by digest, one member. PostgreSQL 16 is not used: its build has no `ssl_groups` setting and its OpenSSL has no ML-KEM, so it cannot offer the hybrid group.
 - Group: `ssl_groups = 'X25519MLKEM768'` only. Plain X25519 is not listed, so a client cannot fall back to it. Clients need OpenSSL 3.5 or newer.
-- Certificate: ECDSA P-256 signed with SHA-256. An Ed25519 certificate broke SCRAM channel binding on the client side ("could not find digest for NID UNDEF").
+- Certificate: Ed25519, self-signed by the tenant (Amendment 6, "Corrections"). NIST P-256 is prohibited by ADR-048. Channel binding is disabled on the tenant's connections, because a libpq client fails on it with an Ed25519 certificate (Amendment 6, point 3).
 - Check: `tests/e2e/checks/pg18-hybrid-check-v2.sh`. One run on a PostgreSQL 18 server passed on 2026-12-22: a hybrid connection with TLS 1.3 and channel binding required succeeded, and a plain-X25519 client was refused. The script prints the image digest it tested; suite 93 records it.
 
 ### 3. Reachability
@@ -467,7 +467,7 @@ Scope: the Stage 1 database only: one member, PostgreSQL 18, hybrid TLS group on
 - No port is published to the host. The Agent reports the database as "private, same provider network only".
 
 ### 4. Server key (option A)
-- The tenant generates the server key (ECDSA P-256) and puts its public key in the signed definition. The hash of the definition is on chain.
+- The tenant generates the server key (Ed25519, Amendment 6, "Corrections") and puts its public key in the signed definition. The hash of the definition is on chain.
 - The key reaches the member as a secret file through the sealed envelope (read-only, memory-backed, ADR-051), never in the environment.
 - On failover, the new member receives the same key, so client trust does not change.
 - Cost: the tenant keeps the key. Losing it means reissuing it and re-pinning clients.

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -97,5 +98,31 @@ func TestTheIntakeIsReachedOnlyOverLoopbackHTTPOrHTTPS(t *testing.T) {
 	status, _, err := postIngress(srv.URL, []byte("{}"))
 	if err != nil || status != http.StatusAccepted {
 		t.Fatalf("status %d err %v", status, err)
+	}
+}
+
+func TestIngressShowChecksADeclarationFileOfflineAndPrintsIt(t *testing.T) {
+	d, path := signedDeclaration(t)
+	stdout, _, err := capture(t, func() error { return runIngress([]string{"show", "--file", path}) })
+	if err != nil {
+		t.Fatalf("show refused a declaration that verifies: %v", err)
+	}
+	for _, want := range []string{"label:    " + d.Label, fmt.Sprintf("lease:    %d", d.Lease)} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("show did not print %q: %q", want, stdout)
+		}
+	}
+}
+
+func TestIngressShowRefusesAChangedDeclarationFile(t *testing.T) {
+	_, path := signedDeclaration(t)
+	raw, _ := os.ReadFile(path)
+	changed := strings.Replace(string(raw), `"port": 8080`, `"port": 9090`, 1)
+	if err := os.WriteFile(path, []byte(changed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := capture(t, func() error { return runIngress([]string{"show", "--file", path}) })
+	if err == nil || !strings.Contains(err.Error(), "does not verify") {
+		t.Fatalf("show accepted a changed declaration: %v", err)
 	}
 }

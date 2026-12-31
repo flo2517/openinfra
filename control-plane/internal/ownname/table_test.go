@@ -307,3 +307,23 @@ func TestReplaceRefusedByLimitChangesNothing(t *testing.T) {
 		t.Fatal("a refused replace changed the holder")
 	}
 }
+
+// At the limit, a lease may still replace its own record, but not add one.
+func TestALeaseReplacesItsRecordAtTheLimit(t *testing.T) {
+	f := newFixture(10, 10)
+	const name = "a.example.com"
+	for lease := uint64(1); lease <= MaxRecordsPerName; lease++ {
+		if err := f.t.Open(name, Entry{Tenant: "t", Lease: lease, Declaration: string(rune('a' + lease))}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.t.Open(name, Entry{Tenant: "t", Lease: MaxRecordsPerName + 1, Declaration: "more"}); !errors.Is(err, ErrRecordLimit) {
+		t.Fatalf("a fifth record: %v", err)
+	}
+	if err := f.t.Open(name, Entry{Tenant: "t", Lease: 1, Declaration: "renewed"}); err != nil {
+		t.Fatalf("a lease could not replace its own record: %v", err)
+	}
+	if err := f.t.Open(name, Entry{Tenant: "t", Lease: MaxRecordsPerName + 1, Declaration: "more"}); !errors.Is(err, ErrRecordLimit) {
+		t.Fatalf("after the replacement: %v", err)
+	}
+}

@@ -154,6 +154,15 @@ issue #171 asks this ADR to decide explicitly, not assume:
   a Cinder volume meaningfully different from a Docker `--rm`-style ephemeral mount, and is the actual
   product value of implementing Cinder at all (a database's data surviving a workload restart/upgrade
   is the canonical Cinder use case this ADR exists to satisfy).
+- **Owner of a new volume** (amendment, 31 Dec 2026): a volume the Agent creates is empty and
+  belongs to root until the Agent gives it to the image's own user, before any container receives it: the
+  image's configured user (numeric, or a name read from its `/etc/passwd`) sets the owner, a root or out-of-range
+  id changes nothing, and an unreadable name leaves the volume to root with a message. A volume that already
+  exists (kept, or restored from a snapshot) is never changed. A crash between creation and the owner change
+  is resumed by the next deploy while no container has the volume. The owner is set by a short helper
+  container (CAP_CHOWN only, no network, read-only root), not by the Agent itself. When the image already
+  holds the mount folder, Docker copies that folder's content, owner and mode into the empty volume, as it
+  always did: the image's own folder then decides, also when it belongs to root.
 - **Delete**: only permitted from `available` state (an `in-use` volume must be detached first —
   Cinder's own real behavior, not an OpenInfra invention) and triggers secure deletion (§6) before the
   `cinder_volumes` row itself is removed (soft-deleted with a `deleted_at` timestamp for audit,

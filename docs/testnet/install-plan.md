@@ -126,13 +126,13 @@ Rules:
 
    - `/home/openinfra/scripts-main`: only the known-key check
      (`scripts/check-no-known-keys.py`) and the files of `deployments/testnet/vm/`, which the
-     image's commit does not have or has in an older version. They come from `<SCRIPTS_COMMIT>`, a
+     image's commit does not have or has in an older version. They come from `9726a3b80f201bfd7a855a43bebbb2b2134cb635`, a
      commit of `main` whose wipe also removes the Agent's folder. The operator writes that hash
      here. Until then, neither the wipe nor the check runs.
 
      ```bash
      git clone https://github.com/flo2517/openinfra /home/openinfra/scripts-main
-     git -C /home/openinfra/scripts-main checkout --detach <SCRIPTS_COMMIT>
+     git -C /home/openinfra/scripts-main checkout --detach 9726a3b80f201bfd7a855a43bebbb2b2134cb635
      cd /home/openinfra/scripts-main/deployments/testnet
      test -f scripts/check-no-known-keys.py && grep -q '^main "\$@"$' vm/rehearsal-wipe.sh && echo 'right scripts'
      ```
@@ -175,11 +175,11 @@ Rules:
    keys as constants, which gives nobody any right, and zeros are ordinary empty fields there.
 3. Create `.env` from `.env.example` (mode 0600), fill in the passwords and
    `OPENINFRA_TESTNET_BOOTNODE=/dns4/bootnode/tcp/30333/ws/p2p/<peer id>`, then start the chain:
-   `docker compose -f docker-compose.yml up -d --no-build --wait`. Go on only when the boot node
+   `docker compose -f docker-compose.yml up -d --no-build --scale faucet=0 --wait`. Go on only when the boot node
    counts its three peers (`system_health`) and the finalized head moves
    (`chain_getFinalizedHead`, twice, a minute apart).
 4. Start the Control Plane layer:
-   `docker compose -f docker-compose.yml -f control-plane.yml up -d --no-build --wait`.
+   `docker compose -f docker-compose.yml -f control-plane.yml up -d --no-build --scale faucet=0 --wait`.
    PostgreSQL, Redis and IPFS are on the `data` network only, and the Control Plane is
    the only container that joins it.
 5. Check: the two commands of section 1, point 4; `docker network inspect` shows
@@ -338,14 +338,15 @@ and the data services in Docker. Findings, in the order a new operator meets the
    client starts but never gets a finalized head. Found and fixed in the rehearsal.
    `export-spec.sh` refuses a list that is not WebSocket.
 4b. **The provider's account must be funded** before its registration, with
-   `controlplane-admin fund-account <account-hex> <amount>` (this binary is built from the
-   image's commit: `fund-account` and `set-escrow-pause` are in `controlplane-admin`, not in
-   the node image, and they take no `--expect-genesis` flag until a later commit adds it; when
-   it does, the plan adds the flag with that build). Every binary built from the repository for
-   the installation (`controlplane-admin`, the Agent, `tenantctl`) comes from the image's commit,
-   `f69b109a4c3ed6283a5cd1c606a792e9d40bdbba`, never from the current `main`. Check it before
-   using any of them: `git -C <source tree> rev-parse HEAD` must print that hash, and
-   `git -C <source tree> status --porcelain` must print nothing.) The Agent's account is the public
+   `controlplane-admin fund-account <account-hex> <amount>`, run with a build that does not have the
+   `--expect-genesis` flag (every build from the installation image's commit, `f69b109a4c3ed6283a5cd1c606a792e9d40bdbba`),
+   which funds without naming the chain. A build that has the flag, from a later commit named in the release
+   notes, takes `fund-account <account-hex> <amount> --expect-genesis <0x hex>` and refuses to sign for any other
+   chain. Check the build before you run it: `controlplane-admin fund-account 2>&1 | grep -q -- --expect-genesis`
+   succeeds only on a build that has the flag, and then pass it. Every binary built from the repository for
+   the installation (`controlplane-admin`, the Agent, `tenantctl`) comes from the image's commit, never from the
+   current `main`. Check it before using any of them: `git -C <source tree> rev-parse HEAD` must print that hash,
+   and `git -C <source tree> status --porcelain` must print nothing. The Agent's account is the public
    half of its `identity.key`. That file is the private seed: never copy or print it.
 4c. **A provider is verified by the validators** before its join completes (a governance
    proposal, two thirds of the active validators, then a delay). The governance members must
@@ -401,7 +402,8 @@ the members can reach two thirds and that a proposal executes.
 **Funding the first provider on the real network.** The genesis allocation funds the founding
 accounts (the faucet and the bridge are in `allocation.txt`). Add one more there, used only
 to fund other accounts, with its key off the VM. The first provider's account is funded from it
-with `controlplane-admin fund-account <account-hex> <amount>`. Do not use the bridge's or the
+with `controlplane-admin fund-account <account-hex> <amount>` on the installation image's build, which has no
+`--expect-genesis` flag; on a build that has it (see step 4b), pass `--expect-genesis <0x hex>` as well. Do not use the bridge's or the
 faucet's key: a running service signs with it, and the two would take each other's place in
 the queue. The first provider gets its bond (1,000 units) plus 1,000 units for fees,
 so 2,000 in all: at about 41 units to join and about 19 per order, the fees cover some 50 orders before income.

@@ -86,40 +86,9 @@ func run() error {
 	}
 	defer func() { _ = closeConnection() }()
 
-	stream, err := client.SubscribeEvents(callCtx, &controlplanev1.SubscribeEventsRequest{
-		SubjectType: subjectType, SubjectId: []byte(subjectID), SinceSequence: 0,
-	})
+	entries, err := readHistory(callCtx, client, subjectType, subjectID)
 	if err != nil {
-		return fmt.Errorf("subscribe: %w", err)
-	}
-
-	var entries []eventlog.Entry
-	for {
-		response, err := stream.Recv()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return fmt.Errorf("receive event: %w", err)
-		}
-		entry, err := entryFromEnvelope(response.GetEvent())
-		if err != nil {
-			return fmt.Errorf("decode event on the wire: %w", err)
-		}
-		// Confront what the server sent with what this witness
-		// recomputes from the entry's own fields: the hex event_id
-		// envelope field must equal the canonical recomputation, and
-		// the envelope's subject must be the subject actually
-		// requested -- a buggy or hostile Control Plane must not be
-		// able to slip another subject's events into this replay.
-		if hex.EncodeToString(entry.EventID[:]) != response.GetEvent().GetEventId() {
-			return fmt.Errorf("REJECTED at sequence %d: envelope event_id does not match the recomputed canonical event_id", entry.Sequence)
-		}
-		if string(entry.SubjectType) != subjectType || string(entry.SubjectID) != subjectID {
-			return fmt.Errorf("REJECTED at sequence %d: envelope subject %q/%q does not match the requested subject %q/%q",
-				entry.Sequence, entry.SubjectType, entry.SubjectID, subjectType, subjectID)
-		}
-		entries = append(entries, entry)
+		return err
 	}
 
 	if len(entries) == 0 {
@@ -176,6 +145,71 @@ func run() error {
 	fmt.Printf("eventwitness: head event_id=%x sequence=%d\n", entries[len(entries)-1].EventID, entries[len(entries)-1].Sequence)
 	reportCompositeCoverage(entries, checked)
 	return nil
+}
+
+// readHistory reads one subject's whole history. One call answers a bounded
+// number of events, so it asks again after the last one until none is left:
+// a verdict about the first part only would read as one about the whole.
+func readHistory(ctx context.Context, client controlplanev1.ControlPlaneServiceClient, subjectType, subjectID string) ([]eventlog.Entry, error) {
+	var entries []eventlog.Entry
+	for {
+		since := uint64(0)
+		if len(entries) > 0 {
+			since = entries[len(entries)-1].Sequence
+		}
+		more, err := readEvents(ctx, client, subjectType, subjectID, since)
+		if err != nil {
+			return nil, err
+		}
+		if len(more) == 0 {
+			return entries, nil
+		}
+		entries = append(entries, more...)
+	}
+}
+
+// readEvents reads the events one call answers after since.
+func readEvents(ctx context.Context, client controlplanev1.ControlPlaneServiceClient, subjectType, subjectID string, since uint64) ([]eventlog.Entry, error) {
+	stream, err := client.SubscribeEvents(ctx, &controlplanev1.SubscribeEventsRequest{
+		SubjectType: subjectType, SubjectId: []byte(subjectID), SinceSequence: since,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("subscribe: %w", err)
+	}
+	var entries []eventlog.Entry
+	last := since
+	for {
+		response, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			return entries, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("receive event: %w", err)
+		}
+		entry, err := entryFromEnvelope(response.GetEvent())
+		if err != nil {
+			return nil, fmt.Errorf("decode event on the wire: %w", err)
+		}
+		// Confront what the server sent with what this witness
+		// recomputes from the entry's own fields: the hex event_id
+		// envelope field must equal the canonical recomputation, and
+		// the envelope's subject must be the subject actually
+		// requested -- a buggy or hostile Control Plane must not be
+		// able to slip another subject's events into this replay.
+		if hex.EncodeToString(entry.EventID[:]) != response.GetEvent().GetEventId() {
+			return nil, fmt.Errorf("REJECTED at sequence %d: envelope event_id does not match the recomputed canonical event_id", entry.Sequence)
+		}
+		if string(entry.SubjectType) != subjectType || string(entry.SubjectID) != subjectID {
+			return nil, fmt.Errorf("REJECTED at sequence %d: envelope subject %q/%q does not match the requested subject %q/%q",
+				entry.Sequence, entry.SubjectType, entry.SubjectID, subjectType, subjectID)
+		}
+		// Each event comes after the last one, so the reading always moves on.
+		if entry.Sequence <= last {
+			return nil, fmt.Errorf("REJECTED at sequence %d: it does not come after sequence %d", entry.Sequence, last)
+		}
+		last = entry.Sequence
+		entries = append(entries, entry)
+	}
 }
 
 // trustedSignersFromEnv reads EVENTWITNESS_TRUSTED_SIGNERS, the comma-separated hex Ed25519 keys

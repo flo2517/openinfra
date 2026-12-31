@@ -144,3 +144,23 @@ func resolveGenesis(node [32]byte, walletPath, attribute string, accept bool) ([
 	}
 	return want, fmt.Sprintf("pinned %s to chain genesis %x (later runs refuse a different one)", walletPath, want), nil
 }
+
+// checkGenesis refuses a node of another network for a workload that already
+// exists. The genesis the configuration names decides; without one, the wallet's
+// pin does. It never writes the pin. known is false when neither names a network,
+// as for a state read on a machine that never held the wallet's pin.
+func checkGenesis(node [32]byte, walletPath, attribute string) (known bool, err error) {
+	want, known, err := namedGenesis(attribute)
+	if err != nil {
+		return false, err
+	}
+	if !known {
+		if want, known, err = readPin(walletPath); err != nil || !known {
+			return false, err
+		}
+	}
+	if node != want {
+		return true, fmt.Errorf("the node reports genesis %x, but this workload's network is %x: its lease can be neither read nor stopped there (check the chain address, or name the network with %s)", node, want, GenesisEnv)
+	}
+	return true, nil
+}

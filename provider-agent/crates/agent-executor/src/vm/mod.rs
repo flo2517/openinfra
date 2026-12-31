@@ -1279,8 +1279,13 @@ impl VmExecutor {
             }
         }
 
+        // A VM that was there before this deploy may have run: its disk holds the customer's data.
+        let was_there = record.vm_handle.is_some();
         let handle = match record.vm_handle.clone() {
-            Some(handle) => handle,
+            Some(handle) => {
+                self.confined_again(&record.workload_id)?;
+                handle
+            }
             None => {
                 let spec = VmSpec {
                     name: format!("openinfra-{}", request.workload_id),
@@ -1327,6 +1332,11 @@ impl VmExecutor {
             self.state.store_workload(&record)?;
         }
         if let Err(error) = self.engine.start(&handle).await {
+            if was_there {
+                record.phase = self.down_after_failed_start(&handle).await;
+                self.state.store_workload(&record)?;
+                return Err(error);
+            }
             // with cloud-hypervisor the VM boots as its VMM starts, so a start that failed to
             // answer may still have a running VM. Remove it now if we can; the handle stays on the
             // record, so a later stop or retire removes it if we cannot.
@@ -1362,6 +1372,48 @@ impl VmExecutor {
         self.state.store_workload(&record)?;
         info!(workload_id = %record.workload_id, %handle, "Cloud Hypervisor confirmed VM running");
         Ok(handle)
+    }
+
+    /// A VM shut down because its isolation was missing is started again only once the rules are
+    /// back. Nothing is changed or removed when they are not: the deploy is refused.
+    fn confined_again(&self, workload_id: &str) -> Result<(), ExecutorError> {
+        let Some(watch) = self.isolation.as_ref() else {
+            return Ok(());
+        };
+        if let firewall::IsolationState::Missing(reason)
+        | firewall::IsolationState::NoAnswer(reason) =
+            firewall::isolation_state(watch.runner.as_ref(), watch.ids)
+        {
+            return Err(ExecutorError::Engine(format!(
+                "the VM is not started again without its isolation: {reason}"
+            )));
+        }
+        self.reload_guard_of(watch, &self.settings.vm_sockets_dir, workload_id, true)
+            .map(|_| ())
+            .map_err(|reason| {
+                ExecutorError::Engine(format!(
+                    "the VM is not started again without its guard: {reason}"
+                ))
+            })
+    }
+
+    /// The phase of a VM that was there before, after a start that failed: its disk stays until the
+    /// lease ends. It is Failed once it is seen or put down, and Lost while it may still run.
+    async fn down_after_failed_start(&self, handle: &str) -> WorkloadPhase {
+        if matches!(self.engine.inspect(handle).await, Ok(seen) if !seen.running) {
+            return WorkloadPhase::Failed;
+        }
+        let Err(error) = self.shut_down(handle).await else {
+            return WorkloadPhase::Failed;
+        };
+        warn!(%handle, %error, "a VM whose start failed did not shut down; its VMM is killed and its disk kept");
+        match self.engine.kill(handle).await {
+            Ok(()) => WorkloadPhase::Failed,
+            Err(error) => {
+                warn!(%handle, %error, "the VMM could not be killed; the VM may still run");
+                WorkloadPhase::Lost
+            }
+        }
     }
 
     pub async fn stop(&self, workload_id: &str) -> Result<(), ExecutorError> {
@@ -3030,6 +3082,9 @@ mod tests {
         fail_stop: std::sync::atomic::AtomicBool,
         // set to make kill() fail.
         fail_kill: std::sync::atomic::AtomicBool,
+        // set to make start() fail: the VM stays down, or runs although start() failed.
+        fail_start: std::sync::atomic::AtomicBool,
+        runs_after_a_failed_start: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait]
@@ -3057,17 +3112,24 @@ mod tests {
         }
 
         async fn start(&self, handle: &str) -> Result<(), ExecutorError> {
+            use std::sync::atomic::Ordering::SeqCst;
             self.started
                 .lock()
                 .expect("started lock")
                 .push(handle.to_string());
-            self.observations.lock().expect("observations lock").insert(
-                handle.to_string(),
-                VmObservation {
-                    running: true,
-                    status: "running".to_string(),
-                },
-            );
+            let failed = self.fail_start.load(SeqCst);
+            if !failed || self.runs_after_a_failed_start.load(SeqCst) {
+                self.observations.lock().expect("observations lock").insert(
+                    handle.to_string(),
+                    VmObservation {
+                        running: true,
+                        status: "running".to_string(),
+                    },
+                );
+            }
+            if failed {
+                return Err(ExecutorError::Engine("vm.boot timed out".to_string()));
+            }
             Ok(())
         }
 
@@ -4149,6 +4211,115 @@ mod tests {
             phase_of(&vm_executor, &request.workload_id),
             WorkloadPhase::Stopped
         );
+    }
+
+    /// A VM that ran, was shut down with its disk kept, and is deployed again while starts fail.
+    async fn redeployed_with_a_failing_start(
+        runs_although_it_failed: bool,
+        fail_stop: bool,
+        fail_kill: bool,
+    ) -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Arc<FakeVmEngine>,
+        VmExecutor,
+        String,
+        VmDeployRequest,
+    ) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (directory, cache, engine, vm_executor, handle, request) = running_vm().await;
+        vm_executor
+            .stop_keeping_volumes(&request.workload_id)
+            .await
+            .expect("shut down, disk kept");
+        engine.fail_start.store(true, SeqCst);
+        engine
+            .runs_after_a_failed_start
+            .store(runs_although_it_failed, SeqCst);
+        engine.fail_stop.store(fail_stop, SeqCst);
+        engine.fail_kill.store(fail_kill, SeqCst);
+        assert!(vm_executor.deploy(request.clone()).await.is_err());
+        (directory, cache, engine, vm_executor, handle, request)
+    }
+
+    #[tokio::test]
+    async fn a_repeated_deploy_whose_start_fails_keeps_the_disk_and_can_start_later() {
+        let (_d, _c, engine, vm_executor, handle, request) =
+            redeployed_with_a_failing_start(false, false, false).await;
+        assert!(engine.removed.lock().expect("removed").is_empty());
+        let record = vm_executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        assert_eq!(record.vm_handle.as_deref(), Some(handle.as_str()));
+        assert_eq!(record.phase, WorkloadPhase::Failed);
+
+        engine
+            .fail_start
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            vm_executor.deploy(request.clone()).await.expect("deploy"),
+            handle,
+            "the same VM, with its disk"
+        );
+        assert_eq!(engine.created.lock().expect("created").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_kept_vm_that_runs_after_a_failed_start_is_put_down_with_its_disk_kept() {
+        let (_d, _c, engine, vm_executor, handle, request) =
+            redeployed_with_a_failing_start(true, false, false).await;
+        assert!(!engine.inspect(&handle).await.expect("inspect").running);
+        assert!(engine.removed.lock().expect("removed").is_empty());
+        assert_eq!(
+            phase_of(&vm_executor, &request.workload_id),
+            WorkloadPhase::Failed
+        );
+
+        let (_d, _c, engine, vm_executor, handle, request) =
+            redeployed_with_a_failing_start(true, true, false).await;
+        assert_eq!(*engine.killed.lock().expect("killed"), vec![handle]);
+        assert!(engine.removed.lock().expect("removed").is_empty());
+        assert_eq!(
+            phase_of(&vm_executor, &request.workload_id),
+            WorkloadPhase::Failed
+        );
+
+        // It may still run, so it is not recorded as down.
+        let (_d, _c, engine, vm_executor, _handle, request) =
+            redeployed_with_a_failing_start(true, true, true).await;
+        assert!(engine.removed.lock().expect("removed").is_empty());
+        assert_eq!(
+            phase_of(&vm_executor, &request.workload_id),
+            WorkloadPhase::Lost
+        );
+    }
+
+    #[tokio::test]
+    async fn a_first_deploy_whose_start_fails_still_removes_its_new_vm() {
+        let directory = tempfile::tempdir().expect("directory");
+        let cache = tempfile::tempdir().expect("cache");
+        let engine = Arc::new(FakeVmEngine::default());
+        engine
+            .fail_start
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (bytes, digest) = image_fixture();
+        let vm_executor = executor(
+            engine.clone(),
+            directory.path(),
+            bytes,
+            1,
+            cache.path().to_path_buf(),
+        );
+        let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        assert!(vm_executor.deploy(request.clone()).await.is_err());
+        assert_eq!(engine.removed.lock().expect("removed").len(), 1);
+        assert!(vm_executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record")
+            .vm_handle
+            .is_none());
     }
 
     // An Agent killed between spawn and record leaves a VMM with no handle. recover() removes it by
@@ -5623,6 +5794,33 @@ mod tests {
             vec![request.workload_id.clone()],
             "the disk is kept"
         );
+    }
+
+    /// A VM shut down for want of isolation is not started again by a repeated deploy while the
+    /// table is still missing, and its disk stays.
+    #[tokio::test]
+    async fn a_kept_vm_is_not_started_again_without_its_isolation() {
+        let (_d, _c, engine, mut vm_executor, handle, request) = running_vm().await;
+        vm_executor
+            .stop_keeping_volumes(&request.workload_id)
+            .await
+            .expect("shut down, disk kept");
+        engine.started.lock().expect("started").clear();
+        vm_executor.isolation = Some(test_watch(vec![nft_output(1), nft_output(0)], &vm_executor));
+
+        let refused = vm_executor
+            .deploy(request.clone())
+            .await
+            .expect_err("refused");
+        assert!(refused.to_string().contains("isolation"), "{refused}");
+        assert!(engine.started.lock().expect("started").is_empty());
+        assert!(engine.removed.lock().expect("removed").is_empty());
+        let record = vm_executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        assert_eq!(record.vm_handle, Some(handle));
+        assert_eq!(record.phase, WorkloadPhase::Failed);
     }
 
     /// A table missing on two lease passes in a row shuts the running VM down, and the

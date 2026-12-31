@@ -1417,3 +1417,22 @@ deploy_confirmation_block() {
   esac
 }
 
+# lease_state_on_chain <lease_id>
+# Echoes the lease's state (Created, Active, Completed, Expired, Disputed) at
+# the chain's finalized head. Needs tenantctl in $E2E_BIN_DIR. Non-zero exit =
+# the read failed or there is no such lease.
+lease_state_on_chain() {
+  local output
+  output="$("$E2E_BIN_DIR/tenantctl" status --lease-id "$1" \
+    --chain "${SUBSTRATE_RPC_URL:-http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)}")" || return 1
+  sed -n 's/^state: *//p' <<<"$output"
+}
+
+# lease_state_is <lease_id> <state> -- names the state it read when it differs,
+# for wait_until_reporting.
+lease_state_is() {
+  local state
+  state="$(lease_state_on_chain "$1")" || return 1
+  [[ "$state" == "$2" ]] || { echo "lease $1 is $state on the finalized chain, expected $2"; return 1; }
+}
+

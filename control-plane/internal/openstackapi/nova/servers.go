@@ -1,6 +1,7 @@
 package nova
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -51,7 +53,29 @@ type createServerRequest struct {
 		ImageRef  string            `json:"imageRef"`
 		FlavorRef string            `json:"flavorRef"`
 		Metadata  map[string]string `json:"metadata"`
+		// Refused when they ask for something: see unsupportedNetworking.
+		Networks       json.RawMessage `json:"networks"`
+		SecurityGroups json.RawMessage `json:"security_groups"`
 	} `json:"server"`
+}
+
+// unsupportedNetworking names the networking field of a create that this surface does not act on, "" for none. Left
+// out in silence, a server ordered with a port or with security groups would run with no rules at all.
+func (r createServerRequest) unsupportedNetworking() string {
+	asks := func(raw json.RawMessage, harmless ...string) bool {
+		var compact bytes.Buffer
+		if len(raw) == 0 || json.Compact(&compact, raw) == nil && slices.Contains(harmless, compact.String()) {
+			return false
+		}
+		return true
+	}
+	switch {
+	case asks(r.Server.Networks, `null`, `[]`, `"auto"`):
+		return "networks"
+	case asks(r.Server.SecurityGroups, `null`, `[]`):
+		return "security_groups"
+	}
+	return ""
 }
 
 type serverSummaryBody struct {
@@ -218,6 +242,10 @@ func (s *Server) createServer(w http.ResponseWriter, r *http.Request) {
 	var body createServerRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, maxServerBodyBytes)).Decode(&body); err != nil {
 		writeNovaError(w, http.StatusBadRequest, "badRequest", "invalid request body")
+		return
+	}
+	if field := body.unsupportedNetworking(); field != "" {
+		writeNovaError(w, http.StatusBadRequest, "badRequest", "server."+field+" is not supported: create the server, then bind a port to it with PUT /v2.0/ports/{port_id}")
 		return
 	}
 	name := strings.TrimSpace(body.Server.Name)

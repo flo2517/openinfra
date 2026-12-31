@@ -325,8 +325,8 @@ impl ConfirmationSubmitter {
     }
 
     /// The restart rescan (design §4.4, ADR-044 §6 / required test 7): for
-    /// every durable `WorkloadRecord` in a running/capacity-consuming phase,
-    /// read `DeployConfirmations[lease_id]` at the finalized head --
+    /// every durable `WorkloadRecord` of a workload that ran and still holds
+    /// its place (`Running`, or a database paused by its write gate), read `DeployConfirmations[lease_id]` at the finalized head --
     ///
     /// - non-zero: already confirmed on chain, nothing to do (the chain --
     ///   not a local flag -- is the source of truth);
@@ -343,36 +343,25 @@ impl ConfirmationSubmitter {
     ///   local `lease_id`: skipped with a log -- there is nothing
     ///   confirmable.
     ///
+    /// The executor's own recovery must have run first: it is what tells a
+    /// workload that runs from one whose Agent was stopped before the start.
+    /// Confirming the second would bind the lease to a workload that never ran.
+    ///
     /// Returns the number of confirmations enqueued. Chain-read failures
     /// propagate: the caller (agent-cli's boot task) retries -- a
     /// not-yet-synced light client refuses with `NotSynced` until it can
     /// answer, which is an explicit refusal, never a silent pass.
     pub async fn rescan(&self, local_state: &LocalState) -> Result<usize, RescanError> {
         let records = local_state.chain_workloads()?;
-        // ADR-058 Amendment 7: a managed database's lease is confirmed at its first start, not at
-        // placement. Its record is still Provisioning or Starting until then, and is not confirmed here.
-        let database_leases: std::collections::HashSet<String> = local_state
-            .workloads()?
-            .into_iter()
-            .filter(|r| agent_core::local_state::is_database_record_id(&r.workload_id))
-            .map(|r| r.lease_id)
-            .collect();
         let mut enqueued = 0;
         for record in records {
-            if !record.phase.consumes_capacity() {
-                continue;
-            }
-            if database_leases.contains(&record.lease_id)
-                && matches!(
-                    record.phase,
-                    agent_core::local_state::WorkloadPhase::Provisioning
-                        | agent_core::local_state::WorkloadPhase::Starting
-                )
-            {
-                info!(
-                    workload_id = %record.workload_id,
-                    "restart rescan: the database has not started yet; its lease is not confirmed"
-                );
+            // Provisioning and Starting have not run yet. For a managed database that is ADR-058
+            // Amendment 7: its lease is confirmed at its first start, not at its placement.
+            if !matches!(
+                record.phase,
+                agent_core::local_state::WorkloadPhase::Running
+                    | agent_core::local_state::WorkloadPhase::Fenced
+            ) {
                 continue;
             }
             let lease_id: u64 = match record.lease_id.parse() {
@@ -2007,6 +1996,35 @@ mod tests {
         wait_drained(&submitter).await;
         assert!(chain.submitted_calls().is_empty());
         assert_eq!(chain.lease_state(59), Some(codec::LeaseState::Created));
+    }
+
+    /// An Agent stopped while an image was being pulled leaves a record of a workload that never ran.
+    #[tokio::test]
+    async fn a_workload_that_never_started_is_not_confirmed_by_the_rescan() {
+        use agent_core::local_state::WorkloadPhase;
+        let (identity, account, _dir) = test_identity(0x5b);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_state =
+            Arc::new(agent_core::local_state::LocalState::open(dir.path()).expect("open state"));
+        let chain = Arc::new(MockChain::new());
+        for (lease_id, phase) in [
+            (60, WorkloadPhase::Provisioning),
+            (61, WorkloadPhase::Starting),
+            (62, WorkloadPhase::Stopping),
+        ] {
+            let record = test_record(&format!("w{lease_id}"), &lease_id.to_string(), phase);
+            local_state.reserve_workload(&record, 8).expect("reserve");
+            chain.with_lease(lease_id, &chain.created_lease(account, [0x5b; 32]));
+        }
+        let submitter = ConfirmationSubmitter::with_timing(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            identity,
+            account,
+            fast_timing(),
+        );
+        assert_eq!(submitter.rescan(&local_state).await.expect("rescan"), 0);
+        wait_drained(&submitter).await;
+        assert!(chain.submitted_calls().is_empty());
     }
 
     #[tokio::test]
