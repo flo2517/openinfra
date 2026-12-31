@@ -3,8 +3,9 @@ package blockchainbridge
 // Validator-side governance steps for ONE call at a time (ADR-049): propose,
 // vote and execute, each signed by this Registrar's own key and nothing else.
 // The validator's own tool (cmd/networkvalidator `governance`) uses these for
-// the two calls a public chain needs before its first provider can run:
-// set_on_chain_scheduling(enabled) and set_status(provider, Verified).
+// the two calls a public chain needs before its first provider can run,
+// set_on_chain_scheduling(enabled) and set_status(provider, Verified), and for the
+// chain authorities (authorities.go).
 //
 // Nothing here takes several keys: a validator's tool signs with its own key
 // only, and the Control Plane's dev tooling (RunGovernanceCall, controlplane-admin)
@@ -126,7 +127,7 @@ func (r *Registrar) ExecuteGovernanceProposal(ctx context.Context, id uint32, ca
 	if _, err := DescribeGovernanceCall(call); err != nil {
 		return Included{}, err
 	}
-	included, err := r.submitChecked(ctx, encodeGovernanceExecuteCall(id, DefaultExecuteWeightBound), finalityStalled, r.holdsCall(id, call))
+	included, err := r.submitChecked(ctx, encodeGovernanceExecuteCall(id, executeWeightBound(call)), finalityStalled, r.holdsCall(id, call))
 	if err != nil {
 		return Included{}, err
 	}
@@ -145,6 +146,10 @@ func (r *Registrar) ExecuteGovernanceProposal(ctx context.Context, id uint32, ca
 // callTookEffect reads, in blockHash, what a call DescribeGovernanceCall
 // recognizes should have written.
 func (r *Registrar) callTookEffect(ctx context.Context, call []byte, blockHash string) (bool, error) {
+	if proposal, ok := ParseAuthorityProposal(call); ok {
+		state, err := readAuthorities(ctx, r.rpc, blockHash)
+		return err == nil && proposal.TookEffect(state), err
+	}
 	provider, want, isStatus := GovernanceCallProvider(call)
 	if !isStatus {
 		state, err := readOnChainSchedulingEnabledAt(ctx, r.rpc, blockHash)
@@ -192,7 +197,8 @@ func ReadFinalizedProviderStatus(ctx context.Context, rpc *RPCClient, provider [
 
 // DescribeGovernanceCall says, in words, what an encoded proposal call does, so
 // a member votes on the effect and not on bytes. It recognizes the scheduling
-// flag and a provider's status, and refuses any other shape.
+// flag, a provider's status and the chain authorities (ADR-085), and refuses any
+// other shape.
 func DescribeGovernanceCall(call []byte) (string, error) {
 	if bytes.Equal(call, encodeSetOnChainSchedulingCall(true)) {
 		return "set_on_chain_scheduling(true): turn on on-chain scheduling", nil
@@ -211,6 +217,9 @@ func DescribeGovernanceCall(call []byte) (string, error) {
 		case ProviderStatusRemoved:
 			return fmt.Sprintf("set_status(provider 0x%x, Removed): REMOVE this provider, which cannot be undone", provider), nil
 		}
+	}
+	if proposal, ok := ParseAuthorityProposal(call); ok {
+		return proposal.Describe(), nil
 	}
 	return "", fmt.Errorf("unrecognized call 0x%x", call)
 }

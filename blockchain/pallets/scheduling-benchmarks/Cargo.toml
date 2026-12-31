@@ -34,6 +34,12 @@ frame-system = { version = "48.0.0", default-features = false }
 # ADR-049 stage A (issue #333): pallet-governance's suite. The bonded
 # validator set it reads is seeded through a runtime-implemented Config
 # method (no pallet-network-validator dependency here).
+# ADR-085: the authorities' suite signs a double vote.
+finality-grandpa = { version = "0.16.3", default-features = false, features = ["derive-codec"] }
+pallet-aura = { version = "48.0.0", default-features = false }
+pallet-authorities = { path = "../authorities", default-features = false }
+pallet-grandpa = { version = "49.0.0", default-features = false }
+sp-consensus-grandpa = { version = "30.0.0", default-features = false }
 pallet-availability = { path = "../availability", default-features = false }
 pallet-escrow = { path = "../escrow", default-features = false }
 pallet-governance = { path = "../governance", default-features = false }
@@ -82,6 +88,11 @@ std = [
     "frame-benchmarking/std",
     "frame-support/std",
     "frame-system/std",
+    "finality-grandpa/std",
+    "pallet-aura/std",
+    "pallet-authorities/std",
+    "pallet-grandpa/std",
+    "sp-consensus-grandpa/std",
     "pallet-availability/std",
     "pallet-escrow/std",
     "pallet-governance/std",

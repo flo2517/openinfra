@@ -274,6 +274,7 @@ pub fn parse_public_testnet_authorities(
     String,
 > {
     let mut authorities = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
     for (index, line) in contents.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -291,6 +292,10 @@ pub fn parse_public_testnet_authorities(
             .map_err(|error| format!("authorities line {line_no}: aura key {error}"))?;
         let grandpa_bytes = decode_32_bytes(grandpa_hex)
             .map_err(|error| format!("authorities line {line_no}: grandpa key {error}"))?;
+        // The chain would take a repeated key and count its vote twice (ADR-085).
+        if !seen.insert(aura_bytes) || !seen.insert(grandpa_bytes) {
+            return Err(format!("authorities line {line_no}: a key is listed twice"));
+        }
         authorities.push((
             sp_core::sr25519::Public::from_raw(aura_bytes).into(),
             sp_core::ed25519::Public::from_raw(grandpa_bytes).into(),

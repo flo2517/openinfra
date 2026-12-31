@@ -119,9 +119,10 @@ func TestFindDispatchFailureIgnoresOtherExtrinsics(t *testing.T) {
 
 func TestErrorNamesFollowThePallets(t *testing.T) {
 	for pallet, want := range map[string][]string{
-		"governance": governanceErrorNames,
-		"escrow":     escrowErrorNames,
-		"rewards":    rewardsErrorNames,
+		"governance":  governanceErrorNames,
+		"escrow":      escrowErrorNames,
+		"rewards":     rewardsErrorNames,
+		"authorities": authoritiesErrorNames,
 	} {
 		t.Run(pallet, func(t *testing.T) {
 			source, err := os.ReadFile("../../../blockchain/pallets/" + pallet + "/src/lib.rs")

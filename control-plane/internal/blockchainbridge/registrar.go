@@ -529,8 +529,9 @@ const (
 	// spec_version 45 -> 46: a ruling that upholds a dispute sets the provider's score (ADR-018 Amendment 3).
 	// spec_version 46 -> 47: what a signed call costs (ADR-046 Amendment 3).
 	// 47 -> 48: rules corrected after a review; no call changes (MIGRATION.md, "Spec 48").
-	supportedSpecVersion        = 48
-	supportedTransactionVersion = 29
+	// 48 -> 49, transaction_version 29 -> 30: pallet-authorities (ADR-085); the bridge signs none of its calls.
+	supportedSpecVersion        = 49
+	supportedTransactionVersion = 30
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0

@@ -624,6 +624,10 @@ pub mod pallet {
                             );
                             T::Currency::reserve(&who, amount)
                                 .map_err(|_| Error::<T>::InsufficientFreeBalance)?;
+                            // A bond that was used up starts again as a new one.
+                            if record.stake.is_zero() {
+                                T::SlashInspector::newly_bonded(&who);
+                            }
                             record.stake = record.stake.saturating_add(amount);
                             Ok(record.stake)
                         }
