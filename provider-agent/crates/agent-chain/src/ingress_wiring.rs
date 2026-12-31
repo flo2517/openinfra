@@ -753,6 +753,58 @@ mod tests {
         assert_eq!(body["line"]["host_port"], "203.0.113.7:20000");
     }
 
+    #[tokio::test]
+    async fn a_pass_with_nothing_accepted_puts_nothing_in_the_relay_table() {
+        let (d, _frame, private) = crate::ingress_slots::tests::sealed_frame(4_000_000_000);
+        let dir = tempfile::tempdir().unwrap();
+        let mut floors = SlotFloors::open(&dir.path().join("floors.json")).unwrap();
+        let mut ports = crate::published_ports::PublishedPorts::open(
+            &dir.path().join("ports.json"),
+            crate::published_ports::PortRange::parse("20000-20999").unwrap(),
+        )
+        .unwrap();
+        let socket = dir.path().join("relay").join("relay.sock");
+        let me = std::fs::metadata("/proc/self").unwrap().uid();
+        let relay =
+            RelayLink::listen(&socket, me, std::sync::Arc::new(Fixed(Some(container())))).unwrap();
+        // One garbage frame in slot 0: refused by the reader, so nothing is accepted.
+        let fetch = IngressSlotFetch {
+            genesis: d.genesis,
+            consumer: d.account,
+            signer: d.account,
+            open_keys: Some(Vec::new()),
+            open_period_ends: Vec::new(),
+            frames: [Some(vec![0u8; 100]), None, None, None],
+        };
+        let input = PassInput {
+            lease: d.lease,
+            provider: [3; 32],
+            now: 1_000,
+            head_block: 100,
+            private_key: &private,
+            previous: &[],
+            floors: &mut floors,
+            ports: &mut ports,
+            public_ip: "203.0.113.7",
+            relay: &relay,
+        };
+        let plan = pass(
+            input,
+            &fetch,
+            &Registry(Ok(Some(entry()))),
+            &Fixed(Some(container())),
+        )
+        .await
+        .unwrap();
+        assert!(plan.actions.is_empty());
+        assert_eq!(plan.refused.len(), 1);
+        assert!(
+            relay.leases().is_empty(),
+            "nothing accepted, so the relay table holds no line"
+        );
+        assert_eq!(ports.get(d.lease), None, "no port is taken");
+    }
+
     fn aw3_floors() -> SlotFloors {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
