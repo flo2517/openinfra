@@ -520,10 +520,20 @@ func (g *Gateway) get(w http.ResponseWriter, r *http.Request, bucket, key string
 	}
 	size := uint64(info.Size()) //nolint:gosec // a file size is not negative
 	if !partial {
-		// The object may have been replaced since Stat: describe the bytes
-		// read.
-		if current, err := store.Stat(key); err == nil {
-			object = current
+		// The bytes must come from the version the request was checked against. A replacement during
+		// the read is refused, not described with the new version's ETag.
+		current, err := store.Stat(key)
+		if err != nil {
+			g.fail(w, r, err)
+			return
+		}
+		if etag(current) != etag(object) {
+			if r.Header.Get("If-Match") != "" {
+				errPreconditionFailed.write(w, r)
+				return
+			}
+			g.fail(w, r, tenantobjects.ErrObjectChanged)
+			return
 		}
 		object.Size = size
 		if !matches(r, object) {
