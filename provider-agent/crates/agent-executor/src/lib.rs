@@ -1829,8 +1829,9 @@ impl BollardEngine {
             .await?
         {
             0 => Ok(()),
+            isolation::POLICY_GONE_EXIT => Err(ExecutorError::PolicyGone),
             code => Err(ExecutorError::Engine(format!(
-                "network isolation is not in place on the Docker host (probe exit {code}): \
+                "network isolation is not confirmed on the Docker host (probe exit {code}): \
                  load it with `openinfra-agent network-policy apply`"
             ))),
         }
@@ -3841,6 +3842,9 @@ pub enum ExecutorError {
     InvalidRequest(String),
     #[error("container engine failed: {0}")]
     Engine(String),
+    /// ADR-079: the host answered the probe itself, which the policy never lets it do.
+    #[error("network isolation is not in place on the Docker host: load it with `openinfra-agent network-policy apply`")]
+    PolicyGone,
     /// CP16: an image pull made no progress for `silence`. Named for its deployment; one counted try of ten.
     #[error("{text}")]
     PullStalled { silence: String, text: String },
@@ -4189,6 +4193,46 @@ const MAX_PULL_OUTCOMES: usize = 64;
 const WATCH_TICK: Duration = Duration::from_secs(5);
 /// How often the default network isolation is checked while a workload runs.
 const ISOLATION_CHECK_EVERY: Duration = Duration::from_secs(60);
+/// How soon it is checked again after a proof that it is gone. The policy's own service loads it every 10 seconds.
+const ISOLATION_RECHECK_AFTER: Duration = Duration::from_secs(20);
+
+/// Three checks in a row that prove isolation is gone stop the running workloads (ADR-079, amendment 3).
+const PROOFS_TO_STOP: u32 = 3;
+
+/// What one check of default isolation found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IsolationCheck {
+    /// The probe was refused as the policy requires.
+    Held,
+    /// The host answered the probe: a proof that the policy is not loaded.
+    Gone,
+    /// Anything else (a timeout, a failed run, another firewall's silence): not a proof either way.
+    NoAnswer,
+}
+
+pub(crate) fn classify_isolation(result: &anyhow::Result<()>) -> IsolationCheck {
+    match result {
+        Ok(()) => IsolationCheck::Held,
+        Err(error) => match error.downcast_ref::<ExecutorError>() {
+            Some(ExecutorError::PolicyGone) => IsolationCheck::Gone,
+            _ => IsolationCheck::NoAnswer,
+        },
+    }
+}
+
+/// The proofs in a row after one more check, and whether the workloads stop now. A held check starts the
+/// count again; a check with no answer leaves it as it was.
+pub(crate) fn next_proof_count(count: u32, check: IsolationCheck) -> (u32, bool) {
+    match check {
+        IsolationCheck::Held => (0, false),
+        IsolationCheck::NoAnswer => (count, false),
+        IsolationCheck::Gone => {
+            let next = count.saturating_add(1);
+            (next, next >= PROOFS_TO_STOP)
+        }
+    }
+}
+
 const RATE_WINDOW: Duration = Duration::from_secs(30);
 const RATE_FLOOR_AGE: Duration = Duration::from_secs(60);
 const MIN_PULL_RATE: u64 = 256 * 1024;
@@ -4720,6 +4764,7 @@ impl DockerExecutor {
             }
             return Ok(());
         }
+        self.state.clear_isolation_stop(workload_id)?;
         // A stop is final: the Agent never starts this workload again on its
         // own (ADR-079), even if what follows fails.
         if record.verified_deploy.take().is_some() {
@@ -6597,13 +6642,71 @@ impl DockerExecutor {
 
     /// Reports, while a workload runs, a host whose default isolation cannot be confirmed any more. It
     /// repairs nothing: the policy is loaded by `network-policy apply --watch`, not by the Agent.
+    ///
+    /// After [`PROOFS_TO_STOP`] proofs in a row that the policy is gone, the running workloads are stopped with
+    /// their data kept (ADR-079 Amendment 3), at each further proof too, for one that could not be stopped.
     async fn watch_isolation(&self) {
+        let mut proofs = 0;
         loop {
-            tokio::time::sleep(ISOLATION_CHECK_EVERY).await;
-            if let Err(error) = self.check_isolation_while_running().await {
-                error!(%error, "default network isolation could not be confirmed while workloads run; check that `openinfra-agent network-policy apply --watch` runs on this host");
+            tokio::time::sleep(if proofs == 0 {
+                ISOLATION_CHECK_EVERY
+            } else {
+                ISOLATION_RECHECK_AFTER
+            })
+            .await;
+            let result = self.check_isolation_while_running().await;
+            let (next, stop) = next_proof_count(proofs, classify_isolation(&result));
+            proofs = next;
+            if let Err(error) = &result {
+                error!(%error, proofs, "default network isolation could not be confirmed while workloads run; check that `openinfra-agent network-policy apply --watch` runs on this host");
+            }
+            if stop {
+                error!("default network isolation is gone, {proofs} checks in a row: stopping the running workloads, their data kept; load the policy again and they start again");
+                if let Err(error) = self.stop_for_lost_isolation().await {
+                    error!(%error, "could not stop every workload after isolation was lost; trying again at the next check");
+                }
             }
         }
+    }
+
+    /// Stops the containers of the running workloads and leaves each as a failed one that may start again:
+    /// the pull watcher does it once the policy is back, since every start asks for it first. The lease, the
+    /// data and the secrets stay. Only what can start again is stopped: a workload with no verified deploy, and
+    /// a managed database, are reported and keep running. VMs have their own check.
+    async fn stop_for_lost_isolation(&self) -> Result<()> {
+        let database_containers = self.database_container_ids()?;
+        let mut failed = None;
+        for seen in self.state.workloads()? {
+            if watched_container(&seen).is_none() {
+                continue;
+            }
+            // Read again under the lock: a stop, or a new start, may have been under way.
+            let _guard = self.operation_lock.lock().await;
+            let mut record = match self.state.workload(&seen.workload_id) {
+                Ok(record) => record,
+                Err(LocalStateError::WorkloadNotFound(_)) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let Some(container) = watched_container(&record).map(str::to_owned) else {
+                continue;
+            };
+            if record.verified_deploy.is_none() || database_containers.contains(&container) {
+                error!(workload_id = %record.workload_id, "still runs without network isolation: it could not be started again after a stop, so it is not stopped");
+                continue;
+            }
+            // Before the stop: a container that handles it well exits with status 0, as one that is done.
+            self.state.mark_isolation_stop(&record.workload_id)?;
+            if let Err(error) = self.stop_and_leave(&container).await {
+                error!(workload_id = %record.workload_id, %error, "could not stop a workload after isolation was lost");
+                self.state.clear_isolation_stop(&record.workload_id)?;
+                failed = Some(error);
+                continue;
+            }
+            record.phase = WorkloadPhase::Failed;
+            self.save_workload(&record)?;
+            warn!(workload_id = %record.workload_id, "stopped a workload after isolation was lost; its data is kept");
+        }
+        failed.map_or(Ok(()), |error| Err(error.into()))
     }
 
     /// Probes the default isolation if a container workload runs. The policy is one table for every
@@ -8051,6 +8154,7 @@ impl DockerExecutor {
         }
         record.phase = WorkloadPhase::Running;
         self.save_workload(record)?;
+        self.state.clear_isolation_stop(&record.workload_id)?;
         // the first-start mark is not written here. Only the database path, once the setup is complete,
         // may write it; until that is wired, no database server is marked ready.
         info!(workload_id = %record.workload_id, %container_id, "Docker confirmed workload running");
@@ -8095,7 +8199,9 @@ impl DockerExecutor {
             Err(ExecutorError::NotFound(_)) => return Ok(false),
             Err(error) => return Err(error.into()),
         }
-        if self.engine.exited_cleanly(&container_id).await? {
+        if !self.state.is_isolation_stop(workload_id)?
+            && self.engine.exited_cleanly(&container_id).await?
+        {
             return Ok(false);
         }
         self.refuse_volumes_being_deleted(&record.volume_mounts)?;
@@ -15292,6 +15398,152 @@ mod tests {
             .expect("stop");
         executor.deploy(first.clone()).await.expect("retry");
         assert_eq!(phase(&executor, &first.workload_id), WorkloadPhase::Running);
+    }
+
+    #[test]
+    fn three_proofs_in_a_row_stop_the_workloads() {
+        let mut count = 0;
+        let mut stops = Vec::new();
+        for _ in 0..3 {
+            let (next, stop) = next_proof_count(count, IsolationCheck::Gone);
+            count = next;
+            stops.push(stop);
+        }
+        assert_eq!(
+            stops,
+            vec![false, false, true],
+            "the third proof stops them"
+        );
+    }
+
+    #[test]
+    fn two_proofs_then_a_good_check_do_not_stop_them() {
+        let mut count = 0;
+        for check in [
+            IsolationCheck::Gone,
+            IsolationCheck::Gone,
+            IsolationCheck::Held,
+            IsolationCheck::Gone,
+            IsolationCheck::Gone,
+        ] {
+            let (next, stop) = next_proof_count(count, check);
+            count = next;
+            assert!(!stop, "a held check starts the count again");
+        }
+    }
+
+    #[test]
+    fn only_the_hosts_own_answer_is_a_proof() {
+        let failed = |error| classify_isolation(&Err(anyhow::Error::new(error)));
+        assert_eq!(failed(ExecutorError::PolicyGone), IsolationCheck::Gone);
+        assert_eq!(classify_isolation(&Ok(())), IsolationCheck::Held);
+        // What a probe that was too slow, killed, or never ran says.
+        let silent = failed(ExecutorError::Engine("(probe exit 1)".to_string()));
+        assert_eq!(silent, IsolationCheck::NoAnswer);
+        let mut count = 0;
+        for _ in 0..10 {
+            let (next, stop) = next_proof_count(count, silent);
+            count = next;
+            assert!(!stop, "no answer is not a proof");
+        }
+        assert_eq!(count, 0);
+    }
+
+    /// The real script, with a `nc` and an `ip` that answer what each case would.
+    /// As BusyBox's, this `nc` keeps a refusal to itself unless `-v` is there twice.
+    #[test]
+    fn the_probe_tells_a_host_that_answers_from_a_silent_one() {
+        let unreachable = "nc: x: Host is unreachable";
+        for (host, beyond, exit) in [
+            (unreachable, unreachable, 0),
+            (
+                "nc: 10.0.0.1 (10.0.0.1:9): Connection refused",
+                unreachable,
+                4,
+            ),
+            ("10.0.0.1 (10.0.0.1:9) open", unreachable, 4),
+            (
+                "nc: 10.0.0.1 (10.0.0.1:9): Connection timed out",
+                unreachable,
+                1,
+            ),
+            ("", unreachable, 1),
+            (unreachable, "nc: x: Connection refused", 1),
+            (unreachable, "nc: x: Connection timed out", 1),
+        ] {
+            let script = format!(
+                "ip() {{ echo 'default via 10.0.0.1 dev eth0'; }}; \
+                 nc() {{ case \"$5\" in 10.0.0.1) said='{host}' ;; *) said='{beyond}' ;; esac; \
+                 case \"$2 $said\" in '-v '*|*' open'|*timed*|*unreachable*) echo \"$said\" ;; esac; }}; {}",
+                isolation::probe_script()
+            );
+            let status = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .status()
+                .expect("sh");
+            assert_eq!(status.code(), Some(exit), "{host} / {beyond}");
+        }
+    }
+
+    #[tokio::test]
+    async fn workloads_stopped_for_lost_isolation_start_again_once_it_is_back() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 2);
+        let request = request(Uuid::new_v4(), Uuid::new_v4());
+        let workload_id = request.workload_id.clone();
+        executor.deploy(request).await.expect("deploy");
+        let before = executor.state.workload(&workload_id).expect("record");
+        let container = before.container_id.clone().expect("container");
+        let consumer = [7; 32];
+        executor
+            .state
+            .set_verified_deploy(&workload_id, &container, verified())
+            .expect("verified deploy");
+        let mut record = executor.state.workload(&workload_id).expect("record");
+        record.tenant = Some(consumer);
+        executor.state.store_workload(&record).expect("tenant");
+
+        // Nothing would start this one again: it is not stopped.
+        let other = self::request(Uuid::new_v4(), Uuid::new_v4());
+        let other_id = other.workload_id.clone();
+        executor.deploy(other).await.expect("deploy");
+
+        set(&engine.fail_isolation, true);
+        executor.stop_for_lost_isolation().await.expect("stop");
+        assert_eq!(
+            executor.state.workload(&other_id).expect("record").phase,
+            WorkloadPhase::Running
+        );
+        let stopped = executor.state.workload(&workload_id).expect("record");
+        assert_eq!(stopped.phase, WorkloadPhase::Failed);
+        assert_eq!(stopped.container_id, Some(container.clone()), "it is kept");
+        assert!(stopped.verified_deploy.is_some(), "it may start again");
+        assert!(!engine.inspect(&container).await.expect("inspect").running);
+        // The container ended well, as nginx does when it is asked to stop.
+        engine
+            .clean_exits
+            .lock()
+            .expect("lock")
+            .insert(container.clone());
+
+        executor
+            .restart_kept(&workload_id, consumer)
+            .await
+            .expect_err("nothing starts while the policy is gone");
+        set(&engine.fail_isolation, false);
+        assert!(executor
+            .restart_kept(&workload_id, consumer)
+            .await
+            .expect("restart"));
+        assert_eq!(
+            executor.state.workload(&workload_id).expect("record").phase,
+            WorkloadPhase::Running
+        );
+        assert!(!executor
+            .state
+            .is_isolation_stop(&workload_id)
+            .expect("mark"));
     }
 
     /// ADR-079: a host that does not enforce the network policy runs nothing.
@@ -23292,6 +23544,228 @@ mod tests {
         assert!(third.ram_mb_seconds > 0, "no memory measured");
     }
 
+    /// The `docker` command line, for what the Agent's own API does not answer (a stopped container's data).
+    fn docker_cli(args: &[&str]) -> std::process::Output {
+        std::process::Command::new("docker")
+            .args(args)
+            .output()
+            .expect("run docker")
+    }
+
+    /// What the default gateway answers to the probe's own connection, as the probe script asks: the same
+    /// command, run from a container on the workload network. Printed only when a proof fails, so the row shows
+    /// whether the host refused, timed out or was unreachable. It changes neither the probe nor the proof rule.
+    fn gateway_answer(probe_image: &str) -> String {
+        let script = format!(
+            "gw=$(ip route | awk '/^default/{{print $3; exit}}'); nc -v -v -w 3 \"$gw\" {} </dev/null 2>&1; echo \"exit=$?\"",
+            isolation::PROBE_PORT
+        );
+        let out = docker_cli(&[
+            "run",
+            "--rm",
+            "--network",
+            WORKLOAD_NETWORK_NAME,
+            probe_image,
+            "sh",
+            "-c",
+            &script,
+        ]);
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    }
+
+    /// One round as the watch loop takes it: a check, then the count that decides whether the stop is reached.
+    /// Panics if the stop would be reached while the policy holds.
+    async fn watch_round(real: &DockerExecutor, proofs: u32, round: u32) -> u32 {
+        let check = classify_isolation(&real.check_isolation_while_running().await);
+        assert_ne!(
+            check,
+            IsolationCheck::Gone,
+            "round {round}: the policy holds, so there is no proof"
+        );
+        let (next, stop) = next_proof_count(proofs, check);
+        assert!(
+            !stop,
+            "round {round}: the stop would be reached while the policy holds"
+        );
+        next
+    }
+
+    /// The Docker daemon, a real one, with a deployed workload on the policy and its data written to it.
+    /// Returns the executor, the workload and its container.
+    async fn deployed_on_the_real_daemon(image: String) -> (DockerExecutor, String, String) {
+        let directory = tempfile::tempdir().expect("directory").keep();
+        // The runner's Docker has no XFS pquota, so it cannot enforce the disk quota: as in the egress row,
+        // the row runs with the development waiver.
+        let settings = ExecutorSettings {
+            max_workloads: 1,
+            allow_unenforced_disk_quota_dev: true,
+            ..Default::default()
+        };
+        let real = DockerExecutor::connect(open_local_state(&directory), settings)
+            .await
+            .expect("connect Docker");
+        let mut deploy = request(Uuid::new_v4(), Uuid::new_v4());
+        deploy.image = image;
+        let workload_id = deploy.workload_id.clone();
+        real.deploy(deploy).await.expect("deploy on the policy");
+        let record = real.state.workload(&workload_id).expect("record");
+        let container = record.container_id.clone().expect("container");
+        real.state
+            .set_verified_deploy(&workload_id, &container, verified())
+            .expect("verified deploy");
+        let mut record = real.state.workload(&workload_id).expect("record");
+        record.tenant = Some([7; 32]);
+        real.state.store_workload(&record).expect("tenant");
+        let written = docker_cli(&["exec", &container, "sh", "-c", "echo kept > /tmp/marker"]);
+        assert!(written.status.success(), "write the data: {written:?}");
+        (real, workload_id, container)
+    }
+
+    /// Whether the container's data is still there, read from the stopped container too.
+    fn data_is_kept(container: &str) -> bool {
+        let copied = docker_cli(&["cp", &format!("{container}:/tmp/marker"), "-"]);
+        copied.status.success() && String::from_utf8_lossy(&copied.stdout).contains("kept")
+    }
+
+    /// Whether the container runs, as Docker says.
+    fn runs(container: &str) -> bool {
+        let state = docker_cli(&["inspect", "-f", "{{.State.Running}}", container]);
+        String::from_utf8_lossy(&state.stdout).trim() == "true"
+    }
+
+    /// ADR-079 amendment 3 on the real daemon. The policy is taken away and three checks prove it: the running
+    /// workload stops with its data kept. Nothing starts while the policy is gone; once it is loaded again the
+    /// workload starts again with its data. Needs OPENINFRA_TEST_DOCKER_IMAGE (a digest) and the policy loaded.
+    #[tokio::test]
+    async fn docker_integration_lost_isolation_stops_keeps_data_and_starts_again() {
+        let Ok(image) = std::env::var("OPENINFRA_TEST_DOCKER_IMAGE") else {
+            return;
+        };
+        let (real, workload_id, container) = deployed_on_the_real_daemon(image).await;
+        let consumer = [7; 32];
+        let nft = |args: &[&str]| {
+            std::process::Command::new("nft")
+                .args(args)
+                .status()
+                .expect("run nft")
+        };
+        assert!(runs(&container));
+
+        assert!(nft(&["delete", "table", "inet", isolation::TABLE_NAME]).success());
+        let mut proofs = 0;
+        for round in 1..=PROOFS_TO_STOP {
+            let result = real.check_isolation_while_running().await;
+            let check = classify_isolation(&result);
+            if check != IsolationCheck::Gone {
+                println!("probe round {round}: {result:?}");
+                println!(
+                    "gateway round {round}: {}",
+                    gateway_answer(&agent_core::default_isolation_probe_image())
+                );
+            }
+            assert_eq!(
+                check,
+                IsolationCheck::Gone,
+                "round {round}: a removed policy is a proof"
+            );
+            let (next, stop) = next_proof_count(proofs, check);
+            proofs = next;
+            assert_eq!(stop, round == PROOFS_TO_STOP, "round {round}");
+        }
+        real.stop_for_lost_isolation()
+            .await
+            .expect("stop after three proofs");
+
+        let stopped = real.state.workload(&workload_id).expect("record");
+        assert_eq!(stopped.phase, WorkloadPhase::Failed);
+        assert!(!runs(&container), "the container must be stopped");
+        assert!(data_is_kept(&container), "the data must be kept");
+
+        real.restart_kept(&workload_id, consumer)
+            .await
+            .expect_err("nothing starts while the policy is gone");
+        assert!(!runs(&container));
+
+        let policy = tempfile::NamedTempFile::new().expect("file");
+        std::fs::write(policy.path(), isolation::ruleset(&[], &[])).expect("write");
+        assert!(nft(&["-f", policy.path().to_str().expect("path")]).success());
+        assert!(real
+            .restart_kept(&workload_id, consumer)
+            .await
+            .expect("restart once the policy is back"));
+        assert_eq!(
+            real.state.workload(&workload_id).expect("record").phase,
+            WorkloadPhase::Running
+        );
+        assert!(runs(&container), "the container must run again");
+        assert!(data_is_kept(&container), "the data must still be there");
+
+        let _ = docker_cli(&["rm", "-f", &container]);
+        println!("lost: stopped after three proofs with data kept, started again with its data");
+    }
+
+    /// A Docker daemon restart while the policy holds stops nothing: the Agent does not stop a workload because
+    /// Docker restarted. Needs OPENINFRA_TEST_DOCKER_IMAGE and the policy loaded, and root to restart Docker.
+    #[tokio::test]
+    async fn docker_integration_a_docker_restart_while_isolation_holds_stops_nothing() {
+        let Ok(image) = std::env::var("OPENINFRA_TEST_DOCKER_IMAGE") else {
+            return;
+        };
+        let (real, workload_id, container) = deployed_on_the_real_daemon(image).await;
+
+        // Two rounds before the restart and two after it, each the step the watch loop takes.
+        let mut proofs = 0;
+        for round in 1..=2 {
+            proofs = watch_round(&real, proofs, round).await;
+        }
+        let restart = std::process::Command::new("systemctl")
+            .args(["restart", "docker"])
+            .status()
+            .expect("run systemctl");
+        assert!(restart.success(), "restart Docker");
+        let mut answered = false;
+        for _ in 0..60 {
+            if docker_cli(&["info"]).status.success() {
+                answered = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        assert!(answered, "Docker did not answer after its restart");
+        for round in 3..=4 {
+            proofs = watch_round(&real, proofs, round).await;
+        }
+        assert_eq!(proofs, 0, "held checks never count as proofs");
+
+        // The stop was never reached: the record is not failed and not marked as stopped for isolation.
+        let record = real.state.workload(&workload_id).expect("record");
+        assert_ne!(
+            record.phase,
+            WorkloadPhase::Failed,
+            "nothing stopped the workload"
+        );
+        assert!(!real.state.is_isolation_stop(&workload_id).expect("mark"));
+
+        // Docker has no restart policy for workloads, so the restart may have ended the container. Docker starts
+        // it again here, with its data; the Agent did not stop it.
+        if !runs(&container) {
+            let started = docker_cli(&["start", &container]);
+            assert!(
+                started.status.success(),
+                "start the container again: {started:?}"
+            );
+        }
+        assert!(runs(&container), "the container runs at the end");
+        assert!(data_is_kept(&container), "its data is kept");
+
+        let _ = docker_cli(&["rm", "-f", &container]);
+        println!("restart: a Docker restart while isolation holds stopped nothing");
+    }
+
     /// a record's secrets are wiped when its lease ends, not only on an explicit stop. The
     /// lease-end sweep reaches a database's record the same way as a workload's, so this covers
     /// the database's wipe too.
@@ -24156,10 +24630,14 @@ mod tests {
                 .expect("run nft")
         };
         let _ = nft(&["delete", "table", "inet", isolation::TABLE_NAME]);
-        engine
+        let error = engine
             .verify_isolation()
             .await
             .expect_err("no policy: the probe must fail");
+        assert!(
+            matches!(error, ExecutorError::PolicyGone),
+            "the host answered: {error}"
+        );
 
         let policy = tempfile::NamedTempFile::new().expect("file");
         fs::write(policy.path(), isolation::ruleset(&[], &[])).expect("write");

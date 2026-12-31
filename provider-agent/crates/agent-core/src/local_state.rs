@@ -126,6 +126,9 @@ const UNOWNED_TREE: &str = "database-volume-unowned-v1";
 /// databases the write gate stopped (ADR-076). Key = workload id; the reason is kept apart
 /// from a tenant's own stop, which is never in this tree.
 const GATE_STOP_TREE: &str = "database-gate-stop-v1";
+/// Workloads the Agent stopped because the host had lost its network isolation (ADR-079 Amendment 3). Key =
+/// workload id. They are started again whatever status their container exited with.
+const ISOLATION_STOP_TREE: &str = "isolation-stop-v1";
 /// ADR-075 Amendment 2: which database holds a (tenant, group id) on this Agent. Key = tenant (32) ++
 /// group id (32); value = the database's workload id.
 const GROUP_CLAIM_TREE: &str = "database-group-claims-v1";
@@ -909,6 +912,7 @@ pub struct LocalState {
     database_setup: sled::Tree,
     unowned: sled::Tree,
     gate_stops: sled::Tree,
+    isolation_stops: sled::Tree,
     group_claims: sled::Tree,
     volume_owner_pending: sled::Tree,
     workload_lock: Mutex<()>,
@@ -965,6 +969,7 @@ impl LocalState {
         let database_setup = database.open_tree(DATABASE_SETUP_TREE)?;
         let unowned = database.open_tree(UNOWNED_TREE)?;
         let gate_stops = database.open_tree(GATE_STOP_TREE)?;
+        let isolation_stops = database.open_tree(ISOLATION_STOP_TREE)?;
         let group_claims = database.open_tree(GROUP_CLAIM_TREE)?;
         let volume_owner_pending = database.open_tree(VOLUME_OWNER_PENDING_TREE)?;
         Ok(Self {
@@ -1004,6 +1009,7 @@ impl LocalState {
             database_setup,
             unowned,
             gate_stops,
+            isolation_stops,
             group_claims,
             volume_owner_pending,
             workload_lock: Mutex::new(()),
@@ -2959,6 +2965,31 @@ impl LocalState {
         }
         self.group_claims.flush()?;
         Ok(())
+    }
+
+    /// Records that the Agent stopped this workload for lost isolation. Survives an Agent restart.
+    pub fn mark_isolation_stop(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        self.isolation_stops
+            .insert(workload_id.as_bytes(), &[1u8][..])?;
+        self.isolation_stops.flush()?;
+        Ok(())
+    }
+
+    /// Forgets that stop: the workload runs again, or its own stop was asked for.
+    pub fn clear_isolation_stop(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        if self
+            .isolation_stops
+            .remove(workload_id.as_bytes())?
+            .is_some()
+        {
+            self.isolation_stops.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Whether the Agent stopped this workload for lost isolation, and it has not run since.
+    pub fn is_isolation_stop(&self, workload_id: &str) -> Result<bool, LocalStateError> {
+        Ok(self.isolation_stops.contains_key(workload_id.as_bytes())?)
     }
 
     /// records that the write gate stopped this database. Survives an Agent restart.
