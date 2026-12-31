@@ -132,6 +132,9 @@ type Candidate struct {
 	// scored as zero.
 	Reputation    ReputationVector
 	HasReputation bool
+	// ReputationUnread is true when the chain read failed: the provider may have a bad record, so it does not pass a
+	// reputation floor on the default score.
+	ReputationUnread bool
 
 	// Zone is the provider's operator-declared availability zone (ADR-026),
 	// "" when undeclared. Unlike HasReputation, an undeclared zone is not
@@ -376,6 +379,9 @@ func (r *Ranker) scoreOne(
 		return Score{}, true, ReasonVmIncapable
 	}
 	if constraints != nil && constraints.MinReputation > 0 {
+		if candidate.ReputationUnread {
+			return Score{}, true, "reputation could not be read"
+		}
 		// Documented convention: min_reputation is on the same
 		// 0..MaxReputationScore scale as the on-chain vector (matching
 		// DefaultReputation/MaxReputation in blockchain/runtime), not
