@@ -370,6 +370,9 @@ type RPCValidator struct {
 	rpc *blockchainbridge.RPCClient
 	// lookups holds and bounds what LeaseSigner reads.
 	lookups leaseLookups
+	// headsBounded makes AtHead take one lookup: set by NewRouteValidator, for the routes that read the head
+	// for every request. The other validators leave it false, so their AtHead is unchanged.
+	headsBounded bool
 }
 
 // NewRPCValidator builds the chain validator over the bridge's RPC client.
@@ -377,6 +380,18 @@ func NewRPCValidator(rpc *blockchainbridge.RPCClient) *RPCValidator {
 	validator := &RPCValidator{rpc: rpc}
 	validator.lookups.limit(DefaultLeaseLookupsPerSecond)
 	return validator
+}
+
+// NewRouteValidator builds the chain validator of a route that reads the head for every request (the peer
+// records and the snapshot returns). It has its own lookup bound, of perSecond, so those routes never use up
+// the lookups of the envelopes and the secrets, and its AtHead takes one lookup from that bound.
+func NewRouteValidator(rpc *blockchainbridge.RPCClient, perSecond int) (*RPCValidator, error) {
+	validator := NewRPCValidator(rpc)
+	if err := validator.SetLeaseLookupLimit(perSecond); err != nil {
+		return nil, err
+	}
+	validator.headsBounded = true
+	return validator, nil
 }
 
 // Lease reads pallet_lease::Leases[lease_id] at the finalized head and

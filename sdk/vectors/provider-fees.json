@@ -1,0 +1,8 @@
+{
+  "note": "the most each call of a provider can cost, in units (ADR-046 Amendment 3). The Agent keeps enough to end its open orders from these (ADR-044 Amendment 11)",
+  "activate_lease": 4,
+  "stream_settle": 8,
+  "complete_and_payout": 10,
+  "release_payout": 5,
+  "remove_offer": 4
+}

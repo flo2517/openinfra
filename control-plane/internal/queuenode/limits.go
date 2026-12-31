@@ -3,6 +3,7 @@ package queuenode
 import (
 	"crypto/tls"
 	"errors"
+	"log/slog"
 	"net"
 	"sync"
 	"time"
@@ -83,22 +84,47 @@ type limitListener struct {
 	ready chan net.Conn
 	done  chan struct{}
 	once  sync.Once
+	// loopDone is closed when the accept loop has returned.
+	loopDone chan struct{}
 }
+
+// Accept retries after a failure that is not the end of the listener (a process out of file descriptors, a
+// connection reset during accept), starting at acceptRetryFirst and doubling to acceptRetryMax, as net/http does.
+const (
+	acceptRetryFirst = 5 * time.Millisecond
+	acceptRetryMax   = time.Second
+)
 
 func newLimitListener(ln net.Listener, cfg *tls.Config, limits ConnLimits) *limitListener {
 	l := &limitListener{Listener: ln, cfg: cfg, gate: &connGate{limits: limits.withDefaults()},
-		ready: make(chan net.Conn), done: make(chan struct{})}
+		ready: make(chan net.Conn), done: make(chan struct{}), loopDone: make(chan struct{})}
 	go l.acceptLoop()
 	return l
 }
 
+// acceptLoop ends the listener only when it is closed: by Close, or when the underlying listener reports that it is
+// closed. Any other error is logged, and the loop waits before it accepts again, so a process that runs out of
+// descriptors keeps serving once they are free. The wait ends at once when Close is called.
 func (l *limitListener) acceptLoop() {
+	defer close(l.loopDone)
+	wait := acceptRetryFirst
 	for {
 		raw, err := l.Listener.Accept()
 		if err != nil {
-			_ = l.Close()
-			return
+			if errors.Is(err, net.ErrClosed) {
+				_ = l.Close()
+				return
+			}
+			slog.Warn("queuenode: accept failed; retrying", "error", err, "wait", wait)
+			select {
+			case <-time.After(wait):
+			case <-l.done:
+				return
+			}
+			wait = min(2*wait, acceptRetryMax)
+			continue
 		}
+		wait = acceptRetryFirst
 		src := sourceOf(raw)
 		if !l.gate.acquire(src) {
 			_ = raw.Close()

@@ -28,6 +28,7 @@ const escrowRefundUsage = `usage: tenantctl escrow refund --wallet <seed-file> -
 type escrowRefundRequest struct {
 	wallet      string
 	chain       string
+	trustRPC    bool
 	lease       uint64
 	yes         bool
 	sendAnyway  bool
@@ -41,6 +42,7 @@ func parseEscrowRefund(args []string, stderr io.Writer) (escrowRefundRequest, er
 	fs.SetOutput(stderr)
 	fs.StringVar(&req.wallet, "wallet", "", "the tenant's wallet seed file (the payer's key)")
 	fs.StringVar(&req.chain, "chain", "", "the chain's JSON-RPC endpoint")
+	fs.BoolVar(&req.trustRPC, "trust-rpc", false, "accept a non-loopback --chain endpoint (ADR-062 §4 Stage A; prints a warning on every run)")
 	leaseID := fs.String("lease-id", "", "the lease whose escrow to claim back")
 	fs.BoolVar(&req.yes, "yes", false, "sign without the confirmation prompt")
 	fs.BoolVar(&req.sendAnyway, "send-anyway", false, "send even before the estimated unlock block; the chain refuses an early call and the fee is lost")
@@ -139,6 +141,9 @@ func escrowRefundDecision(state blockchainbridge.EscrowRefundState, lease refund
 }
 
 func runEscrowRefund(ctx context.Context, req escrowRefundRequest, stdin io.Reader, stdout io.Writer) error {
+	if err := checkChainFlag(req.chain, req.trustRPC); err != nil {
+		return err
+	}
 	seed, err := loadWalletSeed(req.wallet)
 	if err != nil {
 		return fmt.Errorf("load wallet: %w", err)

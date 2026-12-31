@@ -6,6 +6,9 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"os"
+
+	"github.com/openinfra/network/pkg/tenantclient"
 )
 
 // Chain endpoint trust (ADR-062 §4, Stage A): tenantctl reads finalized
@@ -54,4 +57,14 @@ func checkChainTrust(endpoints []string, trustRPC bool, warn io.Writer) error {
 		fmt.Fprintf(warn, "tenantctl: warning: chain endpoint %s is not verified against finalized headers (--trust-rpc)\n", endpoint)
 	}
 	return nil
+}
+
+// checkChainFlag parses a --chain endpoint and applies checkChainTrust to it, with the warning on os.Stderr. Every
+// command that reads chain state calls it before it builds a client, so nothing is read from a refused endpoint.
+func checkChainFlag(chain string, trustRPC bool) error {
+	endpoints, err := tenantclient.ParseEndpoints(chain)
+	if err != nil {
+		return fmt.Errorf("--chain: %w", err)
+	}
+	return checkChainTrust(endpoints, trustRPC, os.Stderr)
 }

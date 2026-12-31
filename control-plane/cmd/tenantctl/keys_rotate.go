@@ -196,6 +196,7 @@ func runKeysRotate(args []string, in *bufio.Reader, out io.Writer) error {
 	walletPath := flags.String("wallet", "", "the current keystore (or legacy seed file)")
 	newPath := flags.String("new-keystore", "", "where the new keystore goes; an existing file is read back and used")
 	chain := flags.String("chain", "", "the chain's JSON-RPC URL")
+	trustRPC := flags.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint (ADR-062 §4 Stage A; prints a warning on every run)")
 	yes := flags.Bool("yes", false, "confirm the cost without a prompt")
 	abandonPending := flags.Bool("abandon-pending", false, "rotate while a queue send is pending, or while a queue state file cannot be read: nothing is changed or sent for them (use after a theft)")
 	genesisOpts := genesisFlags(flags)
@@ -204,6 +205,9 @@ func runKeysRotate(args []string, in *bufio.Reader, out io.Writer) error {
 	}
 	if *walletPath == "" || *newPath == "" || *chain == "" {
 		return errors.New("missing required flag: --wallet, --new-keystore and --chain are needed")
+	}
+	if err := checkChainFlag(*chain, *trustRPC); err != nil {
+		return err
 	}
 	rpc, err := blockchainbridge.NewRPCClient(*chain, &http.Client{Timeout: 30 * time.Second})
 	if err != nil {

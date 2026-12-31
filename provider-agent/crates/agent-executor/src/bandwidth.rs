@@ -150,6 +150,9 @@ const MAX_COUNTER_BYTES: u64 = 32;
 /// Opens the `iflink` of the container's `eth0`, on the sysfs Docker mounted at
 /// `/sys` and nowhere else: `/sys` is not a symlink and is a sysfs, and nothing is
 /// mounted over a directory on the way.
+///
+/// The path is the interface's own directory, not `class/net/eth0`: that one is a symlink with `..` in
+/// it, for which `openat2` may answer `EAGAIN` (see its manual page).
 fn open_container_iflink(container_pid: i64) -> std::io::Result<fs::File> {
     let root = fs::File::open(format!("/proc/{container_pid}/root"))?;
     let sys = open_beneath(
@@ -171,9 +174,9 @@ fn open_container_iflink(container_pid: i64) -> std::io::Result<fs::File> {
     }
     open_beneath(
         &sys,
-        c"class/net/eth0/iflink",
+        c"devices/virtual/net/eth0/iflink",
         libc::O_RDONLY | libc::O_NONBLOCK,
-        libc::RESOLVE_NO_XDEV,
+        libc::RESOLVE_NO_XDEV | libc::RESOLVE_NO_SYMLINKS,
     )
 }
 
@@ -329,18 +332,50 @@ mod tests {
         let peer: u64 = read(&usual).expect("eth0").trim().parse().expect("index");
         assert!(peer > 1, "the other end of the pair, not the loopback");
 
+        // Files renamed elsewhere on the machine at the same moment change nothing.
+        let directory = tempfile::tempdir().expect("temp dir");
+        let (one, two) = (directory.path().join("one"), directory.path().join("two"));
+        fs::write(&one, "").expect("file");
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let failed = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = fs::rename(&one, &two).and_then(|()| fs::rename(&two, &one));
+                }
+            });
+            let failed = (0..5000).filter(|_| read(&usual).is_err()).count();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            failed
+        });
+        assert_eq!(failed, 0, "reads that failed while files were renamed");
+
         let over_sys = "mount -t tmpfs tmpfs /sys; mkdir -p /sys/class/net/eth0; \
                         echo 1 > /sys/class/net/eth0/iflink";
-        let over_net = "mount -t tmpfs tmpfs /sys/class/net";
+        let net = "/sys/devices/virtual/net";
+        let over_net = format!("mount -t tmpfs tmpfs {net}");
         for script in [
             over_sys.to_string(),
-            format!("{over_net}; mkdir /sys/class/net/eth0; echo 1 > /sys/class/net/eth0/iflink"),
-            format!("{over_net}; ln -s /sys/devices/virtual/net/lo /sys/class/net/eth0"),
-            format!("{over_net}; ln -s ../../devices/virtual/net/lo /sys/class/net/eth0"),
+            format!("{over_net}; mkdir {net}/eth0; echo 1 > {net}/eth0/iflink"),
+            format!("{over_net}; ln -s /sys/class/net/lo {net}/eth0"),
+            format!("mount --bind {net}/lo {net}/eth0"),
+            format!("mount --bind {net}/lo/iflink {net}/eth0/iflink"),
         ] {
             let process = start(&script).expect("the same process with other mounts");
             read(&process).expect_err(&script);
         }
+
+        // What is mounted over the directory of links is never read.
+        let over_links = start(
+            "mount -t tmpfs tmpfs /sys/class/net; mkdir /sys/class/net/eth0; \
+             echo 1 > /sys/class/net/eth0/iflink",
+        )
+        .expect("the same process with other links");
+        let peer: u64 = read(&over_links)
+            .expect("eth0")
+            .trim()
+            .parse()
+            .expect("index");
+        assert!(peer > 1, "the kernel's answer, not the mounted one");
     }
 
     #[test]

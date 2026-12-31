@@ -10,6 +10,26 @@ import (
 
 func headOne(context.Context) (string, uint64, error) { return "0x1", 1, nil }
 
+// sharedOne is the latest block all intakes of a test read, once per request.
+func sharedOne(t *testing.T) *SharedHead {
+	t.Helper()
+	h, err := NewSharedHead(headOne)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+// oneShare is a read share large enough for a test's customers.
+func oneShare(t *testing.T) *ReadShare {
+	t.Helper()
+	s, err := NewReadShare(8, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
 // Two customers have two joins and two callers. Each caller serves only its own consumer, and retiring
 // one leaves the other's entries.
 func TestTwoCustomersHaveSeparateJoinsAndServeOnlyTheirOwn(t *testing.T) {
@@ -19,11 +39,11 @@ func TestTwoCustomersHaveSeparateJoinsAndServeOnlyTheirOwn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ca, err := NewCustomerIntake(a, callerGateway, ingressDraft().Genesis, leases, store, signsForItself, headOne, shared)
+	ca, err := NewCustomerIntake(a, callerGateway, ingressDraft().Genesis, leases, store, signsForItself, sharedOne(t), shared)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cb, err := NewCustomerIntake(b, callerGateway, ingressDraft().Genesis, leases, store, signsForItself, headOne, shared)
+	cb, err := NewCustomerIntake(b, callerGateway, ingressDraft().Genesis, leases, store, signsForItself, sharedOne(t), shared)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,8 +55,8 @@ func TestTwoCustomersHaveSeparateJoinsAndServeOnlyTheirOwn(t *testing.T) {
 	}
 	ca.Declared.routes[10] = declaredRoute{revision: 1, open: true, consumer: a, port: 443}
 	cb.Declared.routes[11] = declaredRoute{revision: 1, open: true, consumer: b, port: 443}
-	names, entries := RetireCustomer(ca, startSNI(t, SNIConfig{}))
-	if names != 0 || entries != 1 {
+	names, entries, err := RetireCustomer(ca, startSNI(t, SNIConfig{}), func([32]byte) int { return 0 })
+	if err != nil || names != 0 || entries != 1 {
 		t.Fatalf("retired %d names and %d entries, want no name and one entry", names, entries)
 	}
 	if !cb.Declared.routes[11].open {
@@ -51,7 +71,7 @@ func TestTwoCustomersHaveSeparateJoinsAndServeOnlyTheirOwn(t *testing.T) {
 func TestRetiringACustomerClosesItsIntake(t *testing.T) {
 	a := [32]byte{1}
 	_, leases, _, store, _ := callerFixture(t, activeFacts())
-	c, err := NewCustomerIntake(a, callerGateway, ingressDraft().Genesis, leases, store, signsForItself, headOne, nil)
+	c, err := NewCustomerIntake(a, callerGateway, ingressDraft().Genesis, leases, store, signsForItself, sharedOne(t), oneShare(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +84,7 @@ func TestRetiringACustomerClosesItsIntake(t *testing.T) {
 	} else {
 		_ = conn.Close()
 	}
-	RetireCustomer(c, startSNI(t, SNIConfig{}))
+	RetireCustomer(c, startSNI(t, SNIConfig{}), func([32]byte) int { return 0 })
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		conn, err := net.DialTimeout("tcp", addr.String(), 100*time.Millisecond)
@@ -82,7 +102,7 @@ func TestRetiringACustomerClosesItsIntake(t *testing.T) {
 // A customer's intake listens on loopback only, as the other intakes do.
 func TestACustomerIntakeListensOnLoopbackOnly(t *testing.T) {
 	_, leases, _, store, _ := callerFixture(t, activeFacts())
-	c, err := NewCustomerIntake([32]byte{1}, callerGateway, ingressDraft().Genesis, leases, store, signsForItself, headOne, nil)
+	c, err := NewCustomerIntake([32]byte{1}, callerGateway, ingressDraft().Genesis, leases, store, signsForItself, sharedOne(t), oneShare(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,5 +171,83 @@ func TestManyLeasesOfOneCustomerDoNotSlowAnother(t *testing.T) {
 	other := [32]byte{7}
 	if err := store.Accept(9000, floorB, 1, other); err == nil {
 		t.Fatal("a second digest at a recorded revision is accepted")
+	}
+}
+
+// A customer intake without a chain-read share is refused: it would read without a limit.
+func TestACustomerIntakeNeedsAChainReadShare(t *testing.T) {
+	_, leases, _, store, _ := callerFixture(t, activeFacts())
+	if _, err := NewCustomerIntake([32]byte{1}, callerGateway, ingressDraft().Genesis, leases, store, signsForItself, sharedOne(t), nil); err == nil {
+		t.Fatal("an intake without a read share was created")
+	}
+}
+
+// An intake starts once, and not after it is stopped.
+func TestACustomerIntakeStartsOnceAndNotAfterItsStop(t *testing.T) {
+	_, leases, _, store, _ := callerFixture(t, activeFacts())
+	c, err := NewCustomerIntake([32]byte{1}, callerGateway, ingressDraft().Genesis, leases, store, signsForItself, sharedOne(t), oneShare(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Start(context.Background(), "127.0.0.1:0"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Start(context.Background(), "127.0.0.1:0"); err == nil {
+		t.Fatal("a second start was accepted")
+	}
+	c.Stop()
+	if _, err := c.Start(context.Background(), "127.0.0.1:0"); err == nil {
+		t.Fatal("a start after the stop was accepted")
+	}
+}
+
+// A start and a stop at the same moment never leave the listener open.
+func TestACustomerIntakeStoppedWhileItStartsIsClosed(t *testing.T) {
+	_, leases, _, store, _ := callerFixture(t, activeFacts())
+	for i := 0; i < 200; i++ {
+		c, err := NewCustomerIntake([32]byte{1}, callerGateway, ingressDraft().Genesis, leases, store, signsForItself, sharedOne(t), oneShare(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		begin, stopped := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(stopped)
+			<-begin
+			c.Stop()
+		}()
+		close(begin)
+		addr, err := c.Start(context.Background(), "127.0.0.1:0")
+		<-stopped
+		if err != nil {
+			continue // the stop came first
+		}
+		ln, err := net.Listen("tcp", addr.String())
+		if err != nil {
+			t.Fatalf("round %d: the intake of a stopped customer still holds its address: %v", i, err)
+		}
+		_ = ln.Close()
+	}
+}
+
+// Removal ends the customer's own-domain names first, and needs that end to be given.
+func TestRemovalEndsTheOwnDomainNamesFirstAndNeedsThem(t *testing.T) {
+	_, leases, _, store, _ := callerFixture(t, activeFacts())
+	a := [32]byte{1}
+	c, err := NewCustomerIntake(a, callerGateway, ingressDraft().Genesis, leases, store, signsForItself, sharedOne(t), oneShare(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := RetireCustomer(c, startSNI(t, SNIConfig{}), nil); err == nil {
+		t.Fatal("a removal without the own-domain end was accepted")
+	}
+	var ended [32]byte
+	if _, _, err := RetireCustomer(c, startSNI(t, SNIConfig{}), func(consumer [32]byte) int {
+		ended = consumer
+		return 2
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ended != a {
+		t.Fatal("the own-domain end was not given the customer's account")
 	}
 }

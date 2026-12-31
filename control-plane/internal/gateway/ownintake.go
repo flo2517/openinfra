@@ -464,8 +464,18 @@ func (in *OwnIntake) serveBody(w http.ResponseWriter, r *http.Request, body []by
 	}
 	// DN28: an expired declaration withdraws its name when it is newer than the floor.
 	if d.Expiry <= number {
-		in.withdraw(d, account, h, digest)
-		w.WriteHeader(http.StatusAccepted)
+		// The answer says what happened, so the tool keeps its entry unless the name is closed or was not held.
+		switch in.withdraw(d, account, h, digest) {
+		case withdrawClosed:
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte("withdrawn\n"))
+		case withdrawRefused:
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte("the revision is below the name's floor: run again with a later revision\n"))
+		default:
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte("nothing held\n"))
+		}
 		return
 	}
 	if code, msg := in.portCheck(ctx, d); code != 0 {
@@ -804,31 +814,50 @@ func (in *OwnIntake) boundsCheck(d ownname.Declaration, account [32]byte) int {
 	return 0
 }
 
+// withdrawal is the outcome of an expired declaration.
+type withdrawal int
+
+const (
+	// withdrawNothing: no declaration of this account holds the name through this lease.
+	withdrawNothing withdrawal = iota
+	// withdrawClosed: the name is closed for this lease and the revision is recorded.
+	withdrawClosed
+	// withdrawRefused: the revision is below the name's floor (or equal with another digest), so nothing
+	// is closed. A later revision is needed.
+	withdrawRefused
+)
+
 // withdraw is an expired declaration newer than the floor (DN28): it records the revision,
-// forgets the declaration and closes the name, if this account holds it through this record.
-func (in *OwnIntake) withdraw(d ownname.Declaration, account [32]byte, h [32]byte, digest string) {
+// forgets the declaration and closes the name, if this account holds it through this lease. It says
+// what happened, so the caller can answer the tool: a withdrawal that was refused must not look done.
+func (in *OwnIntake) withdraw(d ownname.Declaration, account [32]byte, h [32]byte, digest string) withdrawal {
 	acc, rec := hex.EncodeToString(account[:]), hex.EncodeToString(h[:])
 	in.mu.Lock()
 	cur, known := in.revisions[revKey(d.Lease, d.FullName)]
+	kept, keptHere := in.decls[dkey(d.FullName, d.Lease)]
 	in.mu.Unlock()
 	// DN32: a withdrawal writes only about a pair that is already known with this record,
 	// or a name this account holds through this lease. DN33: it removes this lease from the
 	// name and no other lease.
 	knownSame := known && cur.Record == rec
+	// The stored declaration of this name and lease, of this account, counts too: after a restart the
+	// table is empty until the names are checked again, and the record may then hash differently.
+	keptSame := keptHere && kept.Account == acc
 	// DN47: the record may have been declared with the old key; the lease's account still holds it.
-	if !knownSame && !in.cfg.Table.HoldsLease(d.FullName, acc, d.Lease) {
-		return
+	if !knownSame && !keptSame && !in.cfg.Table.HoldsLease(d.FullName, acc, d.Lease) {
+		return withdrawNothing
 	}
 	in.decideMu.Lock()
 	defer in.decideMu.Unlock()
 	if in.revisionCheck(d, digest, acc) != 0 {
-		return
+		return withdrawRefused
 	}
 	in.cfg.Table.RemoveLease(d.FullName, d.Lease)
 	in.mu.Lock()
 	delete(in.decls, dkey(d.FullName, d.Lease)) // only this lease's entry: another lease keeps the name (DN36)
 	in.mu.Unlock()
 	in.recordFloor(d, digest, rec, acc)
+	return withdrawClosed
 }
 
 // record keeps the revision floor and the declaration, and saves both. The name was just

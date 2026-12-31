@@ -487,6 +487,21 @@ fn payment_status(config: Option<&AgentConfig>) -> String {
     }
 }
 
+/// The `doctor` line about fees (ADR-044 Amendment 11), from what the running
+/// Agent last read on the chain.
+fn fees_status(config: Option<&AgentConfig>, now_unix: u64) -> String {
+    let Some(config) = config else {
+        return "UNKNOWN (no readable config.yaml)".to_string();
+    };
+    match agent_core::fees::read_status(&config.executor.state_path, now_unix) {
+        None => "UNKNOWN (no running Agent read the chain in the last 10 minutes)".to_string(),
+        Some(status) if status.takes_orders => format!("OK ({status})"),
+        Some(status) => format!(
+            "NO NEW ORDER IS TAKEN ({status}). Fund this Agent's account (`agent-cli account`)"
+        ),
+    }
+}
+
 async fn handle_doctor() -> Result<()> {
     let identity_ok = std::path::Path::new("identity.key").exists();
     let config_ok = std::path::Path::new("config.yaml").exists();
@@ -498,7 +513,12 @@ async fn handle_doctor() -> Result<()> {
     println!("Identity: {}", if identity_ok { "OK" } else { "MISSING" });
     println!("Config: {}", if config_ok { "OK" } else { "MISSING" });
     println!("Docker: {}", if docker_ok { "OK" } else { "UNAVAILABLE" });
-    println!("Payment: {}", payment_status(load_config().ok().as_ref()));
+    let config = load_config().ok();
+    println!("Payment: {}", payment_status(config.as_ref()));
+    println!(
+        "Fees: {}",
+        fees_status(config.as_ref(), lease_records::unix_now())
+    );
     println!("Network isolation: {}", isolation_status().await);
     println!("Disk quota: {}", disk_quota_status().await);
     Ok(())
@@ -747,7 +767,7 @@ fn spawn_left_offer_withdrawal(config: &AgentConfig, identity: Arc<Ed25519Identi
 /// Lists or ends the unowned database volumes (agent-pgdb `volumes`). The Agent must be stopped: a running
 /// Agent holds the local state.
 async fn handle_database_volumes(command: DatabaseVolumesCommand) -> Result<()> {
-    let config = load_config()?;
+    let config = load_trusted_config()?;
     let state_path = &config.executor.state_path;
     // Opening makes an empty state where there is none, and an empty state names no volume.
     if !state_path.is_dir() {
@@ -2101,7 +2121,14 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             Some(_) => own_public_key(identity_manager.as_ref()).await?,
             None => account,
         };
-        float::spawn_monitor(Arc::clone(verifier), payer, config.chain.float_threshold);
+        float::spawn_monitor(
+            Arc::clone(verifier),
+            payer,
+            config.chain.float_threshold,
+            account,
+            Arc::clone(&local_state),
+            config.executor.state_path.clone(),
+        );
     }
     // design §4.1/§4.4: the confirmation queue (single-flight per lease,
     // sequential nonces, bounded finality wait, restart rescan). Submissions
@@ -5198,7 +5225,7 @@ fn parse_genesis(genesis_hex: &str) -> Result<[u8; 32]> {
 
 fn handle_confirm_chain(genesis_hex: &str) -> Result<()> {
     let genesis = parse_genesis(genesis_hex)?;
-    let state_path = load_config()?.executor.state_path;
+    let state_path = load_trusted_config()?.executor.state_path;
     let pending = agent_core::chain_change::confirm(&state_path, genesis)?;
     println!(
         "confirmed: the Agent will stop {} workload(s) of another chain and keep their data until \
@@ -5786,10 +5813,13 @@ fn resource_capability(
         } else {
             None
         };
-    // Paused, or in `off`: nothing is free, so the Control Plane's scheduler places
-    // nothing here either. The totals stay, and with them what already runs.
+    // Paused, in `off`, or short of fees: nothing is free, so the Control Plane's
+    // scheduler places nothing here either. The totals stay, and with them what
+    // already runs.
     let paused = config.chain.chain_mode == agent_core::ChainMode::Off
-        || !agent_core::pause::takes_work(&config.executor.state_path);
+        || !agent_core::pause::takes_work(&config.executor.state_path)
+        || agent_core::fees::read_status(&config.executor.state_path, lease_records::unix_now())
+            .is_some_and(|fees| !fees.takes_orders);
     sharedv1::ResourceCapability {
         cpu_total: inventory.cpu_cores,
         cpu_available: if paused { 0.0 } else { inventory.cpu_cores },
@@ -6738,7 +6768,11 @@ async fn main() -> Result<()> {
             account_hex,
         } => {
             let account = parse_hex32("--account-hex", &account_hex)?;
-            give_volume_account(&load_config()?.executor.state_path, &volume_id, account)?;
+            give_volume_account(
+                &load_trusted_config()?.executor.state_path,
+                &volume_id,
+                account,
+            )?;
             println!("volume {volume_id} now belongs to account {account_hex}");
         }
         Commands::DatabaseVolumes(command) => handle_database_volumes(command).await?,
@@ -7368,6 +7402,31 @@ mod tests {
         assert_eq!(free(&config), (0.0, 0, 0));
         agent_core::pause::resume(&config.executor.state_path).expect("resume");
         assert_eq!(free(&config), (8.0, 12_000, 40));
+        let mut fees = agent_core::fees::FeeStatus {
+            free: 20,
+            open_orders: 1,
+            reserved: 15,
+            needed: 34,
+            takes_orders: false,
+            read_at_unix: lease_records::unix_now(),
+        };
+        let path = &config.executor.state_path;
+        agent_core::fees::write_status(path, &fees).expect("status");
+        assert_eq!(free(&config), (0.0, 0, 0));
+        assert_eq!(
+            fees_status(Some(&config), lease_records::unix_now()),
+            "NO NEW ORDER IS TAKEN (20 units free, 15 kept to close and collect 1 open order(s), \
+             34 needed for a new one). Fund this Agent's account (`agent-cli account`)"
+        );
+        fees.free = 34;
+        fees.takes_orders = true;
+        agent_core::fees::write_status(path, &fees).expect("status");
+        assert_eq!(free(&config), (8.0, 12_000, 40));
+        assert!(
+            fees_status(Some(&config), lease_records::unix_now()).starts_with("OK (34 units free")
+        );
+        // An Agent that stopped long ago says nothing about now.
+        assert!(fees_status(Some(&config), lease_records::unix_now() + 3600).starts_with("UNKNOWN"));
         config.chain.chain_mode = agent_core::ChainMode::Off;
         assert_eq!(free(&config), (0.0, 0, 0));
     }
@@ -7859,7 +7918,7 @@ mod bond_state_access_tests {
 
 #[cfg(test)]
 mod replica_certificate_checks {
-    use super::{ensure_certificate_account, resolve_issued_at};
+    use super::{chown_right_missing_in, ensure_certificate_account, resolve_issued_at};
 
     #[test]
     fn only_the_providers_own_account_is_accepted() {
@@ -7876,15 +7935,46 @@ mod replica_certificate_checks {
         assert!(resolve_issued_at(Some(1_301), 1_000).is_err());
         assert!(resolve_issued_at(Some(1_000 + 365 * 24 * 3600), 1_000).is_err());
     }
+
+    #[test]
+    fn a_chown_right_that_cannot_be_read_is_refused_by_name() {
+        let root = "Name:\tagent\nCapEff:\t00000000000000ff\n";
+        let none = "Name:\tagent\nCapEff:\t0000000000000000\n";
+        // no status file at all: refused, not assumed
+        assert!(chown_right_missing_in(None).is_some_and(|why| why.contains("cannot read")));
+        // no CapEff line, or a value that is not hex: refused, not assumed
+        assert!(chown_right_missing_in(Some("Name:\tagent\n"))
+            .is_some_and(|why| why.contains("cannot read")));
+        assert!(chown_right_missing_in(Some("CapEff:\tnot-hex\n"))
+            .is_some_and(|why| why.contains("cannot read")));
+        // a readable set without CAP_CHOWN is refused for that reason
+        assert!(
+            chown_right_missing_in(Some(none)).is_some_and(|why| why.contains("lacks CAP_CHOWN"))
+        );
+        // a readable set with CAP_CHOWN passes
+        assert_eq!(chown_right_missing_in(Some(root)), None);
+    }
 }
 
-/// `Some(reason)` when this process has neither root nor CAP_CHOWN in its effective set.
+/// `Some(reason)` when this process has neither root nor CAP_CHOWN in its effective set, or when
+/// its capabilities cannot be read: an unknown right is refused, not assumed.
 fn missing_chown_right() -> Option<&'static str> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let cap_eff = status
+    chown_right_missing_in(std::fs::read_to_string("/proc/self/status").ok().as_deref())
+}
+
+/// The check on the text of `/proc/self/status`; `None` when the file could not be read.
+fn chown_right_missing_in(status: Option<&str>) -> Option<&'static str> {
+    const UNREADABLE: &str = "cannot read its capabilities (/proc/self/status), so it cannot show CAP_CHOWN: it cannot hand a database's server key to the image's user";
+    let Some(status) = status else {
+        return Some(UNREADABLE);
+    };
+    let Some(cap_eff) = status
         .lines()
         .find_map(|line| line.strip_prefix("CapEff:"))
-        .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())?;
+        .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
+    else {
+        return Some(UNREADABLE);
+    };
     const CAP_CHOWN: u64 = 1 << 0;
     if cap_eff & CAP_CHOWN == 0 {
         Some("lacks CAP_CHOWN (run it as root, or grant CAP_CHOWN): it cannot hand a database's server key to the image's user")

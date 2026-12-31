@@ -121,11 +121,13 @@ func TestMeasureBandwidthFailsOnTamperedSignature(t *testing.T) {
 func TestMeasureBandwidthReportsFailureForUnreachableAgent(t *testing.T) {
 	// A dashboard that resolves to a closed port -- the Agent is
 	// unreachable, which must score 0 with a reason, not return an error
-	// from MeasureBandwidth itself (see its doc comment).
+	// from MeasureBandwidth itself (see its doc comment). The dashboard names
+	// the provider's key, and the provider id is that key's hash.
+	unreachableKey := freshEd25519Key(t)
 	dashboard := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"agent_endpoint":         "https://127.0.0.1:1", // reserved, nothing listens here
-			"public_key":             hex.EncodeToString(make([]byte, 32)),
+			"public_key":             hex.EncodeToString(unreachableKey),
 			"bandwidth_ingress_mbps": int32(1),
 			"bandwidth_egress_mbps":  int32(1),
 		})
@@ -143,7 +145,7 @@ func TestMeasureBandwidthReportsFailureForUnreachableAgent(t *testing.T) {
 		DialTimeout:           1 * time.Second,
 		ChallengeTimeout:      1 * time.Second,
 	})
-	result, err := client.MeasureBandwidth(context.Background(), "irrelevant")
+	result, err := client.MeasureBandwidth(context.Background(), providerIDOfKey(unreachableKey))
 	if err != nil {
 		t.Fatalf("MeasureBandwidth: %v", err)
 	}

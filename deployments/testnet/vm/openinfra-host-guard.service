@@ -1,0 +1,23 @@
+# On the HOST: puts the rules of host-guard.sh in place at every boot, before the VM's network exists.
+# Install: host-guard.sh and start-vm.sh in /opt/openinfra/testnet/vm/ (owned by root, not writable by
+# others), this file and openinfra-test-vm.service in /etc/systemd/system/, then:
+#   systemctl daemon-reload && systemctl enable --now openinfra-host-guard.service
+# A stop leaves the rules in place. To remove them: nft delete table inet openinfra_vm_guard.
+[Unit]
+Description=OpenInfra test network: the host's rules for the test VM's bridge
+RequiresMountsFor=/opt/openinfra/testnet/vm
+# nftables.service empties every table when it starts, restarts or reloads: come after it, and follow it.
+After=nftables.service
+PartOf=nftables.service
+ReloadPropagatedFrom=nftables.service
+Before=libvirtd.service virtnetworkd.service virtqemud.service libvirt-guests.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=BRIDGE=virbr-oinfra BRIDGE_COMES_LATER=yes
+ExecStart=/bin/bash /opt/openinfra/testnet/vm/host-guard.sh
+ExecReload=/bin/bash /opt/openinfra/testnet/vm/host-guard.sh
+
+[Install]
+WantedBy=multi-user.target

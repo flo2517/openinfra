@@ -118,7 +118,8 @@ pub fn effective_timeout_ms(requested_ms: u64) -> u64 {
 pub struct InvocationService {
     functions: RwLock<HashMap<u64, Arc<ReservedFunction>>>,
     concurrency: Concurrency,
-    meter: Mutex<Meter>,
+    /// Shared with the call task, which bills the call even when the caller has left.
+    meter: Arc<Mutex<Meter>>,
 }
 
 impl InvocationService {
@@ -131,7 +132,7 @@ impl InvocationService {
                     .collect(),
             ),
             concurrency: Concurrency::default(),
-            meter: Mutex::new(Meter::default()),
+            meter: Arc::new(Mutex::new(Meter::default())),
         }
     }
 
@@ -161,7 +162,7 @@ impl InvocationService {
         if !function.live_within(now, LIVENESS_BOUND_SECS) {
             return Err(InvokeError::LeaseNotLive);
         }
-        let _permit = self.concurrency.admit(lease_id, tenant)?;
+        let permit = self.concurrency.admit(lease_id, tenant)?;
         // The nonce is taken before the target runs: a second call with it is refused here.
         self.meter
             .lock()
@@ -171,18 +172,31 @@ impl InvocationService {
         let limit = Duration::from_millis(
             effective_timeout_ms(requested_timeout_ms).min(function.max_duration_ms),
         );
-        let started = Instant::now();
-        let outcome = tokio::time::timeout(limit, function.target.run(lease_id, body)).await;
-        let elapsed_ms = (started.elapsed().as_millis() as u64).min(MAX_DURATION_MS);
-        {
-            let mut meter = self.meter.lock().unwrap_or_else(|p| p.into_inner());
-            meter.bill(InvocationRecord {
-                lease_id,
-                nonce,
-                duration_ms: elapsed_ms,
-                memory_mb: function.memory_mb,
-            })?;
-        }
+        // The call runs in a task of its own, which owns the slot, the time limit, the target and
+        // the bill. A caller that leaves (its future is dropped) stops nothing: the call runs to its
+        // end or its limit, is billed once, and gives its slot back only after that.
+        let meter = Arc::clone(&self.meter);
+        let body = body.to_vec();
+        let call = tokio::spawn(async move {
+            let _permit = permit;
+            let started = Instant::now();
+            let outcome = tokio::time::timeout(limit, function.target.run(lease_id, &body)).await;
+            let elapsed_ms = (started.elapsed().as_millis() as u64).min(MAX_DURATION_MS);
+            let billed = meter
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .bill(InvocationRecord {
+                    lease_id,
+                    nonce,
+                    duration_ms: elapsed_ms,
+                    memory_mb: function.memory_mb,
+                });
+            (outcome, billed)
+        });
+        let (outcome, billed) = call.await.map_err(|error| {
+            InvokeError::TargetFailed(format!("the call ended abnormally: {error}"))
+        })?;
+        billed.map_err(InvokeError::Meter)?;
         match outcome {
             Err(_elapsed) => Err(InvokeError::Timeout),
             Ok(Err(message)) => Err(InvokeError::TargetFailed(message)),
@@ -429,6 +443,86 @@ mod tests {
             svc.summary_hash(7).is_some(),
             "the timed-out invocation was billed once"
         );
+    }
+
+    /// Starts, then waits for release. Counts its runs.
+    struct Gated {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        runs: Arc<AtomicUsize>,
+    }
+    #[async_trait::async_trait]
+    impl InvocationTarget for Gated {
+        async fn run(&self, _: u64, _: &[u8]) -> Result<Vec<u8>, String> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(b"done".to_vec())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_caller_that_leaves_mid_call_is_billed_once_and_the_slot_is_held_until_the_target_ends(
+    ) {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let target = Gated {
+            started: started.clone(),
+            release: release.clone(),
+            runs: runs.clone(),
+        };
+        let f = ReservedFunction::new(70, 64, Arc::new(target)).unwrap();
+        let svc = Arc::new(InvocationService::new(vec![f]));
+        svc.mark_live(70, test_now());
+        let caller = {
+            let svc = svc.clone();
+            tokio::spawn(async move { svc.invoke(TENANT, 70, [21; 16], b"x", 20_000).await })
+        };
+        started.notified().await;
+        // The client goes away while the target is still running.
+        caller.abort();
+        let _ = caller.await;
+
+        // The call still holds its slot: only the other three are free.
+        let mut held = Vec::new();
+        while let Ok(permit) = svc.concurrency.admit(70, TENANT) {
+            held.push(permit);
+        }
+        assert_eq!(
+            held.len(),
+            crate::invocation::PER_FUNCTION_CONCURRENCY - 1,
+            "the abandoned call keeps its slot while the target runs"
+        );
+        drop(held);
+
+        release.notify_one();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let billed = svc
+                .meter
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .summary(70)
+                .map(|s| s.invocations);
+            if billed == Some(1) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the abandoned call was never billed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "the target ran once");
+        // The bill lands just before the task ends and frees the slot, so poll for the slot too.
+        loop {
+            if svc.concurrency.admit(70, TENANT).is_ok() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the slot was never given back");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     #[tokio::test]

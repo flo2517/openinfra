@@ -376,10 +376,13 @@ head -c 32 /dev/urandom >"$other_seed" && chmod 600 "$other_seed"
 other_state="$stack_dir/other-state.json"
 # The gateway writes one line per refusal reason and minute and counts the rest; the count is
 # written when the minute ends (CF23). A refusal is therefore seen as its own line or in that count.
+# The gateway's reason, as caller.go words it (ADR-069: the key in force for the lease's consumer). The Go test
+# TestSuite102RefusalReasonIsTheGatewaysOwn keeps this text equal to the gateway's.
+consumer_reason="the key is not the key in force for the lease's consumer"
 consumer_refusals() {
   local lines counts
-  lines="$(grep -c "intake refused a declaration for lease $lease: the key is not the lease's consumer" "$gateway_log" || true)"
-  counts="$(grep -c "more the key is not the lease's consumer refusals" "$gateway_log" || true)"
+  lines="$(grep -c "intake refused a declaration for lease $lease: $consumer_reason" "$gateway_log" || true)"
+  counts="$(grep -c "more $consumer_reason refusals" "$gateway_log" || true)"
   echo $((lines + counts))
 }
 # Barrier 1: tenantctl's own consumer check refuses the other wallet, and sends nothing.

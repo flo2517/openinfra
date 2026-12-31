@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -16,6 +17,8 @@ import (
 	"net/netip"
 	"net/url"
 	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -138,6 +141,64 @@ type ChallengeClientConfig struct {
 // scores the response, per ADR-013 §4/steps 7-8 of issue #78's slice 4.
 type ChallengeClient struct {
 	config ChallengeClientConfig
+	// keysMu guards the keys the chain gives the live providers, from the last finalized read that was taken.
+	keysMu   sync.Mutex
+	keys     map[[32]byte][32]byte
+	keysHead uint64
+	keysRead bool
+}
+
+// SetSigningKeys takes the key the chain gives each live provider, from one finalized read. A dashboard answer is
+// checked against these keys before the answer is dialed. A list at an older head than the one held is not taken.
+func (c *ChallengeClient) SetSigningKeys(list blockchainbridge.LiveList) {
+	keys := make(map[[32]byte][32]byte, len(list.Live))
+	for account, provider := range list.Live {
+		keys[account] = provider.Key
+	}
+	c.keysMu.Lock()
+	defer c.keysMu.Unlock()
+	if c.keysRead && list.Head < c.keysHead {
+		return
+	}
+	c.keys = keys
+	c.keysHead = list.Head
+	c.keysRead = true
+}
+
+// chainKeyOf is the key the chain gives account: the account itself when the last read lists it with no key.
+// Before any read the key is unknown, and the answer cannot be checked.
+func (c *ChallengeClient) chainKeyOf(account [32]byte) ([32]byte, error) {
+	c.keysMu.Lock()
+	defer c.keysMu.Unlock()
+	if !c.keysRead {
+		return [32]byte{}, errors.New("no finalized key list has been read yet")
+	}
+	if key, ok := c.keys[account]; ok {
+		return key, nil
+	}
+	return account, nil
+}
+
+// checkDashboardKey refuses a dashboard answer whose key is not the one the chain gives the provider. The dashboard
+// is not trusted for keys: its answer is dialed, and scored, only when the key matches. The refusal is an error that
+// says the provider could not be attempted, never a score.
+func (c *ChallengeClient) checkDashboardKey(providerID string, account *[32]byte, key ed25519.PublicKey) error {
+	if account == nil {
+		// Without an account the provider id is the hash of its key.
+		sum := sha256.Sum256(key)
+		if !strings.EqualFold(hex.EncodeToString(sum[:]), providerID) {
+			return fmt.Errorf("provider %s: the dashboard's key is not the one its id names; not dialed", providerID)
+		}
+		return nil
+	}
+	want, err := c.chainKeyOf(*account)
+	if err != nil {
+		return fmt.Errorf("provider %s: %w; not dialed", providerID, err)
+	}
+	if !bytes.Equal(key, want[:]) {
+		return fmt.Errorf("provider %s: the dashboard's key is not the one the chain gives it; not dialed", providerID)
+	}
+	return nil
 }
 
 func NewChallengeClient(config ChallengeClientConfig) *ChallengeClient {
@@ -194,7 +255,14 @@ func (c *ChallengeClient) endpointFor(ctx context.Context, providerID string, ac
 			}
 		}
 	}
-	return c.config.Resolver.Resolve(ctx, providerID)
+	endpoint, err := c.config.Resolver.Resolve(ctx, providerID)
+	if err != nil {
+		return endpoint, err
+	}
+	if err := c.checkDashboardKey(providerID, account, endpoint.PublicKey); err != nil {
+		return AgentEndpoint{}, err
+	}
+	return endpoint, nil
 }
 
 // Challenge resolves providerID's Agent endpoint, dials it over mTLS,

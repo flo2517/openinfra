@@ -514,7 +514,10 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // event changes and no migration.
     // 48 -> 49: pallet-authorities at index 28 (ADR-085), six new calls. It does
     // nothing until governance adopts the present authorities. No migration.
-    spec_version: 49,
+    // 49 -> 50: a deposit for each queue record and the call `remove`, call 3 of
+    // pallet-queue-registry (ADR-073 Amendment 4). No migration: a record from
+    // before holds none.
+    spec_version: 50,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -688,7 +691,8 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // 28 -> 29: network-validator's resolve_dispute takes the corrected score,
     // and pallet-lease's close_unstarted_lease (call 7).
     // 29 -> 30: pallet-authorities' six calls (index 28).
-    transaction_version: 30,
+    // 30 -> 31: `queue_registry.remove` (index 24, call 3).
+    transaction_version: 31,
     system_version: 1,
 };
 
@@ -3034,26 +3038,36 @@ parameter_types! {
     /// ADR-073 R-Q4: queues one account may ever register, retired ones
     /// included. The ADR leaves the number to review.
     pub const MaxQueuesPerOwner: u32 = 64;
+    /// ADR-073 Amendment 4: held for each queue record until its owner removes
+    /// it, the floor the other ADR-046 §3 deposits start from.
+    pub const QueueDeposit: u64 = 10;
 }
 
 /// Measured (`QueueRegistryBench`).
 pub struct QueueRegistryWeightInfo;
 impl pallet_queue_registry::WeightInfo for QueueRegistryWeightInfo {
     fn register() -> Weight {
-        measured(35_000_000, 183, 6, 4)
+        measured(120_000_000, 4_000, 9, 7)
     }
 
     fn update_commitment() -> Weight {
-        measured(27_700_000, 300, 5, 3)
+        measured(27_700_000, 3_800, 5, 3)
     }
 
     fn retire() -> Weight {
-        measured(27_600_000, 300, 5, 3)
+        measured(27_600_000, 3_800, 5, 3)
+    }
+
+    fn remove() -> Weight {
+        measured(110_000_000, 4_100, 9, 7)
     }
 }
 
 impl pallet_queue_registry::Config for Runtime {
     type MaxQueuesPerOwner = MaxQueuesPerOwner;
+    type Currency = Balances;
+    type RuntimeHoldReason = RuntimeHoldReason;
+    type QueueDeposit = QueueDeposit;
     type WeightInfo = QueueRegistryWeightInfo;
 }
 
@@ -5778,6 +5792,10 @@ mod tests {
             }
             .into(),
             pallet_queue_registry::Call::retire {
+                queue_id_hash: hash,
+            }
+            .into(),
+            pallet_queue_registry::Call::remove {
                 queue_id_hash: hash,
             }
             .into(),
@@ -9669,6 +9687,61 @@ mod tests {
         });
     }
 
+    /// The deposit of a queue stays on the account that registered it, and that account gets it back when its present
+    /// key removes the queue.
+    #[test]
+    fn a_customer_that_changed_its_key_gets_the_deposit_of_a_queue_back() {
+        use frame_support::{assert_ok, traits::fungible::InspectHold};
+        let (first, identity) = key_pair(0x61);
+        let (second, second_key) = key_pair(0x62);
+        rotation_ext(&[&identity]).execute_with(|| {
+            let queue = |call| RuntimeCall::QueueRegistry(call);
+            let id = [7_u8; 32];
+            let held = |who: &interface::AccountId| {
+                Balances::balance_on_hold(
+                    &RuntimeHoldReason::QueueRegistry(
+                        pallet_queue_registry::HoldReason::QueueRecord,
+                    ),
+                    who,
+                )
+            };
+            assert_ok!(QueueRegistry::register(
+                RuntimeOrigin::signed(identity.clone()),
+                id,
+                [1; 32]
+            ));
+            assert_eq!(held(&identity), QueueDeposit::get());
+            assert_ok!(
+                apply_signed(&first, rotate_call(&identity, &second, &second_key)).expect("valid")
+            );
+
+            let retire = queue(pallet_queue_registry::Call::retire { queue_id_hash: id });
+            let remove = queue(pallet_queue_registry::Call::remove { queue_id_hash: id });
+            // The key it left signs nothing any more, and gets nothing.
+            assert_eq!(
+                apply_signed(&first, remove.clone()),
+                Err(custom(pallet_keys::ROTATED_IDENTITY))
+            );
+            assert_ok!(pallet_keys::Pallet::<Runtime>::act_as(
+                RuntimeOrigin::signed(second_key.clone()),
+                identity.clone(),
+                alloc::boxed::Box::new(retire),
+            ));
+            let free = Balances::free_balance(&identity);
+            assert_ok!(apply_signed(&second, act_as_call(&identity, remove)).expect("valid"));
+
+            assert_eq!(held(&identity), 0);
+            assert_eq!(
+                Balances::free_balance(&identity),
+                free + QueueDeposit::get()
+            );
+            assert_eq!(held(&second_key), 0);
+            assert!(!pallet_queue_registry::Queues::<Runtime>::contains_key(
+                &identity, id
+            ));
+        });
+    }
+
     #[test]
     fn a_provider_that_registers_after_rotating_declares_its_present_key() {
         use frame_support::{assert_err, assert_ok};
@@ -9968,7 +10041,7 @@ mod tests {
     #[test]
     fn queue_registry_call_indexes_match_the_pallet_constants() {
         use pallet_queue_registry::{
-            CALL_REGISTER, CALL_RETIRE, CALL_UPDATE_COMMITMENT, RUNTIME_PALLET_INDEX,
+            CALL_REGISTER, CALL_REMOVE, CALL_RETIRE, CALL_UPDATE_COMMITMENT, RUNTIME_PALLET_INDEX,
         };
 
         for (call, index) in [
@@ -9991,6 +10064,12 @@ mod tests {
                     queue_id_hash: [1; 32],
                 },
                 CALL_RETIRE,
+            ),
+            (
+                pallet_queue_registry::Call::remove {
+                    queue_id_hash: [1; 32],
+                },
+                CALL_REMOVE,
             ),
         ] {
             let encoded = RuntimeCall::QueueRegistry(call).encode();

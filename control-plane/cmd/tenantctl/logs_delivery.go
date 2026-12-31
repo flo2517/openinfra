@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/openinfra/network/internal/envelopesig"
@@ -153,12 +154,14 @@ func redeliverHeldLease(held heldLeaseError, pendingPath string, caFile, mailbox
 	if !ok || p.LeaseID != held.lease {
 		return held
 	}
-	var clients map[string]*http.Client
-	if caFile != "" {
-		clients, err = mailboxClients(mailboxes, caFile)
-		if err != nil {
-			return err
-		}
+	// The clients are built even without --mailbox-ca: an https mailbox without one is refused here, not sent to
+	// with the machine's own certificates.
+	clients, err := mailboxClients(mailboxes, caFile)
+	if err != nil {
+		return err
+	}
+	if err := refuseHTTPSWithoutClient(p.Locators, clients); err != nil {
+		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -181,6 +184,21 @@ func redeliverHeldLease(held heldLeaseError, pendingPath string, caFile, mailbox
 		return nil
 	}
 	return grant(held.lease)
+}
+
+// refuseHTTPSWithoutClient refuses a rerun before the first PUT when a saved https address has no client of its
+// own. Such an address would be sent to with the machine's default trust, so the --mailbox-ca of the first run would
+// not apply. The saved envelope is kept, and nothing is sent.
+func refuseHTTPSWithoutClient(locators []string, clients map[string]*http.Client) error {
+	for _, locator := range locators {
+		if len(locator) < len("https://") || !strings.EqualFold(locator[:len("https://")], "https://") {
+			continue
+		}
+		if clients[locator] == nil {
+			return errors.New("pass --mailboxes and --mailbox-ca as in the first run; nothing was sent")
+		}
+	}
+	return nil
 }
 
 // unmadeEnvelopeError says why a lease has no envelope. The cause comes first. A lease that has ended is never

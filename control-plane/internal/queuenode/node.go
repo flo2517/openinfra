@@ -362,7 +362,12 @@ type Node struct {
 	replay       *replayCache
 	listener     net.Listener
 	server       *grpc.Server
-	held         queryLimiter
+	// failed receives the error that ends serving while the node is open: the listener failed for good. Failed
+	// returns it, so the process can stop rather than stay up and answer nobody.
+	failed chan error
+	// closed is set by Close, before the server stops, so a stop is not reported as a failure.
+	closed atomic.Bool
+	held   queryLimiter
 	// autoRepair is the self-started repair for chains this node is behind on (QG56), when configured.
 	autoRepair *AutoRepair
 	// repairLimit bounds the repair routes per caller and per node (QG83).
@@ -542,9 +547,25 @@ func (n *Node) Start() error {
 	srv.RegisterService(n.serviceDesc(), n)
 	n.listener = ln
 	n.server = srv
-	go func() { _ = srv.Serve(ln) }()
+	n.failed = make(chan error, 1)
+	go func() {
+		err := srv.Serve(ln)
+		if n.closed.Load() {
+			return
+		}
+		if err == nil {
+			err = errors.New("queuenode: the listener stopped serving")
+		}
+		select {
+		case n.failed <- err:
+		default:
+		}
+	}()
 	return nil
 }
+
+// Failed delivers the error that ends serving while the node is open, once. It never delivers after Close.
+func (n *Node) Failed() <-chan error { return n.failed }
 
 // Addr returns the bound address after Start.
 func (n *Node) Addr() string {
@@ -556,6 +577,7 @@ func (n *Node) Addr() string {
 
 // Close stops the listener and the replay cache.
 func (n *Node) Close() error {
+	n.closed.Store(true)
 	if n.server != nil {
 		n.server.Stop()
 	}
@@ -579,9 +601,9 @@ func (n *Node) serviceDesc() *grpc.ServiceDesc {
 			{MethodName: "DeadLetterRead", Handler: n.unary(PathDeadLetterRead, n.doDeadLetterRead)},
 			{MethodName: "HeldEntry", Handler: n.heldEntryHandler()},
 			{MethodName: "ReplicaCertificate", Handler: n.replicaCertificateHandler()},
-			{MethodName: "RepairAnswer", Handler: n.unary(PathRepairAnswer, n.doRepairAnswer)},
-			{MethodName: "RepairRead", Handler: n.unary(PathRepairRead, n.doRepairRead)},
-			{MethodName: "SettledState", Handler: n.unary(PathSettledState, n.doSettledState)},
+			{MethodName: "RepairAnswer", Handler: n.unaryCtx(PathRepairAnswer, n.doRepairAnswer)},
+			{MethodName: "RepairRead", Handler: n.unaryCtx(PathRepairRead, n.doRepairRead)},
+			{MethodName: "SettledState", Handler: n.unaryCtx(PathSettledState, n.doSettledState)},
 		},
 	}
 }
@@ -594,6 +616,14 @@ func (n *Node) serviceDesc() *grpc.ServiceDesc {
 const maxRequestLifetimeSeconds = 300
 
 func (n *Node) unary(path string, op func(msg []byte, caller callerauth.Request) (proto.Message, error)) grpc.MethodHandler {
+	return n.unaryCtx(path, func(_ context.Context, msg []byte, caller callerauth.Request) (proto.Message, error) {
+		return op(msg, caller)
+	})
+}
+
+// unaryCtx is unary for an operation that waits on the request: the operation gets the request's context, so a
+// caller that leaves stops its own wait without cancelling a chain read shared with other callers.
+func (n *Node) unaryCtx(path string, op func(ctx context.Context, msg []byte, caller callerauth.Request) (proto.Message, error)) grpc.MethodHandler {
 	return func(_ any, ctx context.Context, dec func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
 		var msg []byte
 		if err := dec(&msg); err != nil {
@@ -668,7 +698,7 @@ func (n *Node) unary(path string, op func(msg []byte, caller callerauth.Request)
 				return nil, status.Error(codes.PermissionDenied, err.Error())
 			}
 		}
-		return op(msg, req)
+		return op(ctx, msg, req)
 	}
 }
 

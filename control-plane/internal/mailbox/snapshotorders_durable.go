@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // highestRecord is the durable record of each lease's highest sequence and its
@@ -20,10 +21,14 @@ import (
 // entries do not. A tenant whose order is refused for a sequence at or below the
 // recorded highest signs a new order above it.
 type highestRecord struct {
-	path   string
-	file   *os.File
-	broken bool
+	path      string
+	file      *os.File
+	broken    bool
+	lastRetry time.Time
 }
+
+// highestRetrySpacing is the least time between two rewrites of a broken record.
+const highestRetrySpacing = 5 * time.Second
 
 // record appends a lease's new highest and syncs it. A nil record keeps nothing.
 // A failed write marks the record broken: a line may be half written, so nothing
@@ -45,6 +50,17 @@ func (r *highestRecord) record(leaseID uint64, consumer [32]byte, sequence uint6
 		return err
 	}
 	return nil
+}
+
+// retry rewrites a broken record from memory, at most once every highestRetrySpacing, so that a failed write
+// heals without a restart. The rewrite's error is not lost: the append that follows refuses while the record is
+// still broken, and that refusal is what the caller sees. The rewrite leaves the record broken if it fails.
+func (r *highestRecord) retry(leases map[uint64]*snapshotOrderLease) {
+	if r == nil || !r.broken || time.Since(r.lastRetry) < highestRetrySpacing {
+		return
+	}
+	r.lastRetry = time.Now()
+	_ = r.rewrite(leases)
 }
 
 // syncDirFor syncs the folder that holds the record. A variable so a test can fail it.

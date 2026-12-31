@@ -44,6 +44,9 @@ type SNIConfig struct {
 	// OtherConns is how many proxied connections the other listeners of this process may hold
 	// (Gateway.MaxConns): they count in the open-file limit too.
 	OtherConns int
+	// CustomerIntakes is how many customers' intakes this process may run (MaxCustomers with a customer
+	// list): their connections and listeners count in the open-file limit too.
+	CustomerIntakes int
 	// MaxConnsPerName bounds live connections to one name. Zero means 64.
 	MaxConnsPerName int
 	// MaxConnsPerCustomer bounds live connections of one customer over all its names: the names
@@ -243,7 +246,7 @@ func NewSNIListener(cfg SNIConfig) (*SNIListener, error) {
 // intakes, with a margin.
 func checkOpenFiles(limit uint64, cfg SNIConfig) error {
 	conns := cfg.MaxConns + cfg.OtherConns
-	intakes := intakeListeners * intakeMaxConns
+	intakes := intakeListeners*intakeMaxConns + cfg.CustomerIntakes*(customerMaxConns+1)
 	need := uint64(2*conns + cfg.MaxHellos + intakes + openFilesMargin)
 	if limit < need {
 		return fmt.Errorf("%w: the limit is %d, the gateway needs %d (2 x %d connections + %d hellos + %d on the intakes + %d)",

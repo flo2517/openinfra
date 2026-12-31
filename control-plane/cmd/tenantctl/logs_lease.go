@@ -213,15 +213,22 @@ func runLogsLease(args []string) error {
 	defer cancel()
 	// One time budget per node for the listing and the reads together (SG93).
 	ctx = withNodeClock(ctx)
-	copies, unanswered, err := listLeaseCopies(ctx, store, nodes, *leaseID)
+	copies, unanswered, listReasons, err := listLeaseCopiesWithReasons(ctx, store, nodes, *leaseID)
 	if err != nil {
 		return err
+	}
+	for _, node := range unanswered {
+		if why := listReasons[node]; why != "" {
+			fmt.Fprintf(os.Stdout, "refused: listing of %s: %s\n", node, why)
+		}
 	}
 	// The newest heads only are downloaded (SG112); the batches are all read.
 	saved, err := savedHeadHeights(*pinPath, sig.genesis, sig.leaseID)
 	if err != nil {
 		return err
 	}
+	// The listing names every copy the nodes returned; only the newest heads are downloaded (SG112).
+	listed := copies
 	copies = selectHeadCopies(copies, headReadLimit, saved)
 	contents, err := fetchCheckedContents(ctx, store, batchCopies(copies), sig.accept)
 	if err != nil {
@@ -232,7 +239,7 @@ func runLogsLease(args []string) error {
 	if streamErr != nil {
 		return streamErr
 	}
-	union := tenantlogs.Merge(listingsFromCopies(nodes, copies, unanswered))
+	union := tenantlogs.Merge(listingsFromCopies(nodes, listed, unanswered))
 	if err := reportLeaseListing(os.Stdout, *leaseID, len(nodes), union, *strict); err != nil {
 		return err
 	}
