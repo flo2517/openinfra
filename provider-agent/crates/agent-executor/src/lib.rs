@@ -23013,13 +23013,20 @@ mod tests {
         assert_eq!(outcome.is_ok(), expected == "enforced");
     }
 
-    /// Runs a shell script in a container as its image's user and returns its exit code and output.
-    async fn run_in(docker: &Docker, container: &str, script: &str) -> (Option<i64>, String) {
+    /// Runs a shell script in a container, as `user` or else as the image's own user, and returns its
+    /// exit code and output.
+    async fn run_in(
+        docker: &Docker,
+        container: &str,
+        user: Option<&str>,
+        script: &str,
+    ) -> (Option<i64>, String) {
         let exec = docker
             .create_exec(
                 container,
                 bollard::exec::CreateExecOptions {
                     cmd: Some(vec!["sh".to_string(), "-c".to_string(), script.to_string()]),
+                    user: user.map(str::to_string),
                     attach_stdout: Some(true),
                     attach_stderr: Some(true),
                     ..Default::default()
@@ -23098,6 +23105,7 @@ mod tests {
         let (code, output) = run_in(
             &docker,
             &container_id,
+            None,
             "test -w /var/cache/nginx && df -T /var/cache/nginx | tail -n 1",
         )
         .await;
@@ -23110,11 +23118,20 @@ mod tests {
             output.contains("overlay"),
             "/var/cache/nginx is not on the container's own layer: {output}"
         );
-        for directory in ["/var/cache/nginx", "/data", "/cache"] {
+        // The volume rows run as root. A volume the Agent creates belongs to root, and nothing gives it to the
+        // image's user yet, so these rows prove the quota only, not a tenant's access. That access is
+        // proven in its own change.
+        let rows = [
+            ("/var/cache/nginx", None),
+            ("/data", Some("0")),
+            ("/cache", Some("0")),
+        ];
+        for (directory, user) in rows {
             for (megabytes, fits) in [(1, true), (64, false)] {
                 let (code, output) = run_in(
                     &docker,
                     &container_id,
+                    user,
                     &format!("dd if=/dev/zero of={directory}/blob bs=1M count={megabytes} 2>&1"),
                 )
                 .await;
