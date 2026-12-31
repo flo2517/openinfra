@@ -402,3 +402,5 @@ so `make dev-up` needs no manual step.
 Requests signed by a tenant (ADR-067) authenticate a different caller and are decided there. This
 server does not accept an unpinned caller, so that path needs its own listener or an amendment to
 rule 2 when it is wired in.
+ADR-067 section 1 decides the tenant port's key: the certificate's key is the one registered on chain, which the caller
+pins, with no CA. That port keeps no CA of this ADR, and the Control Plane's mTLS port keeps its own key.
