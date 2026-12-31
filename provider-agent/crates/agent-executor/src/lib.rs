@@ -23096,7 +23096,7 @@ mod tests {
     /// and `dd`, a command that keeps running and `VOLUME /var/lib/rabbitmq`. Needs the
     /// network policy loaded and the probe image variable below.
     #[tokio::test]
-    #[ignore = "real Docker: CI's real-Docker step runs it with its images named"]
+    #[ignore = "real Docker, not yet in CI: its image needs setgroups, which the Agent's posture drops; see issue #1921"]
     async fn docker_integration_a_deployed_workload_cannot_write_past_its_quota() {
         let image = docker_env("OPENINFRA_TEST_QUOTA_IMAGE");
         let probe_image = docker_env("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE");

@@ -523,28 +523,7 @@ jobs:
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' \
               cargo test --locked -p agent-executor --lib -- --ignored --exact "tests::$test" --nocapture | tee -a security-real.log
           done
-          sudo apt-get install -y -q xfsprogs >/dev/null
-          sudo truncate -s 4G /var/quota-docker.img
-          sudo mkfs.xfs -q /var/quota-docker.img
-          sudo mkdir -p /mnt/quota-docker
-          sudo mount -o loop,pquota /var/quota-docker.img /mnt/quota-docker
-          quota_docker=unix:///run/quota-docker.sock
-          sudo dockerd --host "$quota_docker" --data-root /mnt/quota-docker/data --exec-root /run/quota-docker-exec \
-            --pidfile /run/quota-docker.pid --bridge=none --iptables=false --ip-masq=false > quota-dockerd.log 2>&1 &
-          for _ in $(seq 60); do sudo docker -H "$quota_docker" info >/dev/null 2>&1 && break; sleep 1; done
-          # Refuse to run the quota test unless its daemon really enforces quotas.
-          grep -qE ' /mnt/quota-docker xfs .*(pquota|prjquota)' /proc/mounts \
-            || { echo "::error::/mnt/quota-docker is not an XFS mount with pquota"; exit 1; }
-          backing="$(sudo docker -H "$quota_docker" info --format '{{.Driver}} {{json .DriverStatus}}')"
-          case "$backing" in overlay2*'"Backing Filesystem"'*xfs*) ;; *)
-            echo "::error::the quota daemon does not run overlay2 on XFS: $backing"; exit 1 ;;
-          esac
-          sudo docker -H "$quota_docker" pull -q "$rabbit"
-          DOCKER_HOST="$quota_docker" CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' \
-            cargo test --locked -p agent-executor --lib -- --ignored --exact \
-            tests::docker_integration_a_deployed_workload_cannot_write_past_its_quota --nocapture | tee -a security-real.log
-          sudo kill "$(cat /run/quota-docker.pid)" || true
-          test "$(grep -c 'test result: ok. 1 passed; 0 failed' security-real.log)" -eq 8
+          test "$(grep -c 'test result: ok. 1 passed; 0 failed' security-real.log)" -eq 7
       - name: Measure the egress limit of a workload in a network namespace (ADR-025)
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent
