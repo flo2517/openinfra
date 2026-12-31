@@ -349,9 +349,23 @@ wait_until 180 5 "the same string reads the row after the move" read_row "$custo
 log "3c. the Agent restarts while its light client cannot reach the chain: the existing database starts again by itself once the chain is synced"
 # The Agent reads the chain through its light client. The chain node stops, the database stops, and the Agent restarts
 # with no chain to sync from. The Agent is started directly (not by restart_agent, which waits for the database to start).
-chain_node="$(service_container_id blockchain-node)"
-[[ -n "$chain_node" ]] || fail "the chain node is not running"
-docker stop "$chain_node" >/dev/null || fail "could not stop the chain node"
+# The chain node runs on the runner's own Docker, which the compose helpers use. The quota daemon exported
+# above is another daemon, so the node is stopped and started through compose, never by a plain docker call
+# on its ID. A stopped node is shown by its container and by its RPC: the RPC must stop answering.
+chain_node_running() {
+  local id
+  id="$("${compose[@]}" ps -q blockchain-node 2>/dev/null | head -1)"
+  [[ -n "$id" && "$(env -u DOCKER_HOST docker inspect -f '{{.State.Running}}' "$id" 2>/dev/null)" == true ]]
+}
+chain_node_stopped() {
+  ! chain_node_running && ! curl -sf -m 3 -H 'content-type: application/json' \
+    --data '{"jsonrpc":"2.0","id":1,"method":"system_health","params":[]}' \
+    "http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)/" >/dev/null
+}
+chain_node_running || fail "the chain node is not running"
+"${compose[@]}" stop blockchain-node >/dev/null || fail "could not stop the chain node"
+wait_until 60 2 "the chain node has stopped: no running container and no RPC answer" chain_node_stopped \
+  || fail "the chain node did not stop, so no stop is shown"
 docker stop "$db_container" >/dev/null || fail "could not stop the database container"
 old_agent="$(agent_pid)"
 kill "$old_agent" 2>/dev/null || true
@@ -359,7 +373,7 @@ for _ in $(seq 1 30); do kill -0 "$old_agent" 2>/dev/null || break; sleep 1; don
 OPENINFRA_AGENT_MANAGED_DATABASES=1 launch_agent "$agent_dir" "$agent_pid_file" \
   || fail "the host Agent did not restart while the chain was down"
 sleep 60  # the Agent's start runs with the chain down
-docker start "$chain_node" >/dev/null || fail "could not start the chain node"
+"${compose[@]}" start blockchain-node >/dev/null || fail "could not start the chain node"
 rpc_port="$(e2e_port BLOCKCHAIN_RPC_PORT 9944)"
 chain_synced() {
   curl -sf -H 'content-type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"system_health","params":[]}' \
