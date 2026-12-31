@@ -220,12 +220,18 @@ func CheckWritePut(t WriteTerms, name string, blobLen uint64, finalizedHeight, d
 	if finalizedHeight >= t.ExpiryHeight {
 		return fmt.Errorf("%w: the grant has expired at finalized height %d", ErrWriteGrant, t.ExpiryHeight)
 	}
-	stream, err := streamOfName(t.Lease, name)
-	if err != nil {
-		return err
-	}
-	if t.Streams&stream == 0 {
-		return fmt.Errorf("%w: stream %s is not in the grant", ErrWriteGrant, streamNames[stream])
+	if !StatementName(t.Lease, name) {
+		stream, err := streamOfName(t.Lease, name)
+		if err != nil {
+			return err
+		}
+		if t.Streams&stream == 0 {
+			return fmt.Errorf("%w: stream %s is not in the grant", ErrWriteGrant, streamNames[stream])
+		}
+	} else if t.Streams == 0 {
+		return fmt.Errorf("%w: a provider key statement needs a grant with at least one stream", ErrWriteGrant)
+	} else if blobLen > MaxStatementBytes {
+		return fmt.Errorf("%w: a provider key statement is at most %d bytes", ErrWriteGrant, MaxStatementBytes)
 	}
 	cost := (blobLen + WriteDiskBlock - 1) / WriteDiskBlock * WriteDiskBlock
 	if cost < WriteMinObjectBytes {
@@ -270,4 +276,38 @@ func PutDecision(exists bool, stored, blob []byte) (write bool, err error) {
 		return false, nil
 	}
 	return false, fmt.Errorf("%w: a different blob is already under this name", ErrWriteGrant)
+}
+
+// MaxStatementBytes bounds one provider key statement object. The storage node refuses a larger one
+// too (MAX_STATEMENT_BYTES in agent-storage).
+const MaxStatementBytes = 8 * 1024
+
+// StatementName reports whether name is a provider key statement leaf of the lease:
+// observation/<lease>/provider-key/<20 digits>-<64 lowercase hex>.statement. The folder is not a stream: any grant
+// with a stream covers it, and its bytes count against the same day and total limits as the logs do.
+func StatementName(lease uint64, name string) bool {
+	prefix := fmt.Sprintf("observation/%d/provider-key/", lease)
+	if !strings.HasPrefix(name, prefix) {
+		return false
+	}
+	leaf := name[len(prefix):]
+	if !strings.HasSuffix(leaf, ".statement") {
+		return false
+	}
+	body := strings.TrimSuffix(leaf, ".statement")
+	dash := strings.IndexByte(body, '-')
+	if dash != 20 || len(body) != 20+1+64 {
+		return false
+	}
+	for _, c := range body[:20] {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	for _, c := range body[21:] {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }

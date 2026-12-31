@@ -384,6 +384,7 @@ impl Service {
             })?;
         let terms = &presented.terms;
         write::check_name(terms, &header.name)
+            .and_then(|()| write::check_size(&header.name, header.size_bytes))
             .map_err(|error| Status::permission_denied(error.to_string()))?;
         let id = hash(&header.blob_id)?;
         let seen = self
