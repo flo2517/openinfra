@@ -412,7 +412,22 @@ look() {
   nsenter -t $workload2 -n python3 - "$1" <<'PY'
 import socket, sys, time
 found = []
-for name, address in (("neighbour", "172.30.0.3"), ("host", "172.30.0.1"), ("private", "10.9.0.2"), ("public", "8.9.9.9")):
+targets = (("neighbour", "172.30.0.3"), ("host", "172.30.0.1"), ("private", "10.9.0.2"), ("public", "8.9.9.9"))
+def answers(address):
+    try:
+        socket.create_connection((address, 8080), 1).close()
+        return True
+    except OSError:
+        return False
+if sys.argv[1] == "none":
+    # The baseline is taken only once every server answers: a server that starts late is not a missing target.
+    for name, address in targets:
+        end = time.time() + 30
+        while not answers(address) and time.time() < end:
+            time.sleep(0.1)
+        if not answers(address):
+            print(f"{name} did not answer on {address}:8080 within 30 s", file=sys.stderr)
+for name, address in targets:
     for _ in range(20 if sys.argv[1] == "none" else 1):
         try:
             socket.create_connection((address, 8080), 1).close()
