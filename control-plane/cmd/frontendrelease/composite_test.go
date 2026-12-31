@@ -89,3 +89,29 @@ func TestSignRefusesALooseMLDSASeed(t *testing.T) {
 		t.Fatalf("sign with a group-readable seed = %v, want a chmod 600 refusal", err)
 	}
 }
+
+func TestSignRefusesALooseReleaseKey(t *testing.T) {
+	dir, key := cliFixture(t)
+	if err := os.Chmod(key, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	err := run([]string{"sign", "-key", key, "-manifest", filepath.Join(dir, "unsigned.json"), "-out", filepath.Join(dir, "signed.json")})
+	if err == nil || !strings.Contains(err.Error(), "chmod 600") {
+		t.Fatalf("sign with a group-readable key = %v, want a chmod 600 refusal", err)
+	}
+}
+
+func TestKeygenNeverOpensAnExistingPath(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "elsewhere")
+	key := filepath.Join(dir, "release.key")
+	if err := os.Symlink(target, key); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"keygen", "-out", key}); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("keygen on a dangling link = %v", err)
+	}
+	if _, err := os.Stat(target); err == nil {
+		t.Fatal("the key was written through the link")
+	}
+}
