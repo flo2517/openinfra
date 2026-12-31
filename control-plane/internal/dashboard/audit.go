@@ -39,6 +39,9 @@ const (
 	maxAuditLimit     = 500
 )
 
+// auditWriteTimeout bounds the write of one audit row, whatever is left of the request's own time.
+const auditWriteTimeout = 5 * time.Second
+
 // recordAudit appends one audit row. Deliberately best-effort: a failure
 // to write the audit row is logged and swallowed rather than failing the
 // action that was already performed. The alternative -- failing the
@@ -59,6 +62,9 @@ const (
 // workload's own application into targetID -- see the endpoints below
 // for what is actually recorded (identifiers only).
 func (s *Server) recordAudit(ctx context.Context, actor userauth.User, action, targetType, targetID, outcome string) {
+	// The action is done: a client that left, or a request that used up its time, must not lose its row.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), auditWriteTimeout)
+	defer cancel()
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO audit_events (event_id, occurred_at, actor_user_id, actor_role, action, target_type, target_id, outcome)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
