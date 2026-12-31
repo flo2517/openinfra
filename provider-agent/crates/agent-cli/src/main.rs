@@ -2349,7 +2349,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     Arc::clone(verifier),
                     identity_manager.clone(),
                     account,
-                    offer_reader(&config, &inventory),
+                    offer_reader(&config, &inventory, Arc::clone(&local_state)),
                     Arc::clone(&local_state),
                     config.executor.state_path.clone(),
                     probe_image::spawn_until_present(config.executor.isolation_probe_image.clone()),
@@ -4251,6 +4251,7 @@ async fn join_with_state(
     // predates ADR-050 ignores the two extra fields (dual-accept).
     let composite_identity = identity.composite_identity()?;
     let inventory = storage::host_inventory(&InventoryManager::new(), &config)?;
+    let retained_gb = retained_gb_at_join(open_state, &bond_access);
 
     // ADR-027 §2/§6 migration: TLS_CERT_FILE configured means this Agent
     // is deliberately still on the pre-ADR-027 static-cert deployment
@@ -4463,7 +4464,7 @@ async fn join_with_state(
             challenge_signature: signature,
             composite_signature,
             tls_channel_binding,
-            capabilities: Some(resource_capability(&config, &inventory)),
+            capabilities: Some(resource_capability(&config, &inventory, retained_gb)),
             tls_public_key: join_tls_key.to_vec(),
         });
         // Registration may span multiple manually sealed blocks before finality.
@@ -4786,7 +4787,7 @@ async fn join_with_state(
     } else if !bond_verifier_unavailable {
         ensure_join_verifier(&config, &mut bond_verifier, &mut bond_verifier_unavailable).await;
         if let Some(verifier) = bond_verifier.as_ref() {
-            let desired = inventory_offer(&config, &inventory);
+            let desired = inventory_offer(&config, &inventory, retained_gb);
             if let Err(error) = publish_offer(&**verifier, &identity, &account, &desired).await {
                 warn!(
                     %error,
@@ -4981,26 +4982,34 @@ fn is_activation_bond_precondition(status: &tonic::Status) -> bool {
 fn offer_reader(
     config: &AgentConfig,
     inventory: &agent_inventory::SystemResources,
+    state: Arc<LocalState>,
 ) -> impl Fn() -> agent_chain::offer::DesiredOffer + Send + 'static {
-    // Everything but the VM backend's state is fixed for the Agent's life.
-    let base = inventory_offer(config, inventory);
+    // Everything but the VM backend's state and the retained volumes is fixed for the Agent's life.
+    let base = inventory_offer(config, inventory, 0);
     let vm_capable = inventory.virtualization_capable && config.executor.vm_enabled;
     move || {
         let mut offer = base.clone();
         offer.virtualization_capable =
             vm_capable && VM_BACKEND_UP.load(std::sync::atomic::Ordering::SeqCst);
+        // ADR-075 Amendment 1: read at each pass, so a volume kept after its lease leaves the offer
+        // and returns to it once it is wiped.
+        let retained_gb = retained_storage_gb(&state);
+        offer.storage_gb = offer.storage_gb.saturating_sub(retained_gb as u64);
         offer
     }
 }
 
+/// What this Agent offers on chain for storage (ADR-049 §2). `retained_gb` is the disk the kept
+/// database volumes hold (ADR-075 Amendment 1): it counts against the capacity, so it comes off the total.
 fn inventory_offer(
     config: &AgentConfig,
     inventory: &agent_inventory::SystemResources,
+    retained_gb: i64,
 ) -> agent_chain::offer::DesiredOffer {
     let offer = agent_chain::offer::DesiredOffer::from_inventory(
         inventory.cpu_cores,
         inventory.total_memory_mb,
-        inventory.total_storage_gb,
+        (inventory.total_storage_gb - retained_gb).max(0),
         &config.agent.zone,
         // a VM-capable offer needs the VM option too; the KVM probe alone is not that.
         inventory.virtualization_capable
@@ -5495,7 +5504,11 @@ async fn report_heartbeat_with_state(
             seconds: observed_at.as_secs().try_into()?,
             nanos: observed_at.subsec_nanos().try_into()?,
         }),
-        capabilities: Some(resource_capability(config, &inventory)),
+        capabilities: Some(resource_capability(
+            config,
+            &inventory,
+            retained_storage_gb(state),
+        )),
         workload_bandwidth,
         workload_status,
     };
@@ -5846,15 +5859,43 @@ fn map_workload_phase(
     }
 }
 
+/// ADR-075 Amendment 1: the disk the kept database volumes hold, in whole GB (rounded up). A kept volume
+/// counts against the capacity until it is wiped, so the storage offered and reported free leaves it out.
+/// When it can't be read, all the storage counts as held: nothing new is sold, and the heartbeat goes on,
+/// since the workloads that run still need it.
+fn retained_storage_gb(state: &LocalState) -> i64 {
+    const GIB: i64 = 1024 * 1024 * 1024;
+    match state.retained_volume_bytes() {
+        Ok(bytes) => bytes.saturating_add(GIB - 1) / GIB,
+        Err(error) => {
+            warn!(%error, "the kept database volumes can't be read: no storage is offered or reported free");
+            i64::MAX
+        }
+    }
+}
+
+/// The same for a join, on the handle this process already has: a second one is refused, and it would fail
+/// the join. When a running Agent holds the state, the kept volumes are not read here: its own heartbeat and
+/// offer loop take them off at their next turn.
+fn retained_gb_at_join(open_state: Option<&LocalState>, bond_access: &BondStateAccess) -> i64 {
+    match (open_state, bond_access) {
+        (Some(state), _) => retained_storage_gb(state),
+        (None, BondStateAccess::Writer(state)) => retained_storage_gb(state),
+        (None, _) => 0,
+    }
+}
+
 /// Builds the ResourceCapability reported on both CompleteJoin and every
 /// ReportHeartbeat, so the two call sites can't drift out of sync with
 /// each other. cpu/ram/storage come from InventoryManager's live OS
 /// reads; bandwidth is the operator-declared config value (see
 /// AgentSettings::bandwidth_ingress_mbps's doc comment for why bandwidth
-/// isn't auto-detected the same way).
+/// isn't auto-detected the same way). `retained_gb` is the disk the kept database volumes hold
+/// (see `retained_storage_gb`); it comes off the free storage.
 fn resource_capability(
     config: &AgentConfig,
     inventory: &agent_inventory::SystemResources,
+    retained_gb: i64,
 ) -> sharedv1::ResourceCapability {
     let bandwidth =
         if config.agent.bandwidth_ingress_mbps > 0 || config.agent.bandwidth_egress_mbps > 0 {
@@ -5886,7 +5927,7 @@ fn resource_capability(
         storage_available_gb: if paused {
             0
         } else {
-            inventory.available_storage_gb
+            (inventory.available_storage_gb - retained_gb).max(0)
         },
         bandwidth,
         zone: config.agent.zone.clone(),
@@ -7420,6 +7461,101 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_database_volume_comes_off_the_storage_offered_and_reported_free() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut config = AgentConfig::default();
+        config.executor.state_path = dir.path().join("state");
+        config.chain.chain_mode = agent_core::ChainMode::Pull;
+        let inventory = agent_inventory::SystemResources {
+            cpu_cores: 8.0,
+            total_memory_mb: 16_000,
+            available_memory_mb: 12_000,
+            total_storage_gb: 100,
+            available_storage_gb: 40,
+            virtualization_capable: false,
+            gpu: Default::default(),
+        };
+        assert_eq!(inventory_offer(&config, &inventory, 0).storage_gb, 100);
+        assert_eq!(inventory_offer(&config, &inventory, 30).storage_gb, 70);
+        assert_eq!(inventory_offer(&config, &inventory, 500).storage_gb, 0);
+        let reported = resource_capability(&config, &inventory, 30);
+        assert_eq!(
+            (reported.storage_total_gb, reported.storage_available_gb),
+            (100, 10),
+            "the total stays the host's; the free storage leaves the kept volumes out"
+        );
+        assert_eq!(
+            resource_capability(&config, &inventory, 500).storage_available_gb,
+            0,
+            "the free storage never goes negative"
+        );
+    }
+
+    #[test]
+    fn only_kept_database_volumes_count_and_they_round_up_to_whole_gb() {
+        const GIB: i64 = 1024 * 1024 * 1024;
+        let dir = tempfile::tempdir().expect("dir");
+        let state = LocalState::open(dir.path().join("state")).expect("state");
+        let entry = |name: &str, retained_until: Option<i64>, volume_bytes: i64| {
+            agent_core::local_state::VolumeRetention {
+                tenant: [1; 32],
+                volume_name: name.to_string(),
+                retained_until,
+                volume_bytes,
+                chain_period_secs: 0,
+                chain_until: None,
+            }
+        };
+        assert_eq!(retained_storage_gb(&state), 0);
+        state
+            .begin_volume_retention("db-kept", &entry("v-kept", Some(1_000), GIB + 1))
+            .expect("kept");
+        state
+            .begin_volume_retention("db-pending", &entry("v-pending", None, 5 * GIB))
+            .expect("pending");
+        assert_eq!(
+            retained_storage_gb(&state),
+            2,
+            "a pending volume is a live placement, already in the lease's commitment; a kept one rounds up"
+        );
+        // The join reads them on the handle it already holds, and goes on when a running Agent has it.
+        assert_eq!(
+            retained_gb_at_join(Some(&state), &BondStateAccess::HeldByAgent),
+            2
+        );
+        let access = BondStateAccess::Writer(Box::new(state));
+        assert_eq!(retained_gb_at_join(None, &access), 2);
+        assert_eq!(retained_gb_at_join(None, &BondStateAccess::HeldByAgent), 0);
+    }
+
+    #[test]
+    fn kept_volumes_that_cannot_be_read_leave_nothing_to_sell_and_do_not_stop_the_heartbeat() {
+        let dir = tempfile::tempdir().expect("dir");
+        let state = LocalState::open(dir.path().join("state")).expect("state");
+        state.drop_tree_for_tests("database-volume-retention-v1");
+        let retained = retained_storage_gb(&state);
+        assert_eq!(retained, i64::MAX);
+        let mut config = AgentConfig::default();
+        config.executor.state_path = dir.path().join("state");
+        config.chain.chain_mode = agent_core::ChainMode::Pull;
+        let inventory = agent_inventory::SystemResources {
+            cpu_cores: 8.0,
+            total_memory_mb: 16_000,
+            available_memory_mb: 12_000,
+            total_storage_gb: 100,
+            available_storage_gb: 40,
+            virtualization_capable: false,
+            gpu: Default::default(),
+        };
+        assert_eq!(inventory_offer(&config, &inventory, retained).storage_gb, 0);
+        let reported = resource_capability(&config, &inventory, retained);
+        assert_eq!(
+            (reported.storage_total_gb, reported.storage_available_gb),
+            (100, 0)
+        );
+    }
+
+    #[test]
     fn an_agent_paused_or_in_off_reports_nothing_free_and_keeps_its_totals() {
         let dir = tempfile::tempdir().expect("dir");
         let mut config = AgentConfig::default();
@@ -7435,7 +7571,7 @@ mod tests {
             gpu: Default::default(),
         };
         let free = |config: &AgentConfig| {
-            let reported = resource_capability(config, &inventory);
+            let reported = resource_capability(config, &inventory, 0);
             assert_eq!(
                 (
                     reported.cpu_total,

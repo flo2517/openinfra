@@ -593,6 +593,9 @@ pub const OFFER_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 /// Nothing is published either until `can_start` is true: until then a new
 /// workload would not start on this host. An offer that already stands is left
 /// as it is, so a restart while a registry is down takes nothing back.
+///
+/// With no storage left to offer, the offer is withdrawn: the pallet refuses an
+/// offer of 0 GB, and the larger one that stands would keep attracting orders.
 pub fn spawn_offer_loop(
     verifier: Arc<dyn ChainVerifier>,
     identity: Arc<dyn IdentityManager>,
@@ -677,7 +680,8 @@ pub fn spawn_offer_loop_live(
             // at once by declare_offer_attributes), the short retry interval
             // while the offer is not yet published, the steady one when in sync.
             let desired = desired();
-            let wanted = (!withdraw).then_some(&desired);
+            let no_storage = desired.storage_gb == 0;
+            let wanted = (!withdraw && !no_storage).then_some(&desired);
             let next = match one_step(&*verifier, &*identity, &account, wanted, &timing).await {
                 // The short cadence, so that `resume` is seen within seconds.
                 Ok(OfferOutcome::InSync) if paused => {
@@ -693,6 +697,13 @@ pub fn spawn_offer_loop_live(
                         last_quiet = Some("short_of_fees");
                     }
                     OFFER_RETRY_INTERVAL
+                }
+                Ok(OfferOutcome::InSync) if no_storage => {
+                    if last_quiet != Some("no_storage") {
+                        warn!("no storage is left to offer: no offer stands on the finalized chain until some is free again");
+                        last_quiet = Some("no_storage");
+                    }
+                    OFFER_CHECK_INTERVAL
                 }
                 Ok(OfferOutcome::NotActive) => {
                     if last_quiet != Some("not_active") {
@@ -1233,6 +1244,46 @@ mod tests {
         tokio::time::sleep(2 * OFFER_RETRY_INTERVAL).await;
         let sent = chain.submitted_extrinsics();
         assert!(sent.len() > 1);
+        assert!(sent[1].ends_with(&announce_offer_call(&desired())));
+    }
+
+    /// The chain refuses an offer of 0 GB, so an Agent with no storage left takes its offer back instead of
+    /// leaving the larger one up, and offers again once some is free.
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_with_no_storage_left_withdraws_its_offer_until_some_is_free() {
+        let (identity, account, dir) = test_identity();
+        let state_path = dir.path().join("state");
+        let state = Arc::new(LocalState::open(&state_path).unwrap());
+        let chain = Arc::new(TestChain::new());
+        set_status(&chain, &account, 2);
+        chain.storage.lock().unwrap().insert(
+            offers_storage_key(&account),
+            offer_bytes(&desired(), "eu", true),
+        );
+        lands_the_removal(&chain, account, 1);
+        let free = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let read = Arc::clone(&free);
+        spawn_offer_loop_live(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            identity,
+            account,
+            move || DesiredOffer {
+                storage_gb: read.load(std::sync::atomic::Ordering::SeqCst),
+                ..desired()
+            },
+            state,
+            state_path,
+            watch::channel(true).1,
+        );
+        tokio::time::sleep(10 * OFFER_CHECK_INTERVAL).await;
+        let sent = chain.submitted_extrinsics();
+        assert_eq!(sent.len(), 1, "withdrawn once, and nothing else is paid");
+        assert!(sent[0].ends_with(&remove_offer_call()));
+
+        free.store(100, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(2 * OFFER_CHECK_INTERVAL).await;
+        let sent = chain.submitted_extrinsics();
+        assert!(sent.len() > 1, "with storage again, the Agent offers again");
         assert!(sent[1].ends_with(&announce_offer_call(&desired())));
     }
 
