@@ -338,14 +338,15 @@ and the data services in Docker. Findings, in the order a new operator meets the
    client starts but never gets a finalized head. Found and fixed in the rehearsal.
    `export-spec.sh` refuses a list that is not WebSocket.
 4b. **The provider's account must be funded** before its registration, with
-   `controlplane-admin fund-account <account-hex> <amount>` (this binary is built from the
-   image's commit: `fund-account` and `set-escrow-pause` are in `controlplane-admin`, not in
-   the node image, and they take no `--expect-genesis` flag until a later commit adds it; when
-   it does, the plan adds the flag with that build). Every binary built from the repository for
-   the installation (`controlplane-admin`, the Agent, `tenantctl`) comes from the image's commit,
-   `f69b109a4c3ed6283a5cd1c606a792e9d40bdbba`, never from the current `main`. Check it before
-   using any of them: `git -C <source tree> rev-parse HEAD` must print that hash, and
-   `git -C <source tree> status --porcelain` must print nothing.) The Agent's account is the public
+   `controlplane-admin fund-account <account-hex> <amount>`, run with a build that does not have the
+   `--expect-genesis` flag (every build from the installation image's commit, `f69b109a4c3ed6283a5cd1c606a792e9d40bdbba`),
+   which funds without naming the chain. A build that has the flag, from a later commit named in the release
+   notes, takes `fund-account <account-hex> <amount> --expect-genesis <0x hex>` and refuses to sign for any other
+   chain. Check the build before you run it: `controlplane-admin fund-account 2>&1 | grep -q -- --expect-genesis`
+   succeeds only on a build that has the flag, and then pass it. Every binary built from the repository for
+   the installation (`controlplane-admin`, the Agent, `tenantctl`) comes from the image's commit, never from the
+   current `main`. Check it before using any of them: `git -C <source tree> rev-parse HEAD` must print that hash,
+   and `git -C <source tree> status --porcelain` must print nothing. The Agent's account is the public
    half of its `identity.key`. That file is the private seed: never copy or print it.
 4c. **A provider is verified by the validators** before its join completes (a governance
    proposal, two thirds of the active validators, then a delay). The governance members must
@@ -401,7 +402,8 @@ the members can reach two thirds and that a proposal executes.
 **Funding the first provider on the real network.** The genesis allocation funds the founding
 accounts (the faucet and the bridge are in `allocation.txt`). Add one more there, used only
 to fund other accounts, with its key off the VM. The first provider's account is funded from it
-with `controlplane-admin fund-account <account-hex> <amount>`. Do not use the bridge's or the
+with `controlplane-admin fund-account <account-hex> <amount>` on the installation image's build, which has no
+`--expect-genesis` flag; on a build that has it (see step 4b), pass `--expect-genesis <0x hex>` as well. Do not use the bridge's or the
 faucet's key: a running service signs with it, and the two would take each other's place in
 the queue. The first provider gets its bond (1,000 units) plus 1,000 units for fees,
 so 2,000 in all: at about 41 units to join and about 19 per order, the fees cover some 50 orders before income.

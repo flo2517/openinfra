@@ -19,7 +19,8 @@ final. `chain_getBlockHash [F]` must give the same hash on every node.
 
 ## 2. Pause the escrows
 
-With the sudo key: `controlplane-admin set-escrow-pause --pause --finality-stalled`. Without one, by governance
+With the sudo key: `controlplane-admin set-escrow-pause --pause --finality-stalled` (and `--expect-genesis <0x hex>` on
+any chain but a dev one). Without one, by governance
 proposal, which takes as long as step 7.
 
 ## 3. If the voters are only offline
@@ -220,7 +221,7 @@ Limits, to state in the release notes:
 - Commit the `spec_version` bump as for any upgrade, and release the tools built for it: until then they
   refuse to sign. No later build may carry the `finality-recovery` feature.
 - A tenant call and a settlement go through.
-- Only then: `controlplane-admin set-escrow-pause --resume`.
+- Only then: `controlplane-admin set-escrow-pause --resume` (with `--expect-genesis <0x hex>`, as above).
 
 Calls signed during the stall from the finalized head are lost and must be sent again.
 
