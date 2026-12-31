@@ -107,15 +107,15 @@
 //!
 //! - **Cross-process double-bond window.** The daemon's loop and a
 //!   concurrent `agent-cli bond` / join-retry bond are two processes signing
-//!   for one account. [`bond_once`] re-reads finalized state immediately
-//!   before every submission and the pool rejects a same-nonce resubmission,
-//!   so a double bond needs the first extrinsic to finalize inside the
-//!   milliseconds between the second process's decision read and its nonce
-//!   read -- rare, bounded, and recoverable (the over-reservation is visible
-//!   in `ProviderBonds` and releasable by the operator's own client; the
-//!   Agent itself never unbonds). Full elimination needs an idempotent
-//!   bond call (chain-side, out of this amendment's scope) or cross-process
-//!   coordination.
+//!   for one account, each with its own submission ledger. [`bond_once`]
+//!   therefore sends nothing while the account's next nonce is above its
+//!   finalized one: the transaction on its way may be a bond_stake. What is
+//!   left is the moment between that read and the signature's own nonce
+//!   read, and a node that answers with a nonce that leaves its pool out.
+//!   Both are recoverable (the over-reservation is visible in
+//!   `ProviderBonds` and releasable by the operator's own client; the Agent
+//!   itself never unbonds). Full elimination needs an idempotent bond call
+//!   (chain-side, out of this amendment's scope).
 //! - **Post-slash re-bond needs the loop alive.** The loop ends once the
 //!   bond is satisfied (the publish loop's shape); a later slash dropping
 //!   the stake below the minimum is recovered by a restart, a join retry,
@@ -139,12 +139,10 @@
 //!   state long before any release can complete); the residual is the
 //!   daemon-down-whole-window case only, and an operator wiping the state
 //!   directory is the one deliberate reset (documented on the marker API).
-//! - **No submission-time runtime-version gate here**, matching the
-//!   confirmation/abandon/encryption submit paths: a runtime whose
-//!   `spec_version` moved rejects the extrinsic at validation
-//!   (`CheckSpecVersion`), the effect re-read never appears, and the bounded
-//!   attempts expire into the loud residual above -- the build-constant
-//!   drift tests are the guard, never a silent mismatch.
+//! - **The readiness gate comes first.** [`bond_once`] signs only for the
+//!   runtime this build knows and from a fresh, synchronized view. The
+//!   signature binds the versions the chain reports, so `CheckSpecVersion`
+//!   alone would accept a call built for another runtime.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -320,6 +318,33 @@ pub fn decode_account_free_balance(value: &[u8]) -> Result<u64, CodecError> {
     let mut free = [0u8; 8];
     free.copy_from_slice(&value[FREE_OFFSET..FREE_OFFSET + 8]);
     Ok(u64::from_le_bytes(free))
+}
+
+/// The signing key's next nonce and its finalized nonce, when they differ: a transaction it signed is
+/// in the pool, or in a block that is not final yet.
+async fn in_flight_nonces(
+    verifier: &dyn ChainVerifier,
+    identity: &dyn IdentityManager,
+    account: &[u8; 32],
+) -> Result<Option<(u64, u64)>, ChainError> {
+    let signer = crate::submit::signing_account(identity, account).await?;
+    let next = verifier.account_nonce(&signer).await?;
+    // `nonce` (u32) comes first in a frame_system Account value; an absent entry has nonce 0.
+    let finalized = match verifier
+        .read_storage_finalized(&account_storage_key(&signer))
+        .await?
+    {
+        None => 0,
+        Some(value) => match value.first_chunk::<4>() {
+            Some(nonce) => u64::from(u32::from_le_bytes(*nonce)),
+            None => {
+                return Err(ChainError::Decode(CodecError::InvalidFormat(
+                    "frame_system Account value is shorter than its nonce".into(),
+                )));
+            }
+        },
+    };
+    Ok((next > finalized).then_some((next, finalized)))
 }
 
 /// Reads the three finalized facts rule 2 decides on: registration
@@ -565,6 +590,10 @@ pub async fn bond_once(
     timing: &SubmitTiming,
     release_policy: ReleasePolicy,
 ) -> Result<BondOutcome, BondError> {
+    verifier.readiness().await?;
+    // Read BEFORE the bond record: when nothing of this account's is on its way, the record read after
+    // it shows every bond_stake sent so far, whichever process sent it.
+    let in_flight = in_flight_nonces(verifier, identity, account).await?;
     // An earlier bond_stake that may still be on its way, and the finalized
     // block read BEFORE the bond record: once that block is past the earlier
     // extrinsic's era, the record read after it shows the bond if it was ever
@@ -639,6 +668,15 @@ pub async fn bond_once(
             until_block,
             finalized,
         });
+    }
+
+    // Another process signing for this account (`agent-cli bond` beside the daemon, or an Agent that was
+    // restarted) keeps its own ledger. Only the chain shows its transaction.
+    if let Some((next, finalized)) = in_flight {
+        return Err(BondError::Chain(ChainError::NotSynced(format!(
+            "a transaction of this account is not final yet (next nonce {next}, finalized nonce \
+             {finalized}); no bond_stake is sent before it is, because it may be one"
+        ))));
     }
 
     sign_and_submit_noting(
@@ -1269,6 +1307,8 @@ mod tests {
         bond_on_submit: bool,
         /// The chain's genesis hash (issue #331): the marker is keyed by it.
         genesis: [u8; 32],
+        /// The runtime version the chain reports; the build expects 14.
+        spec_version: u32,
         /// How many of the next genesis reads fail.
         genesis_failures: std::sync::atomic::AtomicUsize,
         /// The submission ledger a real source keeps; the mock keeps one too,
@@ -1286,6 +1326,7 @@ mod tests {
                 submissions: Mutex::new(Vec::new()),
                 bond_on_submit: true,
                 genesis: TEST_GENESIS,
+                spec_version: 14,
                 genesis_failures: std::sync::atomic::AtomicUsize::new(0),
                 ledger: crate::submit::SubmitLedger::default(),
             }
@@ -1392,7 +1433,7 @@ mod tests {
 
         async fn runtime_version(&self) -> Result<crate::verifier::RuntimeVersionInfo, ChainError> {
             Ok(crate::verifier::RuntimeVersionInfo {
-                spec_version: 14,
+                spec_version: self.spec_version,
                 transaction_version: 7,
             })
         }
@@ -1429,7 +1470,7 @@ mod tests {
         }
 
         async fn account_nonce(&self, _account: &[u8; 32]) -> Result<u64, ChainError> {
-            Ok(self.nonce.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
+            Ok(self.nonce.load(std::sync::atomic::Ordering::SeqCst))
         }
 
         async fn submit_extrinsic(&self, extrinsic: &[u8]) -> Result<(), ChainError> {
@@ -2316,6 +2357,72 @@ mod tests {
                 })
             ));
         }
+    }
+
+    /// A bond_stake sent by another process shows only in the account's next nonce until it is final.
+    #[tokio::test]
+    async fn no_bond_leaves_while_the_account_has_a_transaction_on_its_way() {
+        use std::sync::atomic::Ordering;
+        let (identity, account, _dir) = test_identity(0x24);
+        let chain = BondMockChain::new();
+        chain
+            .with_registered(&account)
+            .with_free_balance(&account, 10_000);
+        let bond = || async {
+            bond_once(
+                &chain,
+                &*identity,
+                &account,
+                MIN_PROVIDER_STAKE,
+                100,
+                &fast_timing(),
+                ReleasePolicy::Explicit,
+            )
+            .await
+        };
+        chain.nonce.store(1, Ordering::SeqCst);
+        assert!(matches!(
+            bond().await,
+            Err(BondError::Chain(ChainError::NotSynced(_)))
+        ));
+        assert_eq!(chain.submission_count(), 0);
+
+        // The other transaction is final and was no bond_stake: this one may leave.
+        if let Some(value) = chain
+            .storage
+            .lock()
+            .unwrap()
+            .get_mut(&account_storage_key(&account))
+        {
+            value[..4].copy_from_slice(&1u32.to_le_bytes());
+        }
+        assert!(matches!(bond().await, Ok(BondOutcome::Bonded { .. })));
+        assert_eq!(chain.submission_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn no_bond_leaves_for_a_runtime_this_build_does_not_know() {
+        let (identity, account, _dir) = test_identity(0x25);
+        let mut chain = BondMockChain::new();
+        chain.spec_version = 15;
+        chain
+            .with_registered(&account)
+            .with_free_balance(&account, 10_000);
+        let refused = bond_once(
+            &chain,
+            &*identity,
+            &account,
+            MIN_PROVIDER_STAKE,
+            100,
+            &fast_timing(),
+            ReleasePolicy::Explicit,
+        )
+        .await;
+        assert!(matches!(
+            refused,
+            Err(BondError::Chain(ChainError::Readiness(_)))
+        ));
+        assert_eq!(chain.submission_count(), 0);
     }
 
     #[tokio::test]

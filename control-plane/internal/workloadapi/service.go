@@ -337,6 +337,18 @@ func (s *Service) ReconcileWorkloadStatus(ctx context.Context, providerID string
 		if !ok {
 			continue
 		}
+		containerID := entry.ContainerId
+		if containerID != "" && !ValidContainerID(containerID) {
+			// An Agent chooses this text, and it would be stored and signed. The
+			// end of a workload is still recorded, without it.
+			if toState == "RUNNING" {
+				if firstErr == nil {
+					firstErr = errors.New("the Agent reported a container id of an invalid form")
+				}
+				continue
+			}
+			containerID = ""
+		}
 		if entry.Phase == controlplanev1.AgentWorkloadPhase_AGENT_WORKLOAD_PHASE_FAILED && entry.ContainerId == "" {
 			// The deployment was cut before it created anything, by an error or by
 			// a restart of the Agent. The orchestrator is still trying, up to its
@@ -363,12 +375,18 @@ func (s *Service) ReconcileWorkloadStatus(ctx context.Context, providerID string
 				continue
 			}
 		}
-		if _, err := s.repository.ReconcileFromAgent(ctx, entry.WorkloadId, providerID, fromStates, toState, entry.ContainerId, errorCode); err != nil && firstErr == nil {
+		if _, err := s.repository.ReconcileFromAgent(ctx, entry.WorkloadId, providerID, fromStates, toState, containerID, errorCode); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
 	return firstErr
 }
+
+// containerIDPattern is the form of a container id an Agent may report.
+var containerIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+
+// ValidContainerID reports whether an Agent's container id may be stored.
+func ValidContainerID(id string) bool { return containerIDPattern.MatchString(id) }
 
 // runningConfirmed reports whether a RUNNING report may be applied: the workload
 // is DEPLOYING for this provider, or failed on its report alone, and its lease is

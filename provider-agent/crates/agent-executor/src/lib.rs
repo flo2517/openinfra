@@ -5101,6 +5101,9 @@ impl DockerExecutor {
                 return Ok(true);
             }
             WorkloadPhase::Failed | WorkloadPhase::Lost => {}
+            // A stopped database whose volume is kept: over once its container is down. Its volume follows
+            // its retention record, not the close.
+            WorkloadPhase::Retained => {}
             _ => return Ok(false),
         }
         // Nothing of it may be running once it is final.
@@ -5109,7 +5112,7 @@ impl DockerExecutor {
                 Ok(seen) if seen.running => {
                     // Lost means the container could not be read. One that
                     // answers and runs is not lost: leave it.
-                    if record.phase == WorkloadPhase::Lost {
+                    if matches!(record.phase, WorkloadPhase::Lost | WorkloadPhase::Retained) {
                         return Ok(false);
                     }
                     self.engine.stop(container_id).await?;
@@ -5124,7 +5127,7 @@ impl DockerExecutor {
             }
         }
         self.state.retire_workload(workload_id)?;
-        info!(%workload_id, "made a failed or lost workload final before closing its lease");
+        info!(%workload_id, phase = ?record.phase, "made a workload final before closing its lease");
         Ok(true)
     }
 
@@ -13422,6 +13425,44 @@ mod tests {
             retained_until(&executor, &database).is_some(),
             "a database that ran lost its volume at the close"
         );
+    }
+
+    /// A tenant's stop lets the lease of a managed database close: its records are final, and its volume
+    /// stays for its retention period.
+    #[tokio::test]
+    async fn a_stopped_databases_lease_can_close_and_its_volume_stays() {
+        let directory = tempfile::tempdir().expect("directory");
+        let secrets = tempfile::tempdir().expect("secrets");
+        let engine = Arc::new(FakeEngine::default());
+        let (tenant, database, container, executor) = tenant_with_a_database_sharing_its_container(
+            secrets.path(),
+            directory.path(),
+            engine.clone(),
+        )
+        .await;
+        executor.stop(&tenant).await.expect("tenant stop");
+        let kept = retained_until(&executor, &database);
+        assert!(kept.is_some());
+
+        // Not while a container of it still runs.
+        observe(&engine, &container, true);
+        assert!(!executor.retire(&database).await.expect("still runs"));
+        observe(&engine, &container, false);
+        for id in [&tenant, &database] {
+            assert!(executor.retire(id).await.expect("retire"), "{id}");
+            executor.remove_retired(id).await.expect("remove retired");
+        }
+
+        assert_eq!(
+            executor.state.workload(&database).expect("db").phase,
+            WorkloadPhase::Retained
+        );
+        assert_eq!(retained_until(&executor, &database), kept);
+        assert!(engine
+            .volumes
+            .lock()
+            .expect("volumes")
+            .contains(&format!("openinfra-pgdata-{database}")));
     }
 
     /// a database that a tenant's stop or a lease's end has retained keeps its keys only until
