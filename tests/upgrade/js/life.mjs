@@ -448,7 +448,8 @@ export const life = {
     await step('48: an offer below what is reserved keeps its provider in the list', async () => {
       const who = providerName('long2');
       const address = K[who].address;
-      const listed = async () => (await api.query.scheduling.schedulableProviders()).map(String).includes(address);
+      const listed = async () =>
+        (await api.query.scheduling.schedulableProviders()).some((id) => id.eq(address));
       const offer = (await api.query.resourceMarket.offers(address)).unwrap();
       equal('listed', await listed(), true);
       await act(api, who, api.tx.resourceMarket.announceOffer(1, 1, 1, 'docker'));
