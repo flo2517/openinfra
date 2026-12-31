@@ -22597,6 +22597,162 @@ mod tests {
         assert!(third.ram_mb_seconds > 0, "no memory measured");
     }
 
+    /// The `docker` command line, for what the Agent's own API does not answer (a stopped container's data).
+    fn docker_cli(args: &[&str]) -> std::process::Output {
+        std::process::Command::new("docker")
+            .args(args)
+            .output()
+            .expect("run docker")
+    }
+
+    /// The Docker daemon, a real one, with a deployed workload on the policy and its data written to it.
+    /// Returns the executor, the workload and its container.
+    async fn deployed_on_the_real_daemon(image: String) -> (DockerExecutor, String, String) {
+        let engine = BollardEngine::connect().expect("connect Docker");
+        let directory = tempfile::tempdir().expect("directory").keep();
+        let fake = executor(Arc::new(FakeEngine::default()), &directory, 1);
+        let real = DockerExecutor {
+            engine: Arc::new(engine),
+            ..fake
+        };
+        let mut deploy = request(Uuid::new_v4(), Uuid::new_v4());
+        deploy.image = image;
+        let workload_id = deploy.workload_id.clone();
+        real.deploy(deploy).await.expect("deploy on the policy");
+        let record = real.state.workload(&workload_id).expect("record");
+        let container = record.container_id.clone().expect("container");
+        real.state
+            .set_verified_deploy(&workload_id, &container, verified())
+            .expect("verified deploy");
+        let mut record = real.state.workload(&workload_id).expect("record");
+        record.tenant = Some([7; 32]);
+        real.state.store_workload(&record).expect("tenant");
+        let written = docker_cli(&["exec", &container, "sh", "-c", "echo kept > /tmp/marker"]);
+        assert!(written.status.success(), "write the data: {written:?}");
+        (real, workload_id, container)
+    }
+
+    /// Whether the container's data is still there, read from the stopped container too.
+    fn data_is_kept(container: &str) -> bool {
+        let copied = docker_cli(&["cp", &format!("{container}:/tmp/marker"), "-"]);
+        copied.status.success() && String::from_utf8_lossy(&copied.stdout).contains("kept")
+    }
+
+    /// Whether the container runs, as Docker says.
+    fn runs(container: &str) -> bool {
+        let state = docker_cli(&["inspect", "-f", "{{.State.Running}}", container]);
+        String::from_utf8_lossy(&state.stdout).trim() == "true"
+    }
+
+    /// ADR-079 amendment 3 on the real daemon. The policy is taken away and three checks prove it: the running
+    /// workload stops with its data kept. Nothing starts while the policy is gone; once it is loaded again the
+    /// workload starts again with its data. Needs OPENINFRA_TEST_DOCKER_IMAGE (a digest) and the policy loaded.
+    #[tokio::test]
+    async fn docker_integration_lost_isolation_stops_keeps_data_and_starts_again() {
+        let Ok(image) = std::env::var("OPENINFRA_TEST_DOCKER_IMAGE") else {
+            return;
+        };
+        let (real, workload_id, container) = deployed_on_the_real_daemon(image).await;
+        let consumer = [7; 32];
+        let nft = |args: &[&str]| {
+            std::process::Command::new("nft")
+                .args(args)
+                .status()
+                .expect("run nft")
+        };
+        assert!(runs(&container));
+
+        assert!(nft(&["delete", "table", "inet", isolation::TABLE_NAME]).success());
+        let mut proofs = 0;
+        for round in 1..=PROOFS_TO_STOP {
+            let check = classify_isolation(&real.check_isolation_while_running().await);
+            assert_eq!(
+                check,
+                IsolationCheck::Gone,
+                "round {round}: a removed policy is a proof"
+            );
+            let (next, stop) = next_proof_count(proofs, check);
+            proofs = next;
+            assert_eq!(stop, round == PROOFS_TO_STOP, "round {round}");
+        }
+        real.stop_for_lost_isolation()
+            .await
+            .expect("stop after three proofs");
+
+        let stopped = real.state.workload(&workload_id).expect("record");
+        assert_eq!(stopped.phase, WorkloadPhase::Failed);
+        assert!(!runs(&container), "the container must be stopped");
+        assert!(data_is_kept(&container), "the data must be kept");
+
+        real.restart_kept(&workload_id, consumer)
+            .await
+            .expect_err("nothing starts while the policy is gone");
+        assert!(!runs(&container));
+
+        let policy = tempfile::NamedTempFile::new().expect("file");
+        std::fs::write(policy.path(), isolation::ruleset(&[], &[])).expect("write");
+        assert!(nft(&["-f", policy.path().to_str().expect("path")]).success());
+        assert!(real
+            .restart_kept(&workload_id, consumer)
+            .await
+            .expect("restart once the policy is back"));
+        assert_eq!(
+            real.state.workload(&workload_id).expect("record").phase,
+            WorkloadPhase::Running
+        );
+        assert!(runs(&container), "the container must run again");
+        assert!(data_is_kept(&container), "the data must still be there");
+
+        let _ = docker_cli(&["rm", "-f", &container]);
+        println!("lost: stopped after three proofs with data kept, started again with its data");
+    }
+
+    /// A Docker daemon restart while the policy holds stops nothing: the Agent does not stop a workload because
+    /// Docker restarted. Needs OPENINFRA_TEST_DOCKER_IMAGE and the policy loaded, and root to restart Docker.
+    #[tokio::test]
+    async fn docker_integration_a_docker_restart_while_isolation_holds_stops_nothing() {
+        let Ok(image) = std::env::var("OPENINFRA_TEST_DOCKER_IMAGE") else {
+            return;
+        };
+        let (real, workload_id, container) = deployed_on_the_real_daemon(image).await;
+        assert_eq!(
+            classify_isolation(&real.check_isolation_while_running().await),
+            IsolationCheck::Held
+        );
+
+        let restart = std::process::Command::new("systemctl")
+            .args(["restart", "docker"])
+            .status()
+            .expect("run systemctl");
+        assert!(restart.success(), "restart Docker");
+        let mut answered = false;
+        for _ in 0..60 {
+            if docker_cli(&["info"]).status.success() {
+                answered = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        assert!(answered, "Docker did not answer after its restart");
+
+        // A restart may end the container, since it has no restart policy; that is Docker's act, not isolation.
+        let check = classify_isolation(&real.check_isolation_while_running().await);
+        assert_ne!(check, IsolationCheck::Gone, "the policy holds, so no proof");
+        real.stop_for_lost_isolation()
+            .await
+            .expect("nothing to stop");
+        let record = real.state.workload(&workload_id).expect("record");
+        assert_ne!(
+            record.phase,
+            WorkloadPhase::Failed,
+            "isolation did not stop it"
+        );
+        assert!(!real.state.is_isolation_stop(&workload_id).expect("mark"));
+
+        let _ = docker_cli(&["rm", "-f", &container]);
+        println!("restart: a Docker restart while isolation holds stopped nothing");
+    }
+
     /// a record's secrets are wiped when its lease ends, not only on an explicit stop. The
     /// lease-end sweep reaches a database's record the same way as a workload's, so this covers
     /// the database's wipe too.

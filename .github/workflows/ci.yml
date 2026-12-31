@@ -486,6 +486,27 @@ jobs:
             cargo test --locked -p agent-executor --lib \
             docker_integration_an_order_without_a_declared_limit_gets_the_default -- --nocapture | tee limit.log
           grep -q '^limit: ' limit.log
+      - name: Lost network isolation stops workloads and starts them again, and a Docker restart stops nothing (ADR-079 amendment 3)
+        if: steps.guard.outputs.run == 'true'
+        working-directory: provider-agent
+        # Built as this user, run as root: nft and systemctl need it. The policy is loaded again between the rows.
+        run: |
+          set -euo pipefail
+          image=nginxinc/nginx-unprivileged:1.27-alpine
+          docker pull -q "$image"
+          OPENINFRA_TEST_DOCKER_IMAGE="$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")"
+          export OPENINFRA_TEST_DOCKER_IMAGE
+          cargo build --locked -p agent-cli
+          sudo ./target/debug/agent-cli network-policy apply
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' \
+            cargo test --locked -p agent-executor --lib \
+            docker_integration_lost_isolation_stops_keeps_data_and_starts_again -- --nocapture | tee lost.log
+          grep -q '^lost: ' lost.log
+          sudo ./target/debug/agent-cli network-policy apply
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' \
+            cargo test --locked -p agent-executor --lib \
+            docker_integration_a_docker_restart_while_isolation_holds_stops_nothing -- --nocapture | tee restart.log
+          grep -q '^restart: ' restart.log
       - name: Measure the egress limit of a workload in a network namespace (ADR-025)
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent
