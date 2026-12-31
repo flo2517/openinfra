@@ -583,3 +583,32 @@ Corrections, in one place:
 6. Attach rules for the Agent (required before the attach is enabled): only the database's server container is attached, and only after its first start is complete; never the init, backup or probe container of the same lease. The attach is repeated after each restart. The attach is refused if the tenant network's subnet overlaps the mesh's address range (10.254.0.0/27).
 
 Not decided here: point 2's reach is the owner's to accept. Before the attach is enabled, the access rules name the tenant network's own subnet instead of samenet, so the backup role is not open on every interface.
+
+## Amendment 8: a customer chooses the provider for a database and its connecting container (Proposed)
+
+Refs the placement rules of ADR-058 and the notice before payment (ADR-058 Amendment 5).
+
+### The gap
+
+A database lives on one provider. Its connecting container must reach it on the same provider, because the
+two share a tenant network there. Without a choice, the customer can pay for a connecting container that
+cannot reach its database. Until the mesh of ADR-065 carries database traffic between providers, the rule is
+below.
+
+### Rule
+
+1. The customer may name one provider for a database and for each container that connects to it, in the same order. Both must name the same provider.
+2. A named provider that cannot take the order is refused before anything is paid. The refusal names the provider and the reason.
+3. An order without a named provider keeps today's placement, and the notice before payment says that a connecting container reaches the database only on the same provider.
+4. The notice names the provider the database will run on, before payment.
+5. When the mesh carries database connections between providers, rule 1 is no longer required. That change needs its own amendment.
+
+### Why
+
+A customer should pay only for a connection that works. A named provider makes the two containers meet, without a network path between providers.
+
+### Tests required
+
+- An order naming two different providers is refused before anything is paid.
+- A named provider that cannot take the order is refused before anything is paid, with its reason.
+- An order without a named provider shows the notice naming the database's provider before payment.
