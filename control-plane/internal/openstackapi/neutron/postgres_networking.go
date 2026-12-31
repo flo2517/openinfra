@@ -30,7 +30,7 @@ func NewPostgresNetworkRepository(pool *pgxpool.Pool) *PostgresNetworkRepository
 }
 
 func (r *PostgresNetworkRepository) CreateNetwork(ctx context.Context, network Network) (Network, error) {
-	if err := insertNetwork(ctx, r.pool, &network); err != nil {
+	if err := inTx(ctx, r.pool, func(q createkey.Querier) error { return insertNetwork(ctx, q, &network) }); err != nil {
 		return Network{}, err
 	}
 	return network, nil
@@ -54,6 +54,9 @@ func (r *PostgresNetworkRepository) CreateNetworkWithKey(ctx context.Context, ne
 }
 
 func insertNetwork(ctx context.Context, q createkey.Querier, network *Network) error {
+	if err := reserveNetworkObject(ctx, q, network.ProjectID); err != nil {
+		return err
+	}
 	return q.QueryRow(ctx, `
 		INSERT INTO neutron_networks (network_id, project_id, name, shared)
 		VALUES ($1, $2, $3, $4)
@@ -147,7 +150,7 @@ func (r *PostgresNetworkRepository) DeleteNetwork(ctx context.Context, networkID
 // another's) -- flagged explicitly rather than silently accepted, per the
 // task's own instruction to flag every judgment call.
 func (r *PostgresNetworkRepository) CreateSubnet(ctx context.Context, subnet Subnet) (Subnet, error) {
-	if err := createSubnetIn(ctx, r.pool, &subnet); err != nil {
+	if err := inTx(ctx, r.pool, func(q createkey.Querier) error { return createSubnetIn(ctx, q, &subnet) }); err != nil {
 		return Subnet{}, err
 	}
 	return subnet, nil
@@ -174,6 +177,9 @@ func (r *PostgresNetworkRepository) CreateSubnetWithKey(ctx context.Context, sub
 func createSubnetIn(ctx context.Context, q createkey.Querier, subnet *Subnet) error {
 	if _, _, err := net.ParseCIDR(subnet.CIDR); err != nil {
 		return ErrInvalidCIDR
+	}
+	if err := reserveNetworkObject(ctx, q, subnet.ProjectID); err != nil {
+		return err
 	}
 	rows, err := q.Query(ctx, `SELECT cidr FROM neutron_subnets WHERE deleted_at IS NULL`)
 	if err != nil {
@@ -335,6 +341,9 @@ func (r *PostgresPortRepository) CreatePortWithKey(ctx context.Context, port Por
 
 // createPortIn allocates a fixed IP under the subnet's advisory lock and inserts the port, in the querier it is given.
 func createPortIn(ctx context.Context, q createkey.Querier, port *Port) error {
+	if err := reserveNetworkObject(ctx, q, port.ProjectID); err != nil {
+		return err
+	}
 	var err error
 	var lockKey int64
 	if err := q.QueryRow(ctx, `SELECT hashtextextended($1, 0)`, port.SubnetID).Scan(&lockKey); err != nil {
@@ -516,7 +525,7 @@ func NewPostgresSecurityGroupRepository(pool *pgxpool.Pool) *PostgresSecurityGro
 }
 
 func (r *PostgresSecurityGroupRepository) CreateSecurityGroup(ctx context.Context, group SecurityGroup) (SecurityGroup, error) {
-	if err := insertSecurityGroup(ctx, r.pool, &group); err != nil {
+	if err := inTx(ctx, r.pool, func(q createkey.Querier) error { return insertSecurityGroup(ctx, q, &group) }); err != nil {
 		return SecurityGroup{}, err
 	}
 	return group, nil
@@ -540,6 +549,9 @@ func (r *PostgresSecurityGroupRepository) CreateSecurityGroupWithKey(ctx context
 }
 
 func insertSecurityGroup(ctx context.Context, q createkey.Querier, group *SecurityGroup) error {
+	if err := reserveNetworkObject(ctx, q, group.ProjectID); err != nil {
+		return err
+	}
 	return q.QueryRow(ctx, `
 		INSERT INTO neutron_security_groups (security_group_id, project_id, name, description)
 		VALUES ($1, $2, $3, $4)
@@ -611,7 +623,7 @@ func (r *PostgresSecurityGroupRepository) DeleteSecurityGroup(ctx context.Contex
 }
 
 func (r *PostgresSecurityGroupRepository) CreateRule(ctx context.Context, rule SecurityGroupRule) (SecurityGroupRule, error) {
-	if err := insertRule(ctx, r.pool, rule); err != nil {
+	if err := inTx(ctx, r.pool, func(q createkey.Querier) error { return insertRule(ctx, q, rule) }); err != nil {
 		return SecurityGroupRule{}, err
 	}
 	return rule, nil
@@ -635,6 +647,9 @@ func (r *PostgresSecurityGroupRepository) CreateRuleWithKey(ctx context.Context,
 }
 
 func insertRule(ctx context.Context, q createkey.Querier, rule SecurityGroupRule) error {
+	if err := reserveNetworkObject(ctx, q, rule.ProjectID); err != nil {
+		return err
+	}
 	_, err := q.Exec(ctx, `
 		INSERT INTO neutron_security_group_rules (rule_id, security_group_id, project_id, direction, protocol, port_range_min, port_range_max, remote_ip_prefix)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
