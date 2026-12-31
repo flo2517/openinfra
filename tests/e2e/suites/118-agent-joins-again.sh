@@ -21,7 +21,7 @@
 # NOT covered: a bond already withdrawn (the chain holds it for a day after the request).
 #
 # Precondition: the Compose stack is up (`make dev-up`). The suite recreates the Compose Control Plane and stops the
-# Compose Agents, and puts both back on any exit. About 25 minutes.
+# Compose Agents, and puts both back on any exit. About 15 minutes.
 set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 export E2E_REPO_ROOT="$repo_root"
