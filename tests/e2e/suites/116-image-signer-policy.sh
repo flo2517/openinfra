@@ -126,7 +126,9 @@ head -c 32 /dev/urandom >"$tenant_seed"
 chmod 600 "$tenant_seed"
 tenant_account="$("$tenantctl" account --wallet "$tenant_seed")" || fail "tenantctl account failed"
 [[ "$tenant_account" =~ ^[0-9a-f]{64}$ ]] || fail "no tenant account"
-SUBSTRATE_RPC_URL="$chain_rpc" "$repo_root/deployments/scripts/fund-dev-providers.sh" "$tenant_account:suite116-tenant" >/dev/null 2>&1 \
+# The rows hold three escrows of MAX_CHARGE at once, and each order needs its highest fee (211 units) and its
+# deposit free at signing, so the default funding is too small.
+FUND_AMOUNT=5000 SUBSTRATE_RPC_URL="$chain_rpc" "$repo_root/deployments/scripts/fund-dev-providers.sh" "$tenant_account:suite116-tenant" >/dev/null 2>&1 \
   || fail "fund-dev-providers.sh failed for the tenant"
 
 # --- the enforcing pull Agent, naming all three mailboxes ----------------------------------------
@@ -178,6 +180,7 @@ submit_policy() {
   status=$?
   set -e
   if (( status != 0 )); then
+    echo "submit $label refused: $(tail -n 3 "$out")" >&2
     echo "refused:$label"
     return 1
   fi
