@@ -1284,6 +1284,18 @@ impl BollardEngine {
         }
     }
 
+    /// Whether this process sees the volume's files, so that ending the volume really overwrites them. A
+    /// volume that is gone has none left to see.
+    pub async fn sees_volume_files(&self, name: &str) -> Result<bool, ExecutorError> {
+        match self.docker.inspect_volume(name).await {
+            Ok(volume) => Ok(std::fs::read_dir(&volume.mountpoint).is_ok()),
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => Ok(true),
+            Err(error) => Err(ExecutorError::Engine(error.to_string())),
+        }
+    }
+
     /// The names of the volumes that carry this label.
     async fn workload_volumes(&self, label: &str) -> Result<Vec<String>, ExecutorError> {
         let filters = HashMap::from([("label".to_string(), vec![label.to_string()])]);

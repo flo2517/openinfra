@@ -342,6 +342,24 @@ enum Commands {
     /// Control Plane, and clear a stop (ADR-039 Amendment 1, EA7).
     #[command(subcommand)]
     Attestation(AttestationCommand),
+    /// Database volumes this Agent keeps with no owner: list them, or end one by its exact name.
+    /// Run while the Agent is stopped. Nothing is removed unless the name is typed again.
+    #[command(subcommand)]
+    DatabaseVolumes(DatabaseVolumesCommand),
+}
+
+#[derive(Subcommand)]
+enum DatabaseVolumesCommand {
+    /// List the database volumes that were kept because nothing names their customer.
+    List,
+    /// End one of them: its data is overwritten, then the volume is removed. `--confirm` must repeat the volume's exact name.
+    End {
+        /// The volume's exact name, as `list` prints it.
+        name: String,
+        /// The same name again, typed by the operator.
+        #[arg(long)]
+        confirm: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -724,6 +742,47 @@ fn spawn_left_offer_withdrawal(config: &AgentConfig, identity: Arc<Ed25519Identi
         )
         .await;
     });
+}
+
+/// Lists or ends the unowned database volumes (agent-pgdb `volumes`). The Agent must be stopped: a running
+/// Agent holds the local state.
+async fn handle_database_volumes(command: DatabaseVolumesCommand) -> Result<()> {
+    let config = load_config()?;
+    let state_path = &config.executor.state_path;
+    // Opening makes an empty state where there is none, and an empty state names no volume.
+    if !state_path.is_dir() {
+        anyhow::bail!(
+            "there is no Agent state at {}: run this with the Agent's own configuration",
+            state_path.display()
+        );
+    }
+    let state = LocalState::open(state_path).map_err(|error| {
+        anyhow::anyhow!("the local state cannot be opened (is the Agent stopped?): {error}")
+    })?;
+    match command {
+        DatabaseVolumesCommand::List => {
+            let volumes = agent_pgdb::volumes::list_unowned(&state)?;
+            if volumes.is_empty() {
+                println!("No unowned database volume on this Agent.");
+            }
+            for (_, name) in volumes {
+                println!("{name}");
+            }
+        }
+        DatabaseVolumesCommand::End { name, confirm } => {
+            let engine = agent_executor::BollardEngine::connect()
+                .map_err(|error| anyhow::anyhow!("connect to Docker: {error}"))?;
+            if !engine.sees_volume_files(&name).await? {
+                anyhow::bail!(
+                    "the files of {name} cannot be read from here, so they would not be overwritten: \
+                     run this on the Docker host itself, as root"
+                );
+            }
+            agent_pgdb::volumes::end_unowned(&engine, &state, &name, &confirm).await?;
+            println!("Ended the unowned database volume {name}.");
+        }
+    }
+    Ok(())
 }
 
 /// ADR-044 Amendment 7: the pause is recorded first, so that it holds even if
@@ -6671,6 +6730,7 @@ async fn main() -> Result<()> {
             give_volume_account(&load_config()?.executor.state_path, &volume_id, account)?;
             println!("volume {volume_id} now belongs to account {account_hex}");
         }
+        Commands::DatabaseVolumes(command) => handle_database_volumes(command).await?,
         Commands::Pause => handle_pause().await?,
         Commands::Resume => handle_resume().await?,
         Commands::Start { lease_records } => handle_start(cli.dev, lease_records).await?,
