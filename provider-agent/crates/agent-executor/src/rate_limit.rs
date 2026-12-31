@@ -145,6 +145,39 @@ impl RateLimiter {
         sends.and(receives)
     }
 
+    /// Whether the policer and the root tbf are both on `iface` now, at `egress_mbps`, read back from tc.
+    /// A read that fails is an error: it is never taken for a missing limit, or for a present one.
+    pub fn is_applied(&self, iface: &str, egress_mbps: i32) -> Result<bool, ExecutorError> {
+        let want = format!("rate {egress_mbps}Mbit");
+        let filters = self.read_tc(
+            iface,
+            &["-s", "filter", "show", "dev", iface, "parent", "ffff:"],
+        )?;
+        let qdiscs = self.read_tc(iface, &["-s", "qdisc", "show", "dev", iface])?;
+        Ok(filters.contains("police")
+            && filters.contains(&want)
+            && qdiscs.contains("tbf")
+            && qdiscs.contains(&want))
+    }
+
+    fn read_tc(&self, iface: &str, args: &[&str]) -> Result<String, ExecutorError> {
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        let output = self
+            .runner
+            .run("tc", &args)
+            .map_err(|error| ExecutorError::Engine(format!("run tc: {error}")))?;
+        if !output.status.success() {
+            return Err(ExecutorError::Engine(format!(
+                "tc {} {} on {iface} failed (status {}): {}",
+                args[0],
+                args[1],
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
     fn run_tc(&self, iface: &str, args: &[String]) -> Result<(), ExecutorError> {
         let output = self
             .runner
@@ -231,6 +264,73 @@ mod tests {
     use std::os::unix::process::ExitStatusExt;
     use std::process::ExitStatus;
     use std::sync::Mutex as StdMutex;
+
+    /// Answers the two read-backs with the text it is given (any other call gets nothing), or fails.
+    struct ReadBack {
+        filters: String,
+        qdiscs: String,
+        fail: bool,
+    }
+
+    impl CommandRunner for ReadBack {
+        fn run(&self, _program: &str, args: &[String]) -> std::io::Result<Output> {
+            let text = if args.iter().any(|arg| arg == "filter") {
+                &self.filters
+            } else {
+                &self.qdiscs
+            };
+            Ok(Output {
+                status: ExitStatus::from_raw(if self.fail { 256 } else { 0 }),
+                stdout: text.as_bytes().to_vec(),
+                stderr: b"Cannot find device".to_vec(),
+            })
+        }
+    }
+
+    const POLICER: &str =
+        "filter protocol all pref 1 u32 chain 0 fh 800::1 order 2048 action order 1: \
+        police 0x1 rate 50Mbit burst 6250Kb mtu 2Kb action drop overhead 0b";
+    const ROOT_TBF: &str = "qdisc tbf 8001: root refcnt 2 rate 50Mbit burst 15Kb lat 50ms";
+
+    #[test]
+    fn a_limit_counts_as_applied_only_with_the_policer_and_the_root_tbf_at_this_rate() {
+        let limiter = |filters: &str, qdiscs: &str| {
+            RateLimiter::new(Arc::new(ReadBack {
+                filters: filters.to_string(),
+                qdiscs: qdiscs.to_string(),
+                fail: false,
+            }))
+        };
+        assert!(limiter(POLICER, ROOT_TBF)
+            .is_applied("veth0", 50)
+            .expect("read"));
+        assert!(
+            !limiter(POLICER, ROOT_TBF)
+                .is_applied("veth0", 100)
+                .expect("read"),
+            "another rate is not this limit"
+        );
+        assert!(
+            !limiter("", ROOT_TBF).is_applied("veth0", 50).expect("read"),
+            "no policer is a missing limit"
+        );
+        assert!(
+            !limiter(POLICER, "qdisc noqueue 0: root refcnt 2")
+                .is_applied("veth0", 50)
+                .expect("read"),
+            "no root tbf is a missing limit"
+        );
+    }
+
+    #[test]
+    fn a_read_that_fails_is_an_error_not_a_missing_limit() {
+        let limiter = RateLimiter::new(Arc::new(ReadBack {
+            filters: String::new(),
+            qdiscs: String::new(),
+            fail: true,
+        }));
+        assert!(limiter.is_applied("veth0", 50).is_err());
+    }
 
     #[derive(Default)]
     struct FakeCommandRunner {
