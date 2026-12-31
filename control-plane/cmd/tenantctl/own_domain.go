@@ -771,7 +771,7 @@ func runOwnWithdraw(args []string, out io.Writer) error {
 			return fmt.Errorf("lease %s is not in the state: --gateway and --port are needed", lk)
 		}
 		rev := nextRevision(last, time.Now())
-		sealed, _, err := ownDeclaration(ck, *f.name, saltB, lease, port, gatewayB, genesis, rev, 1)
+		sealed, h, err := ownDeclaration(ck, *f.name, saltB, lease, port, gatewayB, genesis, rev, 1)
 		if err != nil {
 			return err
 		}
@@ -784,8 +784,15 @@ func runOwnWithdraw(args []string, out io.Writer) error {
 			return err
 		}
 		fmt.Fprintf(out, "lease %d: gateway answered %d: %s\n", lease, status, reply)
-		if !ownAnswerOK(status) {
-			return fmt.Errorf("lease %d: the gateway did not accept the withdrawal (%d)", lease, status)
+		// Only a closed name or a name that was not held lets the entry go. Any other answer may leave the
+		// name open or bring it back, so the entry stays, the record string is printed, and the command fails.
+		if !(status == http.StatusAccepted && (reply == "withdrawn" || reply == "nothing held")) {
+			fmt.Fprintf(out, "lease %d: the name may still be open: the entry is kept\n", lease)
+			if status == http.StatusConflict {
+				fmt.Fprintf(out, "lease %d: the gateway's floor is above this revision: run the withdrawal again, it takes a later revision\n", lease)
+			}
+			fmt.Fprintf(out, "lease %d: the record to remove from the zone, once the name is closed: %s%s\n", lease, ownTXTPrefix, hex.EncodeToString(h[:]))
+			return fmt.Errorf("lease %d: the gateway did not close the name (%d)", lease, status)
 		}
 		if nm != nil {
 			delete(nm.Leases, lk)

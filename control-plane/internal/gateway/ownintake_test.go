@@ -111,6 +111,12 @@ func (f *ownFixture) declaration(t *testing.T, name string, lease, revision uint
 
 func (f *ownFixture) declarationExpiring(t *testing.T, name string, lease, revision, expiry uint64) []byte {
 	t.Helper()
+	return f.declarationSalted(t, name, lease, revision, expiry, 0x9)
+}
+
+// declarationSalted is a declaration with a salt of its own. Another salt is another record hash.
+func (f *ownFixture) declarationSalted(t *testing.T, name string, lease, revision, expiry uint64, salt byte) []byte {
+	t.Helper()
 	d := ownname.Declaration{
 		FullName: name,
 		Lease:    lease,
@@ -122,7 +128,7 @@ func (f *ownFixture) declarationExpiring(t *testing.T, name string, lease, revis
 		Expiry:   expiry,
 	}
 	for i := range d.Salt {
-		d.Salt[i] = 0x9
+		d.Salt[i] = salt
 	}
 	msg, err := d.SignedBytes()
 	if err != nil {
@@ -141,10 +147,17 @@ func (f *ownFixture) declarationExpiring(t *testing.T, name string, lease, revis
 
 func ownPost(t *testing.T, h http.Handler, body []byte) int {
 	t.Helper()
+	code, _ := ownPostAnswer(t, h, body)
+	return code
+}
+
+// ownPostAnswer is the status and the text of the answer to one declaration.
+func ownPostAnswer(t *testing.T, h http.Handler, body []byte) (int, string) {
+	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/v2/ingress", strings.NewReader(string(body)))
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	return rec.Code
+	return rec.Code, rec.Body.String()
 }
 
 func TestOwnIntakeIsOffByDefault(t *testing.T) {
@@ -1175,5 +1188,56 @@ func TestOwnIntakeMoveSurvivesARestart(t *testing.T) {
 	again.mu.Unlock()
 	if st := again.cfg.Table.StateOf("shop.example.com"); len(st.Decls) != 1 {
 		t.Fatalf("after the restart the name holds %v, want only the new record", st.Decls)
+	}
+}
+
+// A withdrawal whose revision is below the name's floor is refused, and says so: the name stays open.
+func TestOwnIntakeAWithdrawalBelowTheFloorIsRefusedAndTheNameStaysOpen(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	if code := ownPost(t, in.Handler(), f.declaration(t, "shop.example.com", 7, 1)); code != http.StatusNoContent {
+		t.Fatalf("first declaration answered %d", code)
+	}
+	in.mu.Lock()
+	in.revisions[revKey(7, "shop.example.com")] = ownRev{Revision: 5, Digest: "other", Lease: 7, Record: "other", Port: 8443}
+	in.mu.Unlock()
+	code, text := ownPostAnswer(t, in.Handler(), f.declarationExpiring(t, "shop.example.com", 7, 2, 100))
+	if code != http.StatusConflict || !strings.Contains(text, "later revision") {
+		t.Fatalf("a refused withdrawal answered %d %q, want 409 that says to run again", code, text)
+	}
+	if f.table.Len() == 0 {
+		t.Fatal("a refused withdrawal closed the name")
+	}
+}
+
+// After a restart the table is empty until the names are checked again. A withdrawal with another record
+// hash (another salt, as from another machine) still closes the name for its own account, and is recorded.
+func TestOwnIntakeAWithdrawalAfterARestartWithAnotherRecordHashCloses(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	if code := ownPost(t, in.Handler(), f.declarationSalted(t, "shop.example.com", 7, 1, 5000, 0x9)); code != http.StatusNoContent {
+		t.Fatalf("first declaration answered %d", code)
+	}
+	f.table.RemoveLease("shop.example.com", 7) // the restart: the table is empty until the names are checked
+	code, text := ownPostAnswer(t, in.Handler(), f.declarationSalted(t, "shop.example.com", 7, 2, 100, 0x0))
+	if code != http.StatusAccepted || !strings.Contains(text, "withdrawn") {
+		t.Fatalf("the withdrawal answered %d %q, want 202 withdrawn", code, text)
+	}
+	in.mu.Lock()
+	floor := in.revisions[revKey(7, "shop.example.com")].Revision
+	kept := len(in.decls)
+	in.mu.Unlock()
+	if floor != 2 || kept != 0 {
+		t.Fatalf("the withdrawal was not recorded: floor %d, declarations kept %d", floor, kept)
+	}
+}
+
+// A withdrawal of a name this account does not hold answers that nothing was held.
+func TestOwnIntakeAWithdrawalWithNothingHeldSaysSo(t *testing.T) {
+	f := newOwnFixture(t)
+	in := f.intake(t, true)
+	code, text := ownPostAnswer(t, in.Handler(), f.declarationExpiring(t, "ghost.example.com", 7, 9, 100))
+	if code != http.StatusAccepted || !strings.Contains(text, "nothing held") {
+		t.Fatalf("a withdrawal with nothing held answered %d %q", code, text)
 	}
 }
