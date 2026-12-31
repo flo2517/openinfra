@@ -3,20 +3,27 @@ package gateway
 import (
 	"context"
 	"net"
+	"path/filepath"
 	"testing"
+	"time"
 )
 
-// Two customers have two joins and two callers. Each caller serves only its own consumer, so one
-// customer's declarations never reach the other's join, and retiring one leaves the other's entries.
+func headOne(context.Context) (string, uint64, error) { return "0x1", 1, nil }
+
+// Two customers have two joins and two callers. Each caller serves only its own consumer, and retiring
+// one leaves the other's entries.
 func TestTwoCustomersHaveSeparateJoinsAndServeOnlyTheirOwn(t *testing.T) {
 	a, b := [32]byte{1}, [32]byte{2}
-	head := func(context.Context) (string, uint64, error) { return "0x1", 1, nil }
 	_, leases, _, store, _ := callerFixture(t, activeFacts())
-	ca, err := NewCustomerIntake(a, callerGateway, ingressDraft().Genesis, leases, store, signsForItself, head)
+	shared, err := NewReadShare(8, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cb, err := NewCustomerIntake(b, callerGateway, ingressDraft().Genesis, leases, store, signsForItself, head)
+	ca, err := NewCustomerIntake(a, callerGateway, ingressDraft().Genesis, leases, store, signsForItself, headOne, shared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb, err := NewCustomerIntake(b, callerGateway, ingressDraft().Genesis, leases, store, signsForItself, headOne, shared)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,8 +35,9 @@ func TestTwoCustomersHaveSeparateJoinsAndServeOnlyTheirOwn(t *testing.T) {
 	}
 	ca.Declared.routes[10] = declaredRoute{revision: 1, open: true, consumer: a, port: 443}
 	cb.Declared.routes[11] = declaredRoute{revision: 1, open: true, consumer: b, port: 443}
-	if n := ca.Retire(); n != 1 {
-		t.Fatalf("retiring a closed %d entries, want its one", n)
+	names, entries := RetireCustomer(ca, startSNI(t, SNIConfig{}))
+	if names != 0 || entries != 1 {
+		t.Fatalf("retired %d names and %d entries, want no name and one entry", names, entries)
 	}
 	if !cb.Declared.routes[11].open {
 		t.Fatal("retiring one customer closed another customer's entry")
@@ -39,22 +47,109 @@ func TestTwoCustomersHaveSeparateJoinsAndServeOnlyTheirOwn(t *testing.T) {
 	}
 }
 
+// Retiring a customer closes its intake in the same step: a dial to its address is refused after it.
+func TestRetiringACustomerClosesItsIntake(t *testing.T) {
+	a := [32]byte{1}
+	_, leases, _, store, _ := callerFixture(t, activeFacts())
+	c, err := NewCustomerIntake(a, callerGateway, ingressDraft().Genesis, leases, store, signsForItself, headOne, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, err := c.Start(context.Background(), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conn, err := net.Dial("tcp", addr.String()); err != nil {
+		t.Fatalf("the intake does not listen: %v", err)
+	} else {
+		_ = conn.Close()
+	}
+	RetireCustomer(c, startSNI(t, SNIConfig{}))
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		conn, err := net.DialTimeout("tcp", addr.String(), 100*time.Millisecond)
+		if err != nil {
+			break
+		}
+		_ = conn.Close()
+		if time.Now().After(deadline) {
+			t.Fatal("the intake of a retired customer still accepts connections")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // A customer's intake listens on loopback only, as the other intakes do.
 func TestACustomerIntakeListensOnLoopbackOnly(t *testing.T) {
 	_, leases, _, store, _ := callerFixture(t, activeFacts())
-	c, err := NewCustomerIntake([32]byte{1}, callerGateway, ingressDraft().Genesis, leases, store, signsForItself, func(context.Context) (string, uint64, error) { return "0x1", 1, nil })
+	c, err := NewCustomerIntake([32]byte{1}, callerGateway, ingressDraft().Genesis, leases, store, signsForItself, headOne, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Intake.Listen("192.0.2.10:0"); err != ErrIntakeNotLoopback {
+	if _, err := c.Start(context.Background(), "192.0.2.10:0"); err != ErrIntakeNotLoopback {
 		t.Fatalf("err = %v; want ErrIntakeNotLoopback", err)
 	}
-	ln, err := c.Intake.Listen("127.0.0.1:0")
+}
+
+// One customer's chain reads are held to its share, and the others still read; the total is held too.
+func TestAReadShareHoldsEachCustomerAndTheTotal(t *testing.T) {
+	s, err := NewReadShare(4, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
-	if _, ok := ln.Addr().(*net.TCPAddr); !ok {
-		t.Fatal("the listener is not TCP")
+	a, b, c := [32]byte{1}, [32]byte{2}, [32]byte{3}
+	ra1, err1 := s.take(a)
+	ra2, err2 := s.take(a)
+	if err1 != nil || err2 != nil {
+		t.Fatal("the first two reads of a customer are refused")
+	}
+	if _, err := s.take(a); err != ErrReadShareFull {
+		t.Fatalf("a read past the customer's share: err = %v", err)
+	}
+	rb1, err := s.take(b)
+	rb2, err2 := s.take(b)
+	if err != nil || err2 != nil {
+		t.Fatal("another customer's reads are refused by the first customer's share")
+	}
+	if _, err := s.take(c); err != ErrReadShareFull {
+		t.Fatalf("a read past the total: err = %v", err)
+	}
+	ra1()
+	ra1()
+	if _, err := s.take(c); err != nil {
+		t.Fatal("a released read does not give its place back")
+	}
+	ra2()
+	rb1()
+	rb2()
+}
+
+// Many leases of one customer do not slow another customer's declarations in the revision store: the
+// other customer's declaration is accepted at once, and its revision is kept.
+func TestManyLeasesOfOneCustomerDoNotSlowAnother(t *testing.T) {
+	store, err := OpenRevisionStore(filepath.Join(t.TempDir(), "rev.log"), time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	store.minInterval = 0
+	var digest [32]byte
+	floorA := [32]byte{1}
+	for lease := uint64(1); lease <= 2000; lease++ {
+		if err := store.Accept(lease, floorA, 1, digest); err != nil {
+			t.Fatalf("customer A's lease %d: %v", lease, err)
+		}
+	}
+	floorB := [32]byte{2}
+	start := time.Now()
+	if err := store.Accept(9000, floorB, 1, digest); err != nil {
+		t.Fatalf("customer B's declaration after 2000 of A's: %v", err)
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("customer B's declaration took %v after 2000 of A's leases", took)
+	}
+	other := [32]byte{7}
+	if err := store.Accept(9000, floorB, 1, other); err == nil {
+		t.Fatal("a second digest at a recorded revision is accepted")
 	}
 }
