@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -371,19 +372,25 @@ func servedBy(t *testing.T, l *gateway.SNIListener, name string, backends []net.
 		_ = tls.Client(conn, &tls.Config{ServerName: name, MinVersion: tls.VersionTLS12, CurvePreferences: pki.CurvePreferences()}).Handshake()
 	}()
 	reached := make(chan int, len(backends))
+	var accepting sync.WaitGroup
 	for i, b := range backends {
 		_ = b.(*net.TCPListener).SetDeadline(time.Now().Add(2 * time.Second))
+		accepting.Add(1)
 		go func() {
+			defer accepting.Done()
 			if c, err := b.Accept(); err == nil {
 				_ = c.Close()
 				reached <- i
 			}
 		}()
 	}
+	// Every accept ends before the probe returns. Otherwise an accept left over from this probe could
+	// take the connection of the next probe, which would then look like a name that reaches no backend.
 	defer func() {
 		for _, b := range backends {
 			_ = b.(*net.TCPListener).SetDeadline(time.Now())
 		}
+		accepting.Wait()
 	}()
 	select {
 	case i := <-reached:
