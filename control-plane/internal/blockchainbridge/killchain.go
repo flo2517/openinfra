@@ -30,6 +30,8 @@ const (
 	releasePayoutCallIndex = 10
 	// payoutReleasedEventIndex is PayoutReleased's place in pallet_escrow::Event.
 	payoutReleasedEventIndex = 3
+	// requestUnbondCallIndex is pallet-provider-registry's call_index for request_unbond.
+	requestUnbondCallIndex = 4
 	// transactionPaymentPalletIndex is pallet_transaction_payment's
 	// construct_runtime index; TransactionFeePaid is its only event.
 	transactionPaymentPalletIndex = 20
@@ -220,5 +222,51 @@ func feesPaidIn(events []byte, who [32]byte) uint64 {
 		}
 		total += binary.LittleEndian.Uint64(rest)
 		events = rest
+	}
+}
+
+// EncodeRequestUnbondCall encodes provider_registry::request_unbond(), which a provider sends for itself.
+func EncodeRequestUnbondCall() []byte {
+	return []byte{providerRegistryPalletIndex, requestUnbondCallIndex}
+}
+
+// ReadProviderState describes a provider in one line: its finalized status and bond, and the next nonce of its
+// account, pending transactions counted. found is false when the provider has no record.
+func ReadProviderState(ctx context.Context, rpc *RPCClient, provider [32]byte) (line string, found bool, err error) {
+	status, found, err := ReadFinalizedProviderStatus(ctx, rpc, provider)
+	if err != nil || !found {
+		return "", found, err
+	}
+	head, err := rpc.FinalizedHead(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	value, bonded, err := rpc.Storage(ctx, providerBondStorageKey(provider), head)
+	if err != nil {
+		return "", false, err
+	}
+	bond := "none"
+	if bonded {
+		if bond, err = describeBond(value); err != nil {
+			return "", false, err
+		}
+	}
+	nonce, err := rpc.AccountNextIndex(ctx, SS58Account(provider))
+	if err != nil {
+		return "", false, err
+	}
+	return fmt.Sprintf("status=%s bond=%s nonce=%d", ProviderStatusName(status), bond, nonce), true, nil
+}
+
+// describeBond reads a ProviderBonds value: the stake (u64) and its status, 0 for Active, 1 for Exiting with the
+// block (u32) from which the bond can be withdrawn.
+func describeBond(value []byte) (string, error) {
+	switch {
+	case len(value) == 9 && value[8] == 0:
+		return fmt.Sprintf("active:%d", binary.LittleEndian.Uint64(value)), nil
+	case len(value) == 13 && value[8] == 1:
+		return fmt.Sprintf("exiting:%d:%d", binary.LittleEndian.Uint64(value), binary.LittleEndian.Uint32(value[9:])), nil
+	default:
+		return "", fmt.Errorf("ProviderBonds value %x is not a bond this tool knows", value)
 	}
 }

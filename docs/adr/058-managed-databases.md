@@ -611,3 +611,93 @@ Workloads without a database block are unchanged. A database that was confirmed 
 - A first start that succeeds confirms the lease exactly once.
 - A setup that fails for the customer's reason is not retried and the order ends with the reason.
 - The order ends at its end time without a further attempt.
+
+## Amendment 8: a database and its connecting container on the same provider (Proposed)
+
+Status: Part 1 Accepted (coordinator, under Florian's delegation of 30 Dec 22:15 UTC); Part 2 Proposed, needs its own ADR-038 amendment. Refs ADR-038 (placement), ADR-047 (Reward Points) and issue #1577.
+
+### The gap
+
+A database lives on one provider. Until the mesh of ADR-065 carries database traffic, only a container on that same
+provider reaches it. The chain chooses each container's provider when the call is included, so a customer can pay for a
+container that can never connect to its database.
+
+### What an order costs, and when
+
+Each step is a separate moment, and the texts of `tenantctl` keep them apart:
+
+1. The scheduling call. Its transaction fee is spent, even when the chain refuses the call. When it is accepted, the
+   scheduling deposit is held and the provider is known.
+2. The delivery of the sealed specification. Without it, the provider cannot start the container.
+3. The escrow, which the customer funds for the lease. This is the price of the container.
+
+### Part 1: `tenantctl` stops before the escrow (no chain change)
+
+1. Before the scheduling call, the notice says that the chain chooses the provider, that a container reaches the
+   database only from the database's own provider, and what steps 1 to 3 cost.
+2. After the scheduling call of a container that connects to a database, `tenantctl` reads the provider of both leases
+   from finalized state. If they differ, or if one cannot be read, it delivers nothing and exits with an error. It names
+   the two providers and says not to fund the escrow.
+3. The same message says how to get the deposit back: `tenantctl stop`, with the whole deposit returned from the end of
+   the cancellation fee window (ADR-045 Amendment 7). The transaction fees are not returned.
+4. The database's lease must be live. An ended or unreadable database lease refuses the container before its scheduling
+   call.
+
+A customer on the wrong provider then loses the fees of two calls, and no more. Trying again may reach the same provider.
+
+### Part 2: a named provider in the scheduling call (a later runtime version)
+
+`schedule_workload` takes one more optional argument in its constraints: a provider's account. Unset, placement is as
+today.
+
+1. **Same checks.** A named provider goes through exactly the checks of an unnamed placement: the candidate set, activity,
+   published encryption key, free CPU, memory, storage and GPUs, zone, VM support and minimum reputation. It is the only
+   candidate, its score is not compared, and a refusal has its own error. Nothing is reserved or held on a refusal; the
+   transaction fee is spent.
+2. **What the chain cannot check.** It does not know whether a provider takes databases, or whether the machine answers. A
+   named provider can still refuse the order, and the lease then stays pending until it is cancelled. The notice says so.
+3. **Not its own customer.** The caller may not name its own account. This stops a mistake, not a provider with two
+   accounts: see Reward Points below.
+4. **The container follows the database.** `tenantctl` does not ask for the provider twice: a container that connects to a
+   database names the provider of the database's lease, read from finalized state. The database is ordered first. If its
+   provider has no room left for the container, the container is refused and the database stays paid, so the notice says
+   that before the database is ordered.
+5. **A repeated call.** A workload hash is placed once. A second call with the same hash and another named provider
+   returns Ok and changes nothing (ADR-038 section 2). `tenantctl` therefore checks the lease's provider after every
+   scheduling call, before it delivers or tells the customer to fund.
+6. **Replica groups.** A group places its replicas on distinct providers, so a group call that names one is refused.
+7. **Refunds.** No new rule: the lease has the ordinary scheduling record, so cancellation, abandonment and the escrow
+   rules read it as they read any other.
+8. **Encoding.** The constraints change shape, so `spec_version` and `transaction_version` go up, with the Go and Rust
+   call decoders, the SDK metadata and the measured weight. An older client's call is refused, never read differently.
+
+ADR-038 Amendment 1 and ADR-056 rest on the rule that no caller names a provider. Part 2 ends that rule for single
+workloads, so it needs its own amendment to ADR-038 before its code. Two points are decided there, not here:
+
+- **Reward Points.** ADR-047 leaves a residual: a provider that orders from itself through a second account. Today the
+  chain's choice makes that uncertain; a named provider makes it certain. Proposed: a lease with a named provider earns
+  no Reward Points until ADR-047's cap, points limited by the protocol fee the lease paid, exists.
+- **Reserved room.** One order can hold a named provider's free capacity until it is cancelled or abandoned, for the fees
+  and a returned deposit. Today it cannot aim at one provider. Proposed: the scheduled provider may give up a lease that
+  has not started, at once, which frees its room and returns the customer's whole deposit. The same call answers point 2.
+
+When the mesh carries database connections between providers, neither part is required any more. That needs its own
+amendment.
+
+### Tests required
+
+Part 1:
+
+- A container placed on another provider than its database: nothing is delivered, the exit is an error, and the message
+  names both providers, the escrow and the way to the deposit.
+- The same when either lease cannot be read. An ended database lease refuses the container before its scheduling call.
+- A container placed on the database's provider is delivered as today.
+
+Part 2:
+
+- A named provider that fails any one check of rule 1 is refused, with nothing reserved and no deposit held, even when
+  another provider would fit.
+- The caller's own account and a replica group that names a provider are refused.
+- A second call with the same hash and another provider leaves the first lease, and `tenantctl` stops before delivery.
+- A named lease that never starts is cancelled and abandoned by the existing rules, with the same amounts.
+- A call without a named provider gives the same placement as before, on the shared parity vectors.

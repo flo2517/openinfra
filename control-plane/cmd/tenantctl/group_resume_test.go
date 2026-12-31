@@ -155,7 +155,7 @@ func TestScheduleGroupResumesAPlacedGroupWithSchedulingOff(t *testing.T) {
 	args := []string{
 		"--wallet", wallet,
 		"--chain", server.URL,
-		"--mailboxes", "https://mailbox.example:8081",
+		"--mailboxes", "https://mailbox.example:8081", "--mailbox-ca", groupMailboxCA(t),
 		"--image", "docker.io/library/busybox@sha256:" + strings.Repeat("a", 64),
 		"--cpu-millicores", "500", "--ram-mb", "128", "--storage-gb", "1",
 		"--duration-blocks", "5000",

@@ -467,6 +467,25 @@ jobs:
             cargo test --locked -p agent-executor --lib \
             docker_integration_security_groups -- --nocapture | tee groups.log
           grep -q '^enforced: ' groups.log
+      - name: Outgoing limit of a workload with none declared, in a network namespace
+        if: steps.guard.outputs.run == 'true'
+        working-directory: provider-agent
+        # Built as this user, run as root: tc needs CAP_NET_ADMIN.
+        run: |
+          set -euo pipefail
+          # The Agent takes only a digest-pinned image, and starts it with its own command: alpine's
+          # shell ends at once, so the row needs an image that keeps running.
+          image=nginxinc/nginx-unprivileged:1.27-alpine
+          docker pull -q "$image"
+          OPENINFRA_TEST_DOCKER_IMAGE="$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")"
+          export OPENINFRA_TEST_DOCKER_IMAGE
+          # A deploy on the shared network is refused unless the ADR-079 policy is loaded on the host.
+          cargo build --locked -p agent-cli
+          sudo ./target/debug/agent-cli network-policy apply
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' \
+            cargo test --locked -p agent-executor --lib \
+            docker_integration_an_order_without_a_declared_limit_gets_the_default -- --nocapture | tee limit.log
+          grep -q '^limit: ' limit.log
       - name: Measure the egress limit of a workload in a network namespace (ADR-025)
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent

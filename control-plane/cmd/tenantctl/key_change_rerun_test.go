@@ -35,9 +35,10 @@ func TestScheduleGroupAfterAKeyChangeIsTheSameGroup(t *testing.T) {
 	chain.storage[blockchainbridge.OnChainSchedulingEnabledStorageKey()] = []byte{1}
 	chain.storage[blockchainbridge.MapStorageKey("System", "Account", account[:])] = balance
 
+	caFile := groupMailboxCA(t)
 	args := func(wallet, image string) []string {
 		return []string{
-			"--wallet", wallet, "--chain", server.URL, "--mailboxes", "https://mailbox.example:8081",
+			"--wallet", wallet, "--chain", server.URL, "--mailboxes", "https://mailbox.example:8081", "--mailbox-ca", caFile,
 			"--image", "docker.io/library/busybox@sha256:" + strings.Repeat(image, 64),
 			"--cpu-millicores", "500", "--ram-mb", "128", "--storage-gb", "1", "--duration-blocks", "5000",
 			"--workload-ids", "e2e00000-0000-4000-8000-0000000000d1,e2e00000-0000-4000-8000-0000000000d2",

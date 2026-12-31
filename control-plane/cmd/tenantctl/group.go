@@ -34,6 +34,7 @@ func runScheduleGroup(args []string, out, errOut io.Writer) error {
 	walletPath := flags.String("wallet", "", "the tenant's 32-byte Ed25519 seed file (signs the group call; becomes each lease's consumer)")
 	chainRPC := flags.String("chain", "", "the chain's JSON-RPC endpoint (a comma-separated list is tried in order)")
 	mailboxesRaw := flags.String("mailboxes", "", "comma-separated mailbox locators (at most two): the delivery argument of every replica and the PUT targets")
+	mailboxCA := flags.String("mailbox-ca", "", "with https:// mailboxes: the PEM certificate of each mailbox, one file or one per mailbox in order")
 	image := flags.String("image", "", "the workload image of every replica, pinned as name@sha256:<digest>")
 	replicas := flags.Uint("replicas", 1, "the replica count, 1 to 8")
 	workloadIDsRaw := flags.String("workload-ids", "", "comma-separated UUIDs, one per replica (default: random; pass the same ids to retry the same group)")
@@ -82,6 +83,16 @@ func runScheduleGroup(args []string, out, errOut io.Writer) error {
 	locators := splitLocators(*mailboxesRaw)
 	if len(locators) == 0 || len(locators) > tenantclient.MaxDeliveryLocators {
 		return fmt.Errorf("--mailboxes needs between 1 and %d locators, got %d", tenantclient.MaxDeliveryLocators, len(locators))
+	}
+	// Each https mailbox is trusted only through its own --mailbox-ca; without it the group is refused before anything is paid.
+	// Checked before anything is paid, as submit checks them: a locator that is not a URL is refused, and so is an https mailbox
+	// with no --mailbox-ca of its own.
+	if err := checkDeliveryLocators(locators); err != nil {
+		return err
+	}
+	locatorClients, err := mailboxClients(*mailboxesRaw, *mailboxCA)
+	if err != nil {
+		return fmt.Errorf("%w (refused before paying)", err)
 	}
 	cpu, err := checkedUint("--cpu-millicores", uint64(*cpuMillicores), 1<<32-1)
 	if err != nil {
@@ -196,8 +207,9 @@ func runScheduleGroup(args []string, out, errOut io.Writer) error {
 			DurationBlocks:   uint32(duration),
 			DeliveryLocators: locators,
 		},
-		WaitTimeout:  time.Duration(*waitSeconds) * time.Second,
-		PollInterval: time.Second,
+		WaitTimeout:    time.Duration(*waitSeconds) * time.Second,
+		PollInterval:   time.Second,
+		LocatorClients: locatorClients,
 	}
 	placed, err := client.GroupPlaced(ctx, submit)
 	if err != nil {
