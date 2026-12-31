@@ -48,6 +48,7 @@ func NewCustomerIntake(consumer [32]byte, gateway, ownGenesis [32]byte, reader L
 	if err != nil {
 		return nil, err
 	}
+	in.maxConns = customerMaxConns
 	return &CustomerIntake{Consumer: consumer, Declared: declared, Caller: caller, Intake: in}, nil
 }
 
