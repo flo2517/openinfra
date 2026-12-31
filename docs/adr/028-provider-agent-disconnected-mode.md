@@ -396,3 +396,24 @@ Tests.
 - Agent, on the virtual clock of Amendment 1: a clock one hour ahead stops the workload at block 40 of 1200 and marks nothing; stops after the end block are marked; an unreadable chain, a chain that stands still and the limit mark nothing.
 - Agent, stored state: no mark without the note, nor with the note of another lease or workload; the note survives a restart between the end and the stop.
 - Reader: active and expired leases past their end, and a lease completed after it, read `not known`; a lease completed before its end is refused; a lease still running reads as before. A log cut before its signed STOPPED entry reads `not known` too.
+
+## Amendment 3 — the end of a term is compared with the chain's time while the chain moves (Proposed, draft, not decided)
+
+Status: Proposed. This is a draft for the coordinator and the security review; nothing here is decided or implemented. It changes the clock rule of §3 only while the finalized head moves, and nothing that Amendment 2 decides.
+
+Context. The stop at the end of a lease follows the Agent's clock, with 2 minutes of tolerance (§3, and "What stays" in Amendment 2). A clock behind by less than the tolerance stops the workload late on the chain's time. A clock ahead by less than the tolerance stops it early. The chain's clock is the one the tenant pays by. A named volume or a database is kept for 7 days on the chain's clock after its lease ends. A VM's disk and a container's own layer are removed with the stop, so an early stop by the host's clock removes data that the tenant's term still covers.
+
+Proposed decision.
+1. While the finalized head has moved within the last 2 minutes, measured on a monotonic clock and not on the wall clock, the stop at a lease's end is decided by the chain's time at that head, not by the host's clock.
+2. A head that stands still, or that cannot be read, leaves §3 as it is.
+3. Amendment 1's limit on the estimate stays as it is.
+
+What stays. The host-clock rule of §3 remains the fallback, and the Control Plane's refusal of heartbeats from a clock more than 2 minutes off is unchanged.
+
+Consequences. An Agent with a readable, moving chain stops on the chain's time. When the chain's finality stalls, the host-clock rule applies, so a stalled chain has the same behaviour as today. Named volumes and databases are unaffected by the choice, because their retention runs on the chain's clock already. The VM disk and container layer case is the reason for this amendment, and it is still open for the reviewer to weigh.
+
+Tests, if accepted.
+- Agent, virtual clock with a moving head: a host clock ahead by less than the tolerance does not stop the workload before the end block, by the chain's time.
+- Agent, a head that stands still for longer than 2 minutes: the host-clock rule applies, as in §3.
+- Agent, a chain that cannot be read: the host-clock rule applies.
+- Agent, a monotonic measure: a wall-clock jump while the head moves does not change which rule applies.
