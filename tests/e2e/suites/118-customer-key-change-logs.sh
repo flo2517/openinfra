@@ -55,7 +55,22 @@ ensure_shared_binaries
 require_stack_up postgres redis blockchain-node control-plane docker-socket-proxy provider-agent
 chain="${SUBSTRATE_RPC_URL:-http://127.0.0.1:9944}"
 test_dir="$(mktemp -d)"
-register_cleanup "rm -rf \"$test_dir\""
+# A failed run keeps the storage nodes' folders and their logs (copied to the failure folder); a passed run removes all.
+keep_node_state_on_failure() {
+  if [[ -f "$test_dir/PASSED" ]]; then
+    rm -rf "$test_dir"
+    return 0
+  fi
+  local kept="${E2E_LOG_DIR:-${RUNNER_TEMP:-/tmp}/e2e-logs}/118-customer-key-change-logs-state"
+  mkdir -p "$kept" 2>/dev/null || true
+  cp -r "$test_dir"/node-* "$kept"/ 2>/dev/null || true
+  cp "$test_dir"/*.out "$test_dir"/*.log "$kept"/ 2>/dev/null || true
+  log "suite 118 failed: the storage nodes' folders and logs are kept in $kept"
+  rm -rf "$test_dir"
+}
+register_cleanup keep_node_state_on_failure
+# Debug logs of the storage service: refusals of a read are logged at debug level, and a failed run needs them.
+export RUST_LOG="info,agent_storage=debug"
 
 log "building tenantctl and the mailbox"
 go build -C "$repo_root/control-plane" -o "$E2E_BIN_DIR/tenantctl" ./cmd/tenantctl
@@ -460,7 +475,11 @@ fi
 # read_old_clean <out>: a read of the old grant with the key in force that the reader does not alert on. Its
 # exit code and its ALERT lines are both checked: a read that alerts is not a read of the stream.
 read_old_clean() {
-  read_lease "$lease_a" "$new_seed" "$1" && ! grep -q '^ALERT' "$1"
+  # A read that names no line, or that says a node did not answer, is not a clean read of the old grant.
+  read_lease "$lease_a" "$new_seed" "$1" || return 1
+  grep -q '^ALERT' "$1" && return 1
+  grep -q 'node did not answer' "$1" && return 1
+  (( $(record_count "$1") > 0 ))
 }
 # Let the old session drain its queued lines, then read the old grant.
 while (( $(date +%s) < ended_epoch + 40 )); do sleep 5; done
@@ -514,4 +533,5 @@ if (( failures > 0 )); then
   log "the reads and the Agent logs of this run are kept in $e2e_read_dir"
   fail "$failures row(s) failed"
 fi
+touch "$test_dir/PASSED"
 log "suite 118: all rows passed"
