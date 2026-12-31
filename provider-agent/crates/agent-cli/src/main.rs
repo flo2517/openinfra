@@ -7583,7 +7583,7 @@ mod tests {
     /// fake-node idiom submit.rs's tests use), shaped for the bond flow:
     /// genesis binding, finalized head, runtime version, the three storage
     /// reads rule 2 makes (registration present, bond absent, funded
-    /// balance), a monotonic nonce, and an `author_submitExtrinsic` that
+    /// balance), its nonce, and an `author_submitExtrinsic` that
     /// captures the extrinsic and simulates inclusion by writing the
     /// ProviderBonds record.
     struct FakeBondNode {
@@ -7602,11 +7602,9 @@ mod tests {
             let finalized = [0xccu8; 32];
             let submissions: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
             let bond: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
-            let nonce: Arc<Mutex<u64>> = Arc::new(Mutex::new(3));
 
             let submissions_sink = Arc::clone(&submissions);
             let bond_sink = Arc::clone(&bond);
-            let nonce_sink = Arc::clone(&nonce);
             let account_sink = account;
             tokio::spawn(async move {
                 // The Providers[account] record the fake chain carries:
@@ -7681,11 +7679,15 @@ mod tests {
                         r#"{"jsonrpc":"2.0","id":8,"result":{"number":"0x64","hash":"0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","parentHash":"0x00","stateRoot":"0x00","extrinsicsRoot":"0x00"}}"#
                             .to_string()
                     } else if body.contains("state_getRuntimeVersion") {
-                        r#"{"jsonrpc":"2.0","id":3,"result":{"specVersion":14,"transactionVersion":7}}"#.to_string()
+                        // The runtime this build knows: the Agent signs for no other.
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":3,"result":{{"specVersion":{},"transactionVersion":{}}}}}"#,
+                            agent_chain::verifier::EXPECTED_SPEC_VERSION,
+                            agent_chain::verifier::EXPECTED_TRANSACTION_VERSION,
+                        )
                     } else if body.contains("system_accountNextIndex") {
-                        let mut nonce = nonce_sink.lock().unwrap();
-                        *nonce += 1;
-                        format!(r#"{{"jsonrpc":"2.0","id":4,"result":{nonce}}}"#)
+                        // The finalized nonce of the account: no transaction is on its way.
+                        r#"{"jsonrpc":"2.0","id":4,"result":0}"#.to_string()
                     } else if body.contains("state_getStorage") {
                         // Which key the read targets: the request carries it
                         // as its first params string (the three keys are
