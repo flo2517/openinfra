@@ -109,6 +109,39 @@ Rules:
 
 1. Build the chain from the same tree as the Control Plane. The node and the Control Plane
    must come from one commit.
+
+   **Two source folders, never mixed.** The programs and three tools come from different commits:
+
+   - `/home/openinfra/src-f69b109a`, the image's commit
+     (`f69b109a4c3ed6283a5cd1c606a792e9d40bdbba`): the node image, the Control Plane,
+     `controlplane-admin`, the Agent and `tenantctl`. The compose files, `make-material.sh`,
+     `export-spec.sh` and the governance scripts are used from here too, and `material/` and
+     `.env` live here: the compose files build from the folder they are in, so from the other
+     folder `--build` would build the programs of `main`.
+
+     ```bash
+     git clone https://github.com/flo2517/openinfra /home/openinfra/src-f69b109a
+     git -C /home/openinfra/src-f69b109a checkout --detach f69b109a4c3ed6283a5cd1c606a792e9d40bdbba
+     ```
+
+   - `/home/openinfra/scripts-main`: only the known-key check
+     (`scripts/check-no-known-keys.py`) and the files of `deployments/testnet/vm/`, which the
+     image's commit does not have or has in an older version. They come from `<SCRIPTS_COMMIT>`, a
+     commit of `main` whose wipe also removes the Agent's folder. The operator writes that hash
+     here. Until then, neither the wipe nor the check runs.
+
+     ```bash
+     git clone https://github.com/flo2517/openinfra /home/openinfra/scripts-main
+     git -C /home/openinfra/scripts-main checkout --detach <SCRIPTS_COMMIT>
+     cd /home/openinfra/scripts-main/deployments/testnet
+     test -f scripts/check-no-known-keys.py && grep -q '^main "\$@"$' vm/rehearsal-wipe.sh && echo 'right scripts'
+     ```
+
+     It must print `right scripts`.
+
+   Before using either folder, check `git -C <folder> rev-parse HEAD` (the hash above) and
+   `git -C <folder> status --porcelain` (empty). The wipe of a rehearsal removes both folders:
+   clone them again afterwards.
 2. Read the boot node's peer id from its key (`openinfra-node key inspect-node-key --file
    material/bootnode.key`), then write the chain spec with
    `deployments/testnet/scripts/export-spec.sh` (README step 2). The files of keys hold bare
@@ -116,8 +149,8 @@ Rules:
    check that no key everyone knows (the development accounts, the all-zero key) is in them:
 
    ```bash
-   cd deployments/testnet/material
-   python3 ../scripts/check-no-known-keys.py chain-spec.json authorities.txt \
+   cd /home/openinfra/src-f69b109a/deployments/testnet/material
+   python3 /home/openinfra/scripts-main/deployments/testnet/scripts/check-no-known-keys.py chain-spec.json authorities.txt \
      governance-members.txt allocation.txt "$TREASURY"
    ```
 
@@ -176,7 +209,20 @@ mailboxes. The files of `deployments/testnet/` do not start it.
    the rules once is not enough: a firewall reload can remove them, and containers that already run would then reach
    the VM's own services.
 3. **State folder.** On a new chain the Agent starts with no `.openinfra-state`. If one is there
-   from another chain, move it aside first.
+   from another chain, move it aside first. The Agent's folder goes on the data disk, the one
+   Docker uses (`/srv/docker`), not on the system disk: the Agent announces the size of the disk
+   that holds its folder, and the quota is enforced on the data disk. `/srv/docker` belongs to
+   root, and the folder holds the Agent's private keys: create it for the user that runs the
+   Agent, closed to everyone else, and run the Agent from there:
+
+   ```bash
+   sudo install -d -m 0700 -o openinfra -g openinfra /srv/docker/openinfra-agent
+   [ "$(stat -c %d "$(docker info -f '{{.DockerRootDir}}')")" = "$(stat -c %d /srv/docker/openinfra-agent)" ] && echo 'same disk'
+   ```
+
+   The second command must print `same disk`. Never put the folder inside Docker's own root
+   (`docker info -f '{{.DockerRootDir}}'`, which is `/srv/docker/data` on this VM). If the Agent is a systemd unit, give it
+   `RequiresMountsFor=/srv/docker/openinfra-agent`.
 4. **Configuration** (`config.yaml`, `chain:`): `mailboxes` lists both local mailboxes, and
    `payment` holds the provider's prices.
 5. **Checks**, from the Agent's folder, as the user that runs it. Start the Agent only when all pass:
@@ -230,7 +276,9 @@ Plane is not local, and on one VM it is local. Never set the waiver on this netw
 - Remove the containers, keep the data: `... down`.
 - Remove everything of this network: `... down -v`, then delete `material/` and `.env`
   (and the encrypted backups only when the operator says so), then
-  `docker image rm openinfra-node:testnet openinfra-control-plane:testnet`.
+  `docker image rm openinfra-node:testnet openinfra-control-plane:testnet`. The Agent's folder
+  (`/srv/docker/openinfra-agent`) isn't in a volume: stop the Agent, then delete it too, since it
+  holds the provider's keys.
 - Deleting a file does not erase it from the VM's virtual disk. The keys are gone only once
   the disk itself is destroyed, so none of them is ever used again.
 - Removing the VM itself is the operator's decision and is not part of this repository.
@@ -274,7 +322,14 @@ and the data services in Docker. Findings, in the order a new operator meets the
    client starts but never gets a finalized head. Found and fixed in the rehearsal.
    `export-spec.sh` refuses a list that is not WebSocket.
 4b. **The provider's account must be funded** before its registration, with
-   `controlplane-admin fund-account <account-hex> <amount>`. The Agent's account is the public
+   `controlplane-admin fund-account <account-hex> <amount>` (this binary is built from the
+   image's commit: `fund-account` and `set-escrow-pause` are in `controlplane-admin`, not in
+   the node image, and they take no `--expect-genesis` flag until a later commit adds it; when
+   it does, the plan adds the flag with that build). Every binary built from the repository for
+   the installation (`controlplane-admin`, the Agent, `tenantctl`) comes from the image's commit,
+   `f69b109a4c3ed6283a5cd1c606a792e9d40bdbba`, never from the current `main`. Check it before
+   using any of them: `git -C <source tree> rev-parse HEAD` must print that hash, and
+   `git -C <source tree> status --porcelain` must print nothing.) The Agent's account is the public
    half of its `identity.key`. That file is the private seed: never copy or print it.
 4c. **A provider is verified by the validators** before its join completes (a governance
    proposal, two thirds of the active validators, then a delay). The governance members must
