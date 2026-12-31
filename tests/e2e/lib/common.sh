@@ -1307,7 +1307,10 @@ start_chain_mode_agent() {
     log "agent-cli account did not print a 64-hex account: '$agent_account'"
     return 1
   fi
+  # The same float as in prepare_agent_for_bonded_join: the Agent keeps the fees that end its open orders and takes
+  # no new one below that (ADR-044 Amendment 11), so the script's default of 100 stops a suite at its fourth order.
   if ! fund_output="$(SUBSTRATE_RPC_URL="${SUBSTRATE_RPC_URL:-http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)}" \
+      FEE_FLOAT="${E2E_AGENT_FEE_FLOAT:-1000}" \
       "$repo_root/deployments/scripts/fund-dev-providers.sh" "$agent_account:${mode}-agent" 2>&1)"; then
     log "fund-dev-providers.sh failed for the ${mode} agent in $work_dir: $fund_output"
     return 1
