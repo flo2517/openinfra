@@ -23054,7 +23054,7 @@ mod tests {
     /// stopped at its limit in its own filesystem, in a tenant volume and in
     /// the volume its image declares, and leaves no anonymous volume behind.
     /// Opt-in: `OPENINFRA_TEST_QUOTA_IMAGE` names, by digest, an image with `sh`
-    /// and `dd`, a command that keeps running and `VOLUME /cache`. Needs the
+    /// and `dd`, a command that keeps running and `VOLUME /var/lib/rabbitmq`. Needs the
     /// network policy loaded and the probe image variable below.
     #[tokio::test]
     #[ignore = "real Docker: CI's real-Docker step runs it with its images named"]
@@ -23100,31 +23100,31 @@ mod tests {
         let container_id = executor.deploy(request.clone()).await.expect("deploy");
 
         // The image's own user (not root: a tenant's workload is not root) writes to a folder on the
-        // container's own layer. /var/cache/nginx belongs to that user in this image. The check below
+        // container's own layer. /tmp is writable by every user and is on the container's own layer. The check below
         // proves that it is writable and on the overlay, not on a tmpfs or a volume.
         let (code, output) = run_in(
             &docker,
             &container_id,
             None,
-            "test -w /var/cache/nginx && df -T /var/cache/nginx | tail -n 1",
+            "test -w /tmp && df -T /tmp | tail -n 1",
         )
         .await;
         assert_eq!(
             code,
             Some(0),
-            "the image's user cannot write /var/cache/nginx: {output}"
+            "the image's user cannot write /tmp: {output}"
         );
         assert!(
             output.contains("overlay"),
-            "/var/cache/nginx is not on the container's own layer: {output}"
+            "/tmp is not on the container's own layer: {output}"
         );
         // The volume rows run as root. A volume the Agent creates belongs to root, and nothing gives it to the
         // image's user yet, so these rows prove the quota only, not a tenant's access. That access is
         // proven in its own change.
         let rows = [
-            ("/var/cache/nginx", None),
+            ("/tmp", None),
             ("/data", Some("0")),
-            ("/cache", Some("0")),
+            ("/var/lib/rabbitmq", Some("0")),
         ];
         for (directory, user) in rows {
             for (megabytes, fits) in [(1, true), (64, false)] {
