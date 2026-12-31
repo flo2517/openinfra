@@ -71,6 +71,9 @@ func rotatedOnChainCheck(f *queueFlags) func() (bool, error) {
 // chainSigningAccount reads the finalized chain at --chain-rpc and returns the account and the key in force for the
 // wallet key. It checks the chain's genesis first, as the other commands do, and refuses when the chain cannot be read.
 func chainSigningAccount(chainURL string, genesis [32]byte, key ed25519.PrivateKey) (account, inForce [32]byte, err error) {
+	if err := checkChainFlag(chainURL, false); err != nil {
+		return account, inForce, err
+	}
 	endpoints, err := tenantclient.ParseEndpoints(chainURL)
 	if err != nil {
 		return account, inForce, fmt.Errorf("--chain-rpc: %w", err)
