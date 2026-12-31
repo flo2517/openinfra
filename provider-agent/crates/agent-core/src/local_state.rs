@@ -832,8 +832,7 @@ pub struct VolumeLifetime {
     /// The same time, once the volume is erased.
     #[serde(default)]
     pub erased: Option<i64>,
-    /// The size limit the volume was created with, when the Agent set one before creating it. A volume
-    /// without it is counted at the most until it is erased.
+    /// The size limit the volume was created with; none for one made before this was recorded.
     #[serde(default)]
     pub bytes: Option<i64>,
 }

@@ -7480,17 +7480,19 @@ impl DockerExecutor {
                     }
                     self.state
                         .note_volume_lease(&mount.volume_name, &record.lease_id)?;
-                    // Recorded before the volume is made, so the disk it holds once kept is known.
-                    if let Some(bytes) = volume_bytes {
-                        if !self.engine.volume_exists(&mount.volume_name).await? {
-                            self.state.note_volume_size(&mount.volume_name, bytes)?;
+                    let made = async {
+                        // Recorded before the volume is made, so the disk it holds once kept is known.
+                        if let Some(bytes) = volume_bytes {
+                            if !self.engine.volume_exists(&mount.volume_name).await? {
+                                self.state.note_volume_size(&mount.volume_name, bytes)?;
+                            }
                         }
+                        self.engine
+                            .ensure_volume(&mount.volume_name, volume_bytes)
+                            .await
                     }
-                    if let Err(error) = self
-                        .engine
-                        .ensure_volume(&mount.volume_name, volume_bytes)
-                        .await
-                    {
+                    .await;
+                    if let Err(error) = made {
                         record.phase = WorkloadPhase::Failed;
                         self.save_workload(&record)?;
                         return Err(error.into());
