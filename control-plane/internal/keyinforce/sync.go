@@ -186,6 +186,9 @@ func (y *Syncer) Run(ctx context.Context, interval time.Duration) {
 	}
 }
 
+// errRotatedKeyMissing: a read shows a rotation and no key in force.
+var errRotatedKeyMissing = errors.New("keyinforce: the read shows a rotation without its key")
+
 // apply stores one read. The caller holds y.storeMu.
 func (y *Syncer) apply(ctx context.Context, read Read) {
 	stored, err := y.store.Current(ctx, read.Account)
@@ -197,7 +200,13 @@ func (y *Syncer) apply(ctx context.Context, read Read) {
 	if len(read.Current) == 32 {
 		copy(key.PresentKey[:], read.Current)
 	}
-	err = y.store.Apply(ctx, key)
+	// The chain writes a rotation's count and its key together. A count without
+	// its key is a wrong read, and never puts the replaced key back in force.
+	if read.Rotations > 0 && len(read.Current) != 32 {
+		err = errRotatedKeyMissing
+	} else {
+		err = y.store.Apply(ctx, key)
+	}
 	switch {
 	case err == nil:
 		return

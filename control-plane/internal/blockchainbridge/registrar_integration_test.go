@@ -80,6 +80,18 @@ func TestRegistrarAgainstLocalNode(t *testing.T) {
 // question behind the Provider Join dev-stack bug). Until then this test
 // documents the dependency instead of submitting extrinsics that cannot
 // succeed.
+//
+// What the E2E suites exercise on a real chain, as of this writing (checked by
+// reading the suites, not by running them):
+//   - EnsureLeaseCreated (orchestrator worker.go, processItem): only with
+//     on-chain scheduling on; suites 15, 60 and 90 require the flag.
+//   - WaitLeaseActive (orchestrator worker.go): the provider's own activate_lease;
+//     suites 70 and 113 cover it.
+//   - EnsureLeaseCompleted (orchestrator worker.go) and EndStoppedLease
+//     (leaseend.go, called by the lease janitor): no suite asserts the
+//     Control Plane's completion on chain; see the issue opened for it. Suite 70
+//     row 1 covers the tenant's own signed request_completion, which is a
+//     different call.
 func TestRegistrarLeaseLifecycleAgainstLocalNode(t *testing.T) {
 	t.Skip("lease lifecycle requires an Active provider; activation is bond-gated (ADR-036 §1) and no production bonding path exists yet")
 	registrar := localNodeRegistrar(t)

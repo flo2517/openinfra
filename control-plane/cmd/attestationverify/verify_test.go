@@ -164,3 +164,9 @@ func TestTheExportParsesFromProtojson(t *testing.T) {
 		t.Fatalf("round-tripped export refused: %v", err)
 	}
 }
+
+func TestAnEmptyExportVerifiesNothing(t *testing.T) {
+	if _, err := verifyExport(nil, testProvider, pinned(newTestSigner(1))); err == nil {
+		t.Fatal("an export with no event was reported as verified")
+	}
+}

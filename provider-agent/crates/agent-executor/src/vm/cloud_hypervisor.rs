@@ -2075,6 +2075,72 @@ mod tests {
         assert_eq!(value_after("--serial").as_deref(), Some("off"));
     }
 
+    #[tokio::test]
+    async fn the_serial_console_is_a_file_only_when_the_operator_turns_it_on() {
+        let transport = Arc::new(FakeTransport::default());
+        let transport_for_factory = transport.clone();
+        let spawner = Arc::new(FakeSpawner::default());
+        let engine = CloudHypervisorEngine::for_test(
+            spawner.clone(),
+            Arc::new(move |_socket_path: PathBuf| -> Arc<dyn VmmTransport> {
+                transport_for_factory.clone()
+            }),
+        )
+        .with_serial_log(true);
+        let handle = engine.create(&spec()).await.expect("create");
+        let args = spawner.vm_args.lock().expect("vm args")[0].clone();
+        let serial = args
+            .iter()
+            .position(|arg| arg == "--serial")
+            .and_then(|index| args.get(index + 1))
+            .cloned();
+        let log = engine
+            .socket_path(&spec().name)
+            .with_extension("serial.log");
+        assert_eq!(serial, Some(format!("file={}", log.display())));
+        engine.remove(&handle).await.expect("remove");
+    }
+
+    /// A copy left by an earlier attempt that stopped before the VM was recorded does not block
+    /// a new create for the same name: the new copy is the image.
+    #[tokio::test]
+    async fn a_leftover_copy_from_an_earlier_attempt_does_not_block_the_create() {
+        let (engine, _transport) = engine_with_fake_transport();
+        let spec = VmSpec {
+            name: "wl-leftover-1".to_string(),
+            ..spec()
+        };
+        let leftover = engine.socket_path(&spec.name).with_extension("disk.qcow2");
+        std::fs::create_dir_all(leftover.parent().expect("parent")).expect("dir");
+        std::fs::write(&leftover, b"left behind by a crash").expect("leftover");
+
+        let handle = engine
+            .create(&spec)
+            .await
+            .expect("create past the leftover");
+        let copy = engine.socket_path(&spec.name).with_extension("disk.qcow2");
+        assert_eq!(
+            std::fs::read(&copy).expect("the new copy exists"),
+            std::fs::read(&spec.image_path).expect("the image"),
+            "the new copy is the image, not the leftover"
+        );
+        engine.remove(&handle).await.expect("remove");
+    }
+
+    #[tokio::test]
+    async fn remove_takes_the_vms_image_copy_with_it() {
+        let (engine, _transport) = engine_with_fake_transport();
+        let handle = engine.create(&spec()).await.expect("create");
+        let copy = engine
+            .socket_path(&spec().name)
+            .with_extension("disk.qcow2");
+        assert!(copy.exists(), "the VM boots its own copy");
+
+        engine.remove(&handle).await.expect("remove");
+
+        assert!(!copy.exists(), "the copy goes with the VM");
+    }
+
     /// Each VM boots its own copy of the image, so a guest cannot change
     /// the image another VM boots. Removing the VM removes its copy.
     /// a folder is handed over through its descriptor, and a link to a folder is refused.

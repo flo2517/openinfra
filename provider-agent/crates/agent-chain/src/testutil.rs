@@ -34,6 +34,8 @@ pub(crate) struct TestChain {
     pub reads: Mutex<Vec<Vec<u8>>>,
     /// Calls to `read_storage_keys_paged`, which the mesh never makes.
     pub paged_reads: AtomicUsize,
+    /// Requests for the values of several keys at once.
+    pub grouped_reads: AtomicUsize,
     /// When set, report a best head 99 blocks ahead of the finalized head.
     pub not_ready: AtomicBool,
     /// How many seconds ago the finalized head last moved.
@@ -52,6 +54,7 @@ impl TestChain {
             fail_reads: AtomicBool::new(false),
             reads: Mutex::new(Vec::new()),
             paged_reads: AtomicUsize::new(0),
+            grouped_reads: AtomicUsize::new(0),
             not_ready: AtomicBool::new(false),
             stale_secs: AtomicU64::new(0),
             // The chain this mock models: the pair the signature-
@@ -75,12 +78,42 @@ impl TestChain {
         self
     }
 
+    /// The chain numbers the leases it places one by one: the numbers below this
+    /// one that are free become another provider's ended leases, and
+    /// `NextLeaseId` goes past it.
     pub fn with_scheduled(&self, lease_id: u64, record: &SchedulingRecord) -> &Self {
-        self.storage.lock().unwrap().insert(
+        let next = self.next_lease_id();
+        let first = if lease_id >= codec::LEASE_ID_SPACE_BASE {
+            next.max(codec::LEASE_ID_SPACE_BASE)
+        } else {
+            next
+        };
+        let foreign = self.lease([0xfe; 32], LeaseState::Completed).encode();
+        let mut storage = self.storage.lock().unwrap();
+        for id in first..lease_id {
+            storage
+                .entry(codec::leases_storage_key(id))
+                .or_insert_with(|| foreign.clone());
+        }
+        storage.insert(
             codec::scheduled_leases_storage_key(lease_id),
             record.encode(),
         );
+        storage.insert(
+            codec::next_lease_id_storage_key(),
+            next.max(lease_id + 1).to_le_bytes().to_vec(),
+        );
+        drop(storage);
         self
+    }
+
+    fn next_lease_id(&self) -> u64 {
+        let storage = self.storage.lock().unwrap();
+        storage
+            .get(&codec::next_lease_id_storage_key())
+            .map_or(0, |bytes| {
+                u64::from_le_bytes(bytes.as_slice().try_into().expect("u64"))
+            })
     }
 
     pub fn with_confirmation(&self, lease_id: u64, block: u32) -> &Self {
@@ -195,6 +228,18 @@ impl ChainVerifier for TestChain {
         }
         self.reads.lock().unwrap().push(key.to_vec());
         Ok(self.storage.lock().unwrap().get(key).cloned())
+    }
+
+    async fn read_storage_many_finalized(
+        &self,
+        keys: &[Vec<u8>],
+    ) -> Result<Vec<Option<Vec<u8>>>, ChainError> {
+        self.grouped_reads.fetch_add(1, Ordering::SeqCst);
+        let mut values = Vec::with_capacity(keys.len());
+        for key in keys {
+            values.push(self.read_storage_finalized(key).await?);
+        }
+        Ok(values)
     }
 
     async fn read_storage_keys_paged(

@@ -2043,6 +2043,13 @@ async fn run_predeploy_verification(
             req.lease_id
         ))
     })?;
+    // One spelling only: the local records are looked up by this text.
+    if lease_id.to_string() != req.lease_id {
+        return Err(PreDeployRefusal::LeaseAbsent(format!(
+            "lease_id {:?} is not written as the plain number {lease_id}",
+            req.lease_id
+        )));
+    }
 
     let head = chain.finalized_head().await.map_err(verification_error)?;
 
@@ -4706,6 +4713,29 @@ mod tests {
             "the reason must be named: {}",
             status.message()
         );
+    }
+
+    /// The local records are looked up by the text of the lease id: another spelling of a deployed
+    /// lease's number would find none of them.
+    #[tokio::test]
+    async fn a_lease_id_with_another_spelling_is_refused_as_lease_absent() {
+        const IMAGE: &str =
+            "busybox@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        let (identity, _dir) = test_identity();
+        let account = account_of(&identity).await;
+        let definition = definition(2.0, 4096, None);
+        let chain = Arc::new(MockChain::new());
+        chain.with_lease(7, &lease_for(account, &definition, IMAGE));
+        let (server, _receiver, _state_dir) = verify_test_server(
+            identity,
+            Some(chain as Arc<dyn ChainVerifier>),
+            None,
+            AgentConfig::default(),
+        );
+        for spelling in ["07", "+7"] {
+            let request = deploy_request("workload-7", spelling, IMAGE, definition.clone(), None);
+            expect_named_refusal(&server, Request::new(request), "lease_absent").await;
+        }
     }
 
     #[tokio::test]

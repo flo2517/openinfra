@@ -26,6 +26,9 @@ const (
 	chainTimeout   = 15 * time.Second
 )
 
+// unknownNetwork is the warning for a workload whose network nothing names.
+const unknownNetwork = "neither the configuration nor a pin beside the wallet names this workload's network, so the node's answer was not checked against one; set the genesis attribute or " + GenesisEnv
+
 // workloadModel mirrors the schema. Only public values and the wallet path
 // are stored; the seed and the passphrase never are.
 type workloadModel struct {
@@ -225,6 +228,21 @@ func (r *WorkloadResource) Read(ctx context.Context, req resource.ReadRequest, r
 	}
 	ctx, cancel := context.WithTimeout(ctx, chainTimeout)
 	defer cancel()
+	// On another network the lease is not there, or is somebody else's: the
+	// workload would leave the state while it still runs.
+	node, err := client.GenesisHash(ctx)
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload chain", err.Error())
+		return
+	}
+	known, err := checkGenesis(node, m.WalletPath.ValueString(), m.Genesis.ValueString())
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload genesis", err.Error())
+		return
+	}
+	if !known {
+		resp.Diagnostics.AddWarning("openinfra_workload genesis", unknownNetwork)
+	}
 	lease, found, err := client.Lease(ctx, uint64(m.LeaseID.ValueInt64()))
 	if err != nil {
 		resp.Diagnostics.AddError("openinfra_workload read", err.Error())
@@ -308,6 +326,24 @@ func (r *WorkloadResource) Delete(ctx context.Context, req resource.DeleteReques
 		resp.Diagnostics.AddError("openinfra_workload chain client", err.Error())
 		return
 	}
+	// On another network "the lease has ended" would drop a workload that still
+	// runs, and a stop would be signed for somebody else's lease.
+	genesisCtx, cancelGenesis := context.WithTimeout(ctx, chainTimeout)
+	node, err := client.GenesisHash(genesisCtx)
+	cancelGenesis()
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload chain", err.Error())
+		return
+	}
+	known, err := checkGenesis(node, m.WalletPath.ValueString(), m.Genesis.ValueString())
+	if err != nil {
+		resp.Diagnostics.AddError("openinfra_workload genesis", err.Error())
+		return
+	}
+	if !known {
+		resp.Diagnostics.AddWarning("openinfra_workload genesis", unknownNetwork)
+	}
+	client.PinGenesis(node)
 	// A lease that already ended needs no completion. Asking again would fail
 	// and leave the resource stuck in state, so destroy checks it first.
 	readCtx, cancel := context.WithTimeout(ctx, chainTimeout)

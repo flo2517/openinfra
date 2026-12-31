@@ -108,6 +108,16 @@ type Manifest struct {
 // filesystem walk order. The returned Manifest is unsigned -- call Sign
 // next.
 func BuildManifest(cid string, files []ManifestFile, apiOrigin string, allowedLoginOrigins []string, previousCID string, releasedAt time.Time) (Manifest, error) {
+	if apiOrigin != "" {
+		if err := validOrigin(apiOrigin); err != nil {
+			return Manifest{}, err
+		}
+	}
+	for _, origin := range allowedLoginOrigins {
+		if err := validOrigin(origin); err != nil {
+			return Manifest{}, err
+		}
+	}
 	if cid == "" {
 		return Manifest{}, errors.New("frontendrelease: cid must not be empty")
 	}

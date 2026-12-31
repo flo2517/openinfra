@@ -1929,6 +1929,280 @@ mod tests {
         assert!(!lease_is_active(&lease, head_number));
     }
 
+    /// Records what the database decision asks the admission, and what it withdraws. `refusal` is the
+    /// answer to an admit.
+    struct DecisionAdmission {
+        asked: std::sync::Mutex<Vec<(String, [u8; 32])>>,
+        withdrawn: std::sync::Mutex<Vec<String>>,
+        refusal: Option<String>,
+    }
+
+    #[async_trait]
+    impl DatabaseAdmission for DecisionAdmission {
+        async fn admit(
+            &self,
+            _block: &DatabaseBlock,
+            lease: &VerifiedDatabaseLease,
+            _secrets: &[crate::proto::SecretFile],
+        ) -> Result<AdmittedDatabase, String> {
+            self.asked
+                .lock()
+                .unwrap()
+                .push((lease.lease_id.clone(), lease.tenant.account()));
+            match &self.refusal {
+                Some(text) => Err(text.clone()),
+                None => Ok(AdmittedDatabase {
+                    created_here: true,
+                    container_id: "managed-decided".to_string(),
+                }),
+            }
+        }
+        async fn withdraw(&self, lease: &VerifiedDatabaseLease) -> Result<(), String> {
+            self.withdrawn.lock().unwrap().push(lease.lease_id.clone());
+            Ok(())
+        }
+        fn serves_held(&self, _block: &DatabaseBlock, _lease: &VerifiedDatabaseLease) -> bool {
+            false
+        }
+    }
+
+    impl DecisionAdmission {
+        fn answering(refusal: Option<&str>) -> Self {
+            Self {
+                asked: std::sync::Mutex::new(Vec::new()),
+                withdrawn: std::sync::Mutex::new(Vec::new()),
+                refusal: refusal.map(str::to_string),
+            }
+        }
+    }
+
+    fn decision_lease(lease_id: &str) -> VerifiedDatabaseLease {
+        VerifiedDatabaseLease {
+            lease_id: lease_id.to_string(),
+            workload_id: "decision-workload".to_string(),
+            tenant: agent_core::TenantAccount::from_committed_lease([0x77; 32]),
+            lease_end_unix: i64::MAX,
+            lease_active: true,
+            resource_hash: [0x88; 32],
+        }
+    }
+
+    #[tokio::test]
+    async fn a_spec_without_a_database_block_asks_no_admission() {
+        let admission = DecisionAdmission::answering(None);
+        let decided = decide_database_block(Some(&admission), None, &decision_lease("21"), &[])
+            .await
+            .expect("nothing to decide");
+        assert!(decided.is_none());
+        assert!(admission.asked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_database_block_is_refused_when_no_admission_is_wired() {
+        let refused = decide_database_block(
+            None,
+            Some(&DatabaseBlock::default()),
+            &decision_lease("22"),
+            &[],
+        )
+        .await
+        .expect_err("no admission, no database");
+        assert!(refused.contains("not enabled on this Agent"), "{refused}");
+        assert!(refused.contains("nothing was created"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn a_wired_admission_gets_the_block_with_the_verified_lease_and_tenant() {
+        let admission = DecisionAdmission::answering(None);
+        let lease = decision_lease("23");
+        let decided = decide_database_block(
+            Some(&admission),
+            Some(&DatabaseBlock::default()),
+            &lease,
+            &[],
+        )
+        .await
+        .expect("admitted");
+        assert_eq!(
+            decided,
+            Some(AdmittedDatabase {
+                created_here: true,
+                container_id: "managed-decided".to_string(),
+            })
+        );
+        assert_eq!(
+            *admission.asked.lock().unwrap(),
+            vec![("23".to_string(), lease.tenant.account())]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_admission_refusal_is_returned_unchanged() {
+        let admission = DecisionAdmission::answering(Some("no network"));
+        let refused = decide_database_block(
+            Some(&admission),
+            Some(&DatabaseBlock::default()),
+            &decision_lease("24"),
+            &[],
+        )
+        .await;
+        assert_eq!(refused, Err("no network".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_reuse_of_a_retained_volume_is_refused_before_the_admission_is_asked() {
+        let admission = DecisionAdmission::answering(None);
+        let block = DatabaseBlock {
+            reuse_lease_id: "lease-old".to_string(),
+            ..DatabaseBlock::default()
+        };
+        let refused =
+            decide_database_block(Some(&admission), Some(&block), &decision_lease("25"), &[])
+                .await
+                .expect_err("reuse is refused");
+        assert!(refused.contains("ADR-075 Amendment 1"), "{refused}");
+        assert!(admission.asked.lock().unwrap().is_empty());
+    }
+
+    /// An executor that cannot record a managed container, so a database spec's deploy fails.
+    struct NoManagedContainer;
+
+    #[async_trait]
+    impl Executor for NoManagedContainer {
+        async fn deploy(&self, _req: DeployRequest) -> anyhow::Result<String> {
+            Ok("ordinary-unused".to_string())
+        }
+        async fn stop(&self, _workload_id: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn get_status(&self, _workload_id: &str) -> anyhow::Result<crate::WorkloadStatus> {
+            anyhow::bail!("not needed by this hook")
+        }
+        async fn usage_summary(
+            &self,
+            _workload_id: &str,
+            _now: u64,
+            _max_period_seconds: u64,
+        ) -> anyhow::Result<crate::UsageSample> {
+            anyhow::bail!("not needed by this hook")
+        }
+    }
+
+    /// A database placed for a spec is withdrawn when the workload's deploy then fails.
+    #[tokio::test]
+    async fn a_database_is_withdrawn_when_its_workload_deploy_fails() {
+        let admission = Arc::new(DecisionAdmission::answering(None));
+        let (state, _dir) = local_state();
+        let chain = Arc::new(ConfirmationChain {
+            confirmation: 0,
+            gpus: 0,
+        });
+        let handler =
+            SpecDeliveryHandler::new(Arc::new(NoManagedContainer) as _, None, chain, state)
+                .with_database_admission(admission.clone());
+        let handler: &dyn VerifiedSpecHandler = &handler;
+        let mut request =
+            DeployRequest::decode(&spec_bytes("tenant-wl-withdraw", 1.0, 256)[SPEC_SALT_LEN..])
+                .expect("decode");
+        request.database = Some(DatabaseBlock {
+            engine: "postgres".to_string(),
+            version: 18,
+            image: request.image.clone(),
+            members: 1,
+            username: "tenant".to_string(),
+            database: "app".to_string(),
+            server_key: vec![0x11; 32],
+            group_id: vec![0x22; 32],
+            ..DatabaseBlock::default()
+        });
+        let mut spec = vec![0xa5u8; SPEC_SALT_LEN];
+        spec.extend_from_slice(&request.encode_to_vec());
+
+        assert!(
+            handler.on_verified_spec(verified(spec)).await.is_err(),
+            "the record of the managed container cannot be written, so the deploy fails"
+        );
+        assert_eq!(
+            *admission.withdrawn.lock().unwrap(),
+            vec![4294967303u64.to_string()],
+            "the withdrawal names the lease the database was admitted for"
+        );
+    }
+
+    /// The database's CPU, memory and storage are each checked against the commitment, with the workload's.
+    #[test]
+    fn a_database_within_the_commitment_passes_and_each_figure_over_it_is_refused() {
+        let committed = agent_chain::codec::SchedulingRecord {
+            workload_id_hash: [0u8; 32],
+            provider: [0u8; agent_chain::codec::ACCOUNT_ID_LEN],
+            cpu: 2000,
+            ram: 2048,
+            storage: 10,
+            scheduled_at: 1,
+        };
+        let block = |nano_cpus: i64, memory_bytes: i64, storage_bytes: u64| DatabaseBlock {
+            nano_cpus,
+            memory_bytes,
+            storage_bytes,
+            ..DatabaseBlock::default()
+        };
+        let workload = ResourceLimits {
+            cpu_cores: 1.0,
+            memory_mb: 1024,
+            ..ResourceLimits::default()
+        };
+        assert!(check_database_within_commitment(
+            &block(500_000_000, 512 << 20, 1 << 30),
+            Some(&workload),
+            &committed,
+            7,
+        )
+        .is_ok());
+        // 1.5 cores of database with 1.0 of workload is above the 2 cores committed.
+        assert!(check_database_within_commitment(
+            &block(1_500_000_000, 1 << 20, 1 << 30),
+            Some(&workload),
+            &committed,
+            7,
+        )
+        .is_err());
+        // 1 GiB of database with 1024 MB of workload is above the 2048 MB committed.
+        assert!(check_database_within_commitment(
+            &block(0, 1 << 30, 1 << 30),
+            Some(&ResourceLimits {
+                memory_mb: 1100,
+                ..ResourceLimits::default()
+            }),
+            &committed,
+            7,
+        )
+        .is_err());
+        // 11 GiB of storage is above the 10 GB committed.
+        assert!(
+            check_database_within_commitment(&block(0, 0, 11 << 30), None, &committed, 7).is_err()
+        );
+    }
+
+    /// Figures at the top of their range are refused rather than wrapping into the commitment.
+    #[test]
+    fn a_huge_database_figure_is_refused_and_never_wraps() {
+        let committed = agent_chain::codec::SchedulingRecord {
+            workload_id_hash: [0u8; 32],
+            provider: [0u8; agent_chain::codec::ACCOUNT_ID_LEN],
+            cpu: 2000,
+            ram: 2048,
+            storage: 10,
+            scheduled_at: 1,
+        };
+        let huge = DatabaseBlock {
+            nano_cpus: i64::MAX,
+            memory_bytes: i64::MAX,
+            storage_bytes: u64::MAX,
+            ..DatabaseBlock::default()
+        };
+        assert!(check_database_within_commitment(&huge, None, &committed, 7).is_err());
+    }
+
     /// ADR-058, switch off: the admission takes no new database, and serves a held one from its record.
     struct SwitchOffFake {
         admitted: std::sync::atomic::AtomicUsize,

@@ -1028,6 +1028,11 @@ mod tests {
             verified
         }
         let _ = same;
+        // The gate inserts one type and the handler reads the other path: they must be one type.
+        assert_eq!(
+            std::any::TypeId::of::<agent_core::callerauth::VerifiedTenant>(),
+            std::any::TypeId::of::<agent_core::invocation_service::VerifiedTenant>(),
+        );
     }
 
     #[tokio::test]

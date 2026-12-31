@@ -495,4 +495,45 @@ mod tests {
         assert_eq!(again.saved_containers(), vec![(7, 8080)]);
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    #[test]
+    fn a_repeat_record_of_the_same_lines_changes_nothing_and_writes_nothing() {
+        let d = dir("repeat-lines");
+        let path = d.join("ports.json");
+        let r = PortRange::parse("20000-20999").unwrap();
+        let lines = SlotLines::from([(0, [1; 32]), (1, [2; 32])]);
+        let mut p = PublishedPorts::open(&path, r).unwrap();
+        p.set_container_port(7, 8080).unwrap();
+        p.record_lines(7, lines.clone()).unwrap();
+        p.record_lines(7, lines.clone()).unwrap();
+        assert_eq!(p.slot_lines(7), lines);
+        assert_eq!(p.container_port(7), Some(8080), "a repeat keeps C");
+        // Once the state cannot be written, a repeat still succeeds: it needs no write.
+        std::fs::remove_dir_all(&d).unwrap();
+        p.record_lines(7, lines.clone()).unwrap();
+        assert_eq!(p.slot_lines(7), lines);
+        assert_eq!(p.container_port(7), Some(8080));
+    }
+
+    #[test]
+    fn a_failed_release_keeps_the_port_the_lines_and_the_container_port() {
+        let d = dir("failed-release");
+        let path = d.join("ports.json");
+        let r = PortRange::parse("20000-20999").unwrap();
+        let mut p = PublishedPorts::open(&path, r).unwrap();
+        p.port_for_at(7, 1_000).unwrap();
+        p.set_container_port(7, 8080).unwrap();
+        p.record_lines(7, SlotLines::from([(0, [1; 32])])).unwrap();
+        // The next save cannot be written, so the release fails.
+        std::fs::remove_dir_all(&d).unwrap();
+        assert!(p.release_at(7, 1_000).is_err());
+        assert_eq!(
+            p.get(7),
+            Some(20000),
+            "the port stays held for the next pass"
+        );
+        assert_eq!(p.leased(), vec![7], "the lease is still visited");
+        assert_eq!(p.container_port(7), Some(8080));
+        assert_eq!(p.held_gateways(7), vec![[1; 32]]);
+    }
 }

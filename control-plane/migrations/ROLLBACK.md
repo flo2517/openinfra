@@ -610,3 +610,21 @@ BEGIN;
 ALTER TABLE project_quotas DROP COLUMN IF EXISTS max_network_objects;
 COMMIT;
 ```
+
+## 000052_chain_order_sent.sql
+
+Rolling back removes the record of the orders sent to the chain's scheduler. An order whose workload ended before its
+lease was recorded is then no longer looked up: its lease stays on the chain until the provider's Agent abandons it,
+about 3 h 25 after the scheduling. Before the rollback, wait until this query counts no row, and roll the Control Plane
+back in the same step, since the later one writes the column on every order:
+
+```sql
+SELECT count(*) FROM workloads WHERE state IN ('STOPPED', 'FAILED') AND lease_id IS NULL
+  AND chain_order_sent_at IS NOT NULL AND lease_released_at IS NULL;
+```
+
+```sql
+BEGIN;
+ALTER TABLE workloads DROP COLUMN IF EXISTS chain_order_expires_after, DROP COLUMN IF EXISTS chain_order_sent_at;
+COMMIT;
+```

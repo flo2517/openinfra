@@ -83,6 +83,8 @@ Item 2 of the settled decisions says the owner sets the epoch. This says how.
 
 Changing an accepted date changes what is billed. It needs a decision of the owner and a change of the stored row by hand.
 
+The date starts the Control Plane's invoices only. A funded escrow (ADR-029) pays a provider on chain from the Agent's signed statements, with or without a date: leaving the date empty does not stop those payments. ADR-029 §10 requires an independent security review before `pallet-escrow` accepts real, non-test-network value. The same review comes before the first date on a network whose units have real value. A test network needs neither. No program checks that the review was done: it is a rule for the owner.
+
 ## Amendment 2: what a tenant sees when usage was not read (Proposed, 2026-12-25)
 
 §5 says both parties see any `metering_unavailable` period. Signed statements are never rewritten, so the Control Plane derives the mark when the tenant asks.

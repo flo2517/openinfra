@@ -5,6 +5,7 @@ package s3gateway
 // anything is sent to a node and no plaintext is written to disk.
 
 import (
+	"crypto/md5"  //nolint:gosec // Content-MD5, a transfer checksum a client asked for, not a security boundary
 	"crypto/sha1" //nolint:gosec // a transfer checksum a client asked for, not a security boundary
 	"crypto/sha256"
 	"encoding/base64"
@@ -57,7 +58,7 @@ func (b *verifiedBody) Read(p []byte) (int, error) {
 }
 
 // verify wraps body with every digest the request states: the signed payload
-// hash and any x-amz-checksum- header.
+// hash, Content-MD5 and any x-amz-checksum- header.
 func verify(body io.Reader, payload string, header http.Header) (io.Reader, *apiError) {
 	verified := &verifiedBody{source: body}
 	switch {
@@ -76,6 +77,20 @@ func verify(body io.Reader, payload string, header http.Header) (io.Reader, *api
 			return nil, errInvalidRequest("x-amz-content-sha256 is not a SHA-256")
 		}
 		verified.checks = append(verified.checks, check{sha256.New(), want})
+	}
+	if stated := header.Get("Content-Md5"); stated != "" {
+		want, err := base64.StdEncoding.DecodeString(stated)
+		if err != nil || len(want) != md5.Size {
+			return nil, errInvalidRequest("malformed content-md5")
+		}
+		verified.checks = append(verified.checks, check{md5.New(), want})
+	}
+	if stated := header.Get("Content-Md5"); stated != "" {
+		want, err := base64.StdEncoding.DecodeString(stated)
+		if err != nil || len(want) != md5.Size {
+			return nil, errInvalidRequest("malformed content-md5")
+		}
+		verified.checks = append(verified.checks, check{md5.New(), want})
 	}
 	for name := range header {
 		algorithm, ok := strings.CutPrefix(strings.ToLower(name), "x-amz-checksum-")

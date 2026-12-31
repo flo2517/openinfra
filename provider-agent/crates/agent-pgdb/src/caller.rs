@@ -72,6 +72,11 @@ pub fn gate(path: &DatabasePath, block: Option<&DatabaseBlock>) -> Result<bool, 
     }
 }
 
+/// The smallest database volume, 1 GiB: the unit that a lease's storage is ordered in.
+pub const MIN_DATABASE_STORAGE_BYTES: u64 = 1 << 30;
+/// The most processes that a database's container may have. `tenantctl` orders 256.
+pub const MAX_DATABASE_PIDS: i64 = 512;
+
 /// Checks the block's Stage 1 shape and builds the database spec from it.
 pub fn spec_from_block(
     block: &DatabaseBlock,
@@ -110,6 +115,14 @@ pub fn spec_from_block(
     }
     if block.nano_cpus < agent_executor::MIN_NANO_CPUS {
         return Err(PgError::Refused("CPU must be at least 0.01 core".into()));
+    }
+    if block.storage_bytes < MIN_DATABASE_STORAGE_BYTES {
+        return Err(PgError::Refused("a database takes at least 1 GiB".into()));
+    }
+    if block.pids_limit > MAX_DATABASE_PIDS {
+        return Err(PgError::Refused(format!(
+            "a database may have {MAX_DATABASE_PIDS} processes at most"
+        )));
     }
     if block.pids_limit <= 0 || container_bytes <= 0 {
         return Err(PgError::Refused(
@@ -604,6 +617,7 @@ async fn recover_unfinished(
             expected_dir,
             &format!("openinfra-pgmarker-check-{}", spec.workload_id),
             &run_as,
+            spec.disk_limits,
         );
         let read = marker::check(engine, &check, &spec.volume_name).await;
         let _ = store.erase(&crate::database_marker_secret_key(spec.workload_id));

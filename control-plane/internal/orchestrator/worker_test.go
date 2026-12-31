@@ -677,6 +677,8 @@ func TestNoEligibleProviderErrorFallsBackWhenExclusionReasonsAreMixed(t *testing
 }
 
 type recordingStore struct {
+	ordersSent          int
+	orderSentErr        error
 	item                workloadapi.Workload
 	action, claimWorker string
 	retryCode           string
@@ -711,6 +713,11 @@ func (s *recordingStore) AssignLease(_ context.Context, item workloadapi.Workloa
 	s.record("assign-lease", item)
 	return 42, nil
 }
+func (s *recordingStore) MarkChainOrderSent(context.Context, workloadapi.Workload) error {
+	s.ordersSent++
+	return s.orderSentErr
+}
+
 func (s *recordingStore) AssignOnChainLease(_ context.Context, item workloadapi.Workload, providerID string, leaseID uint64, resourceHash [32]byte) error {
 	s.record("assign-onchain-lease", item)
 	s.onChain = onChainAssignment{providerID: providerID, leaseID: leaseID, resourceHash: resourceHash}

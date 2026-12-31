@@ -38,7 +38,7 @@ func TestFailClosedDefaultAPortWithNoAttachedGroupResolvesToNoRulesButHasPortTru
 		"port": map[string]any{"network_id": networkID, "subnet_id": subnetID},
 	})
 	portID := portBody["port"].(map[string]any)["id"].(string)
-	workloadID := insertOpenWorkload(t, ctx, server.pool, "provider-fc-1", projectID, "RUNNING", 0, 0)
+	workloadID := insertOpenWorkload(t, ctx, server.pool, "provider-fc-1", projectID, "LEASED", 0, 0)
 	status, _ := doJSON(t, server.handler, "PUT", "/v2.0/ports/"+portID, token, map[string]any{"port": map[string]any{"device_id": workloadID}})
 	if status != http.StatusOK {
 		t.Fatalf("bind must succeed: got %d", status)
@@ -67,7 +67,7 @@ func TestUnboundWorkloadResolvesHasPortFalse(t *testing.T) {
 	// enforcement," not "enforce with zero rules."
 	ctx, server := newTestServer(t, &fakeZoneLister{})
 	projectID := createTestProject(t, ctx, server.pool)
-	workloadID := insertOpenWorkload(t, ctx, server.pool, "provider-nb-1", projectID, "RUNNING", 0, 0)
+	workloadID := insertOpenWorkload(t, ctx, server.pool, "provider-nb-1", projectID, "LEASED", 0, 0)
 
 	resolver := neutron.NewPostgresPortSecurityResolver(neutron.NewPostgresPortRepository(server.pool), neutron.NewPostgresSecurityGroupRepository(server.pool))
 	_, _, hasPort, err := resolver.ResolveForWorkload(ctx, workloadID)
@@ -174,7 +174,7 @@ func TestAttachAndDetachSecurityGroupToAPortViaReplace(t *testing.T) {
 		t.Fatalf("expected security_groups=[%s], got %v", groupID, groups)
 	}
 
-	workloadID := insertOpenWorkload(t, ctx, server.pool, "provider-attach-1", projectID, "RUNNING", 0, 0)
+	workloadID := insertOpenWorkload(t, ctx, server.pool, "provider-attach-1", projectID, "LEASED", 0, 0)
 	doJSON(t, server.handler, "PUT", "/v2.0/ports/"+portID, token, map[string]any{"port": map[string]any{"device_id": workloadID}})
 	resolver := neutron.NewPostgresPortSecurityResolver(neutron.NewPostgresPortRepository(server.pool), neutron.NewPostgresSecurityGroupRepository(server.pool))
 	rules, _, hasPort, err := resolver.ResolveForWorkload(ctx, workloadID)

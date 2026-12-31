@@ -6,7 +6,7 @@ use crate::first_start::{marker_bytes, MarkerRead};
 use crate::rules::DATA_DIR;
 use agent_core::local_state::VolumeMount;
 use agent_executor::SECRETS_MOUNT_PATH;
-use agent_executor::{ContainerEngine, ContainerSpec, ExecutorError, TenantNetwork};
+use agent_executor::{ContainerEngine, ContainerSpec, DiskQuota, ExecutorError, TenantNetwork};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -29,6 +29,7 @@ pub fn check_spec(
     expected_dir: PathBuf,
     name: &str,
     run_as: &str,
+    disk_limits: DiskQuota,
 ) -> ContainerSpec {
     let script = format!(
         "if [ ! -e {p} ]; then exit 3; fi; cmp -s {s}/{e} {p}; exit $?",
@@ -36,7 +37,10 @@ pub fn check_spec(
         s = SECRETS_MOUNT_PATH,
         e = EXPECTED_NAME
     );
-    helper_spec(image, volume, expected_dir, name, script, true, run_as)
+    ContainerSpec {
+        disk_quota: Some(disk_limits),
+        ..helper_spec(image, volume, expected_dir, name, script, true, run_as)
+    }
 }
 
 /// The helper that writes the marker, then syncs the volume. Exit 0 is written.
@@ -46,6 +50,7 @@ pub fn write_spec(
     expected_dir: PathBuf,
     name: &str,
     run_as: &str,
+    disk_limits: DiskQuota,
 ) -> ContainerSpec {
     let script = format!(
         "cp {s}/{e} {p} && sync; exit $?",
@@ -53,7 +58,10 @@ pub fn write_spec(
         s = SECRETS_MOUNT_PATH,
         e = EXPECTED_NAME
     );
-    helper_spec(image, volume, expected_dir, name, script, false, run_as)
+    ContainerSpec {
+        disk_quota: Some(disk_limits),
+        ..helper_spec(image, volume, expected_dir, name, script, false, run_as)
+    }
 }
 
 /// The labels of a helper of one database: the kind every database container carries, and the workload
@@ -177,6 +185,11 @@ pub fn expected_bytes_for(packed: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    const LIMITS: DiskQuota = DiskQuota {
+        container_bytes: 1 << 30,
+        volume_bytes: 1 << 30,
+    };
+
     #[test]
     fn exit_statuses_map_to_the_readings_and_anything_else_is_unknown() {
         assert_eq!(read_from_exit(Some(0)), MarkerRead::Matches);
@@ -188,10 +201,12 @@ mod tests {
 
     #[test]
     fn the_check_reads_the_volume_only_and_the_write_writes_it() {
-        let check = check_spec("img", "vol", PathBuf::from("/x"), "c", "999:999");
+        let check = check_spec("img", "vol", PathBuf::from("/x"), "c", "999:999", LIMITS);
         assert!(check.isolated && check.network.is_none());
         assert!(check.volume_mounts[0].read_only, "the check never writes");
-        let write = write_spec("img", "vol", PathBuf::from("/x"), "w", "999:999");
+        let write = write_spec("img", "vol", PathBuf::from("/x"), "w", "999:999", LIMITS);
+        assert_eq!(check.disk_quota, Some(LIMITS));
+        assert_eq!(write.disk_quota, Some(LIMITS));
         assert!(!write.volume_mounts[0].read_only);
         assert!(write.cmd[2].contains("/var/lib/postgresql/.openinfra-marker"));
         assert!(
@@ -220,20 +235,29 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oi-marker-{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(EXPECTED_NAME), expected_bytes(&[9u8; 32], 4)).unwrap();
-        let check_spec = check_spec(
-            PINNED,
-            &volume,
-            dir.clone(),
-            &format!("oi-mk-check-{tag}"),
-            "999:999",
-        );
-        let write_spec = write_spec(
-            PINNED,
-            &volume,
-            dir.clone(),
-            &format!("oi-mk-write-{tag}"),
-            "999:999",
-        );
+        // The daemon of this test may have no disk limit to give.
+        let check_spec = ContainerSpec {
+            disk_quota: None,
+            ..check_spec(
+                PINNED,
+                &volume,
+                dir.clone(),
+                &format!("oi-mk-check-{tag}"),
+                "999:999",
+                LIMITS,
+            )
+        };
+        let write_spec = ContainerSpec {
+            disk_quota: None,
+            ..write_spec(
+                PINNED,
+                &volume,
+                dir.clone(),
+                &format!("oi-mk-write-{tag}"),
+                "999:999",
+                LIMITS,
+            )
+        };
         assert_eq!(
             super::check(&engine, &check_spec, &volume)
                 .await

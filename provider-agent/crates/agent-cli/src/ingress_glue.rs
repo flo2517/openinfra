@@ -1078,6 +1078,48 @@ mod relay_tests {
         assert_eq!(leases_to_visit(vec![7], &ports, &relay), vec![7]);
     }
 
+    /// A lease whose port cannot be released keeps its port and its slot floors, so the next pass
+    /// visits it again and frees them once the release succeeds.
+    #[tokio::test]
+    async fn a_failed_release_keeps_the_port_and_the_floors_for_the_next_pass() {
+        let folder = tempfile::tempdir().unwrap();
+        let state = folder.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        let mut ports = PublishedPorts::open(
+            &state.join("ports.json"),
+            PortRange::parse("20000-20001").unwrap(),
+        )
+        .unwrap();
+        ports.port_for(5).unwrap();
+        let floors_path = state.join("floors.json");
+        let zeros = "00".repeat(32);
+        std::fs::write(
+            &floors_path,
+            format!(r#"{{"slots":[{{"lease":5,"slot":0,"revision":3,"digest":"{zeros}"}}],"gateways":[{{"lease":5,"gateway":"{zeros}","revision":3}}]}}"#),
+        )
+        .unwrap();
+        let mut floors = SlotFloors::open(&floors_path).unwrap();
+        let signing = agent_chain::ingress_slots::Signing {
+            account: [0u8; 32],
+            signer: [0u8; 32],
+        };
+        let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").unwrap());
+        let relay = RelayLink::listen(
+            &folder.path().join("ingress").join("relay.sock"),
+            uid,
+            Arc::new(NoContainer),
+        )
+        .unwrap();
+        // The next save cannot be written, so the release fails.
+        std::fs::remove_dir_all(&state).unwrap();
+
+        assert!(end_lease(5, &relay, &mut ports, &mut floors).is_err());
+        assert_eq!(ports.get(5), Some(20000), "the port is still held");
+        assert_eq!(leases_to_visit(vec![], &ports, &relay), vec![5]);
+        assert_eq!(floors.slot_floor(5, 0, signing), 3);
+        assert_eq!(floors.gateway_floor(5, &[0u8; 32], signing), 3);
+    }
+
     #[test]
     fn a_port_counts_only_while_something_listens_on_it() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

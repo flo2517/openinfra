@@ -19,6 +19,25 @@
 set -euo pipefail
 cd /
 
+# The one system file the final check may keep: the key of the fwupd package, installed by
+# prepare-vm.sh, not written by a rehearsal. Exactly this path, a regular file owned by root; any
+# other path, even with the same name, still stops the check.
+SYSTEM_KEY=/var/lib/fwupd/pki/secret.key
+keep_system_file() {
+  local path
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    if [ "$path" = "$SYSTEM_KEY" ] && [ -f "$path" ] && [ ! -L "$path" ] && [ "$(stat -c '%u' "$path")" = 0 ]; then
+      echo "system file, kept: $path" >&2
+    else
+      printf '%s\n' "$path"
+    fi
+  done
+}
+
+# The whole script is one function, read before it starts: the wipe also overwrites this file, and
+# bash reads a script again from the disk while it runs.
+main() {
 VM_ADDRESS=192.168.250.10
 OPERATOR_HOME=/home/openinfra
 DOCKER_ROOT=/srv/docker/data
@@ -83,7 +102,7 @@ while IFS= read -r -d '' path; do
 done < <(
   find "$OPERATOR_HOME" -mindepth 1 -maxdepth 1 ! -name .ssh -print0
   find /tmp /var/tmp -mindepth 1 -maxdepth 1 ! -name 'systemd-private-*' ! -name 'snap-private-tmp' -print0
-  find /var/lib -mindepth 1 -maxdepth 1 -name 'openinfra*' -print0
+  find /var/lib /srv/docker -mindepth 1 -maxdepth 1 -name 'openinfra*' -print0
   find /root -mindepth 1 -maxdepth 1 \( -name '.openinfra*' -o -name .bash_history \) -print0
   find /etc/openinfra -mindepth 1 -maxdepth 1 ! -name vm-prepared ! -name rehearsal-only -print0
 )
@@ -102,7 +121,7 @@ left=$(
   docker ps -aq | sed 's/^/container /'
   docker volume ls -q | sed 's/^/volume /'
   find "$OPERATOR_HOME" -mindepth 1 -maxdepth 1 ! -name .ssh
-  find /etc/systemd/system -maxdepth 1 -name 'openinfra*'
+  find /etc/systemd/system /srv/docker -maxdepth 1 -name 'openinfra*'
   # Wherever else a rehearsal wrote: node keys, keystores, seeds, Agent states, private keys.
   find / /srv/docker -xdev \
     \( -path /proc -o -path /sys -o -path /dev -o -path /usr -o -path /snap -o -path /etc/ssh \
@@ -114,6 +133,7 @@ left=$(
        -o -path /etc/ssl/private -o -path /var/lib/cloud \) -prune -o \
     -type f -size -64k -exec grep -lE -e '-----BEGIN [A-Z ]*PRIVATE KEY-----' {} + || true
 )
+left=$(printf '%s\n' "$left" | keep_system_file || true)
 if [ -n "$left" ]; then
   echo "rehearsal-wipe: NOT finished, this is left:" >&2
   sort -u <<<"$left" >&2
@@ -126,3 +146,6 @@ echo "images kept:"
 docker image ls --format '  {{.Repository}}:{{.Tag}} {{.ID}}'
 echo "still in place: the XFS volume and its quota, Docker's configuration, the firewall, sshd"
 echo "restart the VM now: it clears the Agent's network rules and what memory still holds"
+exit 0
+}
+main "$@"

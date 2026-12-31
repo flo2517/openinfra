@@ -44,9 +44,12 @@ fn leaf_key(portal: Option<[u8; 32]>) -> Vec<u8> {
 const BOND_SATISFIED_KEY_PREFIX: &[u8] = b"bond_satisfied_observed/genesis/";
 // Pre-#331 unkeyed key. Read only by legacy_bond_satisfied_marker_present (#355).
 const LEGACY_BOND_SATISFIED_KEY: &[u8] = b"bond_satisfied_observed";
+const LEASE_INDEX_KEY_PREFIX: &[u8] = b"lease_index/genesis/";
 const WORKLOAD_TREE: &str = "workloads-v1";
 const EVENT_HEAD_TREE: &str = "event_heads";
 const PENDING_ATTESTATION_TREE: &str = "pending_attestations";
+/// A tenant volume the Agent has created and not yet given to its image's user (see `volume_owner`).
+const VOLUME_OWNER_PENDING_TREE: &str = "volume_owner_pending";
 /// ADR-039 Amendment 7: running workloads the Agent stopped at the end of their
 /// term, whose signed STOPPED entry is not queued yet. Workload id -> lease id.
 const TERM_END_TREE: &str = "term-ends-v2";
@@ -123,6 +126,9 @@ const UNOWNED_TREE: &str = "database-volume-unowned-v1";
 /// databases the write gate stopped (ADR-076). Key = workload id; the reason is kept apart
 /// from a tenant's own stop, which is never in this tree.
 const GATE_STOP_TREE: &str = "database-gate-stop-v1";
+/// Workloads the Agent stopped because the host had lost its network isolation (ADR-079 Amendment 3). Key =
+/// workload id. They are started again whatever status their container exited with.
+const ISOLATION_STOP_TREE: &str = "isolation-stop-v1";
 /// ADR-075 Amendment 2: which database holds a (tenant, group id) on this Agent. Key = tenant (32) ++
 /// group id (32); value = the database's workload id.
 const GROUP_CLAIM_TREE: &str = "database-group-claims-v1";
@@ -831,6 +837,9 @@ pub struct VolumeLifetime {
     /// The same time, once the volume is erased.
     #[serde(default)]
     pub erased: Option<i64>,
+    /// The size limit the volume was created with; none for one made before this was recorded.
+    #[serde(default)]
+    pub bytes: Option<i64>,
 }
 
 /// A lease that mounted a volume. A lease number says nothing without its chain.
@@ -903,8 +912,12 @@ pub struct LocalState {
     database_setup: sled::Tree,
     unowned: sled::Tree,
     gate_stops: sled::Tree,
+    isolation_stops: sled::Tree,
     group_claims: sled::Tree,
+    volume_owner_pending: sled::Tree,
     workload_lock: Mutex<()>,
+    /// The workload each lease was last verified for, in this process.
+    expected: Mutex<std::collections::HashMap<String, String>>,
     fees: crate::fees::FeeReserve,
 }
 
@@ -956,7 +969,9 @@ impl LocalState {
         let database_setup = database.open_tree(DATABASE_SETUP_TREE)?;
         let unowned = database.open_tree(UNOWNED_TREE)?;
         let gate_stops = database.open_tree(GATE_STOP_TREE)?;
+        let isolation_stops = database.open_tree(ISOLATION_STOP_TREE)?;
         let group_claims = database.open_tree(GROUP_CLAIM_TREE)?;
+        let volume_owner_pending = database.open_tree(VOLUME_OWNER_PENDING_TREE)?;
         Ok(Self {
             database,
             workloads,
@@ -994,8 +1009,11 @@ impl LocalState {
             database_setup,
             unowned,
             gate_stops,
+            isolation_stops,
             group_claims,
+            volume_owner_pending,
             workload_lock: Mutex::new(()),
+            expected: Mutex::default(),
             fees: crate::fees::FeeReserve::default(),
         })
     }
@@ -1242,12 +1260,26 @@ impl LocalState {
 
     /// Keeps what a verified lease commits to, before its workload is deployed.
     /// A record that exists already is left as it is: it may be of another lease.
+    /// A lease is for one workload: a second one is refused, also while the first
+    /// has no record yet.
     pub fn expect_workload(
         &self,
         workload_id: &str,
         lease_id: &str,
         commitment: [u8; 32],
     ) -> Result<(), LocalStateError> {
+        {
+            let mut expected = self
+                .expected
+                .lock()
+                .map_err(|_| LocalStateError::LockPoisoned)?;
+            let first = expected
+                .entry(lease_id.to_string())
+                .or_insert_with(|| workload_id.to_string());
+            if first != workload_id {
+                return Err(LocalStateError::WorkloadConflict(workload_id.to_string()));
+            }
+        }
         match self.workload(workload_id) {
             Ok(record) if record.lease_id == lease_id => return Ok(()),
             Ok(_) | Err(LocalStateError::WorkloadNotFound(_)) => {}
@@ -2060,6 +2092,36 @@ impl LocalState {
         self.store_volume_lifetime(volume_name, &lifetime)
     }
 
+    /// Records the size limit a volume is created with. Only the first size is kept: a volume that
+    /// exists keeps the size it was made with.
+    pub fn note_volume_size(&self, volume_name: &str, bytes: i64) -> Result<(), LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let mut lifetime = self.volume_lifetime(volume_name)?;
+        if lifetime.bytes.is_none() {
+            lifetime.bytes = Some(bytes);
+            self.store_volume_lifetime(volume_name, &lifetime)?;
+        }
+        Ok(())
+    }
+
+    /// The disk the named volumes hold after their leases are over and until each is erased (ADR-034
+    /// Amendment 1: seven days). A volume whose size was never recorded counts as `unknown_bytes`.
+    pub fn kept_named_volume_bytes(&self, unknown_bytes: i64) -> Result<i64, LocalStateError> {
+        let mut total: i64 = 0;
+        for entry in self.volume_lifetimes.iter() {
+            let (_, value) = entry?;
+            let lifetime: VolumeLifetime = serde_json::from_slice(&value)?;
+            if lifetime.idle.is_some() && lifetime.erased.is_none() {
+                let bytes = lifetime.bytes.unwrap_or(unknown_bytes).max(0);
+                total = total.saturating_add(bytes);
+            }
+        }
+        Ok(total)
+    }
+
     /// Stores `next` only when nothing changed since `seen` was read. Returns whether it did.
     pub fn replace_volume_lifetime(
         &self,
@@ -2851,6 +2913,27 @@ impl LocalState {
         Ok(true)
     }
 
+    /// Records that `volume` was created and has not yet been given to its image's user. Written before
+    /// the volume's owner is set, so a crash in between leaves the mark for the next deploy.
+    pub fn mark_volume_owner_pending(&self, volume: &str) -> Result<(), LocalStateError> {
+        self.volume_owner_pending
+            .insert(volume.as_bytes(), &[1u8][..])?;
+        self.volume_owner_pending.flush()?;
+        Ok(())
+    }
+
+    /// Whether `volume` is still waiting for its owner to be set.
+    pub fn volume_owner_is_pending(&self, volume: &str) -> Result<bool, LocalStateError> {
+        Ok(self.volume_owner_pending.contains_key(volume.as_bytes())?)
+    }
+
+    /// Clears the mark once the volume's owner is set, or once a container has received the volume.
+    pub fn clear_volume_owner_pending(&self, volume: &str) -> Result<(), LocalStateError> {
+        self.volume_owner_pending.remove(volume.as_bytes())?;
+        self.volume_owner_pending.flush()?;
+        Ok(())
+    }
+
     /// ADR-075 Amendment 2: every (tenant, group id, database) this Agent holds, for the epoch timer.
     pub fn database_group_claims(&self) -> Result<Vec<GroupClaim>, LocalStateError> {
         let mut out = Vec::new();
@@ -2882,6 +2965,31 @@ impl LocalState {
         }
         self.group_claims.flush()?;
         Ok(())
+    }
+
+    /// Records that the Agent stopped this workload for lost isolation. Survives an Agent restart.
+    pub fn mark_isolation_stop(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        self.isolation_stops
+            .insert(workload_id.as_bytes(), &[1u8][..])?;
+        self.isolation_stops.flush()?;
+        Ok(())
+    }
+
+    /// Forgets that stop: the workload runs again, or its own stop was asked for.
+    pub fn clear_isolation_stop(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        if self
+            .isolation_stops
+            .remove(workload_id.as_bytes())?
+            .is_some()
+        {
+            self.isolation_stops.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Whether the Agent stopped this workload for lost isolation, and it has not run since.
+    pub fn is_isolation_stop(&self, workload_id: &str) -> Result<bool, LocalStateError> {
+        Ok(self.isolation_stops.contains_key(workload_id.as_bytes())?)
     }
 
     /// records that the write gate stopped this database. Survives an Agent restart.
@@ -3056,6 +3164,33 @@ impl LocalState {
             .get(workload_id.as_bytes())?
             .ok_or_else(|| LocalStateError::WorkloadNotFound(workload_id.to_string()))?;
         Ok(serde_json::from_slice(&encoded)?)
+    }
+
+    /// Marks a workload stopped if its record still says that it runs or stops. Nothing
+    /// else of the record changes, and a phase that whoever stopped it wrote stays. A
+    /// database keeps its volume for its retention, so its phase is `Retained`.
+    pub fn note_stopped(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let mut record = self.workload(workload_id)?;
+        if !matches!(
+            record.phase,
+            WorkloadPhase::Running | WorkloadPhase::Stopping
+        ) {
+            return Ok(());
+        }
+        record.phase = if is_database_record_id(workload_id) {
+            WorkloadPhase::Retained
+        } else {
+            WorkloadPhase::Stopped
+        };
+        self.note_running(&record)?;
+        self.workloads
+            .insert(workload_id.as_bytes(), serde_json::to_vec(&record)?)?;
+        self.workloads.flush()?;
+        Ok(())
     }
 
     pub fn store_workload(&self, record: &WorkloadRecord) -> Result<(), LocalStateError> {
@@ -3312,6 +3447,47 @@ impl LocalState {
     ) -> Result<(), LocalStateError> {
         self.database
             .insert(bond_satisfied_key(genesis_hash), &[1u8])?;
+        self.database.flush()?;
+        Ok(())
+    }
+}
+
+/// What the pull watcher has read of one chain's leases, so that it reads each
+/// of them once (ADR-044 Amendment 12). Only a saving: without it, everything is
+/// read again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LeaseIndex {
+    /// The lowest lease number placed by the chain that is not read yet.
+    pub next_unread: u64,
+    /// This Agent's leases below it that may still need something.
+    pub open: std::collections::BTreeSet<u64>,
+    /// Where the walk of the `Leases` map goes on, exclusive; `None` starts it over.
+    pub map_cursor: Option<Vec<u8>>,
+}
+
+impl LocalState {
+    /// What was read of this chain's leases, if anything was saved.
+    pub fn lease_index(
+        &self,
+        genesis_hash: &[u8; 32],
+    ) -> Result<Option<LeaseIndex>, LocalStateError> {
+        let stored = self
+            .database
+            .get([LEASE_INDEX_KEY_PREFIX, genesis_hash].concat())?;
+        Ok(stored
+            .map(|bytes| serde_json::from_slice(&bytes))
+            .transpose()?)
+    }
+
+    pub fn store_lease_index(
+        &self,
+        genesis_hash: &[u8; 32],
+        index: &LeaseIndex,
+    ) -> Result<(), LocalStateError> {
+        self.database.insert(
+            [LEASE_INDEX_KEY_PREFIX, genesis_hash].concat(),
+            serde_json::to_vec(index)?,
+        )?;
         self.database.flush()?;
         Ok(())
     }
@@ -3808,6 +3984,21 @@ mod tests {
             state.reserve_workload(&conflicting, 1),
             Err(LocalStateError::WorkloadConflict(_))
         ));
+    }
+
+    #[test]
+    fn a_lease_expects_one_workload_only() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let state = LocalState::open(directory.path()).expect("open state");
+        state.expect_workload("w1", "7", [1; 32]).expect("first");
+        state.expect_workload("w1", "7", [1; 32]).expect("a retry");
+        assert!(matches!(
+            state.expect_workload("w2", "7", [1; 32]),
+            Err(LocalStateError::WorkloadConflict(_))
+        ));
+        state
+            .expect_workload("w2", "8", [1; 32])
+            .expect("another lease");
     }
 
     #[test]
@@ -4645,6 +4836,33 @@ mod event_head_tests {
         }
     }
 
+    /// Only a record that still says that it runs changes, and only its phase.
+    #[test]
+    fn noting_a_stop_changes_the_phase_alone_and_keeps_one_already_written() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let state = LocalState::open(directory.path()).expect("open");
+        for (id, before, after) in [
+            ("w1", WorkloadPhase::Running, WorkloadPhase::Stopped),
+            ("w2", WorkloadPhase::Stopping, WorkloadPhase::Stopped),
+            ("w3", WorkloadPhase::Failed, WorkloadPhase::Failed),
+            ("pgdb-1", WorkloadPhase::Running, WorkloadPhase::Retained),
+            ("pgdb-2", WorkloadPhase::Retained, WorkloadPhase::Retained),
+        ] {
+            assert_eq!(id.starts_with("pgdb-"), is_database_record_id(id));
+            let mut record = leased(id, "7");
+            state.reserve_workload(&record, 8).expect("reserve");
+            record.phase = before;
+            state.store_workload(&record).expect("store");
+            state.note_stopped(id).expect("note");
+            record.phase = after;
+            assert_eq!(state.workload(id).expect("record"), record, "{id}");
+        }
+        assert!(matches!(
+            state.note_stopped("unknown"),
+            Err(LocalStateError::WorkloadNotFound(_))
+        ));
+    }
+
     fn function(lease_id: u64) -> StoredFunction {
         StoredFunction {
             lease_id,
@@ -5234,5 +5452,175 @@ mod setup_record_tests {
         assert!(st.note_setup_started(id, &g, 9).is_err());
         st.forget_setup_record(id).unwrap();
         assert!(st.setup_record(id).unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod kept_named_volume_tests {
+    use super::*;
+
+    #[test]
+    fn a_named_volume_is_kept_only_after_its_leases_are_over_and_until_it_is_erased() {
+        const GIB: i64 = 1024 * 1024 * 1024;
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let state = LocalState::open(directory.path()).expect("open state");
+        let idle = VolumeDeadline {
+            chain_until: 100,
+            wall_until: 100,
+        };
+        let set_idle = |name: &str| {
+            let seen = state.volume_lifetime(name).expect("read");
+            let mut next = seen.clone();
+            next.idle = Some(idle);
+            assert!(state
+                .replace_volume_lifetime(name, &seen, &next)
+                .expect("set"));
+        };
+        state
+            .note_volume_lease("openinfra-volume-a", "lease-1")
+            .expect("lease");
+        state
+            .note_volume_size("openinfra-volume-a", 2 * GIB)
+            .expect("size");
+        state
+            .note_volume_size("openinfra-volume-a", 9 * GIB)
+            .expect("a second size is ignored");
+        // While its lease runs, the volume is held by that lease, not kept.
+        assert_eq!(state.kept_named_volume_bytes(i64::MAX).expect("kept"), 0);
+        set_idle("openinfra-volume-a");
+        assert_eq!(
+            state.kept_named_volume_bytes(i64::MAX).expect("kept"),
+            2 * GIB
+        );
+        // A volume whose size was never recorded counts as the bytes given for it.
+        state
+            .note_volume_lease("openinfra-volume-b", "lease-2")
+            .expect("lease b");
+        set_idle("openinfra-volume-b");
+        assert_eq!(state.kept_named_volume_bytes(GIB).expect("kept"), 3 * GIB);
+        // Once erased, it is no longer kept.
+        let seen = state.volume_lifetime("openinfra-volume-a").expect("read");
+        let mut erased = seen.clone();
+        erased.erased = Some(101);
+        assert!(state
+            .replace_volume_lifetime("openinfra-volume-a", &seen, &erased)
+            .expect("erase"));
+        assert_eq!(state.kept_named_volume_bytes(GIB).expect("kept"), GIB);
+    }
+}
+
+#[cfg(test)]
+mod retained_volume_capacity_tests {
+    use super::*;
+
+    #[test]
+    fn a_retained_volume_takes_no_workload_slot() {
+        // A retained database holds only its disk: every phase that runs or can run again takes a slot,
+        // and the phases that are over do not.
+        for phase in [
+            WorkloadPhase::Provisioning,
+            WorkloadPhase::Starting,
+            WorkloadPhase::Running,
+            WorkloadPhase::Stopping,
+            WorkloadPhase::Fenced,
+        ] {
+            assert!(phase.consumes_capacity(), "{phase:?} takes a slot");
+        }
+        for phase in [
+            WorkloadPhase::Stopped,
+            WorkloadPhase::Failed,
+            WorkloadPhase::Lost,
+            WorkloadPhase::Retained,
+        ] {
+            assert!(!phase.consumes_capacity(), "{phase:?} takes no slot");
+        }
+    }
+
+    #[test]
+    fn a_retained_volume_keeps_its_deadline_across_a_restart() {
+        const GIB: i64 = 1024 * 1024 * 1024;
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let volume = VolumeRetention {
+            tenant: [9; 32],
+            volume_name: "vol-kept".to_string(),
+            retained_until: Some(42),
+            volume_bytes: 2 * GIB,
+            chain_period_secs: 0,
+            chain_until: None,
+        };
+        {
+            let state = LocalState::open(directory.path()).expect("open state");
+            state
+                .begin_volume_retention("kept-db", &volume)
+                .expect("retention");
+        }
+        let state = LocalState::open(directory.path()).expect("reopen state");
+        assert_eq!(
+            state.retained_volume_bytes().expect("retained bytes"),
+            2 * GIB,
+            "the volume is still retained after the restart"
+        );
+        let entries = state.volume_retention_entries().expect("entries");
+        let (_, kept) = entries
+            .iter()
+            .find(|(id, _)| id.as_str() == "kept-db")
+            .expect("the retained volume after the restart");
+        assert_eq!(kept.as_ref().expect("decodes").retained_until, Some(42));
+    }
+
+    #[test]
+    fn retained_bytes_count_only_volumes_that_reached_a_deadline() {
+        const GIB: i64 = 1024 * 1024 * 1024;
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let state = LocalState::open(directory.path()).expect("open state");
+        let volume = |name: &str, retained_until: Option<i64>, volume_bytes: i64| VolumeRetention {
+            tenant: [9; 32],
+            volume_name: name.to_string(),
+            retained_until,
+            volume_bytes,
+            chain_period_secs: 0,
+            chain_until: None,
+        };
+        state
+            .begin_volume_retention("pending-db", &volume("vol-pending", None, GIB))
+            .expect("pending retention");
+        state
+            .begin_volume_retention("kept-db", &volume("vol-kept", Some(42), 2 * GIB))
+            .expect("kept retention");
+
+        assert_eq!(
+            state.retained_volume_bytes().expect("retained bytes"),
+            2 * GIB
+        );
+        assert_eq!(
+            state.database_volume_bytes_held().expect("held bytes"),
+            3 * GIB,
+            "a pending placement is promised its bytes, though not yet retained"
+        );
+        state.end_volume_retention("kept-db").expect("wiped");
+        assert_eq!(state.retained_volume_bytes().expect("retained bytes"), 0);
+    }
+}
+
+#[cfg(test)]
+mod lease_index_tests {
+    use super::*;
+
+    #[test]
+    fn a_lease_index_is_kept_for_its_own_chain_across_a_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let index = LeaseIndex {
+            next_unread: 12,
+            open: [3, 11].into(),
+            map_cursor: Some(vec![7; 56]),
+        };
+        {
+            let state = LocalState::open(dir.path()).expect("open");
+            assert_eq!(state.lease_index(&[1; 32]).expect("read"), None);
+            state.store_lease_index(&[1; 32], &index).expect("store");
+        }
+        let state = LocalState::open(dir.path()).expect("reopen");
+        assert_eq!(state.lease_index(&[1; 32]).expect("read"), Some(index));
+        assert_eq!(state.lease_index(&[2; 32]).expect("read"), None);
     }
 }

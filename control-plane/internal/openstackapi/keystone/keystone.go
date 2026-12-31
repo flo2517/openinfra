@@ -181,29 +181,23 @@ func (s *Server) issueToken(w http.ResponseWriter, r *http.Request) {
 	// A project-scoped credential renews only for its own project, and the new
 	// token never outlives the one it was minted from. Otherwise a short token
 	// could be exchanged for an unscoped one, or renewed without end.
+	// The limit applies to every presented credential, scoped or not: a renewed token
+	// never outlives the one it came from. A key without an expiry still gives one hour.
 	expiresAt := s.now().Add(tokenTTL).UTC()
-	if presentedProject != nil {
-		if scopedProject == nil || scopedProject.ProjectID != *presentedProject {
-			s.audit(ctx, user.UserID, "openstack.token.issue", "project", projectIDOrEmpty(scopedProject), "denied")
-			osauth.WriteError(w, http.StatusForbidden, "Forbidden", "A project-scoped token can only be renewed for its own project.")
-			return
-		}
-		reader, ok := s.users.(apiKeyExpiryReader)
-		if !ok {
-			s.audit(ctx, user.UserID, "openstack.token.issue", "project", *presentedProject, "error")
-			osauth.WriteError(w, http.StatusServiceUnavailable, "Service Unavailable", "token issuance unavailable")
-			return
-		}
-		presentedExpiry, expiryErr := reader.APIKeyExpiry(ctx, hash)
-		if expiryErr != nil {
-			slog.Error("keystone: reading the presented token's expiry failed", "error", expiryErr)
-			s.audit(ctx, user.UserID, "openstack.token.issue", "project", *presentedProject, "error")
-			osauth.WriteError(w, http.StatusServiceUnavailable, "Service Unavailable", "token issuance unavailable")
-			return
-		}
-		if presentedExpiry != nil && presentedExpiry.Before(expiresAt) {
-			expiresAt = presentedExpiry.UTC()
-		}
+	if presentedProject != nil && (scopedProject == nil || scopedProject.ProjectID != *presentedProject) {
+		s.audit(ctx, user.UserID, "openstack.token.issue", "project", projectIDOrEmpty(scopedProject), "denied")
+		osauth.WriteError(w, http.StatusForbidden, "Forbidden", "A project-scoped token can only be renewed for its own project.")
+		return
+	}
+	presentedExpiry, expiryErr := s.presentedExpiry(ctx, hash)
+	if expiryErr != nil {
+		slog.Error("keystone: reading the presented token's expiry failed", "error", expiryErr)
+		s.audit(ctx, user.UserID, "openstack.token.issue", "project", projectIDOrEmpty(scopedProject), "error")
+		osauth.WriteError(w, http.StatusServiceUnavailable, "Service Unavailable", "token issuance unavailable")
+		return
+	}
+	if presentedExpiry != nil && presentedExpiry.Before(expiresAt) {
+		expiresAt = presentedExpiry.UTC()
 	}
 	var key userauth.APIKey
 	if scopedProject != nil {
@@ -235,6 +229,16 @@ func (s *Server) issueToken(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(body)
 }
 
+// presentedExpiry reads when the presented key expires; nil for a key without one. Without a
+// reader the expiry is unknown, which is an error, not "no expiry".
+func (s *Server) presentedExpiry(ctx context.Context, hash [32]byte) (*time.Time, error) {
+	reader, ok := s.users.(apiKeyExpiryReader)
+	if !ok {
+		return nil, errors.New("the user store cannot read a key's expiry")
+	}
+	return reader.APIKeyExpiry(ctx, hash)
+}
+
 // validateToken is GET /v3/auth/tokens: resolves the token in
 // X-Subject-Token and returns the same token-shaped body issueToken
 // would have returned, without minting a new credential -- real
@@ -254,19 +258,46 @@ func (s *Server) validateToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The token's own expiry is shown, never a fresh hour. An unreadable expiry is not answered.
+	expiresAt := s.now().Add(tokenTTL).UTC()
+	presentedExpiry, expiryErr := s.presentedExpiry(ctx, userauth.HashAPIKey(raw))
+	if expiryErr != nil {
+		osauth.WriteError(w, http.StatusServiceUnavailable, "Service Unavailable", "token validation unavailable")
+		return
+	}
+	if presentedExpiry != nil && presentedExpiry.Before(expiresAt) {
+		expiresAt = presentedExpiry.UTC()
+	}
+
+	// A scoped token whose project cannot be read is never answered as unscoped.
 	var scopedProject *projects.Project
 	role := ""
 	if projectID != nil {
 		project, getErr := s.projects.GetProject(ctx, *projectID)
-		if getErr == nil {
-			scopedProject = &project
-			if membership, membershipErr := s.projects.GetMembership(ctx, *projectID, user.UserID); membershipErr == nil {
-				role = membership.Role
-			}
+		switch {
+		case errors.Is(getErr, projects.ErrProjectNotFound):
+			osauth.WriteError(w, http.StatusUnauthorized, "Unauthorized", "Could not find token.")
+			return
+		case getErr != nil:
+			slog.Error("keystone: reading the token's project failed", "error", getErr)
+			osauth.WriteError(w, http.StatusServiceUnavailable, "Service Unavailable", "token validation unavailable")
+			return
 		}
+		scopedProject = &project
+		membership, membershipErr := s.projects.GetMembership(ctx, *projectID, user.UserID)
+		switch {
+		case errors.Is(membershipErr, projects.ErrNotAMember):
+			osauth.WriteError(w, http.StatusUnauthorized, "Unauthorized", "Could not find token.")
+			return
+		case membershipErr != nil:
+			slog.Error("keystone: reading the token's membership failed", "error", membershipErr)
+			osauth.WriteError(w, http.StatusServiceUnavailable, "Service Unavailable", "token validation unavailable")
+			return
+		}
+		role = membership.Role
 	}
 
-	body := tokenResponseBody(s.baseURL, user, "token", s.now(), s.now().Add(tokenTTL), scopedProject, role)
+	body := tokenResponseBody(s.baseURL, user, "token", s.now(), expiresAt, scopedProject, role)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(body)

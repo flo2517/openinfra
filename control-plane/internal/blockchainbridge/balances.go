@@ -42,6 +42,14 @@ func (r *Registrar) FundAccount(ctx context.Context, dest [32]byte, amount uint6
 	return r.SubmitDirect(ctx, encodeTransferAllowDeathCall(dest, amount))
 }
 
+// FundAccountFinalized is FundAccount that returns once a finalized block holds
+// the transfer, with that block's number, and reports a transfer that failed
+// there as an error.
+func (r *Registrar) FundAccountFinalized(ctx context.Context, dest [32]byte, amount uint64) (uint64, error) {
+	included, err := r.submitIncluded(ctx, encodeTransferAllowDeathCall(dest, amount), false)
+	return included.Block, err
+}
+
 // encodeTransferAllowDeathCall is split out from FundAccount so its exact
 // byte layout can be unit tested without a live/mock RPC round trip,
 // matching encodeSubmitEvidenceCall/encodeCloseRoundCall's existing
