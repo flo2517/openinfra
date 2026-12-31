@@ -363,6 +363,10 @@ chain_node_stopped() {
     "http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)/" >/dev/null
 }
 chain_node_running || fail "the chain node is not running"
+# The Agent's genesis gate reads the node's genesis over RPC, and the node is down for this start. The node's
+# genesis is read now, while it runs, and the gate below compares against that value. A genesis cannot change.
+node_genesis_before_stop="$(node_genesis_hash)"
+[[ "$node_genesis_before_stop" =~ ^0x[0-9a-f]{64}$ ]] || fail "the chain node's genesis cannot be read before it stops"
 "${compose[@]}" stop blockchain-node >/dev/null || fail "could not stop the chain node"
 wait_until 60 2 "the chain node has stopped: no running container and no RPC answer" chain_node_stopped \
   || fail "the chain node did not stop, so no stop is shown"
@@ -370,8 +374,19 @@ docker stop "$db_container" >/dev/null || fail "could not stop the database cont
 old_agent="$(agent_pid)"
 kill "$old_agent" 2>/dev/null || true
 for _ in $(seq 1 30); do kill -0 "$old_agent" 2>/dev/null || break; sleep 1; done
-OPENINFRA_AGENT_MANAGED_DATABASES=1 launch_agent "$agent_dir" "$agent_pid_file" \
-  || fail "the host Agent did not restart while the chain was down"
+# The saved genesis applies only to this start: the live function is kept, put back right after the Agent's
+# start on success and on failure, so every later gate reads the running node again.
+restore_live_node_genesis() {
+  unset -f node_genesis_hash
+  eval "$(declare -f live_node_genesis_hash | sed '1s/^live_node_genesis_hash/node_genesis_hash/')"
+}
+eval "live_$(declare -f node_genesis_hash)"
+node_genesis_hash() { printf '%s\n' "$node_genesis_before_stop"; }
+if ! OPENINFRA_AGENT_MANAGED_DATABASES=1 launch_agent "$agent_dir" "$agent_pid_file"; then
+  restore_live_node_genesis
+  fail "the host Agent did not restart while the chain was down"
+fi
+restore_live_node_genesis
 sleep 60  # the Agent's start runs with the chain down
 "${compose[@]}" start blockchain-node >/dev/null || fail "could not start the chain node"
 rpc_port="$(e2e_port BLOCKCHAIN_RPC_PORT 9944)"
