@@ -72,9 +72,12 @@ type PortRepository interface {
 	// subnet's gateway_ip) and inserts a new, unbound port row --
 	// ADR-035 §2's "sequential, lowest-available-first" policy. Returns
 	// ErrSubnetPoolExhausted if no address remains.
-	CreatePort(ctx context.Context, port Port) (Port, error)
-	// CreatePortWithKey is CreatePort under an Idempotency-Key (ADR-087).
-	CreatePortWithKey(ctx context.Context, port Port, key, requestHash string) (Port, bool, error)
+	// CreatePort creates a port and attaches the named security groups in the same transaction: a group
+	// of another project, or any other failure, leaves no port behind.
+	CreatePort(ctx context.Context, port Port, groupIDs []string) (Port, error)
+	// CreatePortWithKey is CreatePort under an Idempotency-Key (ADR-087). A repeat with the same key returns
+	// the stored port and attaches nothing.
+	CreatePortWithKey(ctx context.Context, port Port, groupIDs []string, key, requestHash string) (Port, bool, error)
 	// GetPort returns ErrPortNotFound unless portID names a live row
 	// owned by projectID.
 	GetPort(ctx context.Context, portID, projectID string) (Port, error)
@@ -137,13 +140,20 @@ func (s *Server) createPort(w http.ResponseWriter, r *http.Request) {
 	}
 	var body struct {
 		Port struct {
-			NetworkID string `json:"network_id"`
-			SubnetID  string `json:"subnet_id"`
+			NetworkID      string    `json:"network_id"`
+			SubnetID       string    `json:"subnet_id"`
+			SecurityGroups *[]string `json:"security_groups"`
 		} `json:"port"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, maxNetworkingRequestBodyBytes)).Decode(&body); err != nil {
 		osauth.WriteError(w, http.StatusBadRequest, "Bad Request", "invalid request body")
 		return
+	}
+	// The groups named at create are attached in the same transaction as the port (see attachGroupsIn). A nil
+	// list (field absent or null) and an empty one are different requests, so the key's hash keeps them apart.
+	var groupIDs []string
+	if body.Port.SecurityGroups != nil {
+		groupIDs = *body.Port.SecurityGroups
 	}
 	// A port may be created on a shared network by any project (ADR-035
 	// §1/§4) -- GetNetwork's own visibility rule (owned OR shared) is
@@ -185,23 +195,28 @@ func (s *Server) createPort(w http.ResponseWriter, r *http.Request) {
 	var port Port
 	if portKey != "" {
 		hash, hashErr := requestHash(struct {
-			NetworkID string `json:"network_id"`
-			SubnetID  string `json:"subnet_id"`
-		}{network.NetworkID, subnet.SubnetID})
+			NetworkID      string    `json:"network_id"`
+			SubnetID       string    `json:"subnet_id"`
+			SecurityGroups *[]string `json:"security_groups,omitempty"`
+		}{network.NetworkID, subnet.SubnetID, body.Port.SecurityGroups})
 		if hashErr != nil {
 			osauth.WriteError(w, http.StatusServiceUnavailable, "Service Unavailable", "port creation unavailable")
 			return
 		}
-		port, _, err = s.ports.CreatePortWithKey(ctx, Port{NetworkID: network.NetworkID, SubnetID: subnet.SubnetID, ProjectID: identity}, portKey, hash)
+		port, _, err = s.ports.CreatePortWithKey(ctx, Port{NetworkID: network.NetworkID, SubnetID: subnet.SubnetID, ProjectID: identity}, groupIDs, portKey, hash)
 		if writeKeyRefusal(w, err, "port") {
 			return
 		}
 	} else {
-		port, err = s.ports.CreatePort(ctx, Port{PortID: uuid.NewString(), NetworkID: network.NetworkID, SubnetID: subnet.SubnetID, ProjectID: identity})
+		port, err = s.ports.CreatePort(ctx, Port{PortID: uuid.NewString(), NetworkID: network.NetworkID, SubnetID: subnet.SubnetID, ProjectID: identity}, groupIDs)
 	}
 	switch {
 	case errors.Is(err, ErrSubnetPoolExhausted):
 		osauth.WriteError(w, http.StatusConflict, "Conflict", ErrSubnetPoolExhausted.Error())
+	case errors.Is(err, ErrSecurityGroupNotFound):
+		osauth.WriteError(w, http.StatusBadRequest, "Bad Request", "port.security_groups references a security group not owned by this project")
+	case writeCapRefusal(w, err):
+		return
 	case err != nil:
 		slog.Error("neutron: port creation failed", "error", err)
 		osauth.WriteError(w, http.StatusServiceUnavailable, "Service Unavailable", "port creation unavailable")

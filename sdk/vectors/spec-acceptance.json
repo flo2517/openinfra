@@ -1,5 +1,5 @@
 {
-  "description": "One table of accepted and refused spec limits, read by the Go, TypeScript and Python tests. expect accept means the check passes; refuse means it fails and the error names the field. Runtime 0 (unspecified, Docker by default) and 1 (container) are accepted, 2 (VM) is accepted, and values above 2 are refused. Memory and CPU must be above zero for a container spec; the upper bounds depend on each Agent's settings and are not checked by the client; a function spec carries its memory elsewhere and is not checked here. memory_mb is a decimal string, so the int64 bound survives JSON.",
+  "description": "One table of accepted and refused spec limits, read by the Go, TypeScript and Python tests. expect accept means the check passes; refuse means it fails and the error names the field. Runtime 0 (unspecified, Docker by default) and 1 (container) are accepted, 2 (VM) is accepted, and values above 2 are refused. Memory must be above zero and CPU at least 0.01 core for a container spec; the upper bounds depend on each Agent's settings and are not checked by the client; a function spec carries its memory elsewhere and is not checked here. memory_mb is a decimal string, so the int64 bound survives JSON.",
   "cases": [
     {
       "name": "container-minimal",
@@ -99,6 +99,23 @@
       "memory_mb": "1",
       "egress_mbps": 0,
       "cpu_cores": 0.0,
+      "runtime": 1,
+      "expect": "refuse",
+      "field": "cpu_cores"
+    },
+    {
+      "name": "cpu-smallest-accepted",
+      "memory_mb": "1",
+      "egress_mbps": 0,
+      "cpu_cores": 0.01,
+      "runtime": 1,
+      "expect": "accept"
+    },
+    {
+      "name": "cpu-below-the-smallest-refused",
+      "memory_mb": "1",
+      "egress_mbps": 0,
+      "cpu_cores": 0.009,
       "runtime": 1,
       "expect": "refuse",
       "field": "cpu_cores"

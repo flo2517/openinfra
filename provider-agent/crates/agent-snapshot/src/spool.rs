@@ -208,6 +208,29 @@ mod tests {
     }
 
     #[test]
+    fn temporary_and_foreign_files_are_not_listed_as_entries() {
+        let dir = Dir::new("listing");
+        let spool = FileSpool::open(&dir.0).unwrap();
+        spool.store_sent(9, 1, 100, b"nine").unwrap();
+        spool.store_sent(2, 2, 101, b"two").unwrap();
+        // A file a store left half written, and files with other names: none of them is an entry,
+        // even though each starts with a valid head.
+        let head = 7u64.to_le_bytes();
+        let sent_dir = dir.0.join(SENT_DIR);
+        for name in [
+            "lease-5-seq-1.entry.tmp",
+            "lease-5-seq-1.entry.bak",
+            "lease-5-seq-1.txt",
+            "notes.txt",
+        ] {
+            let mut bytes = head.to_vec();
+            bytes.extend_from_slice(b"not an entry");
+            fs::write(sent_dir.join(name), bytes).unwrap();
+        }
+        assert_eq!(spool.sent().unwrap(), vec![(2, 2, 101), (9, 1, 100)]);
+    }
+
+    #[test]
     fn a_file_without_a_head_is_not_listed() {
         let dir = Dir::new("headless");
         let spool = FileSpool::open(&dir.0).unwrap();

@@ -53,15 +53,24 @@ type pinFileBody struct {
 }
 
 // pinStore keeps the pins on disk. One mutex covers every read, check and write, so parallel
-// first sights cannot lose each other's pins.
+// first sights cannot lose each other's pins. Each route has its own prober, and all of them use one
+// file, so the mutex is the file's: every store of one path shares it.
 type pinStore struct {
-	mu   sync.Mutex
+	mu   *sync.Mutex
 	path string
 	now  func() time.Time
 }
 
+// pinFileLocks holds one mutex per pin file, by absolute path.
+var pinFileLocks sync.Map
+
 func newPinStore(path string, now func() time.Time) *pinStore {
-	return &pinStore{path: path, now: now}
+	key := path
+	if abs, err := filepath.Abs(path); err == nil {
+		key = abs
+	}
+	mu, _ := pinFileLocks.LoadOrStore(key, &sync.Mutex{})
+	return &pinStore{mu: mu.(*sync.Mutex), path: path, now: now}
 }
 
 func (s *pinStore) read() (pinFileBody, error) {

@@ -16,6 +16,7 @@ type JoinChainState struct {
 	KeyRetired      bool   // Keys::RetiredKeys[public_key] is set
 	AccountIdentity []byte // Keys::IdentityOfKey[account]; nil when the account is no one's key
 	AccountRetired  bool   // Keys::RetiredKeys[account] is set
+	Registered      bool   // ProviderRegistry::Providers[account] exists: the account paid for its own registration
 }
 
 // FinalizedJoinState reads every join fact at one finalized head, so the facts belong together.
@@ -41,6 +42,7 @@ func (c *RPCClient) FinalizedJoinState(ctx context.Context, account, publicKey [
 		mapStorageKey("Keys", "RetiredKeys", publicKey),
 		mapStorageKey("Keys", "IdentityOfKey", account),
 		mapStorageKey("Keys", "RetiredKeys", account),
+		providerStorageKey(account),
 	}, head)
 	if err != nil {
 		return JoinChainState{}, err
@@ -66,6 +68,7 @@ func (c *RPCClient) FinalizedJoinState(ctx context.Context, account, publicKey [
 		return JoinChainState{}, err
 	}
 	state.AccountRetired = values[5] != nil
+	state.Registered = values[6] != nil
 	return state, nil
 }
 

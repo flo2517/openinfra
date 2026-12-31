@@ -699,6 +699,35 @@ mod tests {
     }
 
     #[test]
+    fn an_object_larger_than_the_bound_is_dropped_and_counted() {
+        let mut buffer = Buffer::new(8);
+        let (big, dropped) = sync_channel(1);
+        buffer.push("big", vec![0; 9], big);
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.gaps(), 1);
+        assert_eq!(buffer.last_gap(), Some("big"));
+        assert_eq!(
+            dropped.try_recv(),
+            Ok(Settled::Failed("dropped: the queue is full".into())),
+            "its waiting put is told it was not stored"
+        );
+    }
+
+    #[test]
+    fn settling_an_object_already_dropped_removes_nothing() {
+        let mut buffer = Buffer::new(4);
+        let (a, _) = sync_channel(1);
+        let (b, _) = sync_channel(1);
+        buffer.push("a", vec![0; 4], a);
+        buffer.push("b", vec![0; 4], b);
+        // "a" was dropped for the bound when "b" was queued; its late settle must not remove "b".
+        buffer.settle("a", Settled::Stored);
+        assert_eq!(buffer.len(), 1);
+        assert_eq!(buffer.gaps(), 1);
+        assert_eq!(buffer.front().unwrap().0, "b");
+    }
+
+    #[test]
     fn only_already_exists_invalid_argument_and_permission_denied_are_final() {
         assert!(is_final(&refusal(tonic::Code::AlreadyExists)));
         assert!(is_final(&refusal(tonic::Code::InvalidArgument)));
