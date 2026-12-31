@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -8,6 +10,7 @@ import (
 	"time"
 
 	"github.com/openinfra/network/internal/tenantdbkeys"
+	"github.com/openinfra/network/pkg/tenantclient"
 )
 
 // `tenantctl database create` makes a managed database (ADR-058): it writes the tenant's keys into a new
@@ -109,4 +112,23 @@ func databaseProviderNotice() string {
 func databaseSameProviderNotice() string {
 	return "For now only a container on the database's own provider can reach it, and you cannot choose a container's provider yet (issue #1577): " +
 		"with several providers, yours may land on another one, where it is billed and cannot connect."
+}
+
+// connectProviderNotice is the connecting container's notice, read before it is paid for. When the database's
+// lease is readable from its directory and the chain, it names the database's provider. The container's own
+// provider is chosen by the chain, so it may be another one: then it cannot reach the database.
+func connectProviderNotice(client *tenantclient.Client, dir string) string {
+	same := databaseSameProviderNotice()
+	leaseID, _, err := readDatabaseLease(dir)
+	if err != nil {
+		return same + " The database's provider is not shown: its lease is not recorded in this directory."
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	lease, found, err := client.Lease(ctx, leaseID)
+	if err != nil || !found {
+		return same + " The database's provider is not shown: the chain could not give its lease just now, so today's notice stands."
+	}
+	return same + fmt.Sprintf(" The database runs on provider %s. If this container lands on another provider, it cannot reach the database: "+
+		"stop it with `tenantctl stop` and then run `tenantctl abandon` to get back what the chain allows.", hex.EncodeToString(lease.Provider[:]))
 }

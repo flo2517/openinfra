@@ -464,8 +464,6 @@ func run(args []string) error {
 			return err
 		}
 		secrets = append(secrets, connection...)
-		// Read before anything is paid.
-		fmt.Println("notice: " + databaseSameProviderNotice())
 	}
 	var database *tenantclient.DatabaseInputs
 	// With a database block the managed container is the lease's only container, so the lease's limits
@@ -544,6 +542,10 @@ func run(args []string) error {
 	client, err := tenantclient.NewFailoverClient(chainEndpoints, seed, &http.Client{Timeout: 15 * time.Second})
 	if err != nil {
 		return err
+	}
+	if *connectDir != "" {
+		// Read before anything is paid: the database's provider is shown when its lease is readable.
+		fmt.Println("notice: " + connectProviderNotice(client, *connectDir))
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
