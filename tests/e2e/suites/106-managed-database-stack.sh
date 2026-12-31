@@ -346,6 +346,65 @@ echo "[106] the database's address moved from $db_ip_before to $db_ip_after; the
 wait_until 180 5 "the same string reads the row after the move" read_row "$customer" \
   || fail "the customer's string does not reach the database after it moved to another address"
 
+log "3c. the Agent restarts while its light client cannot reach the chain: the existing database starts again by itself once the chain is synced"
+# The Agent reads the chain through its light client. The chain node stops, the database stops, and the Agent restarts
+# with no chain to sync from. The Agent is started directly (not by restart_agent, which waits for the database to start).
+# The chain node runs on the runner's own Docker, which the compose helpers use. The quota daemon exported
+# above is another daemon, so the node is stopped and started through compose, never by a plain docker call
+# on its ID. A stopped node is shown by its container and by its RPC: the RPC must stop answering.
+chain_node_running() {
+  local id
+  id="$("${compose[@]}" ps -q blockchain-node 2>/dev/null | head -1)"
+  [[ -n "$id" && "$(env -u DOCKER_HOST docker inspect -f '{{.State.Running}}' "$id" 2>/dev/null)" == true ]]
+}
+chain_node_stopped() {
+  ! chain_node_running && ! curl -sf -m 3 -H 'content-type: application/json' \
+    --data '{"jsonrpc":"2.0","id":1,"method":"system_health","params":[]}' \
+    "http://127.0.0.1:$(e2e_port BLOCKCHAIN_RPC_PORT 9944)/" >/dev/null
+}
+chain_node_running || fail "the chain node is not running"
+# The Agent's genesis gate reads the node's genesis over RPC, and the node is down for this start. The node's
+# genesis is read now, while it runs, and the gate below compares against that value. A genesis cannot change.
+node_genesis_before_stop="$(node_genesis_hash)"
+[[ "$node_genesis_before_stop" =~ ^0x[0-9a-f]{64}$ ]] || fail "the chain node's genesis cannot be read before it stops"
+"${compose[@]}" stop blockchain-node >/dev/null || fail "could not stop the chain node"
+wait_until 60 2 "the chain node has stopped: no running container and no RPC answer" chain_node_stopped \
+  || fail "the chain node did not stop, so no stop is shown"
+docker stop "$db_container" >/dev/null || fail "could not stop the database container"
+old_agent="$(agent_pid)"
+kill "$old_agent" 2>/dev/null || true
+for _ in $(seq 1 30); do kill -0 "$old_agent" 2>/dev/null || break; sleep 1; done
+# The saved genesis applies only to this start: the live function is kept, put back right after the Agent's
+# start on success and on failure, so every later gate reads the running node again.
+restore_live_node_genesis() {
+  unset -f node_genesis_hash
+  eval "$(declare -f live_node_genesis_hash | sed '1s/^live_node_genesis_hash/node_genesis_hash/')"
+}
+eval "live_$(declare -f node_genesis_hash)"
+node_genesis_hash() { printf '%s\n' "$node_genesis_before_stop"; }
+if ! OPENINFRA_AGENT_MANAGED_DATABASES=1 launch_agent "$agent_dir" "$agent_pid_file"; then
+  restore_live_node_genesis
+  fail "the host Agent did not restart while the chain was down"
+fi
+restore_live_node_genesis
+sleep 60  # the Agent's start runs with the chain down
+"${compose[@]}" start blockchain-node >/dev/null || fail "could not start the chain node"
+rpc_port="$(e2e_port BLOCKCHAIN_RPC_PORT 9944)"
+chain_synced() {
+  curl -sf -H 'content-type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"system_health","params":[]}' \
+    "http://127.0.0.1:$rpc_port/" | grep -q '"isSyncing":false'
+}
+wait_until 300 5 "the chain node reports it is synced again" chain_synced \
+  || fail "the chain node did not sync again"
+wait_until 300 5 "the existing database serves its row again" read_row "$customer" \
+  || fail "the existing database did not start again by itself once the chain was synced"
+# The restart may give the database a new container and a new address: later steps use the current ones.
+db_container="$(docker ps -q --filter "label=openinfra.database-name=$db_wid" | head -1)"
+[[ -n "$db_container" ]] || fail "the database container is not running after the restart"
+db_ip_after="$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{if ne $k "bridge"}}{{$v.IPAddress}} {{end}}{{end}}' "$db_container" | awk '{print $1}')"
+[[ "$db_ip_after" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "the database's address is not readable after the restart (container $db_container)"
+echo "[106] after the restart the database is container $db_container at $db_ip_after" >&2
+
 log "4. another tenant cannot reach the database: neither by its name nor by its address"
 other_wid="$(workload_id)"
 "$tenantctl" submit --wallet "$work/other.key" --chain "$chain" --mailboxes "$mailbox_url" --image "$customer_image" \
