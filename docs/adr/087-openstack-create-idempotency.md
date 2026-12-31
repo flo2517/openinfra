@@ -1,6 +1,6 @@
 # ADR-087: Idempotency keys for OpenStack-style creates
 
-Status: Proposed
+Status: Accepted (coordinator, under Florian's delegation of 30 Dec 22:15 UTC)
 
 ## Context
 
@@ -24,15 +24,16 @@ form (`request_id`, the dashboard change merged as #1815).
   server's name, flavor and metadata itself, because those are not part of the order.
 - Volume creation (Cinder) keeps its key rows in `cinder_create_keys` (migration 000049), written in the same
   transaction as the volume, so a repeat waits for the first create and then finds its row.
-- Creating calls that do not reserve capacity or charge (networks, subnets, ports, security groups and rules, images)
-  are not covered by this ADR. Each of them makes a durable row that a repeat duplicates; they need the same rule in
-  their own change if a client is expected to repeat them.
+- The other creates (networks, subnets, ports, security groups, rules, images) use one shared key table,
+  `openstack_create_keys` (migration 000050), through `internal/openstackapi/createkey`. Each keyed create runs its
+  insert in the same transaction as its key row. The same request hash rule applies: the fields a client sends, not
+  the ids minted per call.
 
 ## How long a key is kept
 
 A key is kept for as long as the resource it named exists, with no time limit: a repeat after a long delay still
-returns the first answer. A repeat after the volume was deleted is refused with 409: a deleted volume is not an answer
-to a create. Volume keys are rows in `cinder_create_keys`; server keys are the derived workload and its
+returns the first answer. A repeat after the resource was deleted is refused with 409, except for a server: a deleted
+resource is not an answer to a create. Volume keys are rows in `cinder_create_keys`; server keys are the derived workload and its
 server record. Neither is removed by this change. Removing a key with its resource (after the owner's erase of that
 resource) is not implemented yet; until it is, the table only grows with creates, and no key expires.
 
