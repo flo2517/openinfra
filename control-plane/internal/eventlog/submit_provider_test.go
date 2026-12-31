@@ -6,7 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -359,6 +361,62 @@ func TestSubmitProviderSignedAcceptsATenantScheduledLease(t *testing.T) {
 	entries, err := repository.ExportSubject(ctx, eventlog.SubjectProviderAttested, []byte(subject), 0, 0)
 	if err != nil || len(entries) != 2 || entries[0].EventType != "RUNNING" || entries[1].EventType != "STOPPED" {
 		t.Fatalf("ExportSubject() = %d entries, %v; want RUNNING then STOPPED", len(entries), err)
+	}
+}
+
+// The Agent files an abandoned lease's STOPPED entry under the scheduling record's commitment, the
+// only name it has for it (ADR-039 Amendment 6).
+func TestSubmitProviderSignedAcceptsAnAbandonedLeasesEntry(t *testing.T) {
+	ctx, pool := newEventLogTestPool(t)
+	signer := newTestSigner(t)
+	providerID := accountID(signer.PublicKey())
+	repository := eventlog.NewPostgresRepository(pool)
+	repository.SetChainAnchorChecker(anchorStub{anchored: true})
+	repository.SetLeaseProviderReader(leaseProviderStub{account: signer.PublicKey(), found: true})
+	commitment := "0x" + strings.Repeat("ab", 32)
+	for _, test := range []struct {
+		workload, event string
+		stored          bool
+	}{
+		{commitment, "RUNNING", false},
+		{"0x" + strings.Repeat("AB", 32), "STOPPED", false},
+		{commitment[:64], "STOPPED", false},
+		{commitment[2:], "STOPPED", false},
+		{commitment, "STOPPED", true},
+	} {
+		entry := eventlog.Sign(signer, eventlog.SubjectProviderAttested, []byte(providerID+":"+test.workload), 1, eventlog.ZeroHash,
+			test.event, []byte(`{"layout":2,"state":"STOPPED","stop_reason":"ABANDONED"}`), &eventlog.ChainAnchor{LeaseID: 7})
+		err := repository.SubmitProviderSigned(ctx, providerID, entry, signer.PublicKey())
+		if test.stored && err != nil || !test.stored && !errors.Is(err, eventlog.ErrNotSubjectOwner) {
+			t.Fatalf("%s %s: SubmitProviderSigned() = %v, stored must be %v", test.workload, test.event, err, test.stored)
+		}
+	}
+}
+
+// A refusal found inside the transaction needs no second connection: with one connection in the whole
+// pool, it is still answered and recorded.
+func TestSubmitProviderSignedNeedsOneConnection(t *testing.T) {
+	ctx, wide := newEventLogTestPool(t)
+	config := wide.Config()
+	config.MaxConns = 1
+	pool, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	signer := newTestSigner(t)
+	workloadID := seedProviderWorkload(t, ctx, pool, "provider-a", signer)
+	repository := eventlog.NewPostgresRepository(pool)
+	repository.SetChainAnchorChecker(anchorStub{anchored: true})
+	limited, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	gap := eventlog.Sign(signer, eventlog.SubjectProviderAttested, []byte("provider-a:"+workloadID), 5, eventlog.ZeroHash, "RUNNING", nil, &eventlog.ChainAnchor{LeaseID: 7})
+	var rejected *eventlog.ErrRejected
+	if err := repository.SubmitProviderSigned(limited, "provider-a", gap, signer.PublicKey()); !errors.As(err, &rejected) {
+		t.Fatalf("SubmitProviderSigned() = %v, want a refusal", err)
+	}
+	if n := countRows(t, ctx, pool, `SELECT count(*) FROM event_log_rejections WHERE detail = 'expected 1, got 5'`); n != 1 {
+		t.Fatalf("event_log_rejections rows = %d, want 1", n)
 	}
 }
 

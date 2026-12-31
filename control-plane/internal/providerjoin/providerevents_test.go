@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"math/big"
+	"strings"
 	"testing"
 	"time"
 
@@ -189,6 +190,8 @@ func TestSubmitProviderEventRejectsMalformedEnvelope(t *testing.T) {
 		"short signature":     func(e *sharedv1.EventEnvelope) { e.SignatureBytes = []byte{1} },
 		"sequence zero":       func(e *sharedv1.EventEnvelope) { e.Sequence = 0 },
 		"empty subject id":    func(e *sharedv1.EventEnvelope) { e.SubjectId = nil },
+		"long subject id":     func(e *sharedv1.EventEnvelope) { e.SubjectId = bytes.Repeat([]byte("s"), 257) },
+		"long event type":     func(e *sharedv1.EventEnvelope) { e.EventType = strings.Repeat("e", 65) },
 		"short anchor block":  func(e *sharedv1.EventEnvelope) { e.ChainAnchor.BlockHash = []byte{1} },
 		"short signer pubkey": func(e *sharedv1.EventEnvelope) { e.SignerPublicKey = []byte{1} },
 	}

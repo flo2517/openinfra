@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -134,6 +135,9 @@ func hashTree(root string) ([]ManifestFile, error) {
 		if err != nil {
 			return err
 		}
+		if err := refuseIrregular(path, info); err != nil {
+			return err
+		}
 		if info.IsDir() {
 			return nil
 		}
@@ -169,6 +173,9 @@ func hashTree(root string) ([]ManifestFile, error) {
 func copyTree(src, dst string) error {
 	return filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
+			return err
+		}
+		if err := refuseIrregular(path, info); err != nil {
 			return err
 		}
 		relative, relErr := filepath.Rel(src, path)
@@ -221,4 +228,32 @@ func rewriteCSPForAPIOrigin(dir, apiOrigin string) error {
 	}
 	rewritten := connectSrcPattern.ReplaceAll(data, []byte("connect-src 'self' "+apiOrigin))
 	return os.WriteFile(path, rewritten, 0o644)
+}
+
+// refuseIrregular refuses anything that is neither a directory nor a regular file: a link
+// would be followed to a host file and carried into the signed release. Walk uses Lstat, so
+// info describes the link itself.
+func refuseIrregular(path string, info os.FileInfo) error {
+	if info.IsDir() || info.Mode().IsRegular() {
+		return nil
+	}
+	return fmt.Errorf("frontendrelease: refusing %s: only directories and regular files go into a release (links are not followed)", path)
+}
+
+// validOrigin is an origin as the browser sends it: scheme and host, no path, query, fragment or user,
+// https (http only for a loopback host), and no surrounding spaces. "*" and "null" are refused.
+func validOrigin(origin string) error {
+	if origin == "" || strings.TrimSpace(origin) != origin {
+		return fmt.Errorf("frontendrelease: origin %q is empty or has surrounding spaces", origin)
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
+		return fmt.Errorf("frontendrelease: origin %q must be scheme://host[:port] and nothing else", origin)
+	}
+	host := u.Hostname()
+	loopback := host == "localhost" || host == "127.0.0.1" || host == "::1"
+	if u.Scheme != "https" && !(u.Scheme == "http" && loopback) {
+		return fmt.Errorf("frontendrelease: origin %q must be https (http only for loopback)", origin)
+	}
+	return nil
 }

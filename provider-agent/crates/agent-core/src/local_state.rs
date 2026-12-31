@@ -44,6 +44,7 @@ fn leaf_key(portal: Option<[u8; 32]>) -> Vec<u8> {
 const BOND_SATISFIED_KEY_PREFIX: &[u8] = b"bond_satisfied_observed/genesis/";
 // Pre-#331 unkeyed key. Read only by legacy_bond_satisfied_marker_present (#355).
 const LEGACY_BOND_SATISFIED_KEY: &[u8] = b"bond_satisfied_observed";
+const LEASE_INDEX_KEY_PREFIX: &[u8] = b"lease_index/genesis/";
 const WORKLOAD_TREE: &str = "workloads-v1";
 const EVENT_HEAD_TREE: &str = "event_heads";
 const PENDING_ATTESTATION_TREE: &str = "pending_attestations";
@@ -3317,6 +3318,47 @@ impl LocalState {
     }
 }
 
+/// What the pull watcher has read of one chain's leases, so that it reads each
+/// of them once (ADR-044 Amendment 12). Only a saving: without it, everything is
+/// read again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LeaseIndex {
+    /// The lowest lease number placed by the chain that is not read yet.
+    pub next_unread: u64,
+    /// This Agent's leases below it that may still need something.
+    pub open: std::collections::BTreeSet<u64>,
+    /// Where the walk of the `Leases` map goes on, exclusive; `None` starts it over.
+    pub map_cursor: Option<Vec<u8>>,
+}
+
+impl LocalState {
+    /// What was read of this chain's leases, if anything was saved.
+    pub fn lease_index(
+        &self,
+        genesis_hash: &[u8; 32],
+    ) -> Result<Option<LeaseIndex>, LocalStateError> {
+        let stored = self
+            .database
+            .get([LEASE_INDEX_KEY_PREFIX, genesis_hash].concat())?;
+        Ok(stored
+            .map(|bytes| serde_json::from_slice(&bytes))
+            .transpose()?)
+    }
+
+    pub fn store_lease_index(
+        &self,
+        genesis_hash: &[u8; 32],
+        index: &LeaseIndex,
+    ) -> Result<(), LocalStateError> {
+        self.database.insert(
+            [LEASE_INDEX_KEY_PREFIX, genesis_hash].concat(),
+            serde_json::to_vec(index)?,
+        )?;
+        self.database.flush()?;
+        Ok(())
+    }
+}
+
 /// The genesis-keyed marker key (issue #331): `prefix ++ genesis_hash`.
 fn bond_satisfied_key(genesis_hash: &[u8; 32]) -> Vec<u8> {
     let mut key = Vec::with_capacity(BOND_SATISFIED_KEY_PREFIX.len() + 32);
@@ -5295,5 +5337,28 @@ mod retained_volume_capacity_tests {
         );
         state.end_volume_retention("kept-db").expect("wiped");
         assert_eq!(state.retained_volume_bytes().expect("retained bytes"), 0);
+    }
+}
+
+#[cfg(test)]
+mod lease_index_tests {
+    use super::*;
+
+    #[test]
+    fn a_lease_index_is_kept_for_its_own_chain_across_a_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let index = LeaseIndex {
+            next_unread: 12,
+            open: [3, 11].into(),
+            map_cursor: Some(vec![7; 56]),
+        };
+        {
+            let state = LocalState::open(dir.path()).expect("open");
+            assert_eq!(state.lease_index(&[1; 32]).expect("read"), None);
+            state.store_lease_index(&[1; 32], &index).expect("store");
+        }
+        let state = LocalState::open(dir.path()).expect("reopen");
+        assert_eq!(state.lease_index(&[1; 32]).expect("read"), Some(index));
+        assert_eq!(state.lease_index(&[2; 32]).expect("read"), None);
     }
 }

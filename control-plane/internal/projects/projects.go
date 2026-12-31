@@ -174,6 +174,11 @@ func CheckQuota(ctx context.Context, repository Repository, projectID string, ad
 	if err != nil {
 		return err
 	}
+	return quotaCheck(quota, committed, additional)
+}
+
+// quotaCheck refuses the first dimension where committed plus additional would pass quota.
+func quotaCheck(quota Quota, committed, additional Usage) error {
 	if projected := committed.CPUMillicores + additional.CPUMillicores; projected > quota.MaxCPUMillicores {
 		return quotaExceededf("cpu_millicores", projected, quota.MaxCPUMillicores)
 	}

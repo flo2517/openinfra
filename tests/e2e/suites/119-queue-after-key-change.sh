@@ -130,12 +130,38 @@ log "the owner's key changed on chain"
 # --- row 1: node 1 restarted after the change admits the old-key file ------------------------
 kill "${pids[0]}" 2>/dev/null || true
 wait "${pids[0]}" 2>/dev/null || true
+# The restarted node writes a new log: the line the check waits for must come from this start, not the old one.
+mv "$work/n1.log" "$work/n1-before-restart.log" 2>/dev/null || true
 start_node 1
 if wait_until 60 1 "queue node 1 admits the queue after the restart" grep -q "admitted queue $queue_id" "$work/n1.log"; then
   log "row 1 PASS: node 1, restarted after the change, admits the version-1 file signed by the old key"
 else
   failures=$((failures + 1))
   log "row 1 FAIL: node 1 did not admit the queue after the restart: $(tail -4 "$work/n1.log")"
+fi
+
+# --- row 4: the replaced key cannot change the queue: a new queue signed by the old key is refused ---------------
+# The chain holds the account's present key, which is the new one: a transaction signed by the old key is refused
+# on chain, before the queue is registered. The queue's version does not move.
+version_before="$("$tenantctl" queue version --chain "$chain" --owner-hex "$account" --queue-id-hex "$queue_id" 2>/dev/null || true)"
+refused_nonce="$(head -c 32 /dev/urandom | xxd -p -c 64)"
+refused_out="$work/refused-create.out"
+if "$tenantctl" queue create --wallet "$old_seed" --chain "$chain" --nonce-hex "$refused_nonce" \
+     --replicas-file "$replicas" --policy-file "$policy" >"$refused_out" 2>&1; then
+  failures=$((failures + 1))
+  log "row 4 FAIL: a queue created with the replaced key was accepted: $(cat "$refused_out")"
+elif grep -q "the chain's present key for this identity is not the signer's" "$refused_out"; then
+  sleep 6
+  version_after="$("$tenantctl" queue version --chain "$chain" --owner-hex "$account" --queue-id-hex "$queue_id" 2>/dev/null || true)"
+  if [[ "$version_before" == "$version_after" ]]; then
+    log "row 4 PASS: the replaced key was refused on chain (the chain's present key is not the signer's); the queue's version did not move"
+  else
+    failures=$((failures + 1))
+    log "row 4 FAIL: the queue's version moved after the refusal: $version_before -> $version_after"
+  fi
+else
+  failures=$((failures + 1))
+  log "row 4 FAIL: the refusal does not give the chain's reason: $(cat "$refused_out")"
 fi
 
 # --- row 2: a new node installed after the change admits the same file -----------------------
