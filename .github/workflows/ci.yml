@@ -419,7 +419,7 @@ jobs:
           docker version --format 'Docker Engine {{.Server.Version}}'
           docker pull -q alpine:3.20
           OPENINFRA_TEST_DOCKER_IMAGE=alpine:3.20 cargo test --locked -p agent-executor --lib \
-            docker_integration_measures_a_running_workload -- --nocapture | tee measured.log
+            docker_integration_measures_a_running_workload -- --ignored --nocapture | tee measured.log
           grep -q '^measured: ' measured.log
           OPENINFRA_TEST_DOCKER_IMAGE=alpine:3.20 cargo test --locked -p agent-executor --lib \
             docker_integration_notices_a_container_that_stops_by_itself -- --nocapture | tee exits.log
@@ -507,8 +507,7 @@ jobs:
           export OPENINFRA_TEST_DISK_QUOTA=unenforced
           cargo build --locked -p agent-cli
           sudo ./target/debug/agent-cli network-policy apply
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' \
-            cargo test --locked -p agent-executor --lib -- --ignored \
+          for test in \
             docker_integration_measures_a_running_workload \
             docker_integration_applies_mandatory_controls \
             docker_integration_isolates_workload_containers_from_each_other \
@@ -516,9 +515,11 @@ jobs:
             docker_integration_the_disk_probe_matches_the_host \
             docker_integration_a_deployed_workload_cannot_write_past_its_quota \
             docker_integration_only_a_tenants_own_workloads_reach_each_other \
-            docker_integration_the_probe_passes_only_with_the_policy \
-            --nocapture | tee security-real.log
-          grep -q 'test result: ok. 8 passed' security-real.log
+            docker_integration_the_probe_passes_only_with_the_policy; do
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' \
+              cargo test --locked -p agent-executor --lib -- --ignored --exact "tests::$test" --nocapture | tee -a security-real.log
+          done
+          test "$(grep -c 'test result: ok. 1 passed; 0 failed' security-real.log)" -eq 8
       - name: Measure the egress limit of a workload in a network namespace (ADR-025)
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent
