@@ -1790,7 +1790,7 @@ impl BollardEngine {
         {
             0 => Ok(()),
             code => Err(ExecutorError::Engine(format!(
-                "network isolation is not in place on the Docker host (probe exit {code}): \
+                "{ISOLATION_MISSING} (probe exit {code}): \
                  load it with `openinfra-agent network-policy apply`"
             ))),
         }
@@ -3982,6 +3982,49 @@ const MAX_PULL_OUTCOMES: usize = 64;
 const WATCH_TICK: Duration = Duration::from_secs(5);
 /// How often the default network isolation is checked while a workload runs.
 const ISOLATION_CHECK_EVERY: Duration = Duration::from_secs(60);
+
+/// The start of the probe's failure message: the one answer that proves isolation is gone.
+const ISOLATION_MISSING: &str = "network isolation is not in place on the Docker host";
+
+/// Three checks in a row that prove isolation is gone stop the running workloads (ADR-079, amendment 3).
+const PROOFS_TO_STOP: u32 = 3;
+
+/// What one check of default isolation found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IsolationCheck {
+    /// The probe was refused as the policy requires.
+    Held,
+    /// The probe answered that the policy is not loaded: a proof that isolation is gone.
+    Gone,
+    /// The probe gave no usable answer (a timeout, a failed run): not a proof either way.
+    NoAnswer,
+}
+
+pub(crate) fn classify_isolation(result: &anyhow::Result<()>) -> IsolationCheck {
+    match result {
+        Ok(()) => IsolationCheck::Held,
+        Err(error) => match error.downcast_ref::<ExecutorError>() {
+            Some(ExecutorError::Engine(message)) if message.starts_with(ISOLATION_MISSING) => {
+                IsolationCheck::Gone
+            }
+            _ => IsolationCheck::NoAnswer,
+        },
+    }
+}
+
+/// The proofs in a row after one more check, and whether the workloads stop now. A held check starts the
+/// count again; a check with no answer leaves it as it was.
+pub(crate) fn next_proof_count(count: u32, check: IsolationCheck) -> (u32, bool) {
+    match check {
+        IsolationCheck::Held => (0, false),
+        IsolationCheck::NoAnswer => (count, false),
+        IsolationCheck::Gone => {
+            let next = count + 1;
+            (next, next >= PROOFS_TO_STOP)
+        }
+    }
+}
+
 const RATE_WINDOW: Duration = Duration::from_secs(30);
 const RATE_FLOOR_AGE: Duration = Duration::from_secs(60);
 const MIN_PULL_RATE: u64 = 256 * 1024;
@@ -6380,10 +6423,40 @@ impl DockerExecutor {
     /// Reports, while a workload runs, a host whose default isolation cannot be confirmed any more. It
     /// repairs nothing: the policy is loaded by `network-policy apply --watch`, not by the Agent.
     async fn watch_isolation(&self) {
+        let mut proofs = 0;
         loop {
             tokio::time::sleep(ISOLATION_CHECK_EVERY).await;
-            if let Err(error) = self.check_isolation_while_running().await {
+            let result = self.check_isolation_while_running().await;
+            let (next, stop) = next_proof_count(proofs, classify_isolation(&result));
+            proofs = next;
+            if let Err(error) = &result {
                 error!(%error, "default network isolation could not be confirmed while workloads run; check that `openinfra-agent network-policy apply --watch` runs on this host");
+            }
+            if stop {
+                error!("default network isolation is gone on {PROOFS_TO_STOP} checks in a row: stopping the running workloads, their data kept");
+                self.stop_running_keeping_volumes().await;
+                proofs = 0;
+            }
+        }
+    }
+
+    /// Stops every running workload and keeps its data (ADR-079, amendment 3). The Agent does not change the
+    /// policy: it only stops what runs.
+    async fn stop_running_keeping_volumes(&self) {
+        let running: Vec<String> = match self.state.workloads() {
+            Ok(records) => records
+                .into_iter()
+                .filter(|record| record.phase == WorkloadPhase::Running)
+                .map(|record| record.workload_id)
+                .collect(),
+            Err(error) => {
+                error!(%error, "could not list the running workloads to stop them");
+                return;
+            }
+        };
+        for workload_id in running {
+            if let Err(error) = self.stop_keeping_volumes(&workload_id).await {
+                error!(%workload_id, %error, "could not stop a workload after isolation was lost");
             }
         }
     }
@@ -14463,6 +14536,81 @@ mod tests {
     }
 
     /// ADR-079: a host that does not enforce the network policy runs nothing.
+    #[test]
+    fn three_proofs_in_a_row_stop_the_workloads() {
+        let mut count = 0;
+        let mut stops = Vec::new();
+        for _ in 0..3 {
+            let (next, stop) = next_proof_count(count, IsolationCheck::Gone);
+            count = next;
+            stops.push(stop);
+        }
+        assert_eq!(
+            stops,
+            vec![false, false, true],
+            "the third proof stops them"
+        );
+    }
+
+    #[test]
+    fn two_proofs_then_a_good_check_do_not_stop_them() {
+        let mut count = 0;
+        for check in [
+            IsolationCheck::Gone,
+            IsolationCheck::Gone,
+            IsolationCheck::Held,
+            IsolationCheck::Gone,
+            IsolationCheck::Gone,
+        ] {
+            let (next, stop) = next_proof_count(count, check);
+            count = next;
+            assert!(!stop, "a held check starts the count again");
+        }
+    }
+
+    #[test]
+    fn only_checks_with_no_answer_never_stop_them() {
+        let mut count = 0;
+        for _ in 0..10 {
+            let (next, stop) = next_proof_count(
+                count,
+                classify_isolation(&Err(anyhow::Error::new(ExecutorError::Engine(
+                    "probe timed out".to_string(),
+                )))),
+            );
+            count = next;
+            assert!(!stop, "a timeout is not a proof");
+        }
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn only_the_probes_own_answer_counts_as_a_proof() {
+        let gone: anyhow::Result<()> = Err(anyhow::Error::new(ExecutorError::Engine(format!(
+            "{ISOLATION_MISSING} (probe exit 1): load it"
+        ))));
+        assert_eq!(classify_isolation(&gone), IsolationCheck::Gone);
+        assert_eq!(classify_isolation(&Ok(())), IsolationCheck::Held);
+    }
+
+    #[tokio::test]
+    async fn stopping_after_lost_isolation_keeps_the_data_of_a_running_workload() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let request = request(Uuid::new_v4(), Uuid::new_v4());
+        let workload_id = request.workload_id.clone();
+        executor.deploy(request).await.expect("deploy");
+
+        executor.stop_running_keeping_volumes().await;
+
+        assert_ne!(
+            executor.state.workload(&workload_id).expect("record").phase,
+            WorkloadPhase::Running,
+            "the running workload is stopped"
+        );
+    }
+
     #[tokio::test]
     async fn isolation_is_checked_only_while_a_workload_runs() {
         let directory = tempfile::tempdir().expect("directory");
