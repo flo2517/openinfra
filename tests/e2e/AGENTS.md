@@ -67,8 +67,9 @@ dependency is unavailable the suite fails loudly (`require_stack_up` in
 | `113-two-portals.sh` | ADR-064 Amendment 2: one Agent serving two independent Portals, the Compose Control Plane and a second one with its own database, certificate authority, name and chain account. A workload of each runs; neither reads, stops or bills the other's, nor deletes its volume; each holds only its own heartbeat entries and signed events. Certificates are renewed with each. While one answers late (a stopped TCP proxy), the other gets heartbeats, events and a renewal. A restart with events waiting, and a key rotation after which both accept the Agent again. It recreates the Compose Control Plane with a short certificate lifetime and puts the default back. Needs the full stack, about 15 minutes. In CI through the manual workflow only, and not in its default groups. |
 
 Not a suite: `finality-recovery.sh` rehearses `docs/blockchain/finality-recovery.md` on a chain of its own, with no
-Compose stack: finality is stopped by destroying two of three voter keys, then recovered with the emergency
-runtime, and full nodes that joined before, during and after the stall must follow. `run.sh` does not start it; its
+Compose stack: finality is stopped by destroying two of four voter keys, then recovered with the emergency
+runtime, which also replaces the block authors, and full nodes that joined before, during and after the stall must
+follow. `run.sh` does not start it; its
 header says how to.
 
 ## What is out of scope here, and why
