@@ -154,7 +154,13 @@ func requirePresent(ck *compositesig.PrivateKey, ls ownLeaseState) error {
 }
 
 func ownStatePath(dir, genesis, account string) string {
-	return filepath.Join(dir, genesis+"-"+account+".json")
+	return filepath.Join(dir, canonicalGenesisHex(genesis)+"-"+account+".json")
+}
+
+// canonicalGenesisHex is the genesis spelled one way: lower case, no 0x. The
+// state file is named from it, so "0xAB..." and "ab..." name the same record.
+func canonicalGenesisHex(genesis string) string {
+	return strings.ToLower(strings.TrimPrefix(strings.TrimSpace(genesis), "0x"))
 }
 
 func loadOwnState(path, genesis, account string) (*ownState, error) {
