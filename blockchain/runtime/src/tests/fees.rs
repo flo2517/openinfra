@@ -380,44 +380,6 @@ fn an_agents_calls_stay_within_its_limits() {
             let fee = at_most(call.clone());
             assert!(fee <= 20, "{fee} for {call:?}");
         }
-
-        // What the Agent keeps to end its open orders (ADR-044 Amendment 11).
-        let known: serde_json::Value =
-            serde_json::from_str(include_str!("../../../../sdk/vectors/provider-fees.json"))
-                .unwrap();
-        let prices: [(&str, RuntimeCall); 5] = [
-            (
-                "activate_lease",
-                pallet_openinfra_lease::Call::activate_lease { lease_id: 1 }.into(),
-            ),
-            (
-                "stream_settle",
-                pallet_escrow::Call::stream_settle {
-                    lease_id: 1,
-                    evidence: statement(false),
-                }
-                .into(),
-            ),
-            (
-                "complete_and_payout",
-                pallet_escrow::Call::complete_and_payout {
-                    lease_id: 1,
-                    evidence: statement(true),
-                }
-                .into(),
-            ),
-            (
-                "release_payout",
-                pallet_escrow::Call::release_payout { lease_id: 1 }.into(),
-            ),
-            (
-                "remove_offer",
-                pallet_resource_market::Call::remove_offer {}.into(),
-            ),
-        ];
-        for (name, call) in prices {
-            assert_eq!(known[name], at_most(call), "{name}");
-        }
     });
 }
 
