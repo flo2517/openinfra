@@ -64,7 +64,7 @@ export TF_IN_AUTOMATION=1
 wallet_dir="$(cd "$(dirname "$OPENINFRA_E2E_WALLET")" && pwd)"
 tf() {
   docker run --rm --network host --user "$(id -u):$(id -g)" \
-    -v "$work:$work" -v "$bin:$bin:ro" -v "$wallet_dir:$wallet_dir:ro" -w "$work" \
+    -v "$work:$work" -v "$bin:$bin:ro" -v "$wallet_dir:$wallet_dir" -w "$work" \
     -e TF_CLI_CONFIG_FILE -e TF_IN_AUTOMATION -e OPENINFRA_KEYSTORE_PASSPHRASE \
     "$TF_IMAGE" "$@"
 }
