@@ -201,7 +201,7 @@ func (t *Table) open(name string, e Entry) error {
 	if !wasIn && t.perLease[e.Lease] >= MaxNamesPerLease {
 		return ErrLeaseFull
 	}
-	if _, has := h.recs[e.Declaration]; !has && len(h.recs) >= MaxRecordsPerName {
+	if _, has := h.recs[e.Declaration]; !has && len(h.recs)-onlyRecordsOf(h, e.Lease) >= MaxRecordsPerName {
 		return ErrRecordLimit
 	}
 	set := h.recs[e.Declaration]
@@ -556,4 +556,16 @@ func leasesOfSet(h *held) map[uint64]bool {
 		}
 	}
 	return seen
+}
+
+// onlyRecordsOf counts the records of a name that this lease alone declares: a
+// new record of the same lease takes their place.
+func onlyRecordsOf(h *held, lease uint64) int {
+	count := 0
+	for _, leases := range h.recs {
+		if len(leases) == 1 && leases[lease] {
+			count++
+		}
+	}
+	return count
 }

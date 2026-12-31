@@ -3,8 +3,10 @@ package s3gateway
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/md5"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/xml"
 	"errors"
@@ -515,5 +517,17 @@ func TestListBuckets(t *testing.T) {
 	}
 	if !slices.Equal(result.Names, []string{"alpha", "zeta"}) {
 		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+}
+
+func TestContentMD5IsChecked(t *testing.T) {
+	f := newFixture(t)
+	sum := md5.Sum([]byte("hello"))
+	stated := base64.StdEncoding.EncodeToString(sum[:])
+	f.expect(f.do(http.MethodPut, "/bucket/k", "hello", "Content-MD5", stated), http.StatusOK, "")
+	f.expect(f.do(http.MethodPut, "/bucket/bad", "hell0", "Content-MD5", stated), http.StatusBadRequest, "BadDigest")
+	f.expect(f.do(http.MethodPut, "/bucket/bad", "hello", "Content-MD5", "AAAA"), http.StatusBadRequest, "malformed")
+	if _, stored := f.bucket.objects["bad"]; stored {
+		t.Fatal("a refused body was stored")
 	}
 }

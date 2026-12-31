@@ -64,10 +64,11 @@ func (s Secure) Query(ctx context.Context, name string) Reply {
 	return replyFor(ctx, s.exchange, name)
 }
 
-// IsCNAME reports whether name is a CNAME at this resolver. answered is false on silence.
+// IsCNAME reports whether name is a CNAME at this resolver. answered is false on silence
+// and on an answer that says nothing about the name, such as a server failure.
 func (s Secure) IsCNAME(ctx context.Context, name string) (cname bool, answered bool) {
 	resp, err := s.exchange(ctx, name, typeCNAME)
-	if err != nil {
+	if err != nil || !rcodeIsAnswer(resp.rcode) {
 		return false, false
 	}
 	for _, a := range resp.answers {
