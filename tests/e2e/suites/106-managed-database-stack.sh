@@ -398,6 +398,12 @@ wait_until 300 5 "the chain node reports it is synced again" chain_synced \
   || fail "the chain node did not sync again"
 wait_until 300 5 "the existing database serves its row again" read_row "$customer" \
   || fail "the existing database did not start again by itself once the chain was synced"
+# The restart may give the database a new container and a new address: later steps use the current ones.
+db_container="$(docker ps -q --filter "label=openinfra.database-name=$db_wid" | head -1)"
+[[ -n "$db_container" ]] || fail "the database container is not running after the restart"
+db_ip_after="$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{if ne $k "bridge"}}{{$v.IPAddress}} {{end}}{{end}}' "$db_container" | awk '{print $1}')"
+[[ "$db_ip_after" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "the database's address is not readable after the restart (container $db_container)"
+echo "[106] after the restart the database is container $db_container at $db_ip_after" >&2
 
 log "4. another tenant cannot reach the database: neither by its name nor by its address"
 other_wid="$(workload_id)"
