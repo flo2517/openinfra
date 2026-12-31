@@ -31,7 +31,9 @@ type settings struct {
 	dev                                     bool
 	intakeAddr, routeAddr, sniAddr, sniName string
 	takeDownFile                            string
-	revisionsFile                           string
+	// customerList is the customer list file (off by default). Each customer's intake is on the address in its line.
+	customerList  string
+	revisionsFile string
 	// Own-domain intake (ADR-082 Amendment 1). Off by default: nothing listens for it and no
 	// name opens. ownRecordCheck and ownCNAMECheck are the DNS lookups; nil opens nothing.
 	ownDomain      bool
@@ -56,11 +58,17 @@ type settings struct {
 
 // app is one running gateway: the intake, the route, the builder and the optional SNI listener.
 type app struct {
-	intake   *gateway.Intake
-	intakeLn net.Listener
-	gw       *gateway.Gateway
-	builder  *gateway.RouteBuilder
-	sni      *gateway.SNIListener
+	// customers is the customer list in force (nil when --customer-list is off), with its file and its
+	// builder and reserved addresses for the watch.
+	customers        *customerIntakes
+	customerPath     string
+	customerBuild    func(gateway.CustomerEntry) (*gateway.CustomerIntake, error)
+	customerReserved map[string]string
+	intake           *gateway.Intake
+	intakeLn         net.Listener
+	gw               *gateway.Gateway
+	builder          *gateway.RouteBuilder
+	sni              *gateway.SNIListener
 	// takeDown is the operator's list file, and takeDownList what it held at the start.
 	takeDown     string
 	takeDownList gateway.TakeDown
@@ -278,6 +286,38 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 	}
 	// GC16: only the leases of the served group's consumer can be declared.
 	caller.SetServedConsumer(s.consumer)
+	// The customer list (off by default): each customer gets its own intake on its own loopback address.
+	var customers *customerIntakes
+	var customerBuild func(gateway.CustomerEntry) (*gateway.CustomerIntake, error)
+	reserved := map[string]string{"--intake-listen": s.intakeAddr, "--route-listen": s.routeAddr, "--sni-listen": s.sniAddr, "--own-listen": s.ownAddr}
+	if s.customerList != "" {
+		if s.ownDomain {
+			_ = revisions.Close()
+			return nil, errors.New("--customer-list and --own-domain do not go together yet: a removal could not end the own-domain names")
+		}
+		if s.sniAddr == "" {
+			_ = revisions.Close()
+			return nil, errors.New("--customer-list needs --sni-listen")
+		}
+		list, err := gateway.ReadCustomerList(s.customerList)
+		if err != nil {
+			_ = revisions.Close()
+			return nil, fmt.Errorf("--customer-list: %w (a list that is missing or wrong stops the start)", err)
+		}
+		readShare, err := gateway.NewReadShare(customerReadsTotal, customerReadsEach)
+		if err != nil {
+			_ = revisions.Close()
+			return nil, err
+		}
+		customerBuild = func(e gateway.CustomerEntry) (*gateway.CustomerIntake, error) {
+			return gateway.NewCustomerIntake(e.Account, s.account, s.genesis, gatewaychain.Leases{Chain: chain}, revisions, gatewaychain.OwnPresentKey(chain), head, readShare)
+		}
+		customers, err = newCustomerIntakes(list, reserved, customerBuild)
+		if err != nil {
+			_ = revisions.Close()
+			return nil, fmt.Errorf("--customer-list: %w", err)
+		}
+	}
 	intake, err := gateway.NewIntake(caller, declared, head.Read)
 	if err != nil {
 		_ = revisions.Close()
@@ -289,6 +329,7 @@ func wire(s settings, chain chainReads, prober proberFor, now func() time.Time) 
 		return nil, err
 	}
 	a := &app{intake: intake, intakeLn: ln, gw: gw, builder: builder, revisions: revisions, own: own, ownTable: ownTable, ownRoute: ownRoute}
+	a.customers, a.customerPath, a.customerBuild, a.customerReserved = customers, s.customerList, customerBuild, reserved
 	if own != nil && len(s.ownResolvers) == ownname.Resolvers {
 		a.ownStart = func(ctx context.Context) error {
 			return ownname.StartCheck(ctx, s.ownResolvers, s.ownStartBad, s.ownStartGood)
@@ -384,6 +425,17 @@ func (a *app) serve(ctx context.Context, logger *slog.Logger) error {
 	}
 	if a.sni != nil {
 		go func() { errs <- a.sni.Serve(ctx) }()
+		if a.customers != nil {
+			logf := func(format string, args ...any) { logger.Info(fmt.Sprintf(format, args...)) }
+			if err := a.customers.startAll(ctx, logf); err != nil {
+				return err
+			}
+			go a.customers.watch(ctx, a.customerPath, a.sni, a.customerReserved, 30*time.Second, a.customerBuild,
+				func(ctx context.Context, slot *customerSlot) error {
+					_, err := slot.intake.Start(ctx, slot.entry.Intake)
+					return err
+				}, noRoute, logf)
+		}
 		if a.takeDown != "" {
 			logger.Info("gateway: the take-down list is in force", "names", len(a.takeDownList.Names), "accounts", len(a.takeDownList.Accounts))
 			go gateway.WatchTakeDown(ctx, a.sni, a.takeDown, a.takeDownList, 30*time.Second, func(format string, args ...any) {
