@@ -1,0 +1,17 @@
+# On the HOST: starts the test VM, only once the host's rules are in place. libvirt must not start it by
+# itself: start-vm.sh refuses while the VM or its network has libvirt's autostart on.
+# Start the VM with this unit, by hand too (systemctl start), never with virsh start. Enabling it, so that
+# the VM starts at boot, is the operator's choice:  systemctl enable openinfra-test-vm.service
+# Stopping this unit does not stop the VM.
+[Unit]
+Description=OpenInfra test network: the test VM, behind the host's rules
+Requires=openinfra-host-guard.service
+After=openinfra-host-guard.service libvirtd.service virtnetworkd.service virtqemud.service libvirt-guests.service
+
+[Service]
+Type=oneshot
+Environment=BRIDGE=virbr-oinfra NETWORK=openinfra-test VM=openinfra-test
+ExecStart=/bin/bash /opt/openinfra/testnet/vm/start-vm.sh
+
+[Install]
+WantedBy=multi-user.target
