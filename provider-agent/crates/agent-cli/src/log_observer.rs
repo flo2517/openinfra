@@ -523,9 +523,9 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_stop_leaves_the_session_running() {
-        // A workload whose stop was refused has not ended, so the observer is never told it
-        // ended, and its session keeps running.
+    fn a_workload_that_has_not_ended_keeps_its_one_session_running() {
+        // A workload that has not ended is never reported as ended, so its one session keeps
+        // running and is not started again.
         let stops = Arc::new(AtomicUsize::new(0));
         let starter = FakeStarter::new(vec![Step::Start(Arc::clone(&stops))]);
         let observer = LogObserver::new(starter.clone());
