@@ -633,12 +633,18 @@ pub fn spawn_offer_loop_live(
                 false
             });
             // Short of fees, the offer goes too: it would draw orders that this
-            // Agent refuses. Not with the units that close its open orders.
-            let fees = local_state
-                .fee_status()
-                .ok()
-                .flatten()
-                .filter(|fees| !fees.takes_orders);
+            // Agent refuses. Not with the units that close its open orders. A pause
+            // withdraws it in every case (ADR-044 Amendment 11); the check below only
+            // gates publishing. A fee status that cannot be read publishes nothing.
+            let fee_read = local_state.fee_status();
+            if let Err(error) = &fee_read {
+                if !paused {
+                    warn!(%error, "cannot read this Agent's fees: no offer is published");
+                    tokio::time::sleep(OFFER_RETRY_INTERVAL).await;
+                    continue;
+                }
+            }
+            let fees = fee_read.ok().flatten().filter(|fees| !fees.takes_orders);
             let can_withdraw = fees.is_some_and(|fees| {
                 fees.free
                     >= fees
