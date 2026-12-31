@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -753,4 +754,152 @@ func TestAPermanentKeyGivesAnUnscopedTokenOneHour(t *testing.T) {
 	if d := expires.Sub(before); d < 59*time.Minute || d > 61*time.Minute {
 		t.Fatalf("unscoped token expires in %s, want about one hour", d)
 	}
+}
+
+// unreadableExpiry is a user store whose key expiry cannot be read.
+type unreadableExpiry struct{ keystone.Users }
+
+func (unreadableExpiry) APIKeyExpiry(context.Context, [32]byte) (*time.Time, error) {
+	return nil, errors.New("expiry store down")
+}
+
+// failingProjects is a project store whose project or membership reads fail with the given errors.
+type failingProjects struct {
+	keystone.Projects
+	projectErr    error
+	membershipErr error
+}
+
+func (f failingProjects) GetProject(ctx context.Context, projectID string) (projects.Project, error) {
+	if f.projectErr != nil {
+		return projects.Project{}, f.projectErr
+	}
+	return f.Projects.GetProject(ctx, projectID)
+}
+
+func (f failingProjects) GetMembership(ctx context.Context, projectID, userID string) (projects.Membership, error) {
+	if f.membershipErr != nil {
+		return projects.Membership{}, f.membershipErr
+	}
+	return f.Projects.GetMembership(ctx, projectID, userID)
+}
+
+// handlerFor serves the keystone routes over the given stores.
+func handlerFor(users keystone.Users, store keystone.Projects) http.Handler {
+	mux := http.NewServeMux()
+	keystone.New(users, store, "https://control-plane.example:8087", nil).Register(mux)
+	return mux
+}
+
+func TestRenewalRefusesWhenTheKeyExpiryCannotBeRead(t *testing.T) {
+	ctx, server := newTestServer(t)
+	user, err := server.users.CreateUser(ctx, "carol")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := server.users.CreateAPIKey(ctx, user.UserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, _ := issueUnscoped(t, server, passwordAuthBody(key.Raw))
+	broken := handlerFor(unreadableExpiry{server.users}, server.projects)
+	request := httptest.NewRequest(http.MethodPost, "/v3/auth/tokens", bytes.NewReader(tokenUnscopedBody(first)))
+	recorder := httptest.NewRecorder()
+	broken.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("renewal with an unreadable expiry: status = %d, want 503 (body: %s)", recorder.Code, recorder.Body.String())
+	}
+	if recorder.Header().Get("X-Subject-Token") != "" {
+		t.Fatal("a token was issued without a readable expiry")
+	}
+}
+
+func TestValidationWithAnUnreadableExpiryIsRefused(t *testing.T) {
+	ctx, server := newTestServer(t)
+	user, err := server.users.CreateUser(ctx, "dave")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := server.users.CreateAPIKey(ctx, user.UserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, _ := issueUnscoped(t, server, passwordAuthBody(key.Raw))
+	broken := handlerFor(unreadableExpiry{server.users}, server.projects)
+	request := httptest.NewRequest(http.MethodGet, "/v3/auth/tokens", nil)
+	request.Header.Set("X-Subject-Token", token)
+	recorder := httptest.NewRecorder()
+	broken.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("validation with an unreadable expiry: status = %d, want 503", recorder.Code)
+	}
+}
+
+func TestValidationWithAProjectReadThatFailsIsNotAnsweredUnscoped(t *testing.T) {
+	ctx, server := newTestServer(t)
+	user, err := server.users.CreateUser(ctx, "erin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := server.users.CreateAPIKey(ctx, user.UserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	project, err := server.projects.CreateProject(ctx, "gamma", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.projects.AddMembership(ctx, project.ProjectID, user.UserID, projects.RoleAdmin); err != nil {
+		t.Fatal(err)
+	}
+	scoped, _ := scopedTokenFor(t, server, ctx, key.Raw, project.ProjectID)
+
+	validate := func(store keystone.Projects) int {
+		request := httptest.NewRequest(http.MethodGet, "/v3/auth/tokens", nil)
+		request.Header.Set("X-Subject-Token", scoped)
+		recorder := httptest.NewRecorder()
+		handlerFor(server.users, store).ServeHTTP(recorder, request)
+		return recorder.Code
+	}
+	if code := validate(failingProjects{Projects: server.projects, projectErr: errors.New("project store down")}); code != http.StatusServiceUnavailable {
+		t.Fatalf("project read fails: status = %d, want 503", code)
+	}
+	if code := validate(failingProjects{Projects: server.projects, projectErr: projects.ErrProjectNotFound}); code != http.StatusUnauthorized {
+		t.Fatalf("project not found: status = %d, want 401", code)
+	}
+}
+
+func TestValidationWithAMembershipReadThatFailsIsRefused(t *testing.T) {
+	ctx, server := newTestServer(t)
+	user, err := server.users.CreateUser(ctx, "frank")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := server.users.CreateAPIKey(ctx, user.UserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	project, err := server.projects.CreateProject(ctx, "delta", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.projects.AddMembership(ctx, project.ProjectID, user.UserID, projects.RoleAdmin); err != nil {
+		t.Fatal(err)
+	}
+	scoped, _ := scopedTokenFor(t, server, ctx, key.Raw, project.ProjectID)
+	request := httptest.NewRequest(http.MethodGet, "/v3/auth/tokens", nil)
+	request.Header.Set("X-Subject-Token", scoped)
+	recorder := httptest.NewRecorder()
+	handlerFor(server.users, failingProjects{Projects: server.projects, membershipErr: errors.New("membership store down")}).ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("membership read fails: status = %d, want 503", recorder.Code)
+	}
+}
+
+// tokenUnscopedBody renews an unscoped token by the token method.
+func tokenUnscopedBody(token string) []byte {
+	encoded, _ := json.Marshal(map[string]any{
+		"auth": map[string]any{"identity": map[string]any{"methods": []string{"token"}, "token": map[string]any{"id": token}}},
+	})
+	return encoded
 }
