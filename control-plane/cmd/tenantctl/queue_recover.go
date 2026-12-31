@@ -21,6 +21,7 @@ import (
 	"github.com/openinfra/network/internal/queuequery"
 	"github.com/openinfra/network/internal/queuerecovery"
 	"github.com/openinfra/network/internal/queueregistry"
+	"github.com/openinfra/network/pkg/tenantclient"
 	queuev1 "github.com/openinfra/network/protocol/generated/go/queue/v1"
 )
 
@@ -123,6 +124,14 @@ type recoverPolicy struct {
 var recoverPolicyLoader = chainRecoverPolicy
 
 func chainRecoverPolicy(bundlePath, chainURL, pallet string, queueID []byte) (recoverPolicy, error) {
+	// The endpoint is checked before the bundle is read or any node is dialled: the queue rule refuses a remote one.
+	endpoints, err := tenantclient.ParseEndpoints(chainURL)
+	if err != nil {
+		return recoverPolicy{}, fmt.Errorf("--chain-rpc: %w", err)
+	}
+	if err := checkChainTrust(endpoints, false, os.Stderr); err != nil {
+		return recoverPolicy{}, err
+	}
 	raw, err := os.ReadFile(bundlePath)
 	if err != nil {
 		return recoverPolicy{}, err
