@@ -370,12 +370,14 @@ func (r *PostgresPortRepository) CreatePortWithKey(ctx context.Context, port Por
 // twice is a no-op.
 func attachGroupsIn(ctx context.Context, q createkey.Querier, portID, projectID string, groupIDs []string) error {
 	for _, groupID := range groupIDs {
-		var exists bool
-		if err := q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM neutron_security_groups WHERE security_group_id=$1 AND project_id=$2 AND deleted_at IS NULL)`, groupID, projectID).Scan(&exists); err != nil {
-			return err
-		}
-		if !exists {
+		// The group's row is held to the end of the transaction, so a delete of the group waits and then sees this port.
+		var one int
+		err := q.QueryRow(ctx, `SELECT 1 FROM neutron_security_groups WHERE security_group_id=$1 AND project_id=$2 AND deleted_at IS NULL FOR SHARE`, groupID, projectID).Scan(&one)
+		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrSecurityGroupNotFound
+		}
+		if err != nil {
+			return err
 		}
 	}
 	for _, groupID := range groupIDs {
