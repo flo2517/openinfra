@@ -83,6 +83,8 @@ Item 2 of the settled decisions says the owner sets the epoch. This says how.
 
 Changing an accepted date changes what is billed. It needs a decision of the owner and a change of the stored row by hand.
 
+Setting the first date is the switch to billing, so the metering epoch switch needs an independent security review first: the review that ADR-029 §10 requires before real value is at risk. The Control Plane does not check that review. It is a rule for the owner, who sets the date only after the review has been done.
+
 ## Amendment 2: what a tenant sees when usage was not read (Proposed, 2026-12-25)
 
 §5 says both parties see any `metering_unavailable` period. Signed statements are never rewritten, so the Control Plane derives the mark when the tenant asks.
