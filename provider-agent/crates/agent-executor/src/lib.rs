@@ -16717,6 +16717,75 @@ mod tests {
         executor.stop(&request.workload_id).await.expect("stop");
     }
 
+    /// Against a real daemon and kernel: an order that declares no outgoing limit gets the provider's
+    /// default on its interface, and a declared one keeps its own rate. Runs in CI as root, with
+    /// OPENINFRA_TEST_DOCKER_IMAGE; without that variable it returns, and CI then fails on the missing `limit:` line.
+    #[tokio::test]
+    async fn docker_integration_an_order_without_a_declared_limit_gets_the_default() {
+        let Ok(image) = std::env::var("OPENINFRA_TEST_DOCKER_IMAGE") else {
+            return;
+        };
+        let directory = tempfile::tempdir().expect("directory");
+        let settings = ExecutorSettings {
+            max_workloads: 2,
+            max_cpu_cores: 1.0,
+            max_memory_mb: 256,
+            max_container_disk_mb: 16,
+            max_volume_disk_mb: 16,
+            // The runner's Docker has no XFS pquota, so it cannot enforce the disk
+            // quota. The row is about egress, so it runs with the development waiver.
+            allow_unenforced_disk_quota_dev: true,
+            ..Default::default()
+        };
+        let default = settings.default_egress_mbps;
+        let executor = DockerExecutor::connect(open_local_state(directory.path()), settings)
+            .await
+            .expect("connect Docker");
+        let engine = BollardEngine::connect().expect("connect Docker");
+        let run = |program: &str, args: &[&str]| {
+            let output = std::process::Command::new(program)
+                .args(args)
+                .output()
+                .expect("run");
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        let rate_on = |id: String, egress: i32| {
+            let engine = &engine;
+            async move {
+                let pid = engine.container_pid(&id).await.expect("running");
+                let veth = bandwidth::resolve_veth_name(std::path::Path::new("/"), pid)
+                    .expect("interface");
+                let filters = run("tc", &["filter", "show", "dev", &veth, "parent", "ffff:"]);
+                assert!(
+                    filters.contains(&format!("rate {egress}Mbit")),
+                    "an order with egress {egress} must have that rate on {veth}: {filters}"
+                );
+            }
+        };
+
+        for (egress, expected) in [(0, default), (50, 50)] {
+            let mut request = request_with_security_context(
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                Some(agent_api::proto::PortSecurityContext { rules: vec![] }),
+            );
+            request.image = image.clone();
+            request.limits = Some(ResourceLimits {
+                cpu_cores: 0.25,
+                memory_mb: 64,
+                egress_mbps: egress,
+                gpu_count: 0,
+            });
+            let id = executor
+                .deploy_for_tenant(request.clone(), tenant(1))
+                .await
+                .expect("deploy");
+            rate_on(id.clone(), expected).await;
+            executor.stop(&request.workload_id).await.expect("stop");
+        }
+        println!("limit: no declared limit gets {default} Mbit/s, a declared 50 keeps 50");
+    }
+
     /// Against a real daemon: what `never_started` reads is what Docker writes.
     #[tokio::test]
     #[ignore = "needs a Docker daemon and OPENINFRA_TEST_QUOTA_IMAGE"]
