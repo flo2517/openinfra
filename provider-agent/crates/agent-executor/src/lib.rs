@@ -24452,13 +24452,12 @@ mod tests {
         );
         // Both volumes are written as the image's user, which is how a tenant uses them: the owner change
         // (ADR-034) gives each new volume to that user before any container gets it.
-        let rows = [("/tmp", None), ("/data", None), ("/alertmanager", None)];
-        for (directory, user) in rows {
+        for directory in ["/tmp", "/data", "/alertmanager"] {
             for (megabytes, fits) in [(1, true), (64, false)] {
                 let (code, output) = run_in(
                     &docker,
                     &container_id,
-                    user,
+                    None,
                     &format!("dd if=/dev/zero of={directory}/blob bs=1M count={megabytes} 2>&1"),
                 )
                 .await;
@@ -24474,33 +24473,22 @@ mod tests {
             }
         }
         // Docker mounts these three from its own data directory, where neither
-        // limit applies, so the workload must not write them at all.
+        // limit applies, so the workload must not write them at all. They belong
+        // to root: tried as root, so that the refusal is the read-only mount's
+        // and not the file's mode.
         for file in ["/etc/hosts", "/etc/hostname", "/etc/resolv.conf"] {
-            let exec = docker
-                .create_exec(
-                    &container_id,
-                    bollard::exec::CreateExecOptions {
-                        cmd: Some(vec![
-                            "sh".to_string(),
-                            "-c".to_string(),
-                            format!("echo x >> {file}"),
-                        ]),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .expect("create exec");
-            docker.start_exec(&exec.id, None).await.expect("start exec");
-            let code = loop {
-                let state = docker.inspect_exec(&exec.id).await.expect("inspect exec");
-                if state.running != Some(true) {
-                    if let Some(code) = state.exit_code {
-                        break code;
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            };
-            assert_ne!(code, 0, "{file} is writable");
+            let (code, output) = run_in(
+                &docker,
+                &container_id,
+                Some("0"),
+                &format!("echo x >> {file}"),
+            )
+            .await;
+            assert_ne!(code, Some(0), "{file} is writable");
+            assert!(
+                output.contains("Read-only file system"),
+                "{file} was refused for another reason: {output}"
+            );
         }
 
         let inspected = docker
