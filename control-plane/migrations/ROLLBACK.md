@@ -573,3 +573,15 @@ BEGIN;
 DROP TABLE IF EXISTS final_statement_windows;
 COMMIT;
 ```
+
+## 000049_cinder_create_keys.sql
+
+Rolling back forgets which volume each Idempotency-Key made: a client that repeats a create after it makes a second
+volume. The volumes themselves stay. Roll the Control Plane back in the same step: the later one cannot create a volume
+with a key without this table.
+
+```sql
+BEGIN;
+DROP TABLE IF EXISTS cinder_create_keys;
+COMMIT;
+```

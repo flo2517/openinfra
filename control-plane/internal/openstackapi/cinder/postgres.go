@@ -71,15 +71,11 @@ func scanVolume(row pgx.Row) (Volume, error) {
 // internal/projects.CheckQuota's own "no row = no ceiling" contract) and
 // skips the lock entirely -- there is no invariant to protect, so there
 // is nothing to serialize against.
-func (r *PostgresRepository) CreateVolume(ctx context.Context, volume Volume) (Volume, error) {
-	tx, err := r.pool.Begin(ctx)
-	if err != nil {
-		return Volume{}, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
+// insertVolumeInTx is the quota check and the insert of one volume inside a transaction the caller holds. It
+// mints the id unless the caller has already chosen one (a keyed create names it before the insert).
+func (r *PostgresRepository) insertVolumeInTx(ctx context.Context, tx pgx.Tx, volume Volume) (Volume, error) {
 	var maxStorageGB int64
-	err = tx.QueryRow(ctx, `SELECT max_storage_gb FROM project_quotas WHERE project_id = $1 FOR UPDATE`, volume.ProjectID).Scan(&maxStorageGB)
+	err := tx.QueryRow(ctx, `SELECT max_storage_gb FROM project_quotas WHERE project_id = $1 FOR UPDATE`, volume.ProjectID).Scan(&maxStorageGB)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		// Unbounded: no quota row for this project, nothing to check.
@@ -101,7 +97,9 @@ func (r *PostgresRepository) CreateVolume(ctx context.Context, volume Volume) (V
 		}
 	}
 
-	volume.VolumeID = uuid.NewString()
+	if volume.VolumeID == "" {
+		volume.VolumeID = uuid.NewString()
+	}
 	if err := tx.QueryRow(ctx, `
 		INSERT INTO cinder_volumes (volume_id, project_id, name, size_gb, state)
 		VALUES ($1,$2,$3,$4,$5)
@@ -110,11 +108,78 @@ func (r *PostgresRepository) CreateVolume(ctx context.Context, volume Volume) (V
 	).Scan(&volume.CreatedAt); err != nil {
 		return Volume{}, err
 	}
+	volume.State = StateAvailable
+	return volume, nil
+}
+
+func (r *PostgresRepository) CreateVolume(ctx context.Context, volume Volume) (Volume, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return Volume{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	volume, err = r.insertVolumeInTx(ctx, tx, volume)
+	if err != nil {
+		return Volume{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return Volume{}, err
 	}
-	volume.State = StateAvailable
 	return volume, nil
+}
+
+// CreateVolumeWithKey creates a volume under an Idempotency-Key. The key row is inserted first, in the same
+// transaction as the volume: a repeat of the key waits for the first transaction, then finds its row. A repeat
+// with the same request returns the stored volume (replayed true) and charges no quota; a different request is
+// ErrIdempotencyConflict. A refused create rolls back its key row too, so its key can be used again.
+func (r *PostgresRepository) CreateVolumeWithKey(ctx context.Context, volume Volume, key string, requestHash string) (Volume, bool, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return Volume{}, false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	volume.VolumeID = uuid.NewString()
+	tag, err := tx.Exec(ctx, `
+		INSERT INTO cinder_create_keys (project_id, idempotency_key, request_hash, volume_id)
+		VALUES ($1,$2,$3,$4)
+		ON CONFLICT (project_id, idempotency_key) DO NOTHING`,
+		volume.ProjectID, key, requestHash, volume.VolumeID)
+	if err != nil {
+		return Volume{}, false, err
+	}
+	if tag.RowsAffected() == 0 {
+		var storedHash, storedVolumeID string
+		if err := tx.QueryRow(ctx, `
+			SELECT request_hash, volume_id::text FROM cinder_create_keys
+			WHERE project_id = $1 AND idempotency_key = $2`,
+			volume.ProjectID, key).Scan(&storedHash, &storedVolumeID); err != nil {
+			return Volume{}, false, err
+		}
+		if storedHash != requestHash {
+			return Volume{}, false, ErrIdempotencyConflict
+		}
+		// A volume that is deleted, or being deleted, is not an answer to a create.
+		existing, err := scanVolume(tx.QueryRow(ctx, selectVolume+` WHERE volume_id = $1 AND deleted_at IS NULL AND state <> 'deleting'`, storedVolumeID))
+		if errors.Is(err, ErrNotFound) {
+			return Volume{}, false, ErrIdempotencyKeySpent
+		}
+		if err != nil {
+			return Volume{}, false, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return Volume{}, false, err
+		}
+		return existing, true, nil
+	}
+	volume, err = r.insertVolumeInTx(ctx, tx, volume)
+	if err != nil {
+		return Volume{}, false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Volume{}, false, err
+	}
+	return volume, false, nil
 }
 
 // GetVolume returns ErrNotFound unless volumeID names a live row owned
