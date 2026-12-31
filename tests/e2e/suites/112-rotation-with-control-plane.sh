@@ -6,7 +6,8 @@
 #   1. the Agent joins, publishes its offer and encryption key, and runs workload A;
 #   2. the Agent is stopped and its state folder is copied as it was before the
 #      rotation (the old key and the old certificate);
-#   3. `agent-cli rotate-key` runs with the Control Plane up and reports the new key;
+#   3. `agent-cli rotate-key` runs with the Control Plane up and reports the new key; the
+#      ML-DSA seed is replaced with it, and the old composite public key is kept;
 #   4. the Agent starts again, joins again by itself, and its heartbeat is accepted;
 #   5. workload A is still running: its lease is still followed;
 #   6. a new workload B is accepted and runs from its sealed spec;
@@ -221,6 +222,12 @@ rotate_out="$(cd "$agent_dir" && env -u OPENINFRA_AGENT_PORTAL_KEYS_FILE "$E2E_B
 grep -q "^Rotated: the provider account $agent_chain_account is now signed for by the key " <<<"$rotate_out" \
   || fail "rotate-key did not report a new key for $agent_chain_account: $rotate_out"
 log "$rotate_out"
+[[ -s "$agent_dir/identity.key.mldsa" ]] || fail "the Agent has no ML-DSA seed after the rotation"
+! cmp -s "$old_dir/identity.key.mldsa" "$agent_dir/identity.key.mldsa" \
+  || fail "the rotation kept the ML-DSA seed"
+[[ "$(wc -l <"$agent_dir/identity.key.composite.history")" -eq 1 ]] \
+  || fail "the replaced composite public key is not in identity.key.composite.history"
+log "the ML-DSA seed is new, and the replaced composite public key is kept"
 
 # -- 4. the restart: join again by itself -------------------------------------------
 
