@@ -1537,6 +1537,56 @@ mod tests {
         assert_eq!(chain.nonce.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 
+    /// A confirmation that stays pending is queued again once the submitted
+    /// nonce window has ended, so a lost extrinsic does not wait for a restart.
+    #[tokio::test(start_paused = true)]
+    async fn a_pending_confirmation_is_queued_again_once_the_nonce_window_ends() {
+        let (identity, account, _dir) = test_identity(0x34);
+        let chain = Arc::new(MockChain {
+            confirm_on_submit: false,
+            ..MockChain::new()
+        });
+        chain.with_lease(7, &chain.active_lease(account, [0x34; 32]));
+        // The finality wait is measured on std's clock, which paused tokio time
+        // does not move, so it is zero here: each attempt ends at once.
+        let timing = SubmitTiming {
+            max_attempts: 3,
+            finality_wait: Duration::ZERO,
+            ..fast_timing()
+        };
+        let submitter = ConfirmationSubmitter::with_timing(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            identity,
+            account,
+            timing,
+        );
+        submitter.enqueue(7);
+        wait_drained(&submitter).await;
+        assert_eq!(chain.submission_count(), 3, "the first round: max_attempts");
+
+        // Nothing is queued again before the window has ended.
+        tokio::time::sleep(super::SUBMITTED_NONCE_TTL / 2).await;
+        assert_eq!(
+            chain.submission_count(),
+            3,
+            "no second round inside the nonce window"
+        );
+
+        // After the window, the worker's own queue runs the second round.
+        tokio::time::sleep(super::SUBMITTED_NONCE_TTL).await;
+        for _ in 0..500 {
+            if chain.submission_count() >= 6 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            chain.submission_count(),
+            6,
+            "the second round runs once the nonce window has ended"
+        );
+    }
+
     // --- ADR-045 Amendment 2: the provider activates the lease first ------
 
     #[tokio::test]
