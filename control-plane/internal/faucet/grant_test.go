@@ -108,7 +108,7 @@ func TestWaitingTooLongChargesNothing(t *testing.T) {
 	}
 	rec := httptest.NewRecorder()
 	body := `{"address":"` + strings.Repeat("cd", 32) + `"}`
-	Handler(f).ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/faucet", strings.NewReader(body)))
+	Handler(f).ServeHTTP(rec, jsonRequest(body))
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503", rec.Code)
 	}
@@ -176,7 +176,7 @@ func TestHandlerReportsTransferOutcomes(t *testing.T) {
 			f := oneGrantFaucet(t, funderFunc(func(context.Context) error { return c.err }), Config{}, nil)
 			rec := httptest.NewRecorder()
 			body := `{"address":"` + strings.Repeat("ab", 32) + `"}`
-			Handler(f).ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/faucet", strings.NewReader(body)))
+			Handler(f).ServeHTTP(rec, jsonRequest(body))
 			if rec.Code != c.want {
 				t.Fatalf("status = %d, want %d", rec.Code, c.want)
 			}
