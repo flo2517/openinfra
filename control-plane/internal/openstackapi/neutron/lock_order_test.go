@@ -76,7 +76,7 @@ func TestSecurityGroupDeleteAndAttachWaitForEachOther(t *testing.T) {
 	if err := server.pool.QueryRow(ctx, `SELECT network_id FROM neutron_subnets WHERE subnet_id = $1`, subnetID).Scan(&networkID); err != nil {
 		t.Fatal(err)
 	}
-	port, err := neutron.NewPostgresPortRepository(server.pool).CreatePort(ctx, neutron.Port{PortID: uuid.NewString(), NetworkID: networkID, SubnetID: subnetID, ProjectID: projectID})
+	port, err := neutron.NewPostgresPortRepository(server.pool).CreatePort(ctx, neutron.Port{PortID: uuid.NewString(), NetworkID: networkID, SubnetID: subnetID, ProjectID: projectID}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,6 +96,21 @@ func TestSecurityGroupDeleteAndAttachWaitForEachOther(t *testing.T) {
 	}, func() error { return groups.DeleteSecurityGroup(ctx, ids[0], projectID) })
 	if !errors.Is(err, neutron.ErrSecurityGroupInUse) {
 		t.Fatalf("delete after an attach: %v", err)
+	}
+
+	// A port created with a group waits for a delete of that group, and is then refused.
+	extra, err := groups.CreateSecurityGroup(ctx, neutron.SecurityGroup{SecurityGroupID: uuid.NewString(), ProjectID: projectID, Name: "c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = afterWaiting(t, ctx, server.pool, func(tx pgx.Tx) {
+		exec(t, ctx, tx, `UPDATE neutron_security_groups SET deleted_at = now() WHERE security_group_id = $1`, extra.SecurityGroupID)
+	}, func() error {
+		_, err := neutron.NewPostgresPortRepository(server.pool).CreatePort(ctx, neutron.Port{PortID: uuid.NewString(), NetworkID: networkID, SubnetID: subnetID, ProjectID: projectID}, []string{extra.SecurityGroupID})
+		return err
+	})
+	if !errors.Is(err, neutron.ErrSecurityGroupNotFound) {
+		t.Fatalf("a port created while its group was deleted: %v", err)
 	}
 
 	// Two replaces of one port: the second one's set is the port's set, not the two together.
