@@ -44,6 +44,12 @@ The dashboard's `POST /api/v1/my/workloads` takes an optional `request_id` (a UU
 
 `StopWorkload` accepts a new idempotency UUID and a workload UUID. Only a running workload enters `STOPPING`. `STOPPED` is committed after the Agent confirms the exact Docker container is no longer running and the corresponding on-chain lease is `Completed` at a finalized head. Reusing the same request is safe; a competing request while stopping is rejected. A stop that keeps failing past the Control Plane's retry cap ends `FAILED`: its container is stopped again when its provider answers, and its lease is ended unless the lease has an escrow. If the Agent confirmed the stop and the chain has no such lease at the last try, the stop ends `STOPPED`.
 
+## OpenStack-style creates: `Idempotency-Key`
+
+`POST` to create a server (Nova) or a volume (Cinder) takes an optional `Idempotency-Key` header, a UUID (ADR-087).
+With a key, a repeat of the same create returns the first answer and takes no new quota. The same key with another
+request is `409`. Without a key, each call creates a new resource, as before. A key that is not a UUID is `400`.
+
 ## Blockchain Bridge API
 
 ### GET /reputation/{node_id}
