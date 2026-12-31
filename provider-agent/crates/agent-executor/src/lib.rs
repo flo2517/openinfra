@@ -5943,7 +5943,23 @@ impl DockerExecutor {
         Ok(())
     }
 
+    /// The record and the container of a request that this Agent starts a container for.
     fn deployment(
+        &self,
+        request: &DeployRequest,
+    ) -> Result<(WorkloadRecord, ContainerSpec), ExecutorError> {
+        let (record, spec) = self.checked_request(request)?;
+        if spec.nano_cpus < MIN_NANO_CPUS {
+            return Err(ExecutorError::InvalidRequest(
+                "cpu_cores must be at least 0.01".to_string(),
+            ));
+        }
+        Ok((record, spec))
+    }
+
+    /// The request's checks without the smallest CPU order. Only a workload whose container is a managed
+    /// database's uses it as it is: the database's own block holds the CPU that its container gets.
+    fn checked_request(
         &self,
         request: &DeployRequest,
     ) -> Result<(WorkloadRecord, ContainerSpec), ExecutorError> {
@@ -6046,11 +6062,6 @@ impl DockerExecutor {
             ));
         }
         let nano_cpus = nano_cpus as i64;
-        if nano_cpus < MIN_NANO_CPUS {
-            return Err(ExecutorError::InvalidRequest(
-                "cpu_cores must be at least 0.01".to_string(),
-            ));
-        }
         let mut hasher = Sha256::new();
         hasher.update(request.lease_id.as_bytes());
         hasher.update([0]);
@@ -8916,7 +8927,7 @@ impl Executor for DockerExecutor {
         container_id: &str,
     ) -> Result<()> {
         let _guard = self.operation_lock.lock().await;
-        let (mut candidate, _spec) = self.deployment(request)?;
+        let (mut candidate, _spec) = self.checked_request(request)?;
         candidate.tenant = Some(tenant.account());
         candidate.tenant_network = self.tenant_policy.grant(Some(tenant)).is_some();
         self.check_volume_consumers(&candidate, Some(tenant.account()))
@@ -17354,6 +17365,34 @@ mod tests {
             std::fs::read_dir(secrets_root.path()).expect("dir").count(),
             0
         );
+    }
+
+    /// The workload around a managed database declares one millicore: it is accepted with the database's
+    /// container. The same limits are refused where this Agent would start a container with them.
+    #[tokio::test]
+    async fn the_workload_around_a_database_may_declare_one_millicore() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 2);
+        let mut request = request(Uuid::new_v4(), Uuid::new_v4());
+        let limits = request.limits.as_mut().expect("limits");
+        limits.cpu_cores = 0.001;
+        limits.memory_mb = 1;
+        let tenant = TenantAccount::from_committed_lease([7; 32]);
+        executor
+            .attach_managed_container(&request, tenant, "database-container")
+            .await
+            .expect("the database's container is attached");
+        let record = executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        assert_eq!(record.container_id.as_deref(), Some("database-container"));
+
+        request.workload_id = Uuid::new_v4().to_string();
+        let error = executor.deploy(request).await.expect_err("a container");
+        assert!(error.to_string().contains("at least 0.01"), "{error}");
+        assert!(engine.created.lock().expect("created lock").is_empty());
     }
 
     #[tokio::test]
