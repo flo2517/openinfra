@@ -1134,12 +1134,16 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                 }
             }
         }
-        if let Some(submitter) = self.confirmations.as_ref() {
-            let queued = submitter.enqueue(lease_id);
-            info!(
-                lease_id,
-                queued, "deploy confirmation enqueued (single-flight queue)"
-            );
+        // ADR-058 Amendment 7: a managed database is confirmed at its first start (the start hook),
+        // not at placement, so a database that never starts never makes its lease Active.
+        if admitted.is_none() {
+            if let Some(submitter) = self.confirmations.as_ref() {
+                let queued = submitter.enqueue(lease_id);
+                info!(
+                    lease_id,
+                    queued, "deploy confirmation enqueued (single-flight queue)"
+                );
+            }
         }
         // -- The verified key is stored in the record when the executor creates it
         // (before the first start), so a restart reads the same key. The consumer
