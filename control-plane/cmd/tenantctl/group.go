@@ -85,6 +85,11 @@ func runScheduleGroup(args []string, out, errOut io.Writer) error {
 		return fmt.Errorf("--mailboxes needs between 1 and %d locators, got %d", tenantclient.MaxDeliveryLocators, len(locators))
 	}
 	// Each https mailbox is trusted only through its own --mailbox-ca; without it the group is refused before anything is paid.
+	// Checked before anything is paid, as submit checks them: a locator that is not a URL is refused, and so is an https mailbox
+	// with no --mailbox-ca of its own.
+	if err := checkDeliveryLocators(locators); err != nil {
+		return err
+	}
 	locatorClients, err := mailboxClients(*mailboxesRaw, *mailboxCA)
 	if err != nil {
 		return fmt.Errorf("%w (refused before paying)", err)
