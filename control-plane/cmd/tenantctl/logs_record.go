@@ -120,11 +120,12 @@ func writeLogsRecord(path string, rec logsRecord) error {
 	if err != nil {
 		return fmt.Errorf("encode the record: %w", err)
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, blob, 0o600); err != nil {
+	// The record names the scheduled lease, and a rerun trusts it instead of paying again:
+	// it is synced to disk before the rename, like every other durable record here.
+	if err := writeFileDurable(path, blob); err != nil {
 		return fmt.Errorf("write the record %s: %w", path, err)
 	}
-	return os.Rename(tmp, path)
+	return nil
 }
 
 // heldLeaseError says the workload already holds a lease: a rerun delivers the saved envelope, or refuses.
