@@ -24474,10 +24474,11 @@ mod tests {
     /// stopped at its limit in its own filesystem, in a tenant volume and in
     /// the volume its image declares, and leaves no anonymous volume behind.
     /// Opt-in: `OPENINFRA_TEST_QUOTA_IMAGE` names, by digest, an image with `sh`
-    /// and `dd`, a command that keeps running and `VOLUME /var/lib/rabbitmq`. Needs the
-    /// network policy loaded and the probe image variable below.
+    /// and `dd`, a non-root user, a command that keeps running and `VOLUME /alertmanager`,
+    /// and that starts under the Agent's posture (no setgroups). Needs the XFS pquota
+    /// daemon (CI), the network policy loaded and the probe image variable below.
     #[tokio::test]
-    #[ignore = "real Docker, not yet in CI: its image needs setgroups, which the Agent's posture drops; see issue #1921"]
+    #[ignore = "needs a Docker daemon with XFS pquota and OPENINFRA_TEST_QUOTA_IMAGE"]
     async fn docker_integration_a_deployed_workload_cannot_write_past_its_quota() {
         let image = docker_env("OPENINFRA_TEST_QUOTA_IMAGE");
         let probe_image = docker_env("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE");
@@ -24485,9 +24486,7 @@ mod tests {
         let settings = ExecutorSettings {
             max_workloads: 1,
             max_cpu_cores: 1.0,
-            // 512 MiB for this test only, as a precaution for RabbitMQ (not a proven cause): its Erlang VM
-            // is close to the 256 MiB every other test uses. The disk quota is unchanged.
-            max_memory_mb: 512,
+            max_memory_mb: 256,
             max_container_disk_mb: 16,
             max_volume_disk_mb: 16,
             isolation_probe_image: probe_image,
@@ -24515,7 +24514,7 @@ mod tests {
         request.image = image;
         request.limits = Some(ResourceLimits {
             cpu_cores: 0.5,
-            memory_mb: 512,
+            memory_mb: 256,
             egress_mbps: 0,
             gpu_count: 0,
         });
@@ -24542,20 +24541,14 @@ mod tests {
             output.contains("overlay"),
             "/tmp is not on the container's own layer: {output}"
         );
-        // The volume rows run as root. A volume the Agent creates belongs to root, and nothing gives it to the
-        // image's user yet, so these rows prove the quota only, not a tenant's access. That access is
-        // proven in its own change.
-        let rows = [
-            ("/tmp", None),
-            ("/data", Some("0")),
-            ("/var/lib/rabbitmq", Some("0")),
-        ];
-        for (directory, user) in rows {
+        // Both volumes are written as the image's user, which is how a tenant uses them: the owner change
+        // (ADR-034) gives each new volume to that user before any container gets it.
+        for directory in ["/tmp", "/data", "/alertmanager"] {
             for (megabytes, fits) in [(1, true), (64, false)] {
                 let (code, output) = run_in(
                     &docker,
                     &container_id,
-                    user,
+                    None,
                     &format!("dd if=/dev/zero of={directory}/blob bs=1M count={megabytes} 2>&1"),
                 )
                 .await;
@@ -24571,33 +24564,22 @@ mod tests {
             }
         }
         // Docker mounts these three from its own data directory, where neither
-        // limit applies, so the workload must not write them at all.
+        // limit applies, so the workload must not write them at all. They belong
+        // to root: tried as root, so that the refusal is the read-only mount's
+        // and not the file's mode.
         for file in ["/etc/hosts", "/etc/hostname", "/etc/resolv.conf"] {
-            let exec = docker
-                .create_exec(
-                    &container_id,
-                    bollard::exec::CreateExecOptions {
-                        cmd: Some(vec![
-                            "sh".to_string(),
-                            "-c".to_string(),
-                            format!("echo x >> {file}"),
-                        ]),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .expect("create exec");
-            docker.start_exec(&exec.id, None).await.expect("start exec");
-            let code = loop {
-                let state = docker.inspect_exec(&exec.id).await.expect("inspect exec");
-                if state.running != Some(true) {
-                    if let Some(code) = state.exit_code {
-                        break code;
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            };
-            assert_ne!(code, 0, "{file} is writable");
+            let (code, output) = run_in(
+                &docker,
+                &container_id,
+                Some("0"),
+                &format!("echo x >> {file}"),
+            )
+            .await;
+            assert_ne!(code, Some(0), "{file} is writable");
+            assert!(
+                output.contains("Read-only file system"),
+                "{file} was refused for another reason: {output}"
+            );
         }
 
         let inspected = docker
