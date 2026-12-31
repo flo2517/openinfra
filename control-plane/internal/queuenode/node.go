@@ -579,9 +579,9 @@ func (n *Node) serviceDesc() *grpc.ServiceDesc {
 			{MethodName: "DeadLetterRead", Handler: n.unary(PathDeadLetterRead, n.doDeadLetterRead)},
 			{MethodName: "HeldEntry", Handler: n.heldEntryHandler()},
 			{MethodName: "ReplicaCertificate", Handler: n.replicaCertificateHandler()},
-			{MethodName: "RepairAnswer", Handler: n.unary(PathRepairAnswer, n.doRepairAnswer)},
-			{MethodName: "RepairRead", Handler: n.unary(PathRepairRead, n.doRepairRead)},
-			{MethodName: "SettledState", Handler: n.unary(PathSettledState, n.doSettledState)},
+			{MethodName: "RepairAnswer", Handler: n.unaryCtx(PathRepairAnswer, n.doRepairAnswer)},
+			{MethodName: "RepairRead", Handler: n.unaryCtx(PathRepairRead, n.doRepairRead)},
+			{MethodName: "SettledState", Handler: n.unaryCtx(PathSettledState, n.doSettledState)},
 		},
 	}
 }
@@ -594,6 +594,14 @@ func (n *Node) serviceDesc() *grpc.ServiceDesc {
 const maxRequestLifetimeSeconds = 300
 
 func (n *Node) unary(path string, op func(msg []byte, caller callerauth.Request) (proto.Message, error)) grpc.MethodHandler {
+	return n.unaryCtx(path, func(_ context.Context, msg []byte, caller callerauth.Request) (proto.Message, error) {
+		return op(msg, caller)
+	})
+}
+
+// unaryCtx is unary for an operation that waits on the request: the operation gets the request's context, so a
+// caller that leaves stops its own wait without cancelling a chain read shared with other callers.
+func (n *Node) unaryCtx(path string, op func(ctx context.Context, msg []byte, caller callerauth.Request) (proto.Message, error)) grpc.MethodHandler {
 	return func(_ any, ctx context.Context, dec func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
 		var msg []byte
 		if err := dec(&msg); err != nil {
@@ -668,7 +676,7 @@ func (n *Node) unary(path string, op func(msg []byte, caller callerauth.Request)
 				return nil, status.Error(codes.PermissionDenied, err.Error())
 			}
 		}
-		return op(msg, req)
+		return op(ctx, msg, req)
 	}
 }
 
