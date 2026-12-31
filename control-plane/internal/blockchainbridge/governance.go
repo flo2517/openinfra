@@ -78,6 +78,19 @@ type GovernanceWeight struct {
 // but small: ADR-046's fee is 1 unit per 1e9 ps of ref_time, i.e. a few units.
 var DefaultExecuteWeightBound = GovernanceWeight{RefTime: 2_000_000_000, ProofSize: 262_144}
 
+// adoptExecuteWeightBound is the bound for Authorities.adopt, which is weighed for the longest list there can be. Its
+// signer holds about 20 units free, and pays for the places really written.
+var adoptExecuteWeightBound = GovernanceWeight{RefTime: 20_000_000_000, ProofSize: 262_144}
+
+// executeWeightBound is the bound that covers call. docs/adr/vectors/authority-calls.txt holds both, and a test of the
+// runtime checks them against the weights of the calls.
+func executeWeightBound(call []byte) GovernanceWeight {
+	if len(call) >= 2 && call[0] == authoritiesPalletIndex && call[1] == adoptAuthoritiesCallIndex {
+		return adoptExecuteWeightBound
+	}
+	return DefaultExecuteWeightBound
+}
+
 // encodeGovernanceProposeCall encodes Governance.propose(inner): the call index
 // pair followed by the inner call's bytes (Box<RuntimeCall> is transparent).
 func encodeGovernanceProposeCall(inner []byte) []byte {

@@ -278,6 +278,16 @@ fn the_calls_are_the_ones_the_commands_encode() {
             .into(),
         ),
     ];
+    // What the command declares to execute a proposal has to cover the call it carries.
+    let bound = Weight::from_parts(2_000_000_000, 262_144);
+    let bound_adopt = Weight::from_parts(20_000_000_000, 262_144);
+    for (name, call) in &calls[..4] {
+        let covered = if *name == "adopt" { bound_adopt } else { bound };
+        assert!(
+            call.get_dispatch_info().call_weight.all_lte(covered),
+            "{name}"
+        );
+    }
     let mut got: Vec<(&str, Vec<u8>)> = calls
         .iter()
         .map(|(name, call)| (*name, call.encode()))
@@ -300,6 +310,8 @@ fn the_calls_are_the_ones_the_commands_encode() {
             "possession_message",
             Authorities::possession_message(&id(1), &[2; 32], &[3; 32]),
         ));
+        got.push(("execute_bound", bound.encode()));
+        got.push(("execute_bound_adopt", bound_adopt.encode()));
     });
     assert_eq!(got, committed);
 }

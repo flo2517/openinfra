@@ -72,6 +72,15 @@ func TestAuthorityCallsMatchTheRuntime(t *testing.T) {
 			t.Errorf("%s = %x\nwant %x", name, got, vectors[name])
 		}
 	}
+	// The execution of a proposal carries a bound that covers its call.
+	for name, vector := range map[string]string{
+		"adopt": "execute_bound_adopt", "admit": "execute_bound", "remove": "execute_bound", "set_operator": "execute_bound",
+	} {
+		execute := encodeGovernanceExecuteCall(3, executeWeightBound(vectors[name]))
+		if !bytes.Equal(execute[6:], vectors[vector]) {
+			t.Errorf("%s is executed with the bound %x, want %x", name, execute[6:], vectors[vector])
+		}
+	}
 }
 
 func TestAdoptNamesEveryPresentAuthorityOnce(t *testing.T) {
