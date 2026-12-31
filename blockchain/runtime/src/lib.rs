@@ -512,7 +512,12 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // pallet-scheduling and one in pallet-provider-slashing. An open slash appeal
     // has a deposit, in one new map and under one new hold reason. No call or
     // event changes and no migration.
-    spec_version: 48,
+    // 48 -> 49: pallet-authorities at index 28 (ADR-085), six new calls. It does
+    // nothing until governance adopts the present authorities. No migration.
+    // 49 -> 50: a deposit for each queue record and the call `remove`, call 3 of
+    // pallet-queue-registry (ADR-073 Amendment 4). No migration: a record from
+    // before holds none.
+    spec_version: 50,
     impl_version: 1,
     apis: RUNTIME_API_VERSIONS,
     // ADR-032: bumped 1 -> 2. transaction_version signals a change to the
@@ -685,7 +690,9 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
     // set_service_address.
     // 28 -> 29: network-validator's resolve_dispute takes the corrected score,
     // and pallet-lease's close_unstarted_lease (call 7).
-    transaction_version: 29,
+    // 29 -> 30: pallet-authorities' six calls (index 28).
+    // 30 -> 31: `queue_registry.remove` (index 24, call 3).
+    transaction_version: 31,
     system_version: 1,
 };
 
@@ -857,6 +864,7 @@ impl pallet_keys::IdentityRules for KeyRules {
             && !pallet_provider_registry::ProviderByKey::<Runtime>::contains_key(bytes)
             && !pallet_network_validator::Validators::<Runtime>::contains_key(new_key)
             && !pallet_governance::Members::<Runtime>::contains_key(new_key)
+            && !Authorities::is_operator(new_key)
     }
 
     fn rotate_statement_key(
@@ -1041,6 +1049,9 @@ mod runtime {
     pub type Epoch = pallet_epoch::Pallet<Runtime>;
     #[runtime::pallet_index(27)]
     pub type Keys = pallet_keys::Pallet<Runtime>;
+    // ADR-085: who runs each authority, and how its keys are replaced.
+    #[runtime::pallet_index(28)]
+    pub type Authorities = pallet_authorities::Pallet<Runtime>;
 }
 
 parameter_types! {
@@ -1375,6 +1386,61 @@ impl pallet_grandpa::Config for Runtime {
     type MaxSetIdSessionEntries = frame::traits::ConstU64<0>;
     type KeyOwnerProof = sp_core::Void;
     type EquivocationReportSystem = ();
+}
+
+parameter_types! {
+    /// ADR-085: how long an authority's operator waits between two replacements
+    /// of its keys: one hour.
+    pub const AuthorityReplaceDelay: u32 = 60 * MINUTES;
+}
+
+/// An operator signs for itself: the present key of another identity signs
+/// nothing but `act_as`, and a retired key signs nothing.
+pub struct AuthorityOperators;
+impl pallet_authorities::OperatorRules for AuthorityOperators {
+    fn may_operate(account: &interface::AccountId) -> bool {
+        !pallet_keys::IdentityOfKey::<Runtime>::contains_key(account)
+            && !pallet_keys::RetiredKeys::<Runtime>::contains_key(account)
+    }
+}
+
+/// Measured (`AuthoritiesBench`), with sixteen authorities.
+pub struct AuthoritiesWeightInfo;
+impl pallet_authorities::WeightInfo for AuthoritiesWeightInfo {
+    fn adopt() -> Weight {
+        measured(500_000_000, 180_000, 110, 75)
+    }
+
+    fn admit() -> Weight {
+        measured(250_000_000, 6_000, 12, 6)
+    }
+
+    fn remove() -> Weight {
+        measured(80_000_000, 6_000, 6, 7)
+    }
+
+    fn set_operator() -> Weight {
+        measured(80_000_000, 6_000, 8, 5)
+    }
+
+    fn replace_keys() -> Weight {
+        measured(250_000_000, 6_000, 12, 8)
+    }
+
+    fn report_double_vote() -> Weight {
+        measured(250_000_000, 6_000, 10, 9)
+    }
+
+    fn apply() -> Weight {
+        measured(150_000_000, 6_000, 14, 12)
+    }
+}
+
+impl pallet_authorities::Config for Runtime {
+    type AdminOrigin = pallet_governance::EnsureGovernance;
+    type Rules = AuthorityOperators;
+    type ReplaceDelay = AuthorityReplaceDelay;
+    type WeightInfo = AuthoritiesWeightInfo;
 }
 
 /// ADR-049 §7: the bounded emergency set, the only calls the sudo key may
@@ -2972,26 +3038,36 @@ parameter_types! {
     /// ADR-073 R-Q4: queues one account may ever register, retired ones
     /// included. The ADR leaves the number to review.
     pub const MaxQueuesPerOwner: u32 = 64;
+    /// ADR-073 Amendment 4: held for each queue record until its owner removes
+    /// it, the floor the other ADR-046 §3 deposits start from.
+    pub const QueueDeposit: u64 = 10;
 }
 
 /// Measured (`QueueRegistryBench`).
 pub struct QueueRegistryWeightInfo;
 impl pallet_queue_registry::WeightInfo for QueueRegistryWeightInfo {
     fn register() -> Weight {
-        measured(35_000_000, 183, 6, 4)
+        measured(120_000_000, 4_000, 9, 7)
     }
 
     fn update_commitment() -> Weight {
-        measured(27_700_000, 300, 5, 3)
+        measured(27_700_000, 3_800, 5, 3)
     }
 
     fn retire() -> Weight {
-        measured(27_600_000, 300, 5, 3)
+        measured(27_600_000, 3_800, 5, 3)
+    }
+
+    fn remove() -> Weight {
+        measured(110_000_000, 4_100, 9, 7)
     }
 }
 
 impl pallet_queue_registry::Config for Runtime {
     type MaxQueuesPerOwner = MaxQueuesPerOwner;
+    type Currency = Balances;
+    type RuntimeHoldReason = RuntimeHoldReason;
+    type QueueDeposit = QueueDeposit;
     type WeightInfo = QueueRegistryWeightInfo;
 }
 
@@ -3277,6 +3353,10 @@ impl pallet_provider_slashing::ProviderStakeSlasher<interface::AccountId, u64>
     fn slash(provider: &interface::AccountId, amount: u64) -> (u64, bool) {
         pallet_provider_registry::Pallet::<Runtime>::slash_bond(provider, amount)
     }
+    fn has_bond(provider: &interface::AccountId) -> bool {
+        pallet_provider_registry::ProviderBonds::<Runtime>::get(provider)
+            .is_some_and(|bond| bond.stake > 0)
+    }
 }
 
 /// Measured (`SlashingBench`): a slash that suspends the provider and takes it
@@ -3284,7 +3364,7 @@ impl pallet_provider_slashing::ProviderStakeSlasher<interface::AccountId, u64>
 pub struct ProviderSlashingWeightInfo;
 impl pallet_provider_slashing::WeightInfo for ProviderSlashingWeightInfo {
     fn record_breach() -> Weight {
-        measured(86_820_000, 9_078, 10, 3)
+        measured(95_000_000, 9_500, 11, 3)
     }
 
     fn appeal_slash() -> Weight {
@@ -3436,6 +3516,7 @@ mod benches {
         [pallet_mesh, MeshBench::<Runtime>]
         [pallet_gateway, GatewayBench::<Runtime>]
         [pallet_epoch, EpochBench::<Runtime>]
+        [pallet_authorities, AuthoritiesBench::<Runtime>]
         [pallet_queue_registry, QueueRegistryBench::<Runtime>]
         // ADR-074: pallet-storage's two extrinsics.
         [pallet_storage, StorageBench::<Runtime>]
@@ -3479,31 +3560,64 @@ impl_runtime_apis! {
         fn current_set_id() -> sp_consensus_grandpa::SetId {
             Grandpa::current_set_id()
         }
+        /// The node calls this when it has seen a key vote twice. No call of this
+        /// runtime runs unsigned: the proof goes to the node's log, from where
+        /// anyone can send it (`networkvalidator report-double-vote`).
         fn submit_report_equivocation_unsigned_extrinsic(
-            _equivocation_proof: sp_consensus_grandpa::EquivocationProof<
+            equivocation_proof: sp_consensus_grandpa::EquivocationProof<
                 <Block as frame::traits::Block>::Hash,
                 frame::deps::sp_runtime::traits::NumberFor<Block>,
             >,
             _key_owner_proof: sp_consensus_grandpa::OpaqueKeyOwnershipProof,
-        ) -> Option<()> { None }
+        ) -> Option<()> {
+            log::error!(
+                "double finality vote, proof to report: {:?}",
+                frame::deps::sp_core::hexdisplay::HexDisplay::from(&codec::Encode::encode(&equivocation_proof)),
+            );
+            Some(())
+        }
+        /// Empty: the proof is checked against the lists the chain keeps. The node
+        /// drops what it saw if this answers nothing.
         fn generate_key_ownership_proof(
             _set_id: sp_consensus_grandpa::SetId,
             _authority_id: sp_consensus_grandpa::AuthorityId,
-        ) -> Option<sp_consensus_grandpa::OpaqueKeyOwnershipProof> { None }
+        ) -> Option<sp_consensus_grandpa::OpaqueKeyOwnershipProof> {
+            Some(sp_consensus_grandpa::OpaqueKeyOwnershipProof::new(Vec::new()))
+        }
     }
     impl apis::SessionKeys<Block> for Runtime {
+        /// Makes the two keys of an authority in the node's own keystore, with the
+        /// proofs `pallet-authorities` asks for (ADR-085): the Aura key's, then the
+        /// GRANDPA key's. `owner` is the operator's 32 bytes; without them there
+        /// is no proof. Called by `author_rotateKeysWithOwner`, never from a block.
         fn generate_session_keys(
-            _owner: Vec<u8>,
-            _seed: Option<Vec<u8>>,
+            owner: Vec<u8>,
+            seed: Option<Vec<u8>>,
         ) -> apis::OpaqueGeneratedSessionKeys {
+            use sp_core::{crypto::key_types, Encode};
+            let aura = sp_io::crypto::sr25519_generate(key_types::AURA, seed.clone());
+            let grandpa = sp_io::crypto::ed25519_generate(key_types::GRANDPA, seed);
+            let proof = <[u8; 32]>::try_from(owner).ok().and_then(|operator| {
+                let message =
+                    Authorities::possession_message(&operator.into(), &aura.0, &grandpa.0);
+                Some((
+                    sp_io::crypto::sr25519_sign(key_types::AURA, &aura, &message)?,
+                    sp_io::crypto::ed25519_sign(key_types::GRANDPA, &grandpa, &message)?,
+                ))
+            });
             apis::OpaqueGeneratedSessionKeys {
-                keys: Default::default(),
-                proof: Default::default(),
+                keys: (aura, grandpa).encode(),
+                proof: proof.map(|proof| proof.encode()).unwrap_or_default(),
             }
         }
 
-        fn decode_session_keys(_encoded: Vec<u8>) -> Option<Vec<(Vec<u8>, apis::KeyTypeId)>> {
-            None
+        fn decode_session_keys(encoded: Vec<u8>) -> Option<Vec<(Vec<u8>, apis::KeyTypeId)>> {
+            use sp_core::crypto::key_types;
+            let (aura, grandpa) = encoded.split_at_checked(32).filter(|(_, rest)| rest.len() == 32)?;
+            Some(vec![
+                (aura.to_vec(), key_types::AURA),
+                (grandpa.to_vec(), key_types::GRANDPA),
+            ])
         }
     }
     impl apis::AccountNonceApi<Block, interface::AccountId, interface::Nonce> for Runtime {
@@ -3530,6 +3644,7 @@ impl_runtime_apis! {
         ) {
             use frame_benchmarking::BenchmarkList;
             use pallet_scheduling_benchmarks::{
+                authorities::AuthoritiesBench,
                 availability::AvailabilityBench,
                 escrow::EscrowBench,
                 keys::KeysBench,
@@ -3559,6 +3674,7 @@ impl_runtime_apis! {
         ) -> Result<Vec<frame_benchmarking::BenchmarkBatch>, alloc::string::String> {
             use frame_benchmarking::BenchmarkBatch;
             use pallet_scheduling_benchmarks::{
+                authorities::AuthoritiesBench,
                 availability::AvailabilityBench,
                 escrow::EscrowBench,
                 keys::KeysBench,
@@ -5676,6 +5792,10 @@ mod tests {
             }
             .into(),
             pallet_queue_registry::Call::retire {
+                queue_id_hash: hash,
+            }
+            .into(),
+            pallet_queue_registry::Call::remove {
                 queue_id_hash: hash,
             }
             .into(),
@@ -8779,6 +8899,7 @@ mod tests {
                 pallet_escrow::FeeGovernanceOrigin => GOVERNANCE,
                 pallet_provider_slashing::SlashAppealOrigin => GOVERNANCE,
                 pallet_gateway::UpdateOrigin => GOVERNANCE,
+                pallet_authorities::AdminOrigin => GOVERNANCE,
                 pallet_escrow::PauseOrigin => EMERGENCY,
             }
         });
@@ -9566,6 +9687,61 @@ mod tests {
         });
     }
 
+    /// The deposit of a queue stays on the account that registered it, and that account gets it back when its present
+    /// key removes the queue.
+    #[test]
+    fn a_customer_that_changed_its_key_gets_the_deposit_of_a_queue_back() {
+        use frame_support::{assert_ok, traits::fungible::InspectHold};
+        let (first, identity) = key_pair(0x61);
+        let (second, second_key) = key_pair(0x62);
+        rotation_ext(&[&identity]).execute_with(|| {
+            let queue = |call| RuntimeCall::QueueRegistry(call);
+            let id = [7_u8; 32];
+            let held = |who: &interface::AccountId| {
+                Balances::balance_on_hold(
+                    &RuntimeHoldReason::QueueRegistry(
+                        pallet_queue_registry::HoldReason::QueueRecord,
+                    ),
+                    who,
+                )
+            };
+            assert_ok!(QueueRegistry::register(
+                RuntimeOrigin::signed(identity.clone()),
+                id,
+                [1; 32]
+            ));
+            assert_eq!(held(&identity), QueueDeposit::get());
+            assert_ok!(
+                apply_signed(&first, rotate_call(&identity, &second, &second_key)).expect("valid")
+            );
+
+            let retire = queue(pallet_queue_registry::Call::retire { queue_id_hash: id });
+            let remove = queue(pallet_queue_registry::Call::remove { queue_id_hash: id });
+            // The key it left signs nothing any more, and gets nothing.
+            assert_eq!(
+                apply_signed(&first, remove.clone()),
+                Err(custom(pallet_keys::ROTATED_IDENTITY))
+            );
+            assert_ok!(pallet_keys::Pallet::<Runtime>::act_as(
+                RuntimeOrigin::signed(second_key.clone()),
+                identity.clone(),
+                alloc::boxed::Box::new(retire),
+            ));
+            let free = Balances::free_balance(&identity);
+            assert_ok!(apply_signed(&second, act_as_call(&identity, remove)).expect("valid"));
+
+            assert_eq!(held(&identity), 0);
+            assert_eq!(
+                Balances::free_balance(&identity),
+                free + QueueDeposit::get()
+            );
+            assert_eq!(held(&second_key), 0);
+            assert!(!pallet_queue_registry::Queues::<Runtime>::contains_key(
+                &identity, id
+            ));
+        });
+    }
+
     #[test]
     fn a_provider_that_registers_after_rotating_declares_its_present_key() {
         use frame_support::{assert_err, assert_ok};
@@ -9708,9 +9884,14 @@ mod tests {
                 "Epoch",
                 "Gateway",
                 "Keys",
+                "Authorities",
             ]
         );
         let sources = [
+            (
+                "authorities",
+                include_str!("../../pallets/authorities/src/lib.rs"),
+            ),
             (
                 "availability",
                 include_str!("../../pallets/availability/src/lib.rs"),
@@ -9761,7 +9942,12 @@ mod tests {
                 assert!(!source.contains(marker), "{name} has {marker}");
             }
             let verifies = source.contains("_verify(") || source.contains(".verify(");
-            assert_eq!(verifies, name == "escrow" || name == "keys", "{name}");
+            // `authorities` checks the keys of a node, which are no accounts.
+            assert_eq!(
+                verifies,
+                ["escrow", "keys", "authorities"].contains(&name),
+                "{name}"
+            );
         }
     }
 
@@ -9855,7 +10041,7 @@ mod tests {
     #[test]
     fn queue_registry_call_indexes_match_the_pallet_constants() {
         use pallet_queue_registry::{
-            CALL_REGISTER, CALL_RETIRE, CALL_UPDATE_COMMITMENT, RUNTIME_PALLET_INDEX,
+            CALL_REGISTER, CALL_REMOVE, CALL_RETIRE, CALL_UPDATE_COMMITMENT, RUNTIME_PALLET_INDEX,
         };
 
         for (call, index) in [
@@ -9879,12 +10065,19 @@ mod tests {
                 },
                 CALL_RETIRE,
             ),
+            (
+                pallet_queue_registry::Call::remove {
+                    queue_id_hash: [1; 32],
+                },
+                CALL_REMOVE,
+            ),
         ] {
             let encoded = RuntimeCall::QueueRegistry(call).encode();
             assert_eq!(&encoded[..2], &[RUNTIME_PALLET_INDEX, index]);
         }
     }
 
+    mod authorities;
     mod duties;
     mod fees;
     mod review_fixes;

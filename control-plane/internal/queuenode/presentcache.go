@@ -26,38 +26,100 @@ type presentEntry struct {
 	ok    bool
 }
 
-// presentCache holds the cached present keys of the replica set's members. The mutex is held across
-// a read, so there is one read in flight at a time.
-type presentCache struct {
-	mu      sync.Mutex
-	entries map[[32]byte]presentEntry
+// presentReadTimeout bounds one chain read. The read runs on its own clock, not on any caller's, so a caller that
+// leaves does not cancel it for the others waiting on it.
+const presentReadTimeout = 5 * time.Second
+
+// presentRead is one chain read in flight for a provider. Its result is stored in the cache, and every waiter takes
+// it from done.
+type presentRead struct {
+	done chan struct{}
+	key  [32]byte
+	err  error
 }
 
-// get returns the present key of provider, a member of the replica set. A chain read is attempted
-// at most once every presentRefreshEvery, and a failed attempt counts like a successful one for that
-// window (QG105): while the chain does not answer, requests use the last key if it is no older than
-// presentMaxAge, and are refused otherwise. The caller checks membership before calling.
+// presentCache holds the cached present keys of the replica set's members. The mutex guards the maps only; it is
+// never held across a chain read, so one provider's read that hangs does not hold up another provider's, nor a
+// caller that could use a key already in hand.
+type presentCache struct {
+	mu       sync.Mutex
+	entries  map[[32]byte]presentEntry
+	inflight map[[32]byte]*presentRead
+}
+
+// get returns the present key of provider, a member of the replica set. A chain read starts at most once every
+// presentRefreshEvery per provider, and a failed attempt counts like a successful one for that window (QG105).
+// A key is used while its last successful read started no more than presentMaxAge ago: a key that is fresh is
+// returned at once, and a read that is due starts in the background. Without a fresh key, the caller joins the read
+// in flight, or starts one if one is due, and waits for it or for its own ctx. A failed attempt in the last window,
+// with no fresh key, is refused at once. The caller checks membership before calling.
 func (c *presentCache) get(ctx context.Context, now time.Time, provider [32]byte,
 	read func(context.Context, [32]byte) ([32]byte, error)) ([32]byte, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.entries == nil {
 		c.entries = map[[32]byte]presentEntry{}
+		c.inflight = map[[32]byte]*presentRead{}
 	}
 	e, have := c.entries[provider]
-	if !have || now.Sub(e.tried) >= presentRefreshEvery {
-		e.tried = now
-		key, err := read(ctx, provider)
-		if err == nil {
-			e.key, e.at, e.ok = key, now, true
+	fresh := e.ok && now.Sub(e.at) <= presentMaxAge
+	due := !have || now.Sub(e.tried) >= presentRefreshEvery
+	running := c.inflight[provider]
+	switch {
+	case fresh && !due:
+		key := e.key
+		c.mu.Unlock()
+		return key, nil
+	case fresh && due:
+		if running == nil {
+			c.startLocked(now, provider, read)
 		}
-		c.entries[provider] = e
-		if err != nil && !e.ok {
+		key := e.key
+		c.mu.Unlock()
+		return key, nil
+	}
+	// No fresh key.
+	if running == nil {
+		if !due {
+			c.mu.Unlock()
+			return [32]byte{}, status.Error(codes.Unavailable, "the provider's present key cannot be read, and no key is fresh enough; refusing")
+		}
+		running = c.startLocked(now, provider, read)
+	}
+	c.mu.Unlock()
+	select {
+	case <-running.done:
+		if running.err != nil {
 			return [32]byte{}, status.Error(codes.Unavailable, "the provider's present key cannot be read; refusing")
 		}
+		return running.key, nil
+	case <-ctx.Done():
+		return [32]byte{}, status.FromContextError(ctx.Err()).Err()
 	}
-	if e.ok && now.Sub(e.at) <= presentMaxAge {
-		return e.key, nil
-	}
-	return [32]byte{}, status.Error(codes.Unavailable, "the provider's present key cannot be read, and no key is fresh enough; refusing")
+}
+
+// startLocked starts one read of provider and records the attempt at now. Its result is dated from now, so a key
+// read here is never fresher than its read. The caller holds c.mu.
+func (c *presentCache) startLocked(now time.Time, provider [32]byte,
+	read func(context.Context, [32]byte) ([32]byte, error)) *presentRead {
+	r := &presentRead{done: make(chan struct{})}
+	c.inflight[provider] = r
+	e := c.entries[provider]
+	e.tried = now
+	c.entries[provider] = e
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), presentReadTimeout)
+		defer cancel()
+		key, err := read(ctx, provider)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		r.key, r.err = key, err
+		if err == nil {
+			stored := c.entries[provider]
+			stored.key, stored.at, stored.ok = key, now, true
+			c.entries[provider] = stored
+		}
+		delete(c.inflight, provider)
+		close(r.done)
+	}()
+	return r
 }

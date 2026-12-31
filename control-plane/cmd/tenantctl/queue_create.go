@@ -65,6 +65,15 @@ func runQueueCreate(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if _, err := resolveSigningGenesis(ctx, client, *walletPath, *genesisOpts, os.Stderr); err != nil {
+		return err
+	}
+	// After a change of key the wallet acts for its account, which owns the queue (ADR-045 Amendment 12).
+	if err := client.ActForItsAccount(ctx); err != nil {
+		return err
+	}
 	owner := client.Account()
 	if policyOwner != owner {
 		return errors.New("--policy-file names an owner other than this wallet's account")
@@ -74,9 +83,7 @@ func runQueueCreate(args []string, out io.Writer) error {
 	idHash := tenantclient.QueueIDHash(owner, queueID)
 	commitment := tenantclient.QueueCommitment(queueID, owner, replicaSet, policy)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	if _, err := resolveSigningGenesis(ctx, client, *walletPath, *genesisOpts, os.Stderr); err != nil {
+	if err := showQueueDeposit(ctx, client, out); err != nil {
 		return err
 	}
 	extrinsic, err := client.RegisterQueue(ctx, idHash, commitment)

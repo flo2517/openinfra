@@ -163,7 +163,7 @@ func runDatabaseRemoveRecord(args []string, stdout, stderr io.Writer) error {
 	}
 	resource := tenantdbkeys.DatabaseResourceID(genesis, groupID)
 	// The mark comes first: a crash after the removal must never let the directory be used again.
-	if err := os.WriteFile(filepath.Join(dir, removedMarkFile), []byte("record of lease "+strconv.FormatUint(leaseID, 10)+" removed\n"), 0o600); err != nil {
+	if err := writeFileDurable(filepath.Join(dir, removedMarkFile), []byte("record of lease "+strconv.FormatUint(leaseID, 10)+" removed\n")); err != nil {
 		return fmt.Errorf("write the removal mark: %w", err)
 	}
 	_, held, err := tenantclient.ReadEpochRecord(ctx, tenantclient.EpochChain(client), client.Account(), resource)
@@ -217,7 +217,7 @@ const databaseLeaseFormat = "lease=%d\nspec=%x\n"
 // writeDatabaseLease records the lease id and spec hash of a database order in its directory.
 func writeDatabaseLease(dir string, leaseID uint64, specHash [32]byte) error {
 	body := fmt.Sprintf(databaseLeaseFormat, leaseID, specHash)
-	return os.WriteFile(filepath.Join(dir, databaseLeaseFile), []byte(body), 0o600)
+	return writeFileDurable(filepath.Join(dir, databaseLeaseFile), []byte(body))
 }
 
 // readDatabaseLease reads what writeDatabaseLease wrote.

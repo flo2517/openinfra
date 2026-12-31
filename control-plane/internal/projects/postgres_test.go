@@ -375,6 +375,10 @@ func TestCommittedUsageSumsOnlyOpenStateWorkloads(t *testing.T) {
 	insertWorkload(t, ctx, pool, project.ProjectID, "RUNNING", 1000, 512, 5)
 	insertWorkload(t, ctx, pool, project.ProjectID, "DEPLOYING", 500, 256, 2)
 	insertWorkload(t, ctx, pool, project.ProjectID, "FAILED", 9999, 9999, 9999)
+	// A FAILED workload holds quota only while its lease is open: release it here.
+	if _, err := pool.Exec(ctx, `UPDATE workloads SET lease_released_at = now() WHERE project_id = $1 AND state = 'FAILED'`, project.ProjectID); err != nil {
+		t.Fatal(err)
+	}
 
 	usage, err := repository.CommittedUsage(ctx, project.ProjectID)
 	if err != nil {

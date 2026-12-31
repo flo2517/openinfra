@@ -1,5 +1,5 @@
-import { u8aConcat, stringToU8a } from '@polkadot/util';
-import { K, find, send, state, log, until, height } from './lib.mjs';
+import { u8aConcat, u8aToHex, stringToU8a } from '@polkadot/util';
+import { K, PORT, find, send, state, log, until, height } from './lib.mjs';
 import {
   be,
   lp,
@@ -466,6 +466,84 @@ export const life = {
       const fee = find(res, 'transactionPayment', 'TransactionFeePaid').data.actualFee.toNumber();
       log(`  a lease costs ${fee}`);
       await act(api, 't1', api.tx.lease.closeUnstartedLease(79));
+    });
+  },
+  // The four validators must run a node of this version (run.sh swap) before the upgrade.
+  async 49(api) {
+    const node = async (index, method, params = []) => {
+      const answer = await fetch(`http://127.0.0.1:${PORT + index}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      }).then((r) => r.json());
+      if (answer.error) throw new Error(`${method} on node ${index}: ${answer.error.message}`);
+      return answer.result;
+    };
+    const listOnNode = async (index) => (await node(index, 'grandpa_roundState')).setId;
+    const listOnChain = async () => (await api.query.grandpa.currentSetId()).toNumber();
+    await step('49: the proposal of the version before goes', () =>
+      send(api, K.any, api.tx.governance.expire(state.get().left[48] ?? state.get().left[38])),
+    );
+    await step('49: no penalty is opened without a bond', () =>
+      send(api, K.any, api.tx.providerSlashing.recordBreach(K.t1.address, DIM, 0), {
+        expect: 'providerSlashing.NoBond',
+      }),
+    );
+    await step('49: governance names the operators of the authorities', async () => {
+      const [aura, grandpa] = [await api.query.aura.authorities(), await api.query.grandpa.authorities()];
+      const number = await listOnNode(0);
+      equal('the number of the first list', number, 0);
+      const places = ['g1', 'g2', 'g3', 'g4'].map((g, i) => [K[g].address, aura[i].toHex(), grandpa[i][0].toHex()]);
+      await execute(api, await govern(api, 'the operators', api.tx.authorities.adopt(places, number)));
+      equal('places', (await api.query.authorities.places()).length, 4);
+    });
+    await step('49: an operator replaces its keys, and every node follows', async () => {
+      const made = await node(1, 'author_rotateKeysWithOwner', [u8aToHex(K.g2.publicKey)]);
+      const cut = (hex, size) => [`0x${hex.slice(2, 2 + size * 2)}`, `0x${hex.slice(2 + size * 2)}`];
+      const [keys, proofs] = [cut(made.keys, 32), cut(made.proof, 64)];
+      await send(api, K.g2, api.tx.authorities.replaceKeys(...keys, ...proofs));
+      for (const i of [0, 1, 2, 3]) await until(`list 1 on node ${i}`, async () => (await listOnNode(i)) === 1);
+      equal('the number on chain', await listOnChain(), 1);
+      equal('the new voter', (await api.query.grandpa.authorities())[1][0].toHex(), keys[1]);
+      const target = (await height(api)) + 5;
+      const finalized = async () => {
+        const head = await api.rpc.chain.getFinalizedHead();
+        return (await api.rpc.chain.getHeader(head)).number.toNumber();
+      };
+      await until('five blocks finalized with the new list', async () => (await finalized()) >= target);
+    });
+  },
+  async 50(api) {
+    const deposits = async () => (await api.query.queueRegistry.queueDeposits.entries()).length;
+    const queues = api.tx.queueRegistry;
+    const free = async () => (await api.query.system.account(K.t1.address)).data.free.toBigInt();
+    const record = async (name) => api.query.queueRegistry.queues(K.t1.address, h(name));
+    await step('50: a new queue holds 10 units', async () => {
+      const before = await deposits();
+      await send(api, K.t1, queues.register(h('queue 50'), h('c50')));
+      equal('deposits', await deposits(), before + 1);
+      equal('deposit', Number(api.consts.queueRegistry.queueDeposit), 10);
+    });
+    await step('50: only a retired queue is removed, and its 10 units come back', async () => {
+      await send(api, K.t1, queues.remove(h('queue 50')), { expect: 'queueRegistry.NotRetired' });
+      await send(api, K.t1, queues.retire(h('queue 50')));
+      const before = await free();
+      await send(api, K.t1, queues.remove(h('queue 50')));
+      equal('deposits', await deposits(), 0);
+      equal('the record', (await record('queue 50')).isNone, true);
+      if ((await free()) > before + 10n) throw new Error('more than the deposit came back');
+    });
+    await step('50: a queue from before the deposits is removed, and returns nothing', async () => {
+      if (!(await record('queue')).unwrap().retired.isTrue) await send(api, K.t1, queues.retire(h('queue')));
+      const before = await free();
+      await send(api, K.t1, queues.remove(h('queue')));
+      equal('the record', (await record('queue')).isNone, true);
+      if ((await free()) > before) throw new Error('units came back for a queue that held none');
+    });
+    await step('50: a name that comes back starts above every removed version', async () => {
+      const highest = (await api.query.queueRegistry.highestRemovedVersion()).toNumber();
+      await send(api, K.t1, queues.register(h('queue'), h('c51')));
+      equal('version', (await record('queue')).unwrap().version.toNumber(), highest + 1);
     });
   },
 };

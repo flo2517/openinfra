@@ -113,6 +113,9 @@ func pairHasV1(st ingressState, gatewayHex string, head uint64) bool {
 
 // postOwnPair sends a pair to the gateway's intake (POST /v2/pair).
 func postOwnPair(base string, body []byte) (int, string, error) {
+	if err := checkHTTPSOrLoopback(strings.TrimRight(base, "/")); err != nil {
+		return 0, "", errors.New("the intake must be https, or loopback http for tests")
+	}
 	url := strings.TrimRight(base, "/") + "/v2/pair"
 	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Post(url, "application/octet-stream", bytes.NewReader(body))

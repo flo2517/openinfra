@@ -350,6 +350,10 @@ impl ContainerEngine for FakeEngine {
     async fn bandwidth(&self, _id: &str) -> Result<WorkloadBandwidth, ExecutorError> {
         Err(ExecutorError::Engine("not used".into()))
     }
+    async fn rate_limit_applied(&self, _id: &str, _mbps: i32) -> Result<bool, ExecutorError> {
+        Ok(true)
+    }
+
     async fn rate_limit(&self, _id: &str, _mbps: i32) -> Result<(), ExecutorError> {
         Ok(())
     }
@@ -5926,20 +5930,20 @@ async fn place_real(
 
 /// The tenant's three files, real ones: a self-signed Ed25519 certificate and its key (PKCS#8 v1), and the
 /// SCRAM verifier of the password. A real server reads them, so the real-path test uses these.
+///
+/// The certificate and key are the server identity the test blocks pin (`server_identity()`): the placement
+/// checks the certificate against the block's `server_key` (#1735), so a fresh certificate here would be refused.
 fn real_tenant_files(password: &str) -> Vec<SecretFile> {
-    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("key");
-    let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("params");
-    params.is_ca = rcgen::IsCa::NoCa;
-    let cert = params.self_signed(&key).expect("cert");
+    let (cert_pem, key_pem, _) = server_identity();
     let verifier = crate::rotate::scram_verifier(password, &[7u8; 16], 4096).expect("verifier");
     vec![
         SecretFile {
             name: crate::SERVER_CERT_NAME.to_string(),
-            value: cert.pem().into_bytes(),
+            value: cert_pem.clone(),
         },
         SecretFile {
             name: crate::SERVER_KEY_NAME.to_string(),
-            value: crate::ca::pkcs8_v1_pem(&key).expect("key pem").into_bytes(),
+            value: key_pem.clone(),
         },
         SecretFile {
             name: crate::SCRAM_VERIFIER_NAME.to_string(),
@@ -8199,6 +8203,10 @@ mod stop_matrix_tests {
         async fn bandwidth(&self, _: &str) -> Result<WorkloadBandwidth, ExecutorError> {
             Err(err("no"))
         }
+        async fn rate_limit_applied(&self, _: &str, _: i32) -> Result<bool, ExecutorError> {
+            Ok(true)
+        }
+
         async fn rate_limit(&self, _: &str, _: i32) -> Result<(), ExecutorError> {
             Ok(())
         }

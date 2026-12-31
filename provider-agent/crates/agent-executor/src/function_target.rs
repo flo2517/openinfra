@@ -191,24 +191,33 @@ impl InvocationTarget for DockerFunctionTarget {
             ..Default::default()
         };
         // ADR-079: the same checks as a workload, at create and at start.
-        let engine = BollardEngine::over(self.docker.clone());
-        let id = engine
-            .create_checked(
-                CreateContainerOptions {
-                    name: name.clone(),
-                    platform: None,
-                },
-                config,
-                Writes::Nothing,
-            )
+        // The creation runs in a task of its own, and its result IS the guard: if this call is
+        // cancelled or times out while the engine is still creating, nobody waits for the result,
+        // and the guard that comes out of the task removes whatever the engine made.
+        let docker = self.docker.clone();
+        let task_name = name.clone();
+        let create = tokio::spawn(async move {
+            let engine = BollardEngine::over(docker.clone());
+            let id = engine
+                .create_checked(
+                    CreateContainerOptions {
+                        name: task_name,
+                        platform: None,
+                    },
+                    config,
+                    Writes::Nothing,
+                )
+                .await
+                .map_err(|e| format!("create: {e}"))?
+                .map_err(|e| format!("create: {e}"))?;
+            Ok::<Cleanup, String>(Cleanup { docker, id })
+        });
+        let cleanup = create
             .await
-            .map_err(|e| format!("create: {e}"))?
-            .map_err(|e| format!("create: {e}"))?;
+            .map_err(|error| format!("create: the creation ended abnormally: {error}"))??;
         // From here the guard removes the container however this ends.
-        let _cleanup = Cleanup {
-            docker: self.docker.clone(),
-            id: id.clone(),
-        };
+        let id = cleanup.id.clone();
+        let engine = BollardEngine::over(self.docker.clone());
         engine
             .start(&id, agent_core::gate::StartMounts::NoVolumes)
             .await

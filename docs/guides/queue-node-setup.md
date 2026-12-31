@@ -37,6 +37,13 @@ the chain moves to the next version, and each provider must restart its node wit
   `tenantctl queue ack --skip-unopened --sequence N --entry-hash H` (the command and hash are printed by the receive), and
   that message is then a dead letter for that reader only.
 
+## End a queue (the owner)
+The chain holds 10 units on the owner's account for each queue, from runtime version 50 on. `tenantctl queue create` says so before it signs.
+
+- `tenantctl queue retire --wallet <file> --chain <url> --queue-id-hex <id>` ends the queue for good. Read what is left in it first.
+- `tenantctl queue remove` with the same options then deletes its record, and the 10 units come back. After a key change, the new key's
+  wallet signs it and the units come back to the same account. A queue created before that version returns nothing.
+
 ## Gather the nodes (the owner)
 A queue is stored on five nodes (R = 5, W = 3), run by at least three independent operators (ADR-060 section 4).
 The commands do not check who runs a node: the owner does.

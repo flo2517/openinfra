@@ -215,7 +215,8 @@ func startTestAgentHarness(t *testing.T, fake *fakeAgentServer) *testAgentHarnes
 	go func() { _ = grpcServer.Serve(listener) }()
 
 	publicKey := fake.privateKey.Public().(ed25519.PublicKey)
-	providerID := "test-provider-id"
+	// The provider id is the hash of the agent key, as the no-account path requires (see endpointFor).
+	providerID := providerIDOfKey(publicKey)
 	agentEndpoint := "https://" + listener.Addr().String()
 	if fake.advertiseUnreachableEndpoint {
 		// Reserved, nothing listens here -- a full network partition: the
@@ -375,11 +376,13 @@ func TestChallengeFailsOnTamperedResult(t *testing.T) {
 func TestChallengeReportsFailureForUnreachableAgent(t *testing.T) {
 	// A dashboard that resolves to a closed port -- the Agent is
 	// unreachable, which must score 0 with a reason, not return an error
-	// from Challenge itself (see the doc comment on Challenge).
+	// from Challenge itself (see the doc comment on Challenge). The dashboard
+	// names the provider's key, and the provider id is that key's hash.
+	unreachableKey := freshEd25519Key(t)
 	dashboard := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]string{
 			"agent_endpoint": "https://127.0.0.1:1", // reserved, nothing listens here
-			"public_key":     hex.EncodeToString(make([]byte, 32)),
+			"public_key":     hex.EncodeToString(unreachableKey),
 		})
 	}))
 	defer dashboard.Close()
@@ -395,7 +398,7 @@ func TestChallengeReportsFailureForUnreachableAgent(t *testing.T) {
 		DialTimeout:           1 * time.Second,
 		ChallengeTimeout:      1 * time.Second,
 	})
-	result, err := client.Challenge(context.Background(), "irrelevant", blockchainbridge.DimensionReliability)
+	result, err := client.Challenge(context.Background(), providerIDOfKey(unreachableKey), blockchainbridge.DimensionReliability)
 	if err != nil {
 		t.Fatalf("Challenge: %v", err)
 	}

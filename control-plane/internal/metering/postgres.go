@@ -82,7 +82,7 @@ func (r *PostgresRepository) ProviderCompositeKey(ctx context.Context, providerI
 func (r *PostgresRepository) lifecycleEntries(ctx context.Context, workloadID string) ([]lifecycleEntry, error) {
 	rows, err := r.pool.Query(ctx, `SELECT event_type, recorded_at FROM event_log
 		WHERE subject_type = $1 AND subject_id = $2 AND signer_public_key = ANY($3)
-		  AND event_type IN ('DEPLOYING', 'RUNNING', 'STOPPED', 'FAILED')
+		  AND event_type IN ('SCHEDULING', 'DEPLOYING', 'RUNNING', 'STOPPED', 'FAILED')
 		ORDER BY sequence`, string(eventlog.SubjectWorkloadLifecycle), []byte(workloadID), r.lifecycleSigners)
 	if err != nil {
 		return nil, err

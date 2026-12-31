@@ -63,6 +63,9 @@ pub enum PartialOutcome {
     BelowMinimum {
         charge: u64,
     },
+    /// The units left are kept to close and collect the open orders, whose
+    /// closing statement charges the same usage (ADR-044 Amendment 11).
+    KeptForClosing,
     Sent {
         charge: u64,
     },
@@ -212,6 +215,14 @@ impl PartialSettler {
         let Some(settled) = read_metering_floor(verifier, &self.account, lease_id).await? else {
             return Ok(PartialOutcome::NotOpen);
         };
+        if self.local_state.fee_status()?.is_some_and(|fees| {
+            fees.free
+                < fees
+                    .reserved
+                    .saturating_add(agent_core::fees::STATEMENT_FEE)
+        }) {
+            return Ok(PartialOutcome::KeptForClosing);
+        }
         let lease = lease_id.to_string();
         self.local_state
             .raise_metering_floor(workload_id, &lease, settled)?;
@@ -529,6 +540,25 @@ mod tests {
             PartialOutcome::BelowMinimum { charge: 8 }
         );
         assert_eq!(setup.chain.submission_count(), 0);
+    }
+
+    /// ADR-044 Amendment 11: the units that close and collect the open orders
+    /// are not spent on a partial statement.
+    #[tokio::test]
+    async fn a_statement_leaves_the_fees_of_the_closing() {
+        use agent_core::fees::{OPEN_ORDER_FEES, STATEMENT_FEE};
+        let setup = setup(90);
+        let owed = std::collections::BTreeMap::from([(7, OPEN_ORDER_FEES)]);
+        let state = &setup.settler.local_state;
+        state
+            .record_fees(OPEN_ORDER_FEES + STATEMENT_FEE - 1, owed.clone())
+            .unwrap();
+        assert_eq!(settle(&setup).await, PartialOutcome::KeptForClosing);
+        assert_eq!(setup.chain.submission_count(), 0);
+        state
+            .record_fees(OPEN_ORDER_FEES + STATEMENT_FEE, owed)
+            .unwrap();
+        assert_eq!(settle(&setup).await, PartialOutcome::Sent { charge: 180 });
     }
 
     #[tokio::test]

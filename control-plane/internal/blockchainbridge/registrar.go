@@ -529,8 +529,11 @@ const (
 	// spec_version 45 -> 46: a ruling that upholds a dispute sets the provider's score (ADR-018 Amendment 3).
 	// spec_version 46 -> 47: what a signed call costs (ADR-046 Amendment 3).
 	// 47 -> 48: rules corrected after a review; no call changes (MIGRATION.md, "Spec 48").
-	supportedSpecVersion        = 48
-	supportedTransactionVersion = 29
+	// 48 -> 49, transaction_version 29 -> 30: pallet-authorities (ADR-085); the bridge signs none of its calls.
+	// 49 -> 50, transaction_version 30 -> 31: a deposit for each queue record and queue_registry.remove (ADR-073
+	// Amendment 4); the bridge signs neither.
+	supportedSpecVersion        = 50
+	supportedTransactionVersion = 31
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
 	sudoCallIndex               = 0
@@ -628,6 +631,9 @@ var ErrLeaseNumberTaken = errors.New("the lease id is held by another account")
 // another resource hash than the workload's: it is not that workload's lease.
 var ErrLeaseOfAnotherWorkload = errors.New("the lease under this id is another workload's")
 
+// ErrLeaseAbsent reports that the lease is not in finalized storage at all.
+var ErrLeaseAbsent = errors.New("the lease is not in finalized storage")
+
 type Registrar struct {
 	rpc        *RPCClient
 	privateKey ed25519.PrivateKey
@@ -691,7 +697,7 @@ func (r *Registrar) EnsureLeaseCompleted(ctx context.Context, leaseID uint64, re
 		return FinalizedLease{}, err
 	}
 	if !found {
-		return FinalizedLease{}, fmt.Errorf("lease %d does not exist in finalized storage", leaseID)
+		return FinalizedLease{}, fmt.Errorf("lease %d does not exist in finalized storage: %w", leaseID, ErrLeaseAbsent)
 	}
 	if lease.Consumer != r.Account() {
 		return FinalizedLease{}, fmt.Errorf("lease %d is not owned by the bridge account", leaseID)

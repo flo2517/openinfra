@@ -21,6 +21,8 @@ A stopped `start` or `upgrade` goes on where it was when it is run again: `state
 holds the steps done. The builds have the feature `fast-governance` (minutes between a vote and its execution) and
 the keys are made on the spot: nothing here is for a real network.
 
+Before the upgrade to 49, each validator restarts on a node of that version: `./run.sh swap <0-3> out/node-49`.
+
 ## What the chain holds before the first upgrade
 
 `js/fill.mjs`: nine scheduled leases (running, disputed, with a GPU, ended, never started, two replicas, one whose

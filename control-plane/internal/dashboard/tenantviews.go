@@ -337,6 +337,12 @@ type submitWorkloadRequestBody struct {
 	StorageGB       int64   `json:"storage_gb"`
 	DurationSeconds int32   `json:"duration_seconds"`
 	Profile         string  `json:"profile"`
+	// RequestID is optional. With one, the submission is idempotent for
+	// this owner: the same id and the same order return the workload the
+	// first call created, the same id with another order is refused, and
+	// another owner's id never finds this owner's workload. Without one,
+	// every call creates a new workload, as it always has.
+	RequestID string `json:"request_id"`
 }
 
 // submitMyWorkload is ADR-016 §2's tenant-tier submit action, the mirror
@@ -351,12 +357,11 @@ type submitWorkloadRequestBody struct {
 // unmodified, exactly as they would for a `workloadctl submit` call or
 // any other direct gRPC caller.
 //
-// workload_id and request_id are minted server-side rather than taken
-// from the caller, for the same reason stopMyWorkload's stop-request
-// idempotency key is: a browser has no way to keep a stable value across
-// a page reload, and (unlike a stop, which must not be repeated) a
-// duplicate POST here should simply mint a second, independent workload
-// rather than needing an idempotency key from the caller at all.
+// request_id is optional. A caller that sends one gets an idempotent
+// submission (see submitWorkloadRequestBody); the workload_id is then
+// derived from the owner and that id. A caller that sends none gets a
+// fresh request_id and workload_id minted here, so each POST creates a
+// new workload, as before.
 //
 // The authenticated user_id is attached to ctx with userauth.WithUserID
 // -- the exact context key/value shape the gRPC unary interceptor
@@ -390,11 +395,27 @@ func (s *Server) submitMyWorkload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	requestID := uuid.NewString()
+	workloadID := uuid.NewString()
+	if body.RequestID != "" {
+		parsed, err := uuid.Parse(body.RequestID)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "request_id must be a UUID"})
+			return
+		}
+		// The workload id is derived from the owner and the request id, so
+		// a retry of the same call names the same workload, and the same
+		// request id from another owner names a different one (which the
+		// repository refuses as a conflict, without revealing the first).
+		requestID = parsed.String()
+		workloadID = uuid.NewSHA1(uuid.NameSpaceURL, []byte("openinfra/dashboard-submit/"+user.UserID+"/"+requestID)).String()
+	}
+
 	request := &controlplanev1.SubmitWorkloadRequest{
-		RequestId: uuid.NewString(),
+		RequestId: requestID,
 		Image:     body.Image,
 		Definition: &sharedv1.WorkloadDefinition{
-			WorkloadId: uuid.NewString(),
+			WorkloadId: workloadID,
 			Profile:    profile,
 			Requirements: &sharedv1.ResourceRequirements{
 				Cpu:       body.CPUCores,
@@ -430,9 +451,9 @@ func (s *Server) submitMyWorkload(w http.ResponseWriter, r *http.Request) {
 // message passed through: validateSubmission's messages name exactly
 // which field is wrong and contain nothing tenant-secret), AlreadyExists
 // is CreateOrGet's idempotency-conflict case surfaced with a fixed,
-// generic message (a colliding request_id can only happen here from a
-// UUID collision, not a legitimate retry, since this handler always
-// mints a fresh one), and everything else -- including a bare non-status
+// generic message (a caller's request_id that was used before for another
+// order or by another owner; the same owner and order is a replay and
+// never reaches here), and everything else -- including a bare non-status
 // error -- is treated as unavailable rather than guessed at.
 func submitWorkloadError(err error) (int, string) {
 	s, ok := status.FromError(err)
@@ -443,7 +464,7 @@ func submitWorkloadError(err error) (int, string) {
 	case codes.InvalidArgument:
 		return http.StatusBadRequest, s.Message()
 	case codes.AlreadyExists:
-		return http.StatusConflict, "workload submission conflict"
+		return http.StatusConflict, "request_id was already used for another submission; send a new request_id for a changed order"
 	case codes.ResourceExhausted:
 		// The per-owner active-workload quota (workloadapi.ErrQuotaExceeded).
 		// Its message names only the owner's own count and the limit.

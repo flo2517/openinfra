@@ -114,3 +114,53 @@ func TestLeaseFlagRoutingLeavesLeaseIDAlone(t *testing.T) {
 func mergeForTest(listings []tenantlogs.NodeListing) tenantlogs.Union {
 	return tenantlogs.Merge(listings)
 }
+
+// A node that did not answer the listing says why: the reason is kept, not only the node's name.
+func TestAnUnansweredNodeKeepsItsReason(t *testing.T) {
+	lister := fakeLister{names: map[string][]string{"a:1": nil}}
+	nodes := []tenantobjects.NodeAddress{node("a:1"), node("c:1")}
+	_, unanswered, reasons, err := listLeaseCopiesWithReasons(context.Background(), lister, nodes, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unanswered) != 1 || unanswered[0] != "c:1" {
+		t.Fatalf("unanswered = %v, want [c:1]", unanswered)
+	}
+	if !strings.Contains(reasons["c:1"], "no answer") {
+		t.Fatalf("the reason for c:1 is %q, want the node's own error", reasons["c:1"])
+	}
+}
+
+// With no name listed, the read exits 6 only when it cannot rule out a copy: no node answered, or at least the
+// write quorum did not. Fewer silent nodes than the quorum cannot hide a name that has a quorum of copies.
+func TestZeroNamesExitsSixOnlyWhenACopyCannotBeRuledOut(t *testing.T) {
+	cases := []struct {
+		name    string
+		answers map[string][]string
+		nodes   []tenantobjects.NodeAddress
+		exit6   bool
+	}{
+		{"no node answered", map[string][]string{}, []tenantobjects.NodeAddress{node("a:1"), node("c:1")}, true},
+		{"quorum silent of two", map[string][]string{"a:1": nil}, []tenantobjects.NodeAddress{node("a:1"), node("c:1"), node("d:1")}, true},
+		{"one silent of three", map[string][]string{"a:1": nil, "b:1": nil}, []tenantobjects.NodeAddress{node("a:1"), node("b:1"), node("c:1")}, false},
+		{"one silent of two", map[string][]string{"a:1": nil}, []tenantobjects.NodeAddress{node("a:1"), node("c:1")}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			listings, err := listLease(context.Background(), fakeLister{names: tc.answers}, tc.nodes, 7)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var out bytes.Buffer
+			err = reportLeaseListing(&out, 7, len(tc.nodes), mergeForTest(listings), false)
+			var exit exitCodeError
+			isSix := errors.As(err, &exit) && exit.code == exitIncomplete
+			if tc.exit6 != isSix || (!tc.exit6 && err != nil) {
+				t.Fatalf("exit 6 = %v (err %v), want %v:\n%s", isSix, err, tc.exit6, out.String())
+			}
+			if !tc.exit6 && !strings.Contains(out.String(), "nothing stored") {
+				t.Fatalf("an empty read with enough answers must say nothing is stored:\n%s", out.String())
+			}
+		})
+	}
+}

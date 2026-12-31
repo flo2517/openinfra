@@ -127,3 +127,17 @@ No migration runs and no call changes. What to know before the upgrade:
 - `scheduling.abandon_unstarted_lease` on a started lease is for its provider only, and ends the lease.
 - `lease.create_lease`, `providerRegistry.bond_stake` and the appeal calls cost a few units more: their weight is now
   measured.
+
+## Spec 49: the chain authorities have operators (ADR-085)
+
+No migration runs, and nothing changes until governance uses it. After the upgrade:
+
+- Name the operator of each authority: `networkvalidator governance propose-adopt-authorities` (see
+  `docs/blockchain/chain-authorities.md`). No authority key can be replaced before that.
+- The nodes need the release of this version as well: the command reads the number of the list of voters from
+  `grandpa_roundState`, and an operator's node makes its keys through `author_rotateKeysWithOwner`.
+
+## Spec 50: a queue holds a deposit (ADR-073 Amendment 4)
+
+No migration runs. A new queue holds 10 units on its owner's account, and `tenantctl queue remove` gives them back once
+the queue is retired. A queue registered before this version holds nothing, and its removal returns nothing.

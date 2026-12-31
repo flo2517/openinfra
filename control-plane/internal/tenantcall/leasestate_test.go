@@ -80,6 +80,15 @@ func TestAnUnknownRuntimeIsRefused(t *testing.T) {
 	if err := CheckRuntime(46, 29); err != nil {
 		t.Fatalf("spec 46 / tx 29 changes no call and must pass: %v", err)
 	}
+	if err := CheckRuntime(49, 30); err != nil {
+		t.Fatalf("spec 49 / tx 30 adds the authorities' calls and must pass: %v", err)
+	}
+	if err := CheckRuntime(50, 31); err != nil {
+		t.Fatalf("spec 50 / tx 31 adds queue_registry.remove and must pass: %v", err)
+	}
+	if err := CheckRuntime(49, 29); !errors.Is(err, ErrUnknownRuntime) {
+		t.Fatalf("spec 49 / tx 29 is not a runtime: %v", err)
+	}
 	for _, spec := range []uint32{47, 48} {
 		if err := CheckRuntime(spec, 29); err != nil {
 			t.Fatalf("spec %d / tx 29 changes no call and must pass: %v", spec, err)

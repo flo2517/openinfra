@@ -312,7 +312,8 @@ func confirmUpdate(dir string, lease uint64, out io.Writer) error {
 	if !found {
 		return fmt.Errorf("lease %d is not recorded in %s", lease, dir)
 	}
-	if err := os.WriteFile(path, []byte(strings.Join(kept, "\n")+"\n"), 0o600); err != nil {
+	// Replaced as a whole: a crash in an in-place write would drop the record of every lease in the folder.
+	if err := writeFileDurable(path, []byte(strings.Join(kept, "\n")+"\n")); err != nil {
 		return err
 	}
 	_ = os.Remove(filepath.Join(dir, fmt.Sprintf("connection-%d.txt", lease)))

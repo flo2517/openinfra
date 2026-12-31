@@ -8637,6 +8637,7 @@ version = "0.1.0"
 dependencies = [
  "frame-system",
  "log",
+ "pallet-authorities",
  "pallet-availability",
  "pallet-epoch",
  "pallet-escrow",
@@ -8975,6 +8976,25 @@ dependencies = [
  "scale-info",
  "sp-application-crypto",
  "sp-consensus-aura",
+ "sp-runtime",
+]
+
+[[package]]
+name = "pallet-authorities"
+version = "0.1.0"
+dependencies = [
+ "finality-grandpa",
+ "frame-support",
+ "frame-system",
+ "pallet-aura",
+ "pallet-grandpa",
+ "pallet-timestamp",
+ "parity-scale-codec",
+ "scale-info",
+ "sp-consensus-aura",
+ "sp-consensus-grandpa",
+ "sp-core",
+ "sp-io",
  "sp-runtime",
 ]
 
@@ -10379,6 +10399,7 @@ version = "0.1.0"
 dependencies = [
  "frame-support",
  "frame-system",
+ "pallet-balances",
  "parity-scale-codec",
  "scale-info",
  "sp-core",
@@ -10676,14 +10697,18 @@ dependencies = [
 name = "pallet-scheduling-benchmarks"
 version = "0.1.0"
 dependencies = [
+ "finality-grandpa",
  "frame-benchmarking",
  "frame-support",
  "frame-system",
+ "pallet-aura",
+ "pallet-authorities",
  "pallet-availability",
  "pallet-epoch",
  "pallet-escrow",
  "pallet-gateway",
  "pallet-governance",
+ "pallet-grandpa",
  "pallet-keys",
  "pallet-mesh",
  "pallet-network-validator",
@@ -10697,6 +10722,7 @@ dependencies = [
  "pallet-scheduling",
  "pallet-storage",
  "pallet-timestamp",
+ "sp-consensus-grandpa",
  "sp-core",
  "sp-io",
  "sp-runtime",

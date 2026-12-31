@@ -573,3 +573,28 @@ BEGIN;
 DROP TABLE IF EXISTS final_statement_windows;
 COMMIT;
 ```
+
+## 000049_cinder_create_keys.sql
+
+Rolling back forgets which volume each Idempotency-Key made: a client that repeats a create after it makes a second
+volume. The volumes themselves stay. Roll the Control Plane back in the same step: the later one cannot create a volume
+with a key without this table.
+
+```sql
+BEGIN;
+DROP TABLE IF EXISTS cinder_create_keys;
+COMMIT;
+```
+
+## 000050_openstack_create_keys.sql
+
+Rolling back forgets the idempotency keys of the other OpenStack-style creates (networks, subnets, ports, security
+groups, rules and images). Resources already made stay as they are. A client that repeats a keyed create after the
+rollback gets a new resource, so a rollback during a retry storm can create a second one. Roll the Control Plane back
+to a version from before this table in the same step: the later one reads the table on every keyed create.
+
+```sql
+BEGIN;
+DROP TABLE IF EXISTS openstack_create_keys;
+COMMIT;
+```

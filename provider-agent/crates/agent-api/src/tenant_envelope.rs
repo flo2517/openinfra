@@ -33,6 +33,8 @@ pub const SUPPORTED_RUNTIMES: &[(u32, u32)] = &[
     (46, 29),
     (47, 29),
     (48, 29),
+    (49, 30),
+    (50, 31),
 ];
 
 pub const LEASE_RECORD_LEN: usize = 32 + 32 + 32 + 4 + 4 + 1;
@@ -318,11 +320,13 @@ pub const NEVER_CARRIES_CALL_32_21: &[u8] =
 /// True when no call of `pallet` can contain another call: the spec 32 list,
 /// plus the pallets added since whose calls take plain values, each from the
 /// spec it joins at: the mesh (22), bucket storage (23), the queue registry
-/// (24), the write epoch (25) and the gateways (26). Mirrors the Go function.
+/// (24), the write epoch (25), the gateways (26) and the authorities (28).
+/// Mirrors the Go function.
 fn never_carries_call(spec: u32, pallet: u8) -> bool {
     NEVER_CARRIES_CALL_32_21.contains(&pallet)
         || (pallet == 22 && spec >= 37)
         || ((23..=26).contains(&pallet) && spec >= 38)
+        || (pallet == 28 && spec >= 49)
 }
 
 /// True for a bare (unsigned) extrinsic: the length prefix matches the body and
@@ -361,7 +365,9 @@ pub fn read_block_for(
         || (tx == 26 && (39..=41).contains(&spec))
         || (tx == 27 && (spec == 42 || spec == 43))
         || (tx == 28 && spec == 44)
-        || (tx == 29 && (45..=48).contains(&spec)))
+        || (tx == 29 && (45..=48).contains(&spec))
+        || (tx == 30 && spec == 49)
+        || (tx == 31 && spec == 50))
     {
         return Err(EnvelopeError::Unknown("no block reader for this row"));
     }
@@ -531,6 +537,9 @@ mod tests {
         assert!(check_runtime(46, 29).is_ok());
         assert!(check_runtime(47, 29).is_ok());
         assert!(check_runtime(48, 29).is_ok());
+        assert!(check_runtime(49, 30).is_ok());
+        assert!(check_runtime(49, 29).is_err());
+        assert!(check_runtime(50, 31).is_ok());
         assert!(check_runtime(45, 28).is_err());
         assert!(check_runtime(43, 26).is_err());
     }
@@ -836,6 +845,6 @@ mod shared_cases {
             assert_eq!(got, f[3], "{} {}", f[0], f[1]);
             n += 1;
         }
-        assert_eq!(n, 85);
+        assert_eq!(n, 89);
     }
 }

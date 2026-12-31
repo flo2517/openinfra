@@ -487,6 +487,21 @@ fn payment_status(config: Option<&AgentConfig>) -> String {
     }
 }
 
+/// The `doctor` line about fees (ADR-044 Amendment 11), from what the running
+/// Agent last read on the chain.
+fn fees_status(config: Option<&AgentConfig>, now_unix: u64) -> String {
+    let Some(config) = config else {
+        return "UNKNOWN (no readable config.yaml)".to_string();
+    };
+    match agent_core::fees::read_status(&config.executor.state_path, now_unix) {
+        None => "UNKNOWN (no running Agent read the chain in the last 10 minutes)".to_string(),
+        Some(status) if status.takes_orders => format!("OK ({status})"),
+        Some(status) => format!(
+            "NO NEW ORDER IS TAKEN ({status}). Fund this Agent's account (`agent-cli account`)"
+        ),
+    }
+}
+
 async fn handle_doctor() -> Result<()> {
     let identity_ok = std::path::Path::new("identity.key").exists();
     let config_ok = std::path::Path::new("config.yaml").exists();
@@ -498,7 +513,12 @@ async fn handle_doctor() -> Result<()> {
     println!("Identity: {}", if identity_ok { "OK" } else { "MISSING" });
     println!("Config: {}", if config_ok { "OK" } else { "MISSING" });
     println!("Docker: {}", if docker_ok { "OK" } else { "UNAVAILABLE" });
-    println!("Payment: {}", payment_status(load_config().ok().as_ref()));
+    let config = load_config().ok();
+    println!("Payment: {}", payment_status(config.as_ref()));
+    println!(
+        "Fees: {}",
+        fees_status(config.as_ref(), lease_records::unix_now())
+    );
     println!("Network isolation: {}", isolation_status().await);
     println!("Disk quota: {}", disk_quota_status().await);
     Ok(())
@@ -598,7 +618,7 @@ async fn chain_account_from_identity(identity: &Ed25519IdentityManager) -> Resul
 /// `build_verifier_any_mode`, used by these one-shot commands, constructs
 /// the configured source regardless of mode).
 async fn handle_bond(amount: Option<u64>) -> Result<()> {
-    let config = load_config()?;
+    let config = load_trusted_config()?;
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     let account = chain_account_from_identity(&identity).await?;
     let bond_amount = bond_amount_for(&config, amount)?;
@@ -625,7 +645,7 @@ async fn handle_bond(amount: Option<u64>) -> Result<()> {
 /// chain mode, `off` included, through the same one-shot source construction as
 /// `bond`. Idempotent: an already-registered provider submits nothing.
 async fn handle_register() -> Result<()> {
-    let config = load_config()?;
+    let config = load_trusted_config()?;
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     let account = chain_account_from_identity(&identity).await?;
     let verifier = agent_chain::build_verifier_any_mode(&config.chain).await?;
@@ -661,7 +681,7 @@ async fn handle_register() -> Result<()> {
 /// `bond` and `register`. The runtime refuses it unless the provider is
 /// Verified and bonded; the error then names what is missing.
 async fn handle_activate() -> Result<()> {
-    let config = load_config()?;
+    let config = load_trusted_config()?;
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     let account = chain_account_from_identity(&identity).await?;
     let verifier = agent_chain::build_verifier_any_mode(&config.chain).await?;
@@ -747,7 +767,7 @@ fn spawn_left_offer_withdrawal(config: &AgentConfig, identity: Arc<Ed25519Identi
 /// Lists or ends the unowned database volumes (agent-pgdb `volumes`). The Agent must be stopped: a running
 /// Agent holds the local state.
 async fn handle_database_volumes(command: DatabaseVolumesCommand) -> Result<()> {
-    let config = load_config()?;
+    let config = load_trusted_config()?;
     let state_path = &config.executor.state_path;
     // Opening makes an empty state where there is none, and an empty state names no volume.
     if !state_path.is_dir() {
@@ -788,7 +808,7 @@ async fn handle_database_volumes(command: DatabaseVolumesCommand) -> Result<()> 
 /// ADR-044 Amendment 7: the pause is recorded first, so that it holds even if
 /// the chain cannot be reached now; a running Agent then withdraws the offer.
 async fn handle_pause() -> Result<()> {
-    let config = load_config()?;
+    let config = load_trusted_config()?;
     let state_path = &config.executor.state_path;
     agent_core::pause::pause(state_path)
         .map_err(|error| anyhow::anyhow!("nothing is paused, the pause was not saved: {error}"))?;
@@ -827,7 +847,7 @@ async fn handle_pause() -> Result<()> {
 /// Ends a pause. In `verify` and `pull` the Agent's own loop offers again, since
 /// only it knows whether it takes new work; `off` offers nothing.
 async fn handle_resume() -> Result<()> {
-    let config = load_config()?;
+    let config = load_trusted_config()?;
     agent_core::pause::resume(&config.executor.state_path)
         .map_err(|error| anyhow::anyhow!("still paused, the pause was not removed: {error}"))?;
     if config.chain.chain_mode != agent_core::ChainMode::Off {
@@ -989,7 +1009,7 @@ fn rotation_allowed_with_control_plane(enrolled: bool, mode: agent_core::ChainMo
 /// before anything is signed, and becomes the identity key once the finalized
 /// chain shows it.
 async fn handle_rotate_key() -> Result<()> {
-    let config = load_config()?;
+    let config = load_trusted_config()?;
     // Held for the whole rotation: a running Agent has this lock, and would go
     // on signing with the key the chain is about to refuse.
     let state = LocalState::open(&config.executor.state_path)
@@ -2101,7 +2121,14 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             Some(_) => own_public_key(identity_manager.as_ref()).await?,
             None => account,
         };
-        float::spawn_monitor(Arc::clone(verifier), payer, config.chain.float_threshold);
+        float::spawn_monitor(
+            Arc::clone(verifier),
+            payer,
+            config.chain.float_threshold,
+            account,
+            Arc::clone(&local_state),
+            config.executor.state_path.clone(),
+        );
     }
     // design §4.1/§4.4: the confirmation queue (single-flight per lease,
     // sequential nonces, bounded finality wait, restart rescan). Submissions
@@ -4129,7 +4156,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
 async fn handle_join(dev: bool) -> Result<()> {
     let mut failed = None;
     // ADR-064 Amendment 2: each Portal is joined on its own and issues its own certificate.
-    for portal in load_config()?.control_plane.contacted_portals() {
+    for portal in load_trusted_config()?.control_plane.contacted_portals() {
         if let Some(account) = portal {
             println!("Joining the Portal of account {}", hex::encode(account));
         }
@@ -4150,7 +4177,7 @@ async fn join_with_state(
     daemon_chain: Option<Arc<dyn agent_chain::ChainVerifier>>,
     portal: Option<[u8; 32]>,
 ) -> Result<()> {
-    let mut config = load_config()?;
+    let mut config = load_trusted_config()?;
     config.control_plane = config.control_plane.for_portal(portal);
     warn_if_unpaid(config.chain.chain_mode, "join");
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
@@ -5198,7 +5225,7 @@ fn parse_genesis(genesis_hex: &str) -> Result<[u8; 32]> {
 
 fn handle_confirm_chain(genesis_hex: &str) -> Result<()> {
     let genesis = parse_genesis(genesis_hex)?;
-    let state_path = load_config()?.executor.state_path;
+    let state_path = load_trusted_config()?.executor.state_path;
     let pending = agent_core::chain_change::confirm(&state_path, genesis)?;
     println!(
         "confirmed: the Agent will stop {} workload(s) of another chain and keep their data until \
@@ -5267,7 +5294,7 @@ async fn handle_replica_certificate(
     not_after: u64,
     out: &std::path::Path,
 ) -> Result<()> {
-    let config = load_config()?;
+    let config = load_trusted_config()?;
     let genesis = parse_hex32("--genesis-hex", genesis_hex)?;
     let account = parse_hex32("--account-hex", account_hex)?;
     let node_key = parse_hex32("--node-key-hex", node_key_hex)?;
@@ -5301,7 +5328,7 @@ async fn handle_provider_key_statement(
     genesis_hex: &str,
     out: Option<&std::path::Path>,
 ) -> Result<()> {
-    let config = load_config()?;
+    let config = load_trusted_config()?;
     let genesis = parse_genesis(genesis_hex)?;
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     let key = identity.composite_identity()?;
@@ -5338,7 +5365,12 @@ async fn handle_provider_key_statement(
 }
 
 async fn handle_heartbeat(dev: bool) -> Result<()> {
-    let config = load_config()?;
+    // It signs, so it reads config.yaml as `start` does.
+    let config = if dev {
+        load_config()?
+    } else {
+        load_trusted_config()?
+    };
     let state = LocalState::open(&config.executor.state_path)?;
     // A one-shot `heartbeat` CLI invocation has no running mTLS server to
     // update, so this allowlist handle is discarded after the call; it
@@ -5781,10 +5813,13 @@ fn resource_capability(
         } else {
             None
         };
-    // Paused, or in `off`: nothing is free, so the Control Plane's scheduler places
-    // nothing here either. The totals stay, and with them what already runs.
+    // Paused, in `off`, or short of fees: nothing is free, so the Control Plane's
+    // scheduler places nothing here either. The totals stay, and with them what
+    // already runs.
     let paused = config.chain.chain_mode == agent_core::ChainMode::Off
-        || !agent_core::pause::takes_work(&config.executor.state_path);
+        || !agent_core::pause::takes_work(&config.executor.state_path)
+        || agent_core::fees::read_status(&config.executor.state_path, lease_records::unix_now())
+            .is_some_and(|fees| !fees.takes_orders);
     sharedv1::ResourceCapability {
         cpu_total: inventory.cpu_cores,
         cpu_available: if paused { 0.0 } else { inventory.cpu_cores },
@@ -6061,7 +6096,11 @@ fn persist_config_at(path: &std::path::Path, config: &AgentConfig) -> Result<()>
 /// names the id is not written: an Agent with several Portals may join them
 /// again at the same moment, and those joins share one temporary file.
 fn record_provider_id(path: &std::path::Path, provider_id: &str) -> Result<()> {
-    let mut config = parse_config(&fs::read_to_string(path)?)?;
+    // The second reading of the file is strict too: a join never writes an id into a file another account can write.
+    let mut config = parse_config(&agent_core::trusted_file::read_trusted(
+        path,
+        MAX_CONFIG_BYTES,
+    )?)?;
     if config.agent.id.as_deref() == Some(provider_id) {
         return Ok(());
     }
@@ -6729,7 +6768,11 @@ async fn main() -> Result<()> {
             account_hex,
         } => {
             let account = parse_hex32("--account-hex", &account_hex)?;
-            give_volume_account(&load_config()?.executor.state_path, &volume_id, account)?;
+            give_volume_account(
+                &load_trusted_config()?.executor.state_path,
+                &volume_id,
+                account,
+            )?;
             println!("volume {volume_id} now belongs to account {account_hex}");
         }
         Commands::DatabaseVolumes(command) => handle_database_volumes(command).await?,
@@ -7359,6 +7402,31 @@ mod tests {
         assert_eq!(free(&config), (0.0, 0, 0));
         agent_core::pause::resume(&config.executor.state_path).expect("resume");
         assert_eq!(free(&config), (8.0, 12_000, 40));
+        let mut fees = agent_core::fees::FeeStatus {
+            free: 20,
+            open_orders: 1,
+            reserved: 15,
+            needed: 34,
+            takes_orders: false,
+            read_at_unix: lease_records::unix_now(),
+        };
+        let path = &config.executor.state_path;
+        agent_core::fees::write_status(path, &fees).expect("status");
+        assert_eq!(free(&config), (0.0, 0, 0));
+        assert_eq!(
+            fees_status(Some(&config), lease_records::unix_now()),
+            "NO NEW ORDER IS TAKEN (20 units free, 15 kept to close and collect 1 open order(s), \
+             34 needed for a new one). Fund this Agent's account (`agent-cli account`)"
+        );
+        fees.free = 34;
+        fees.takes_orders = true;
+        agent_core::fees::write_status(path, &fees).expect("status");
+        assert_eq!(free(&config), (8.0, 12_000, 40));
+        assert!(
+            fees_status(Some(&config), lease_records::unix_now()).starts_with("OK (34 units free")
+        );
+        // An Agent that stopped long ago says nothing about now.
+        assert!(fees_status(Some(&config), lease_records::unix_now() + 3600).starts_with("UNKNOWN"));
         config.chain.chain_mode = agent_core::ChainMode::Off;
         assert_eq!(free(&config), (0.0, 0, 0));
     }
@@ -8742,5 +8810,35 @@ mod database_hold_tests {
             .end_database_retention(id, Some([7; 32]), true, 1_000_000)
             .expect("the retention is recorded");
         assert!(database_records_held(&state));
+    }
+}
+
+#[cfg(test)]
+mod signing_config_read_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A join records its id in a config.yaml another account can write: refused, and nothing is written.
+    #[test]
+    fn recording_the_id_refuses_a_config_another_account_can_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        persist_config_at(&path, &AgentConfig::default()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+        assert!(record_provider_id(&path, "provider-1").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    }
+
+    /// The same record on an owner-only config.yaml goes through.
+    #[test]
+    fn recording_the_id_writes_an_owner_only_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        persist_config_at(&path, &AgentConfig::default()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        record_provider_id(&path, "provider-1").unwrap();
+        let config = parse_config(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(config.agent.id.as_deref(), Some("provider-1"));
     }
 }

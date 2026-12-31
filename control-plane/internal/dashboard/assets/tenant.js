@@ -117,6 +117,21 @@ async function loadWorkloads() {
 // checks are a UX nicety (fail fast, keep the network round trip for
 // mistakes worth reporting precisely), never the actual authority on what
 // is accepted.
+// pendingSubmission is the request_id of the order the form is sending. It is
+// kept across a timed-out or lost answer, so the retry is the same order and
+// the server returns the workload it already created, and it is dropped only
+// after a clear success or when the customer changes the order.
+let pendingSubmission = null;
+
+function newRequestID() {
+  if (window.crypto && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 async function submitWorkload(event) {
   event.preventDefault();
   const submitButton = $('tenant-submit');
@@ -136,31 +151,41 @@ async function submitWorkload(event) {
   if (storage < 0) { warn('tenant-submit-warning', 'Le stockage (Go) ne peut pas être négatif.'); return; }
   if (!(duration > 0)) { warn('tenant-submit-warning', 'La durée (secondes) doit être positive.'); return; }
 
+  const fields = {
+    image,
+    cpu_cores: cpu,
+    ram_mb: ram,
+    storage_gb: storage,
+    duration_seconds: duration,
+    profile,
+  };
+  const order = JSON.stringify(fields);
+  if (!pendingSubmission || pendingSubmission.order !== order) {
+    pendingSubmission = { order, requestID: newRequestID() };
+  }
+
   submitButton.disabled = true;
   try {
     const response = await authedFetch('/api/v1/my/workloads', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        image,
-        cpu_cores: cpu,
-        ram_mb: ram,
-        storage_gb: storage,
-        duration_seconds: duration,
-        profile,
-      }),
+      body: JSON.stringify({ ...fields, request_id: pendingSubmission.requestID }),
     });
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) {
+      // A 409 says this request_id was used for another order: the next
+      // try must mint a new one, not repeat it.
+      if (response.status === 409) pendingSubmission = null;
       warn('tenant-submit-warning', payload.error || `Échec de la soumission (HTTP ${response.status}).`);
       return;
     }
+    pendingSubmission = null;
     const status = $('tenant-submit-status');
     status.hidden = false;
     status.textContent = `Workload soumis : ${payload.workload_id} (${payload.state}).`;
     await loadWorkloads();
   } catch (error) {
-    warn('tenant-submit-warning', 'La soumission a échoué -- vérifiez votre connexion et réessayez.');
+    warn('tenant-submit-warning', 'La soumission n\'a pas de réponse -- vérifiez votre connexion et réessayez : la même commande ne sera pas créée deux fois.');
   } finally {
     submitButton.disabled = false;
   }

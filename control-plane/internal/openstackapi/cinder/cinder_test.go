@@ -315,6 +315,32 @@ func TestCreateVolumeEnforcesProjectQuota(t *testing.T) {
 	}
 }
 
+// The volume check counts the same workloads as the project's own quota check: a FAILED one while its lease is
+// open, and no longer once the lease is released.
+func TestCreateVolumeCountsAFailedWorkloadWithAnOpenLease(t *testing.T) {
+	ctx, s := newTestServer(t)
+	actor := newProjectActor(t, ctx, s, "alpha")
+	if err := s.projects.SetQuota(ctx, projects.Quota{ProjectID: actor.projectID, MaxCPUMillicores: 1000, MaxRAMMB: 1000, MaxStorageGB: 20, MaxWorkloads: 10}); err != nil {
+		t.Fatal(err)
+	}
+	workloadID := seedScheduledWorkload(t, ctx, s.pool, "provider-a", actor.projectID)
+	if _, err := s.pool.Exec(ctx, `UPDATE workloads SET state='FAILED', lease_id=nextval('workload_lease_id_seq'), reserved_storage_gb=15 WHERE workload_id=$1`, workloadID); err != nil {
+		t.Fatal(err)
+	}
+	create := func() int {
+		return doRequest(t, s, http.MethodPost, "/v3/"+actor.projectID+"/volumes", actor.token, createVolumeBody("data", 10)).Code
+	}
+	if code := create(); code != http.StatusForbidden {
+		t.Fatalf("status with the lease open = %d, want %d", code, http.StatusForbidden)
+	}
+	if _, err := s.pool.Exec(ctx, `UPDATE workloads SET lease_released_at=now() WHERE workload_id=$1`, workloadID); err != nil {
+		t.Fatal(err)
+	}
+	if code := create(); code != http.StatusAccepted {
+		t.Fatalf("status once the lease is released = %d, want %d", code, http.StatusAccepted)
+	}
+}
+
 // TestCreateVolumeQuotaCheckIsAtomicUnderConcurrency is the issue #26
 // security review's own adversarial reproduction, turned into a
 // regression test: N concurrent 5GB creates against a 10GB quota (room

@@ -102,8 +102,10 @@ test('the governance rows are cleared on any version the page does not read, and
   assert.equal(clearsGovernance(46), false);
   assert.equal(clearsGovernance(47), false);
   assert.equal(clearsGovernance(48), false);
+  assert.equal(clearsGovernance(49), false);
+  assert.equal(clearsGovernance(50), false);
   assert.equal(clearsGovernance(38), true);
-  assert.equal(clearsGovernance(49), true, 'an unverified version is not read');
+  assert.equal(clearsGovernance(51), true, 'an unverified version is not read');
   assert.equal(clearsGovernance(null), true);
 });
 
@@ -119,6 +121,8 @@ test('governance is supported on the verified versions from the pallet on', () =
   assert.equal(governanceSupported(46), true);
   assert.equal(governanceSupported(47), true);
   assert.equal(governanceSupported(48), true);
-  assert.equal(governanceSupported(49), false, 'a later version is admitted only once the shared list names it');
+  assert.equal(governanceSupported(49), true);
+  assert.equal(governanceSupported(50), true);
+  assert.equal(governanceSupported(51), false, 'a later version is admitted only once the shared list names it');
   assert.equal(governanceSupported(undefined), false);
 });

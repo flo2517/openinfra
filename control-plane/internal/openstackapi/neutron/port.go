@@ -73,6 +73,8 @@ type PortRepository interface {
 	// ADR-035 §2's "sequential, lowest-available-first" policy. Returns
 	// ErrSubnetPoolExhausted if no address remains.
 	CreatePort(ctx context.Context, port Port) (Port, error)
+	// CreatePortWithKey is CreatePort under an Idempotency-Key (ADR-087).
+	CreatePortWithKey(ctx context.Context, port Port, key, requestHash string) (Port, bool, error)
 	// GetPort returns ErrPortNotFound unless portID names a live row
 	// owned by projectID.
 	GetPort(ctx context.Context, portID, projectID string) (Port, error)
@@ -176,7 +178,27 @@ func (s *Server) createPort(w http.ResponseWriter, r *http.Request) {
 		osauth.WriteError(w, http.StatusBadRequest, "Bad Request", "port.subnet_id does not name a subnet of that network")
 		return
 	}
-	port, err := s.ports.CreatePort(ctx, Port{PortID: uuid.NewString(), NetworkID: network.NetworkID, SubnetID: subnet.SubnetID, ProjectID: identity})
+	portKey, portKeyOK := idempotencyKey(w, r)
+	if !portKeyOK {
+		return
+	}
+	var port Port
+	if portKey != "" {
+		hash, hashErr := requestHash(struct {
+			NetworkID string `json:"network_id"`
+			SubnetID  string `json:"subnet_id"`
+		}{network.NetworkID, subnet.SubnetID})
+		if hashErr != nil {
+			osauth.WriteError(w, http.StatusServiceUnavailable, "Service Unavailable", "port creation unavailable")
+			return
+		}
+		port, _, err = s.ports.CreatePortWithKey(ctx, Port{NetworkID: network.NetworkID, SubnetID: subnet.SubnetID, ProjectID: identity}, portKey, hash)
+		if writeKeyRefusal(w, err, "port") {
+			return
+		}
+	} else {
+		port, err = s.ports.CreatePort(ctx, Port{PortID: uuid.NewString(), NetworkID: network.NetworkID, SubnetID: subnet.SubnetID, ProjectID: identity})
+	}
 	switch {
 	case errors.Is(err, ErrSubnetPoolExhausted):
 		osauth.WriteError(w, http.StatusConflict, "Conflict", ErrSubnetPoolExhausted.Error())
