@@ -22605,6 +22605,31 @@ mod tests {
             .expect("run docker")
     }
 
+    /// What the default gateway answers to the probe's own connection, as the probe script asks: the same
+    /// command, run from a container on the workload network. Printed only when a proof fails, so the row shows
+    /// whether the host refused, timed out or was unreachable. It changes neither the probe nor the proof rule.
+    fn gateway_answer(probe_image: &str) -> String {
+        let script = format!(
+            "gw=$(ip route | awk '/^default/{{print $3; exit}}'); nc -v -w 3 \"$gw\" {} </dev/null 2>&1; echo \"exit=$?\"",
+            isolation::PROBE_PORT
+        );
+        let out = docker_cli(&[
+            "run",
+            "--rm",
+            "--network",
+            WORKLOAD_NETWORK_NAME,
+            probe_image,
+            "sh",
+            "-c",
+            &script,
+        ]);
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    }
+
     /// The Docker daemon, a real one, with a deployed workload on the policy and its data written to it.
     /// Returns the executor, the workload and its container.
     async fn deployed_on_the_real_daemon(image: String) -> (DockerExecutor, String, String) {
@@ -22669,7 +22694,15 @@ mod tests {
         assert!(nft(&["delete", "table", "inet", isolation::TABLE_NAME]).success());
         let mut proofs = 0;
         for round in 1..=PROOFS_TO_STOP {
-            let check = classify_isolation(&real.check_isolation_while_running().await);
+            let result = real.check_isolation_while_running().await;
+            let check = classify_isolation(&result);
+            if check != IsolationCheck::Gone {
+                println!("probe round {round}: {result:?}");
+                println!(
+                    "gateway round {round}: {}",
+                    gateway_answer(&agent_core::default_isolation_probe_image())
+                );
+            }
             assert_eq!(
                 check,
                 IsolationCheck::Gone,
