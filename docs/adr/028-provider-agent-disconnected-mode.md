@@ -399,9 +399,9 @@ Tests.
 
 ## Amendment 3 — the end of a term is compared with the chain's time while the chain moves (Proposed, draft, not decided)
 
-Status: Proposed. This is a draft for the coordinator and the security review; nothing here is decided or implemented. It changes the clock rule of §3 only while the finalized head moves, and nothing that Amendment 2 decides.
+Status: Proposed. This is a draft for the coordinator and the security review; nothing here is decided or implemented. It changes the clock rule of §3, and the sentence on the clock under "What stays" in Amendment 2, only while the finalized head moves. Nothing else in Amendment 2 changes.
 
-Context. The stop at the end of a lease follows the Agent's clock, with 2 minutes of tolerance (§3, and "What stays" in Amendment 2). A clock behind by less than the tolerance stops the workload late on the chain's time. A clock ahead by less than the tolerance stops it early. The chain's clock is the one the tenant pays by. A named volume or a database is kept for 7 days on the chain's clock after its lease ends. A VM's disk and a container's own layer are removed with the stop, so an early stop by the host's clock removes data that the tenant's term still covers.
+Context. The stop at the end of a lease follows the Agent's clock, with 2 minutes of tolerance (§3, and "What stays" in Amendment 2). A clock ahead by more than the tolerance stops the workload before its term is over on the chain's time. A clock behind stops it late. The chain's clock is the one the tenant pays by. A named volume or a database is kept for 7 days on the chain's clock after its lease ends. A VM's disk and a container's own layer are removed with the stop, so an early stop by the host's clock removes data while the tenant's term still runs.
 
 Proposed decision.
 1. While the finalized head has moved within the last 2 minutes, measured on a monotonic clock and not on the wall clock, the stop at a lease's end is decided by the chain's time at that head, not by the host's clock.
@@ -413,7 +413,8 @@ What stays. The host-clock rule of §3 remains the fallback, and the Control Pla
 Consequences. An Agent with a readable, moving chain stops on the chain's time. When the chain's finality stalls, the host-clock rule applies, so a stalled chain has the same behaviour as today. Named volumes and databases are unaffected by the choice, because their retention runs on the chain's clock already. The VM disk and container layer case is the reason for this amendment, and it is still open for the reviewer to weigh.
 
 Tests, if accepted.
-- Agent, virtual clock with a moving head: a host clock ahead by less than the tolerance does not stop the workload before the end block, by the chain's time.
+- Agent, virtual clock with a moving head: a host clock ahead by more than the tolerance (10 minutes, for example) does not stop the workload before the end block, by the chain's time.
+- Agent, virtual clock with a moving head: a host clock behind does not keep the workload running after the end block, by the chain's time.
 - Agent, a head that stands still for longer than 2 minutes: the host-clock rule applies, as in §3.
 - Agent, a chain that cannot be read: the host-clock rule applies.
 - Agent, a monotonic measure: a wall-clock jump while the head moves does not change which rule applies.
