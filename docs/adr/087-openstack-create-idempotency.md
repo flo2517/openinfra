@@ -1,6 +1,6 @@
 # ADR-087: Idempotency keys for OpenStack-style creates
 
-Status: Proposed
+Status: Accepted (coordinator, under Florian's delegation of 30 Dec 22:15 UTC)
 
 ## Context
 
