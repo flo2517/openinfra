@@ -469,14 +469,15 @@ jobs:
       - name: Outgoing limit of a workload with none declared, in a network namespace
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent
-        env:
-          OPENINFRA_TEST_DOCKER_IMAGE: alpine:3.20
         # Built as this user, run as root: tc needs CAP_NET_ADMIN.
         run: |
           set -euo pipefail
-          docker pull -q alpine:3.20
-          # The Agent takes only a digest-pinned image, so the test gets alpine's digest reference.
-          export OPENINFRA_TEST_DOCKER_IMAGE="$(docker image inspect --format '{{index .RepoDigests 0}}' alpine:3.20)"
+          # The Agent takes only a digest-pinned image, and starts it with its own command: alpine's
+          # shell ends at once, so the row needs an image that keeps running.
+          image=nginxinc/nginx-unprivileged:1.27-alpine
+          docker pull -q "$image"
+          OPENINFRA_TEST_DOCKER_IMAGE="$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")"
+          export OPENINFRA_TEST_DOCKER_IMAGE
           # A deploy on the shared network is refused unless the ADR-079 policy is loaded on the host.
           cargo build --locked -p agent-cli
           sudo ./target/debug/agent-cli network-policy apply
