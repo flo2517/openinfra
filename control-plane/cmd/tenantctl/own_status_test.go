@@ -72,7 +72,8 @@ func TestStatusIsOnlyForThePresentKey(t *testing.T) {
 		t.Fatal("the tool must refuse a status request with the retired key")
 	}
 	// The gateway refuses a request the tool did not check: signed with the retired key.
-	msg, err := ownname.StatusMessage("tenant.example.org", 7, r.genesis, r.gateway, time.Now().Unix())
+	issuedAt := time.Now().Unix() // one value for the signature and the body
+	msg, err := ownname.StatusMessage("tenant.example.org", 7, r.genesis, r.gateway, issuedAt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +84,7 @@ func TestStatusIsOnlyForThePresentKey(t *testing.T) {
 	body, _ := json.Marshal(map[string]any{
 		"name": "tenant.example.org", "lease": 7,
 		"genesis": hex.EncodeToString(r.genesis[:]), "gateway": hex.EncodeToString(r.gateway[:]),
-		"issued_at": time.Now().Unix(),
+		"issued_at": issuedAt,
 		"key":       hex.EncodeToString(r.wallet.PublicKey()),
 		"signature": hex.EncodeToString(sig),
 	})

@@ -5,7 +5,9 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -36,21 +38,25 @@ func (r *WorkloadResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"wallet_path": schema.StringAttribute{
-				Required:    true,
-				Description: "Path to the tenant's wallet file. Only the path is stored, never the seed.",
+				Required:      true,
+				Description:   "Path to the tenant's wallet file. Only the path is stored, never the seed.",
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"chain": schema.StringAttribute{
-				Required:    true,
-				Description: "Chain JSON-RPC endpoint. Loopback unless the tenant accepts the remote-RPC risk (ADR-062 §4).",
+				Required:      true,
+				Description:   "Chain JSON-RPC endpoint. Loopback unless the tenant accepts the remote-RPC risk (ADR-062 §4).",
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"mailboxes": schema.ListAttribute{
-				Required:    true,
-				ElementType: types.StringType,
-				Description: "Mailbox locators, at most two (ADR-045 §4).",
+				Required:      true,
+				ElementType:   types.StringType,
+				Description:   "Mailbox locators, at most two (ADR-045 §4).",
+				PlanModifiers: []planmodifier.List{listplanmodifier.RequiresReplace()},
 			},
 			"image": schema.StringAttribute{
-				Required:    true,
-				Description: "OCI image reference.",
+				Required:      true,
+				Description:   "OCI image reference.",
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"cpu_millicores": schema.Int64Attribute{
 				Required:      true,
@@ -83,12 +89,14 @@ func (r *WorkloadResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 				PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
 			},
 			"genesis": schema.StringAttribute{
-				Optional:    true,
-				Description: "The chain's genesis hash (32 bytes of hex). The node must report it. Without it, the wallet's pin decides (or set OPENINFRA_GENESIS).",
+				Optional:      true,
+				Description:   "The chain's genesis hash (32 bytes of hex). The node must report it. Without it, the wallet's pin decides (or set OPENINFRA_GENESIS).",
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"accept_genesis": schema.BoolAttribute{
-				Optional:    true,
-				Description: "Re-pin the wallet to the genesis the node reports. Set it only when you mean to use that network.",
+				Optional:      true,
+				Description:   "Re-pin the wallet to the genesis the node reports. Set it only when you mean to use that network.",
+				PlanModifiers: []planmodifier.Bool{boolplanmodifier.RequiresReplace()},
 			},
 			"spec_hash": schema.StringAttribute{
 				Computed:      true,

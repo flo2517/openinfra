@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"os"
 	"strings"
@@ -140,6 +142,21 @@ func putLogGrantPart(ctx context.Context, client *http.Client, locator string, l
 	defer response.Body.Close()
 	_, _ = io.Copy(io.Discard, response.Body)
 	return response.StatusCode, nil
+}
+
+// shuffledRecords returns the records in a random order (crypto/rand), so that the nodes a grant names are
+// not the first ones of the listing for every customer.
+func shuffledRecords(records []storagerecord.Record) ([]storagerecord.Record, error) {
+	out := append([]storagerecord.Record(nil), records...)
+	for i := len(out) - 1; i > 0; i-- {
+		j, err := rand.Int(rand.Reader, big.NewInt(int64(i+1)))
+		if err != nil {
+			return nil, fmt.Errorf("draw the storage nodes: %w", err)
+		}
+		k := j.Int64()
+		out[i], out[k] = out[k], out[i]
+	}
+	return out, nil
 }
 
 // chooseLogNodes picks the storage nodes a grant names from the records the directory verified. It takes

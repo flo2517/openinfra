@@ -20,6 +20,8 @@ type fakeLister struct {
 	afters    []string
 }
 
+func (f *fakeLister) CountFinalStatementWindows(context.Context, time.Duration) error { return f.err }
+
 func (f *fakeLister) ListRunningWorkloads(_ context.Context, after string, limit int) ([]RunningWorkload, error) {
 	f.afters = append(f.afters, after)
 	if f.err != nil {

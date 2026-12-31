@@ -24,7 +24,7 @@ import (
 	"github.com/openinfra/network/internal/blockchainbridge"
 )
 
-const governanceUsage = "usage: networkvalidator governance <propose-scheduling on|off | propose-verify <provider-hex> | vote <proposal-id> approve|reject | execute <proposal-id> | show <proposal-id> [<provider-hex>]> --expect-genesis <0x hex> [--dry-run] [--again]"
+const governanceUsage = "usage: networkvalidator governance <propose-scheduling on|off | propose-verify <provider-hex> | propose-adopt-authorities <operator-hex>... | propose-admit-authority <operator-hex> <keys-hex> | propose-remove-authority <operator-hex> | propose-authority-operator <present-hex> <new-hex> | vote <proposal-id> approve|reject | execute <proposal-id> | show <proposal-id> [<provider-hex>]> --expect-genesis <0x hex> [--dry-run] [--again]"
 
 // governanceOptions are the flags that go with the subcommand.
 type governanceOptions struct {
@@ -134,6 +134,26 @@ func runGovernance(ctx context.Context, chain *blockchainbridge.RPCClient, regis
 	signer := registrar.Account()
 	fmt.Printf("chain: %s\ngenesis: 0x%x (checked)\nsigner: 0x%x (this member's own key)\n", chainName, genesis, signer)
 
+	inner, isAuthority, err := authorityProposal(ctx, chain, genesis, rest)
+	if err != nil {
+		return err
+	}
+	if isAuthority {
+		effect, err := describeEffect(ctx, chain, inner)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("will propose %s\ncall: 0x%x\n", effect, inner)
+		if opts.dryRun {
+			return nil
+		}
+		id, included, err := registrar.ProposeGovernanceCall(ctx, inner, false, opts.again)
+		if err != nil {
+			return fmt.Errorf("%s: %w", rest[0], err)
+		}
+		return printIncluded(fmt.Sprintf("proposal %d opened", id), included)
+	}
+
 	switch rest[0] {
 	case "propose-scheduling":
 		if len(rest) != 2 || (rest[1] != "on" && rest[1] != "off") {
@@ -201,6 +221,9 @@ func runGovernance(ctx context.Context, chain *blockchainbridge.RPCClient, regis
 		if errors.Is(err, errUnknownCall) && rest[2] == "reject" {
 			effect, err = "UNKNOWN to this tool; a rejection is still possible", nil
 		}
+		if errors.Is(err, errRefusedChange) && rest[2] == "reject" {
+			effect, err = err.Error(), nil
+		}
 		if err != nil {
 			return fmt.Errorf("proposal %d: %w", id, err)
 		}
@@ -238,11 +261,15 @@ func runGovernance(ctx context.Context, chain *blockchainbridge.RPCClient, regis
 		if opts.dryRun {
 			return nil
 		}
-		included, err := registrar.ExecuteGovernanceProposal(ctx, id, p.Proposal.Call, false)
+		execution, err := registrar.ExecuteGovernanceProposalReport(ctx, id, p.Proposal.Call, false)
 		if err != nil {
 			return fmt.Errorf("execute proposal %d: %w", id, err)
 		}
-		return printIncluded(fmt.Sprintf("proposal %d executed, and the chain shows its effect", id), included)
+		if execution.RecordFound && execution.Outcome == blockchainbridge.GovernanceExecuted {
+			return printIncluded(fmt.Sprintf("proposal %d executed, and the chain shows its effect", id), execution.Included)
+		}
+		// The result record is not kept any more, so only the state is known: say that, and not "executed".
+		return printIncluded(fmt.Sprintf("proposal %d: the chain shows the voted state; its result record is no longer kept, so the execution is not confirmed", id), execution.Included)
 
 	case "show":
 		if len(rest) < 2 || len(rest) > 3 {
@@ -299,12 +326,22 @@ func runGovernance(ctx context.Context, chain *blockchainbridge.RPCClient, regis
 // errUnknownCall: this tool cannot say what the call does.
 var errUnknownCall = errors.New("this tool does not know what the call does, so it neither approves nor executes it")
 
+// errRefusedChange: this member's own node contradicts the proposal.
+var errRefusedChange = errors.New("this node's view of the chain is against it")
+
 // describeEffect says what call does and, for a provider's status, what that
-// status is now and whether the change can still succeed.
+// status is now and whether the change can still succeed. A change of the chain
+// authorities that this member's own node contradicts is an error.
 func describeEffect(ctx context.Context, chain *blockchainbridge.RPCClient, call []byte) (string, error) {
 	effect, err := blockchainbridge.DescribeGovernanceCall(call)
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", errUnknownCall, err)
+	}
+	if proposal, ok := blockchainbridge.ParseAuthorityProposal(call); ok {
+		if err := blockchainbridge.CheckAuthorityProposal(ctx, chain, proposal); err != nil {
+			return "", fmt.Errorf("%s\n%w: %w", effect, errRefusedChange, err)
+		}
+		return effect, nil
 	}
 	provider, to, ok := blockchainbridge.GovernanceCallProvider(call)
 	if !ok {

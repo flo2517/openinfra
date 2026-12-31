@@ -346,7 +346,7 @@ func (r *PostgresRepository) ProviderReservedTotals(ctx context.Context, provide
 		SELECT COALESCE(SUM(reserved_cpu_millicores), 0), COALESCE(SUM(reserved_ram_mb), 0), COALESCE(SUM(reserved_storage_gb), 0),
 		       COALESCE(SUM(reserved_ingress_mbps), 0), COALESCE(SUM(reserved_egress_mbps), 0)
 		FROM workloads
-		WHERE provider_id = $1 AND (state IN ('LEASE_PENDING', 'LEASED', 'DEPLOYING', 'RUNNING') OR `+holdsOpenLeaseSQL+`)`,
+		WHERE provider_id = $1 AND (state IN ('LEASE_PENDING', 'LEASED', 'DEPLOYING', 'STOPPING', 'RUNNING') OR `+holdsOpenLeaseSQL+`)`,
 		providerID).Scan(&cpuMillicores, &ramMB, &storageGB, &ingressMbps, &egressMbps)
 	return
 }
@@ -810,7 +810,7 @@ func (r *PostgresRepository) assignLeaseOnce(ctx context.Context, item Workload,
 		SELECT COALESCE(SUM(reserved_cpu_millicores), 0), COALESCE(SUM(reserved_ram_mb), 0), COALESCE(SUM(reserved_storage_gb), 0),
 		       COALESCE(SUM(reserved_ingress_mbps), 0), COALESCE(SUM(reserved_egress_mbps), 0)
 		FROM workloads
-		WHERE provider_id = $1 AND (state IN ('LEASE_PENDING', 'LEASED', 'DEPLOYING', 'RUNNING') OR `+holdsOpenLeaseSQL+`)`,
+		WHERE provider_id = $1 AND (state IN ('LEASE_PENDING', 'LEASED', 'DEPLOYING', 'STOPPING', 'RUNNING') OR `+holdsOpenLeaseSQL+`)`,
 		providerID,
 	).Scan(&reservedCPU, &reservedRAM, &reservedStorage, &reservedIngress, &reservedEgress)
 	if err != nil {

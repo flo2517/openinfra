@@ -639,7 +639,10 @@ prepare_agent_for_bonded_join() {
     log "agent-cli account did not print a 64-hex account: '$agent_account'"
     return 1
   fi
-  if ! fund_output="$(SUBSTRATE_RPC_URL="$substrate_rpc_url" \
+  # Joining costs about 41 units, an order 19, and each partial statement 8 (sdk/vectors/provider-fees.json):
+  # suite 108 alone sends more than the script's default float of 100 pays for. 1,000 is what the installation
+  # plan gives a first provider.
+  if ! fund_output="$(SUBSTRATE_RPC_URL="$substrate_rpc_url" FEE_FLOAT="${E2E_AGENT_FEE_FLOAT:-1000}" \
       "$repo_root/deployments/scripts/fund-dev-providers.sh" "$agent_account:$label" 2>&1)"; then
     log "fund-dev-providers.sh failed for the $label agent in $work_dir: $fund_output"
     return 1

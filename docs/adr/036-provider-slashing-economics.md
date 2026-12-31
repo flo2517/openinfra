@@ -455,3 +455,57 @@ A provider slash is taken from the bond (`bond_stake`) and from nothing else. Th
 payouts, running or held, are paid as usual. A provider that ends a healthy lease early is not
 slashed for it: it loses only the income it did not earn (ADR-029 Amendment 2).
 
+## Amendment 2 (2026-12-30): which rounds count, and when an appeal ends
+
+Status: Accepted, 2026-12-30, by the coordinator under the repository owner's delegation. In force from runtime version 48. Changes §3, §4 and §6.
+
+### Rounds
+
+- A bond answers for the rounds after the one it was placed in. When a provider places a new bond,
+  the round in progress is written in `LastSlashedRound` for the five dimensions, unless a later one is
+  already there. Adding to a bond changes nothing.
+- A round counts for a breach from the block after its dispute window. The last block of the window
+  still takes a dispute.
+
+### Appeals
+
+- `appeal_slash` holds a deposit, `AppealDeposit`, from the provider's free balance: 100 units, the bond
+  of a round dispute, which is the other way a provider contests a score. Without that balance the call
+  is refused (`InsufficientFreeBalance`). The bond itself is never used for it.
+- Governance has 7 days to answer (`AppealResolutionPeriod`, 100,800 blocks), counted from the end of
+  `SlashAppealWindow`. This is the time an escrow dispute has.
+- The appeal is right: the penalty is dropped and the deposit goes back. The appeal is rejected: the
+  penalty applies and the deposit is burned.
+- **Nobody answers in time**, because no validator is there to rule or because they did not: the appeal
+  ends and the penalty applies. `execute_slash` does it, on anyone's call, and it needs neither a
+  validator nor governance. The deposit goes back, since nobody found the appeal wrong. Until someone
+  sends that call the penalty stays pending: the provider cannot take its bond out (§6), and governance
+  can still answer.
+- A provider with no validator to judge its appeal still loses at most what §3 sets: one
+  `ProviderSlashAmount` for one streak of rounds. Those rounds were closed by a committee of validators,
+  so the case needs validators that scored it and then left.
+
+### What does not change
+
+The amounts and thresholds of §3, who may appeal and until when, and one pending penalty for each
+provider and dimension. No call or event changes: the end of an unanswered appeal is reported as
+`SlashAppealResolved` with `upheld: false`, next to `ProviderSlashed`. One storage map is added
+(`AppealDeposits`). An appeal opened before version 48 has no deposit to return and follows the same
+deadline. No migration.
+
+### Tests required
+
+The deposit is held, returned and burned as above; an appeal without the balance is refused; an
+unanswered appeal is refused to `execute_slash` one block before the deadline and applied at it; the
+rounds up to the one of a new bond are refused; a round at the last block of its dispute window is refused.
+
+## Amendment 3 (2026-12-30): a penalty needs a bond
+
+Status: Accepted, 2026-12-30, by the coordinator under the repository owner's delegation. In force from runtime version 49. Changes §2.
+
+- `record_breach` is refused (`NoBond`) when the provider has no bond, or one that is used up. So an open penalty
+  always has a bond behind it, placed before the rounds it answers for.
+- A bond that was used up and is filled again counts as a new bond (Amendment 2): it answers for the rounds after.
+
+Tests required: a breach refused without a bond; rounds scored without a bond, then a bond, then nothing to execute; the
+same with a bond that was used up.

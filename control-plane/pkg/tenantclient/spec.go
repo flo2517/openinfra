@@ -421,13 +421,13 @@ func BuildSpecBytes(inputs SpecInputs, salt []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("tenantclient: encode the spec payload: %w", err)
 	}
-	if len(inputs.Secrets) > 0 {
-		// The sealed envelope is the encapsulation (1120) plus the AEAD tag
-		// (16) plus the plaintext -- the spec bytes.
-		sealed := hybridkem.EncapsulationSize + hybridkem.TagSize + SaltLen + len(payload)
-		if sealed > tenantsecrets.MaxEnvelopeBytes {
-			return nil, fmt.Errorf("%w: %d bytes sealed, the bound is %d", ErrSpecTooLarge, sealed, tenantsecrets.MaxEnvelopeBytes)
-		}
+	// The sealed envelope is the encapsulation (1120) plus the AEAD tag
+	// (16) plus the plaintext -- the spec bytes. Every spec is sealed, with or
+	// without secrets, so the bound applies to every spec: a spec the mailbox
+	// would refuse is refused before it is signed and paid for.
+	sealed := hybridkem.EncapsulationSize + hybridkem.TagSize + SaltLen + len(payload)
+	if sealed > tenantsecrets.MaxEnvelopeBytes {
+		return nil, fmt.Errorf("%w: %d bytes sealed, the bound is %d", ErrSpecTooLarge, sealed, tenantsecrets.MaxEnvelopeBytes)
 	}
 	specBytes := make([]byte, 0, SaltLen+len(payload))
 	specBytes = append(specBytes, salt...)

@@ -130,3 +130,43 @@ func writeNewFile0600(path string, content []byte) error {
 	}
 	return nil
 }
+
+// migrateMLDSASeed seals the plaintext ML-DSA seed beside a wallet with pass, the
+// passphrase the wallet is being sealed with. A seed that is already sealed must
+// open with pass, which makes a rerun after an interruption safe. No seed file
+// is a wallet without one: nothing to do. The seed is written before the wallet
+// is sealed, so an interruption leaves a rerun that finds a sealed seed.
+func migrateMLDSASeed(seedPath string, pass []byte) error {
+	blob, err := os.ReadFile(seedPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read the ML-DSA seed: %w", err)
+	}
+	if tenantkeystore.IsEncrypted(blob) {
+		check, err := tenantkeystore.Open(blob, pass)
+		if err != nil {
+			return fmt.Errorf("the ML-DSA seed beside the wallet is sealed with a different passphrase: nothing was changed")
+		}
+		zeroBytes(check)
+		return nil
+	}
+	if len(blob) != compositesig.MLDSASeedSize {
+		return fmt.Errorf("%s is not a %d-byte ML-DSA seed: nothing was changed", seedPath, compositesig.MLDSASeedSize)
+	}
+	seed := make([]byte, len(blob))
+	copy(seed, blob)
+	zeroBytes(blob)
+	defer zeroBytes(seed)
+	sealed, err := tenantkeystore.Seal(seed, pass)
+	if err != nil {
+		return fmt.Errorf("seal the ML-DSA seed: %w", err)
+	}
+	check, err := tenantkeystore.Open(sealed, pass)
+	if err != nil {
+		return fmt.Errorf("self-check of the sealed ML-DSA seed failed: %w", err)
+	}
+	zeroBytes(check)
+	return writeAtomic(seedPath, sealed, true)
+}

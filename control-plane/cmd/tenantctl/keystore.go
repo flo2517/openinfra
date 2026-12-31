@@ -103,7 +103,17 @@ func runKeystoreMigrate(args []string) error {
 	copy(seed, blob)
 	zeroBytes(blob)
 	defer zeroBytes(seed)
-	if err := sealAndWrite(seed, *walletPath, true); err != nil {
+	// One passphrase seals the wallet and the ML-DSA seed beside it: a sealed wallet
+	// refuses an unsealed seed file, so the seed must not be left plaintext.
+	pass, err := promptNewPassphrase()
+	if err != nil {
+		return err
+	}
+	defer zeroBytes(pass)
+	if err := migrateMLDSASeed(mldsaSeedPath(*walletPath), pass); err != nil {
+		return err
+	}
+	if err := sealWithPassphrase(seed, *walletPath, pass, true); err != nil {
 		return err
 	}
 	printAccountNotice(seed, *walletPath)
@@ -119,6 +129,11 @@ func sealAndWrite(seed []byte, dest string, replace bool) error {
 		return err
 	}
 	defer zeroBytes(pass)
+	return sealWithPassphrase(seed, dest, pass, replace)
+}
+
+// sealWithPassphrase is sealAndWrite with the passphrase already given.
+func sealWithPassphrase(seed []byte, dest string, pass []byte, replace bool) error {
 	blob, err := tenantkeystore.Seal(seed, pass)
 	if err != nil {
 		return err
@@ -134,6 +149,11 @@ func sealAndWrite(seed []byte, dest string, replace bool) error {
 // writeAtomic writes blob to a temp file (0600) in dest's directory, fsyncs
 // it, and renames it onto dest. Without replace it refuses an existing dest.
 func writeAtomic(dest string, blob []byte, replace bool) error {
+	// A symlink is followed: the rename would otherwise replace the link and
+	// leave the old key in its target. A dangling link is written as it is.
+	if resolved, err := filepath.EvalSymlinks(dest); err == nil {
+		dest = resolved
+	}
 	dir := filepath.Dir(dest)
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(dest)+".tmp-*")
 	if err != nil {
@@ -230,6 +250,11 @@ func readLine(r *bufio.Reader) ([]byte, error) {
 		return nil, errors.New("no passphrase on stdin")
 	}
 	return []byte(strings.TrimRight(line, "\r\n")), nil
+}
+
+// stdinIsTerminal reports whether a person can type a passphrase on stdin.
+func stdinIsTerminal() bool {
+	return term.IsTerminal(int(os.Stdin.Fd()))
 }
 
 func zeroBytes(b []byte) {

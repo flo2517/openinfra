@@ -16,6 +16,7 @@ polkadot-sdk = { version = "=2606.0.0", default-features = false, features = ["p
 # the error itself). Already in the workspace graph via frame-support;
 # this only adds the runtime's own edge to it.
 log = { version = "0.4", default-features = false }
+pallet-authorities = { path = "../pallets/authorities", default-features = false }
 pallet-availability = { path = "../pallets/availability", default-features = false }
 pallet-gateway = { path = "../pallets/gateway", default-features = false }
 pallet-epoch = { path = "../pallets/epoch", default-features = false }
@@ -129,6 +130,7 @@ std = [
     "pallet-scheduling-benchmarks?/std",
     "codec/std",
     "polkadot-sdk/std",
+    "pallet-authorities/std",
     "pallet-availability/std",
     "pallet-gateway/std",
     "pallet-epoch/std",

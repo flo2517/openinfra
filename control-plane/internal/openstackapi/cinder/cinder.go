@@ -20,6 +20,8 @@ package cinder
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -66,6 +68,12 @@ var ErrNotFound = errors.New("volume not found")
 // double-attachment acceptance criterion) and "already deleting".
 var ErrNotAvailable = errors.New("volume is not in the available state")
 
+// ErrIdempotencyConflict is returned when an Idempotency-Key comes with a request other than the one it first named.
+var ErrIdempotencyConflict = errors.New("idempotency key was used for another request")
+
+// ErrIdempotencyKeySpent is returned when the volume an Idempotency-Key made has been deleted since.
+var ErrIdempotencyKeySpent = errors.New("the volume made with this idempotency key was deleted")
+
 // ErrProviderMismatch is AttachVolume's failure when the volume is
 // already permanently bound (ADR-034 §1/§2: first attach binds a
 // volume's provider_id for its whole life) to a provider other than the
@@ -108,6 +116,11 @@ type Repository interface {
 	// NewQuotaExceededError) if the requested size would exceed the
 	// project's configured quota.
 	CreateVolume(ctx context.Context, volume Volume) (Volume, error)
+	// CreateVolumeWithKey is CreateVolume with an Idempotency-Key: the first call with a key creates the volume,
+	// and a repeat with the same key and the same request returns that volume (replayed true) without a second
+	// quota charge. The same key with another request returns ErrIdempotencyConflict, and a repeat after the
+	// volume was deleted returns ErrIdempotencyKeySpent.
+	CreateVolumeWithKey(ctx context.Context, volume Volume, key string, requestHash string) (Volume, bool, error)
 	// ListAttachedForWorkload returns every live, 'in-use' volume
 	// currently attached to workloadID -- see
 	// PostgresRepository.ListAttachedForWorkload's doc comment for
@@ -292,12 +305,33 @@ func (s *Server) createVolume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	volume, err := s.repository.CreateVolume(ctx, Volume{
+	want := Volume{
 		ProjectID: projectID,
 		Name:      name,
 		SizeGB:    body.Volume.Size,
 		State:     StateAvailable,
-	})
+	}
+	var volume Volume
+	var err error
+	if key := r.Header.Get("Idempotency-Key"); key != "" {
+		parsed, parseErr := uuid.Parse(key)
+		if parseErr != nil {
+			writeCinderError(w, http.StatusBadRequest, "badRequest", "Idempotency-Key must be a UUID")
+			return
+		}
+		sum := sha256.Sum256([]byte(name + "\x00" + strconv.FormatInt(body.Volume.Size, 10)))
+		volume, _, err = s.repository.CreateVolumeWithKey(ctx, want, parsed.String(), hex.EncodeToString(sum[:]))
+		if errors.Is(err, ErrIdempotencyConflict) {
+			writeCinderError(w, http.StatusConflict, "conflict", "Idempotency-Key was already used for another volume; send a new key for a changed request")
+			return
+		}
+		if errors.Is(err, ErrIdempotencyKeySpent) {
+			writeCinderError(w, http.StatusConflict, "conflict", "the volume made with this Idempotency-Key was deleted; send a new key for a new volume")
+			return
+		}
+	} else {
+		volume, err = s.repository.CreateVolume(ctx, want)
+	}
 	if errors.Is(err, projects.ErrQuotaExceeded) {
 		dimension, requested, limit, _ := projects.QuotaErrorDetail(err)
 		s.audit(ctx, identity.UserID, "openstack.volume.create", "volume", "", "denied")

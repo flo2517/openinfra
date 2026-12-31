@@ -65,6 +65,8 @@ type Intake struct {
 	head     HeadReader
 	slots    chan struct{}
 	handler  http.Handler
+	// maxConns bounds the connections held at once.
+	maxConns int
 
 	// highest is the highest finalized block number the intake has decided at. A head
 	// below it is refused, so the intake never goes back (GC3c).
@@ -77,7 +79,7 @@ func NewIntake(caller *IngressCaller, declared *Declared, head HeadReader) (*Int
 	if caller == nil || declared == nil || head == nil {
 		return nil, errors.New("intake needs a caller, a join and a head reader")
 	}
-	in := &Intake{caller: caller, declared: declared, head: head, slots: make(chan struct{}, maxIntakeInFlight), refusals: newRefusalLog(nil)}
+	in := &Intake{caller: caller, declared: declared, head: head, slots: make(chan struct{}, maxIntakeInFlight), maxConns: intakeMaxConns, refusals: newRefusalLog(nil)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/ingress", in.serve)
 	in.handler = mux
@@ -119,7 +121,9 @@ func (in *Intake) Serve(ctx context.Context, ln net.Listener) error {
 		<-ctx.Done()
 		_ = srv.Close()
 	}()
-	err := srv.Serve(ln)
+	// One request a connection: an idle connection would keep a place that others wait for.
+	srv.SetKeepAlivesEnabled(false)
+	err := srv.Serve(limitConnections(ln, in.maxConns))
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}

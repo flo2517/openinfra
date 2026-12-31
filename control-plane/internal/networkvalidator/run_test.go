@@ -199,7 +199,7 @@ func (f *fakeChain) dispatch(method string, params json.RawMessage) (any, error)
 		// #231 slice 2 (ADR-047 §3), and the 18/10 sync for #231 slice 3
 		// (ADR-047 §4 -- settle_provider_reward), and the 20/12 sync for #333
 		// (ADR-049 stage A -- the inert pallet-governance).
-		return map[string]any{"specVersion": 47, "transactionVersion": 29}, nil
+		return map[string]any{"specVersion": 50, "transactionVersion": 31}, nil
 	case "chain_getBlockHash":
 		return fixedHashHex, nil
 	case "chain_getFinalizedHead":
@@ -360,7 +360,9 @@ func startValidatorLoop(t *testing.T, fake *fakeAgentServer, configure ...func(*
 	var self [32]byte
 	copy(self[:], validatorPriv.Public().(ed25519.PublicKey))
 
-	provider := fill32(0xAA)
+	// The provider's account is the Agent's own key, as on the chain: the dashboard names that key, and the
+	// challenge dials it only when the chain gives the same key for the account.
+	provider := [32]byte(fake.privateKey.Public().(ed25519.PublicKey))
 	// A single-member active set guarantees Committee() selects self
 	// regardless of the blake2 seed (see blockchainbridge.Committee):
 	// with exactly one candidate, index := seed % 1 == 0 always.
@@ -398,6 +400,8 @@ func startValidatorLoop(t *testing.T, fake *fakeAgentServer, configure ...func(*
 		DialTimeout:           2 * time.Second,
 		ChallengeTimeout:      2 * time.Second,
 	})
+	// The chain has been read and lists no key for the provider, so its key is its account: the key the dashboard names.
+	challenger.SetSigningKeys(blockchainbridge.LiveList{Head: 1})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cfg := LoopConfig{

@@ -156,6 +156,18 @@ type AdmissionStore interface {
 
 // admit returns the current admission for queueID, or refuses.
 func (n *Node) admit(queueID []byte) (*queueregistry.Admitted, error) {
+	a, err := n.lookupAdmission(queueID)
+	if err != nil {
+		return nil, err
+	}
+	if err := n.currentAdmission(queueID, a); err != nil {
+		return nil, err
+	}
+	return a, nil
+}
+
+// lookupAdmission finds the queue's admission in memory. It reads no chain.
+func (n *Node) lookupAdmission(queueID []byte) (*queueregistry.Admitted, error) {
 	if n.cfg.Admissions == nil || n.cfg.Registry == nil {
 		return nil, errors.New("no queue admission is configured")
 	}
@@ -163,15 +175,19 @@ func (n *Node) admit(queueID []byte) (*queueregistry.Admitted, error) {
 	if !ok {
 		return nil, errors.New("queue is not admitted to this node")
 	}
+	return a, nil
+}
+
+// currentAdmission confirms the admission against the chain and sizes the queue on this node. It reads the
+// chain (one finalized height, then a renewal when due), so callers run it only after the caller is known to be
+// listed; a refusal from the in-memory list costs no read.
+func (n *Node) currentAdmission(queueID []byte, a *queueregistry.Admitted) error {
 	if err := a.Current(n.cfg.Registry); err != nil {
-		return nil, err
+		return err
 	}
 	n.cfg.Store.SetQueueProducers(queueID, len(a.Policy.Producers))
 	n.cfg.Store.SetQueueRetentionDays(queueID, a.Policy.RetentionDays)
-	if err := n.ReserveQueue(queueID, a.Policy.MaxBytes); err != nil {
-		return nil, err
-	}
-	return a, nil
+	return n.ReserveQueue(queueID, a.Policy.MaxBytes)
 }
 
 // ErrNoRoom is a refusal at admission: the queue's size does not fit this node's own settings, or the policy
@@ -300,29 +316,39 @@ func (n *Node) producerKeyInForce(caller callerauth.Request, compositePub []byte
 	return nil
 }
 
-// admitProducer is the Append check: the entry's producer must be listed.
+// admitProducer is the Append check: the entry's producer must be listed. The list is checked in memory first, so
+// an unlisted producer costs no chain read.
 func (n *Node) admitProducer(queueID, compositePub []byte) error {
-	a, err := n.admit(queueID)
+	a, err := n.listedProducer(queueID, compositePub)
 	if err != nil {
 		return err
 	}
-	if !a.AllowsProducer(compositePub) {
-		return errors.New("producer is not listed for this queue")
+	return n.currentAdmission(queueID, a)
+}
+
+// listedProducer finds the queue's admission and refuses a producer it does not list. It reads no chain.
+func (n *Node) listedProducer(queueID, compositePub []byte) (*queueregistry.Admitted, error) {
+	a, err := n.lookupAdmission(queueID)
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	if !a.AllowsProducer(compositePub) {
+		return nil, errors.New("producer is not listed for this queue")
+	}
+	return a, nil
 }
 
 // admitConsumer is the check for Receive, Ack and DeadLetters: the caller must
-// be a listed consumer.
+// be a listed consumer. As with admitProducer, the list comes first.
 func (n *Node) admitConsumer(queueID []byte, account [32]byte) error {
-	a, err := n.admit(queueID)
+	a, err := n.lookupAdmission(queueID)
 	if err != nil {
 		return err
 	}
 	if !a.AllowsConsumer(account) {
 		return errNotAReader
 	}
-	return nil
+	return n.currentAdmission(queueID, a)
 }
 
 // Node serves the four queue operations over loopback gRPC.
@@ -336,7 +362,12 @@ type Node struct {
 	replay       *replayCache
 	listener     net.Listener
 	server       *grpc.Server
-	held         queryLimiter
+	// failed receives the error that ends serving while the node is open: the listener failed for good. Failed
+	// returns it, so the process can stop rather than stay up and answer nobody.
+	failed chan error
+	// closed is set by Close, before the server stops, so a stop is not reported as a failure.
+	closed atomic.Bool
+	held   queryLimiter
 	// autoRepair is the self-started repair for chains this node is behind on (QG56), when configured.
 	autoRepair *AutoRepair
 	// repairLimit bounds the repair routes per caller and per node (QG83).
@@ -516,9 +547,25 @@ func (n *Node) Start() error {
 	srv.RegisterService(n.serviceDesc(), n)
 	n.listener = ln
 	n.server = srv
-	go func() { _ = srv.Serve(ln) }()
+	n.failed = make(chan error, 1)
+	go func() {
+		err := srv.Serve(ln)
+		if n.closed.Load() {
+			return
+		}
+		if err == nil {
+			err = errors.New("queuenode: the listener stopped serving")
+		}
+		select {
+		case n.failed <- err:
+		default:
+		}
+	}()
 	return nil
 }
+
+// Failed delivers the error that ends serving while the node is open, once. It never delivers after Close.
+func (n *Node) Failed() <-chan error { return n.failed }
 
 // Addr returns the bound address after Start.
 func (n *Node) Addr() string {
@@ -530,6 +577,7 @@ func (n *Node) Addr() string {
 
 // Close stops the listener and the replay cache.
 func (n *Node) Close() error {
+	n.closed.Store(true)
 	if n.server != nil {
 		n.server.Stop()
 	}
@@ -553,9 +601,9 @@ func (n *Node) serviceDesc() *grpc.ServiceDesc {
 			{MethodName: "DeadLetterRead", Handler: n.unary(PathDeadLetterRead, n.doDeadLetterRead)},
 			{MethodName: "HeldEntry", Handler: n.heldEntryHandler()},
 			{MethodName: "ReplicaCertificate", Handler: n.replicaCertificateHandler()},
-			{MethodName: "RepairAnswer", Handler: n.unary(PathRepairAnswer, n.doRepairAnswer)},
-			{MethodName: "RepairRead", Handler: n.unary(PathRepairRead, n.doRepairRead)},
-			{MethodName: "SettledState", Handler: n.unary(PathSettledState, n.doSettledState)},
+			{MethodName: "RepairAnswer", Handler: n.unaryCtx(PathRepairAnswer, n.doRepairAnswer)},
+			{MethodName: "RepairRead", Handler: n.unaryCtx(PathRepairRead, n.doRepairRead)},
+			{MethodName: "SettledState", Handler: n.unaryCtx(PathSettledState, n.doSettledState)},
 		},
 	}
 }
@@ -568,6 +616,14 @@ func (n *Node) serviceDesc() *grpc.ServiceDesc {
 const maxRequestLifetimeSeconds = 300
 
 func (n *Node) unary(path string, op func(msg []byte, caller callerauth.Request) (proto.Message, error)) grpc.MethodHandler {
+	return n.unaryCtx(path, func(_ context.Context, msg []byte, caller callerauth.Request) (proto.Message, error) {
+		return op(msg, caller)
+	})
+}
+
+// unaryCtx is unary for an operation that waits on the request: the operation gets the request's context, so a
+// caller that leaves stops its own wait without cancelling a chain read shared with other callers.
+func (n *Node) unaryCtx(path string, op func(ctx context.Context, msg []byte, caller callerauth.Request) (proto.Message, error)) grpc.MethodHandler {
 	return func(_ any, ctx context.Context, dec func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
 		var msg []byte
 		if err := dec(&msg); err != nil {
@@ -642,7 +698,7 @@ func (n *Node) unary(path string, op func(msg []byte, caller callerauth.Request)
 				return nil, status.Error(codes.PermissionDenied, err.Error())
 			}
 		}
-		return op(msg, req)
+		return op(ctx, msg, req)
 	}
 }
 

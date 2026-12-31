@@ -333,7 +333,8 @@ func TestASourceOfFalseSignaturesIsTurnedAway(t *testing.T) {
 	m := newMesh(t)
 	forged := m.record(1, 2, 6)
 	forged.Signature = ed25519.Sign(m.keys[2], peerRecordSignedMessage(m.chain.genesis, forged))
-	for range maxBadSignaturesPerMinute {
+	// The peer PUTs share the unproven-request budget of every route (provePut): a forged PUT takes one.
+	for range DefaultUnprovenPutsPerSourcePerMinute {
 		m.expect("forged", m.put(2, 1, forged), 403)
 	}
 	read := m.chain.heads

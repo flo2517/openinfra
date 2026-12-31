@@ -16,12 +16,12 @@ use std::{sync::Arc, time::Duration};
 type HostFunctions = sp_io::SubstrateHostFunctions;
 pub(crate) type FullClient =
     sc_service::TFullClient<Block, RuntimeApi, WasmExecutor<HostFunctions>>;
-type FullBackend = sc_service::TFullBackend<Block>;
+pub(crate) type FullBackend = sc_service::TFullBackend<Block>;
 type FullSelectChain = sc_consensus::LongestChain<FullBackend, Block>;
 
 // GRANDPA justification period. `u32::MAX` stops periodic justifications: after the
 // first block this node finalizes, it stores justifications only at authority-set
-// changes (there are none on this chain today).
+// changes (ADR-085).
 //
 // Why: a light client that syncs from genesis can receive the justification for a
 // periodic block (512, 1024, ...) before that block's ancestors are verified. It then
@@ -203,13 +203,28 @@ pub fn new_full<Network: sc_network::NetworkBackend<Block, <Block as BlockT>::Ha
     let node_name = config.network.node_name.clone();
     let enable_grandpa = !config.disable_grandpa;
     let prometheus_registry = config.prometheus_registry().cloned();
+    let shared_voter_state = SharedVoterState::empty();
     let rpc_extensions_builder = {
         let client = client.clone();
         let pool = transaction_pool.clone();
-        Box::new(move |_| {
+        let voter_state = shared_voter_state.clone();
+        let authority_set = grandpa_link.shared_authority_set().clone();
+        let justifications = grandpa_link.justification_stream();
+        let finality_proofs = sc_consensus_grandpa::FinalityProofProvider::new_for_service(
+            backend.clone(),
+            Some(authority_set.clone()),
+        );
+        Box::new(move |executor| {
             crate::rpc::create_full(crate::rpc::FullDeps {
                 client: client.clone(),
                 pool: pool.clone(),
+                grandpa: sc_consensus_grandpa_rpc::Grandpa::new(
+                    executor,
+                    authority_set.clone(),
+                    voter_state.clone(),
+                    justifications.clone(),
+                    finality_proofs.clone(),
+                ),
             })
             .map_err(Into::into)
         })
@@ -288,7 +303,7 @@ pub fn new_full<Network: sc_network::NetworkBackend<Block, <Block as BlockT>::Ha
             notification_service: grandpa_notification_service,
             voting_rule: sc_consensus_grandpa::VotingRulesBuilder::default().build(),
             prometheus_registry,
-            shared_voter_state: SharedVoterState::empty(),
+            shared_voter_state,
             telemetry: telemetry.as_ref().map(|telemetry| telemetry.handle()),
             offchain_tx_pool_factory: OffchainTransactionPoolFactory::new(transaction_pool),
         };

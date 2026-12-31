@@ -352,8 +352,9 @@ func (g *Gateway) closeLease(lease uint64) {
 // Forget drops all observations of a lease, so it stops routing at once, and closes the connections it
 // carries.
 func (g *Gateway) Forget(lease uint64) int {
-	n := g.table.Forget(lease)
+	// The table is written under the gateway's lock, as Record and every route read hold it.
 	g.mu.Lock()
+	n := g.table.Forget(lease)
 	g.gen[lease]++
 	g.mu.Unlock()
 	g.closeLease(lease)

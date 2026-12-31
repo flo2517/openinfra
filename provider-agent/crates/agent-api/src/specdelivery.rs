@@ -1134,12 +1134,16 @@ impl VerifiedSpecHandler for SpecDeliveryHandler {
                 }
             }
         }
-        if let Some(submitter) = self.confirmations.as_ref() {
-            let queued = submitter.enqueue(lease_id);
-            info!(
-                lease_id,
-                queued, "deploy confirmation enqueued (single-flight queue)"
-            );
+        // ADR-058 Amendment 7: a managed database is confirmed at its first start (the start hook),
+        // not at placement, so a database that never starts never makes its lease Active.
+        if admitted.is_none() {
+            if let Some(submitter) = self.confirmations.as_ref() {
+                let queued = submitter.enqueue(lease_id);
+                info!(
+                    lease_id,
+                    queued, "deploy confirmation enqueued (single-flight queue)"
+                );
+            }
         }
         // -- The verified key is stored in the record when the executor creates it
         // (before the first start), so a restart reads the same key. The consumer
@@ -2123,6 +2127,82 @@ mod tests {
         assert_eq!(
             *executor.attached.lock().unwrap(),
             vec!["tenant-wl-db=managed-1".to_string()]
+        );
+    }
+
+    /// ADR-058 Amendment 7: a managed database is confirmed at its first start, not at placement. Its placement
+    /// queues no confirmation, so a database whose first start never succeeds never makes its lease Active.
+    #[tokio::test]
+    async fn a_database_placement_queues_no_confirmation() {
+        use agent_chain::submit::SubmitTiming;
+        let timing = SubmitTiming {
+            finality_wait: std::time::Duration::from_secs(600),
+            poll_interval: std::time::Duration::from_secs(600),
+            max_attempts: 1,
+            retry_backoff: std::time::Duration::from_secs(600),
+        };
+        let identity_dir = tempfile::tempdir().expect("identity dir");
+        let identity: Arc<dyn agent_core::identity::IdentityManager> = Arc::new(
+            agent_core::identity::Ed25519IdentityManager::generate(
+                identity_dir.path().join("identity.key"),
+            )
+            .expect("identity"),
+        );
+        let submitter = Arc::new(ConfirmationSubmitter::with_timing(
+            Arc::new(ConfirmationChain {
+                confirmation: 0,
+                gpus: 0,
+            }),
+            identity,
+            [0u8; 32],
+            timing,
+        ));
+        let executor = Arc::new(ManagedRecorder {
+            deploys: std::sync::Mutex::new(Vec::new()),
+            attached: std::sync::Mutex::new(Vec::new()),
+        });
+        let (state, _dir) = local_state();
+        let handler = SpecDeliveryHandler::new(
+            Arc::clone(&executor) as _,
+            Some(Arc::clone(&submitter)),
+            Arc::new(ConfirmationChain {
+                confirmation: 0,
+                gpus: 0,
+            }),
+            state,
+        )
+        .with_database_admission(Arc::new(FakeAdmission));
+        let handler: &dyn VerifiedSpecHandler = &handler;
+        let mut request =
+            DeployRequest::decode(&spec_bytes("tenant-wl-db-confirm", 1.0, 256)[SPEC_SALT_LEN..])
+                .expect("decode");
+        request.database = Some(DatabaseBlock {
+            engine: "postgres".to_string(),
+            version: 18,
+            image: request.image.clone(),
+            members: 1,
+            storage_bytes: 0,
+            memory_bytes: 0,
+            nano_cpus: 0,
+            pids_limit: 0,
+            username: "tenant".to_string(),
+            database: "app".to_string(),
+            server_key: vec![0x11; 32],
+            reuse_lease_id: String::new(),
+            group_id: vec![0x22; 32],
+        });
+        let mut spec = vec![0xa5u8; SPEC_SALT_LEN];
+        spec.extend_from_slice(&request.encode_to_vec());
+
+        handler
+            .on_verified_spec(verified(spec))
+            .await
+            .expect("the managed database is placed");
+
+        assert_eq!(
+            submitter.pending(),
+            0,
+            "a database placement queues no confirmation: its first start confirms it"
         );
     }
 

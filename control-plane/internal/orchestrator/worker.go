@@ -621,6 +621,12 @@ func (w *Worker) processItem(ctx context.Context, item workloadapi.Workload) err
 				// STOPPED and the janitor closes the lease in the background.
 				return w.store.MarkStoppedLeaseDeferred(ctx, item, leaseID)
 			}
+			if errors.Is(err, blockchainbridge.ErrLeaseAbsent) && item.AttemptCount+1 >= w.retryPolicy.MaxAttempts {
+				// The Agent confirmed the stop, and the chain has no such lease at the
+				// last try: nothing is left to end, so the stop is complete.
+				slog.Warn("a stop closed: the Agent confirmed it and the chain has no lease", "workload_id", item.WorkloadID, "lease_id", leaseID)
+				return w.store.MarkStopped(ctx, item, leaseID)
+			}
 			return w.retry(ctx, item, "LEASE_COMPLETION_NOT_FINALIZED", err)
 		}
 		return w.store.MarkStopped(ctx, item, leaseID)
@@ -650,6 +656,13 @@ func (w *Worker) retry(ctx context.Context, item workloadapi.Workload, code stri
 	attempt := item.AttemptCount + 1
 	if attempt >= w.retryPolicy.MaxAttempts {
 		terminal := fmt.Errorf("giving up after %d attempts (%s): %w", attempt, code, cause)
+		if item.State == "STOPPING" {
+			// A stop that ends FAILED leaves its container possibly running. The keep-data
+			// stopper stops it again when the provider answers, and the janitor ends the
+			// lease unless it has an escrow. One alert, at this point, says so.
+			terminal = fmt.Errorf("the stop gave up after %d attempts (%s); the container may still run: it is stopped again when its provider answers, and its lease is ended unless it has an escrow: %w", attempt, code, cause)
+			slog.Error("a stop ended FAILED at its retry cap", "workload_id", item.WorkloadID, "error_code", code, "attempt", attempt)
+		}
 		recordCtx, cancelRecord := recordContext(ctx)
 		defer cancelRecord()
 		if err := w.store.MarkFailed(recordCtx, item, code, terminal.Error()); err != nil {

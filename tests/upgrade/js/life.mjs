@@ -1,5 +1,5 @@
-import { u8aConcat, stringToU8a } from '@polkadot/util';
-import { K, find, send, state, log, until, height } from './lib.mjs';
+import { u8aConcat, u8aToHex, stringToU8a } from '@polkadot/util';
+import { K, PORT, find, send, state, log, until, height } from './lib.mjs';
 import {
   be,
   lp,
@@ -24,6 +24,25 @@ import {
   bond,
   round,
 } from './actions.mjs';
+
+// The first of the bad rounds of p3 becomes a breach once nobody can dispute the last one any more.
+async function breach(api, dimension) {
+  const r = state.get().badRounds;
+  const closed = (await api.query.networkValidator.rounds(K.p3.address, r[2], dimension)).unwrap().closedAt.toNumber();
+  const window = Number(api.consts.networkValidator.disputeWindow);
+  await until('the dispute window', async () => (await height(api)) > closed + window, 3000);
+  await send(api, K.any, api.tx.providerSlashing.recordBreach(K.p3.address, dimension, r[0]));
+}
+
+// What must be on the chain just before a version, beyond what fill.mjs leaves.
+export const prepare = {
+  async 48(api) {
+    await step('before 48: an appeal without a deposit is open', async () => {
+      await breach(api, DIM);
+      await act(api, 'p3', api.tx.providerSlashing.appealSlash(K.p3.address, DIM));
+    });
+  },
+};
 
 // What people do on the chain at each version. Old records are used, never only read.
 export const life = {
@@ -396,6 +415,135 @@ export const life = {
       const lease = find(res, 'scheduling', 'WorkloadScheduled').data.leaseId;
       const cancelled = await send(api, K.t1, api.tx.scheduling.cancelUnstartedLease(lease));
       equal('its cancel', paid(cancelled), 6);
+    });
+  },
+  async 48(api) {
+    const slashing = api.tx.providerSlashing;
+    const reserved = async (name) => (await api.query.system.account(K[name].address)).data.reserved.toNumber();
+    const reject = async (dimension) =>
+      execute(api, await govern(api, 'the appeal fails', slashing.resolveSlashAppeal(K.p3.address, dimension, false)));
+    await step('48: the proposal of the version before goes', () =>
+      send(api, K.any, api.tx.governance.expire(state.get().left[47] ?? state.get().left[38])),
+    );
+    await step('48: an appeal opened before is ruled, with no deposit to lose', async () => {
+      const [stake, free0] = [await bond(api, 'p3'), await free(api, 'p3')];
+      await send(api, K.any, slashing.executeSlash(K.p3.address, DIM), {
+        expect: 'providerSlashing.UnexpectedSlashState',
+      });
+      await reject(DIM);
+      equal('penalty', stake - (await bond(api, 'p3')), 150);
+      equal('its free balance', await free(api, 'p3'), free0);
+    });
+    await step('48: an appeal holds 100, burned when it fails', async () => {
+      await breach(api, 'Reliability');
+      const was = await reserved('p3');
+      await act(api, 'p3', slashing.appealSlash(K.p3.address, 'Reliability'));
+      equal('held', (await reserved('p3')) - was, 100);
+      const stake = await bond(api, 'p3');
+      await reject('Reliability');
+      equal('penalty', stake - (await bond(api, 'p3')), 150);
+      equal('reserved less', was - (await reserved('p3')), 150);
+      equal('deposits left', (await api.query.providerSlashing.appealDeposits.entries()).length, 0);
+    });
+    await step('48: an offer below what is reserved keeps its provider in the list', async () => {
+      const who = providerName('long2');
+      const address = K[who].address;
+      const listed = async () =>
+        (await api.query.scheduling.schedulableProviders()).some((id) => id.eq(address));
+      const offer = (await api.query.resourceMarket.offers(address)).unwrap();
+      equal('listed', await listed(), true);
+      await act(api, who, api.tx.resourceMarket.announceOffer(1, 1, 1, 'docker'));
+      equal('listed with a small offer', await listed(), true);
+      await act(api, who, api.tx.resourceMarket.announceOffer(offer.cpu, offer.ram, offer.storage, 'docker'));
+    });
+    await step('48: a new bond counts from now on, a lease has a price', async () => {
+      const last = async () => (await api.query.providerSlashing.lastSlashedRound.entries()).length;
+      const marks = await last();
+      await send(api, K.any, api.tx.providerRegistry.registerProvider(K.any.publicKey));
+      await send(api, K.any, api.tx.providerRegistry.bondStake(1000));
+      equal('dimensions marked', (await last()) - marks, 5);
+      const res = await send(api, K.t1, api.tx.lease.createLease(79, K.p1.address, h('small3'), 200000));
+      const fee = find(res, 'transactionPayment', 'TransactionFeePaid').data.actualFee.toNumber();
+      log(`  a lease costs ${fee}`);
+      await act(api, 't1', api.tx.lease.closeUnstartedLease(79));
+    });
+  },
+  // The four validators must run a node of this version (run.sh swap) before the upgrade.
+  async 49(api) {
+    const node = async (index, method, params = []) => {
+      const answer = await fetch(`http://127.0.0.1:${PORT + index}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      }).then((r) => r.json());
+      if (answer.error) throw new Error(`${method} on node ${index}: ${answer.error.message}`);
+      return answer.result;
+    };
+    const listOnNode = async (index) => (await node(index, 'grandpa_roundState')).setId;
+    const listOnChain = async () => (await api.query.grandpa.currentSetId()).toNumber();
+    await step('49: the proposal of the version before goes', () =>
+      send(api, K.any, api.tx.governance.expire(state.get().left[48] ?? state.get().left[38])),
+    );
+    await step('49: no penalty is opened without a bond', () =>
+      send(api, K.any, api.tx.providerSlashing.recordBreach(K.t1.address, DIM, 0), {
+        expect: 'providerSlashing.NoBond',
+      }),
+    );
+    await step('49: governance names the operators of the authorities', async () => {
+      const [aura, grandpa] = [await api.query.aura.authorities(), await api.query.grandpa.authorities()];
+      const number = await listOnNode(0);
+      equal('the number of the first list', number, 0);
+      const places = ['g1', 'g2', 'g3', 'g4'].map((g, i) => [K[g].address, aura[i].toHex(), grandpa[i][0].toHex()]);
+      await execute(api, await govern(api, 'the operators', api.tx.authorities.adopt(places, number)));
+      equal('places', (await api.query.authorities.places()).length, 4);
+    });
+    await step('49: an operator replaces its keys, and every node follows', async () => {
+      const made = await node(1, 'author_rotateKeysWithOwner', [u8aToHex(K.g2.publicKey)]);
+      const cut = (hex, size) => [`0x${hex.slice(2, 2 + size * 2)}`, `0x${hex.slice(2 + size * 2)}`];
+      const [keys, proofs] = [cut(made.keys, 32), cut(made.proof, 64)];
+      await send(api, K.g2, api.tx.authorities.replaceKeys(...keys, ...proofs));
+      for (const i of [0, 1, 2, 3]) await until(`list 1 on node ${i}`, async () => (await listOnNode(i)) === 1);
+      equal('the number on chain', await listOnChain(), 1);
+      equal('the new voter', (await api.query.grandpa.authorities())[1][0].toHex(), keys[1]);
+      const target = (await height(api)) + 5;
+      const finalized = async () => {
+        const head = await api.rpc.chain.getFinalizedHead();
+        return (await api.rpc.chain.getHeader(head)).number.toNumber();
+      };
+      await until('five blocks finalized with the new list', async () => (await finalized()) >= target);
+    });
+  },
+  async 50(api) {
+    const deposits = async () => (await api.query.queueRegistry.queueDeposits.entries()).length;
+    const queues = api.tx.queueRegistry;
+    const free = async () => (await api.query.system.account(K.t1.address)).data.free.toBigInt();
+    const record = async (name) => api.query.queueRegistry.queues(K.t1.address, h(name));
+    await step('50: a new queue holds 10 units', async () => {
+      const before = await deposits();
+      await send(api, K.t1, queues.register(h('queue 50'), h('c50')));
+      equal('deposits', await deposits(), before + 1);
+      equal('deposit', Number(api.consts.queueRegistry.queueDeposit), 10);
+    });
+    await step('50: only a retired queue is removed, and its 10 units come back', async () => {
+      await send(api, K.t1, queues.remove(h('queue 50')), { expect: 'queueRegistry.NotRetired' });
+      await send(api, K.t1, queues.retire(h('queue 50')));
+      const before = await free();
+      await send(api, K.t1, queues.remove(h('queue 50')));
+      equal('deposits', await deposits(), 0);
+      equal('the record', (await record('queue 50')).isNone, true);
+      if ((await free()) > before + 10n) throw new Error('more than the deposit came back');
+    });
+    await step('50: a queue from before the deposits is removed, and returns nothing', async () => {
+      if (!(await record('queue')).unwrap().retired.isTrue) await send(api, K.t1, queues.retire(h('queue')));
+      const before = await free();
+      await send(api, K.t1, queues.remove(h('queue')));
+      equal('the record', (await record('queue')).isNone, true);
+      if ((await free()) > before) throw new Error('units came back for a queue that held none');
+    });
+    await step('50: a name that comes back starts above every removed version', async () => {
+      const highest = (await api.query.queueRegistry.highestRemovedVersion()).toNumber();
+      await send(api, K.t1, queues.register(h('queue'), h('c51')));
+      equal('version', (await record('queue')).unwrap().version.toNumber(), highest + 1);
     });
   },
 };

@@ -83,7 +83,8 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("configure singleton gate: %w", err)
 	}
-	if err := migrations.Apply(pingCtx, pool); err != nil {
+	// Migrations run on the process context: the ping's five-second deadline must not cut one short.
+	if err := migrations.Apply(ctx, pool); err != nil {
 		return fmt.Errorf("migrate PostgreSQL: %w", err)
 	}
 	// ADR-078: the date from which collected usage is priced, unset by default.
@@ -447,7 +448,9 @@ func run() error {
 	// on: a lease scheduled before the flag was turned off must still be
 	// released.
 	go orchestrator.NewKeepDataStopper(workloadRepository, directory, agentClient).Run(ctx)
-	go orchestrator.NewLeaseJanitor(workloadRepository, registrar, orchestrator.DefaultJanitorInterval).Run(ctx)
+	// The janitor signs from the bridge account, so it is a singleton loop
+	// (ADR-064 §2): only the replica that holds the gate sweeps.
+	go gate.Run(ctx, "orchestrator.lease-janitor", orchestrator.NewLeaseJanitor(workloadRepository, registrar, orchestrator.DefaultJanitorInterval).Run)
 	// Issue #147 / ADR-078: periodic usage collection. Off by default: when
 	// OPENINFRA_METERING_COLLECTOR_ENABLED is not true, nothing polls Agents
 	// for metering evidence. Even when on, without a metering epoch the

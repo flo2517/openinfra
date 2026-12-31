@@ -21,6 +21,8 @@ import (
 	"strings"
 
 	"github.com/openinfra/network/internal/tenantsecrets"
+
+	"golang.org/x/term"
 )
 
 const secretsUsage = `usage: tenantctl secrets init --root <seed-file>
@@ -54,18 +56,25 @@ func runSecrets(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 		if err != nil {
 			return err
 		}
-		if err := root.Save(*rootPath); err != nil {
+		if err := saveTenantRoot(root, *rootPath); err != nil {
 			return err
 		}
 		return printPhrase(root, stdout, stderr, "Secrets root created at "+*rootPath+".")
 	case "phrase":
-		root, err := tenantsecrets.LoadRoot(*rootPath)
+		root, err := loadTenantRoot(*rootPath)
 		if err != nil {
 			return err
 		}
 		return printPhrase(root, stdout, stderr, "")
 	default: // recover
-		phrase, err := bufio.NewReader(stdin).ReadString('\n')
+		// The phrase and the passphrase prompts that follow share one piped
+		// stdin. A reader of its own would buffer the passphrase lines and
+		// then lose them, so the process stdin goes through the shared reader.
+		phraseReader := bufio.NewReader(stdin)
+		if f, ok := stdin.(*os.File); ok && f == os.Stdin {
+			phraseReader = stdinReader
+		}
+		phrase, err := readRecoveryPhrase(phraseReader, stdin)
 		if err != nil && !errors.Is(err, io.EOF) {
 			return fmt.Errorf("read the recovery phrase: %w", err)
 		}
@@ -73,7 +82,7 @@ func runSecrets(args []string, stdin io.Reader, stdout, stderr io.Writer) error 
 		if err != nil {
 			return err
 		}
-		if err := root.Save(*rootPath); err != nil {
+		if err := saveTenantRoot(root, *rootPath); err != nil {
 			return err
 		}
 		fmt.Fprintln(stderr, "Secrets root recovered to "+*rootPath+".")
@@ -127,4 +136,16 @@ func readSecretFlags(specs []string) ([]tenantsecrets.Secret, error) {
 		return nil, err
 	}
 	return secrets, nil
+}
+
+// readRecoveryPhrase reads the recovery phrase. Typed at a terminal, it is read without echo, so it does
+// not stay in the scrollback; piped, it is read through the shared reader as before.
+func readRecoveryPhrase(reader *bufio.Reader, stdin io.Reader) (string, error) {
+	if f, ok := stdin.(*os.File); ok && f == os.Stdin && term.IsTerminal(int(f.Fd())) {
+		fmt.Fprint(os.Stderr, "recovery phrase (typing is hidden): ")
+		line, err := term.ReadPassword(int(f.Fd()))
+		fmt.Fprintln(os.Stderr)
+		return string(line) + "\n", err
+	}
+	return reader.ReadString('\n')
 }

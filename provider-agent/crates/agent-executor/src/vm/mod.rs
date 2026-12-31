@@ -1012,7 +1012,8 @@ impl VmExecutor {
             vm_handle: None,
             runtime: WorkloadRuntime::Vm,
             phase: WorkloadPhase::Provisioning,
-            egress_mbps: request.egress_mbps,
+            // A VM that declares no outgoing limit gets the provider's default, as a container does.
+            egress_mbps: self.settings.egress_limit(request.egress_mbps),
             rate_limited: false,
             lease_end: Some(request.lease_end),
             first_lease_end: None,
@@ -1571,6 +1572,9 @@ impl VmExecutor {
                 }
             }
         }
+        if stops && record.vm_handle.is_none() {
+            self.stop_unrecorded_proven(workload_id).await?;
+        }
         if stops || self.state.kept_until(workload_id)?.is_none() {
             self.state
                 .keep_until(workload_id, crate::kept_until(&record, now_unix))?;
@@ -1606,6 +1610,9 @@ impl VmExecutor {
                     self.engine.kill(&handle).await?;
                 }
             }
+        }
+        if record.vm_handle.is_none() {
+            self.stop_unrecorded_proven(workload_id).await?;
         }
         record.phase = WorkloadPhase::Failed;
         self.state.store_workload(&record)?;
@@ -1658,6 +1665,24 @@ impl VmExecutor {
         }
         warn!(%workload_id, handle = %key, "shutting down a VM this Agent has no record of; its disk is kept");
         self.shut_down(&key).await
+    }
+
+    /// A stop of a VM whose record has no handle. The VM under the workload's key is shut down only
+    /// while its name file names this workload, and only a shutdown that is seen through counts as a
+    /// stop: otherwise the error goes up, the record stays as it was, and a resent stop tries again.
+    /// Nothing is deleted here, so the disk is kept.
+    async fn stop_unrecorded_proven(&self, workload_id: &str) -> Result<(), ExecutorError> {
+        let key = handle_for_workload(workload_id);
+        if self.name_held_by(&key)?.as_deref() != Some(format!("openinfra-{workload_id}").as_str())
+        {
+            return Ok(());
+        }
+        match self.engine.inspect(&key).await {
+            Err(ExecutorError::NotFound(_)) => Ok(()),
+            Ok(seen) if !seen.running => Ok(()),
+            Ok(_) => self.shut_down(&key).await,
+            Err(error) => Err(error),
+        }
     }
 
     async fn shut_down(&self, handle: &str) -> Result<(), ExecutorError> {
@@ -4123,6 +4148,190 @@ mod tests {
     // the name its key holds, so the VMM does not run past its lease, and closes the record.
     // A VM whose data stays, whose shutdown fails: its VMM is killed, and nothing it left (folder,
     // slot, tap) is removed. The error is not returned while the VMM still runs.
+    /// Deploys a VM, then drops its handle from the record, as a record without one (an Agent killed
+    /// between spawn and record). Returns the handle the VM had, and the key it is named by.
+    async fn deployed_without_handle(
+        engine: Arc<FakeVmEngine>,
+        directory: &std::path::Path,
+        cache: &std::path::Path,
+    ) -> (VmExecutor, String, String, String) {
+        let (bytes, digest) = image_fixture();
+        let vm_executor = executor(engine.clone(), directory, bytes, 1, cache.to_path_buf());
+        let request = request(Uuid::new_v4(), Uuid::new_v4(), &digest);
+        vm_executor.deploy(request.clone()).await.expect("deploy");
+        let mut record = vm_executor
+            .state
+            .workload(&request.workload_id)
+            .expect("record");
+        let handle = record.vm_handle.take().expect("handle");
+        vm_executor
+            .state
+            .store_workload(&record)
+            .expect("store the record without its handle");
+        let key = handle_for_workload(&request.workload_id);
+        // The real engine names a VM by its key, which is its handle; the test double numbers its VMs.
+        // Its observation is moved to the key, so the stop finds the VM as the real engine would.
+        {
+            let mut observations = engine.observations.lock().expect("observations lock");
+            let seen = observations.remove(&handle).expect("the deployed VM");
+            observations.insert(key.clone(), seen);
+        }
+        // The real engine names the VM at create; the test double does not, so the name is written
+        // here as the real one holds it.
+        let names = &vm_executor.settings.vm_sockets_dir;
+        std::fs::create_dir_all(names).expect("sockets dir");
+        std::fs::write(
+            cloud_hypervisor::name_file(names, &key),
+            format!("openinfra-{}", request.workload_id),
+        )
+        .expect("name file");
+        (vm_executor, request.workload_id, handle, key)
+    }
+
+    #[tokio::test]
+    async fn a_keep_stop_without_a_handle_fails_while_the_vm_cannot_be_seen_down() {
+        let directory = tempfile::tempdir().expect("directory");
+        let cache = tempfile::tempdir().expect("cache");
+        let engine = Arc::new(FakeVmEngine::default());
+        let (vm_executor, workload_id, _handle, key) =
+            deployed_without_handle(engine.clone(), directory.path(), cache.path()).await;
+        engine.removed.lock().expect("removed").clear();
+        engine
+            .fail_stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        assert!(vm_executor
+            .stop_keeping_volumes(&workload_id)
+            .await
+            .is_err());
+
+        let record = vm_executor.state.workload(&workload_id).expect("record");
+        assert_ne!(
+            record.phase,
+            WorkloadPhase::Failed,
+            "an unproven stop must not be recorded"
+        );
+        assert!(
+            engine.removed.lock().expect("removed").is_empty(),
+            "nothing is deleted on a guess"
+        );
+        assert!(engine.killed.lock().expect("killed").is_empty());
+        assert!(cloud_hypervisor::name_file(&vm_executor.settings.vm_sockets_dir, &key).exists());
+    }
+
+    #[tokio::test]
+    async fn a_resent_keep_stop_succeeds_once_the_vm_is_seen_down() {
+        let directory = tempfile::tempdir().expect("directory");
+        let cache = tempfile::tempdir().expect("cache");
+        let engine = Arc::new(FakeVmEngine::default());
+        let (vm_executor, workload_id, _handle, key) =
+            deployed_without_handle(engine.clone(), directory.path(), cache.path()).await;
+        engine
+            .fail_stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(vm_executor
+            .stop_keeping_volumes(&workload_id)
+            .await
+            .is_err());
+
+        engine
+            .fail_stop
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        vm_executor
+            .stop_keeping_volumes(&workload_id)
+            .await
+            .expect("the resent stop shuts the VM down and succeeds");
+
+        let record = vm_executor.state.workload(&workload_id).expect("record");
+        assert_eq!(record.phase, WorkloadPhase::Failed);
+        assert!(!engine.inspect(&key).await.expect("inspect").running);
+        assert!(engine.removed.lock().expect("removed").is_empty());
+        assert!(engine.killed.lock().expect("killed").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_keep_stop_without_a_handle_succeeds_when_nothing_runs_under_its_key() {
+        let directory = tempfile::tempdir().expect("directory");
+        let cache = tempfile::tempdir().expect("cache");
+        let engine = Arc::new(FakeVmEngine::default());
+        let (vm_executor, workload_id, _handle, key) =
+            deployed_without_handle(engine.clone(), directory.path(), cache.path()).await;
+        engine.stop(&key).await.expect("the VM is down");
+        engine.stopped.lock().expect("stopped").clear();
+
+        vm_executor
+            .stop_keeping_volumes(&workload_id)
+            .await
+            .expect("a VM seen down is a stopped VM");
+
+        assert_eq!(
+            vm_executor
+                .state
+                .workload(&workload_id)
+                .expect("record")
+                .phase,
+            WorkloadPhase::Failed
+        );
+        assert!(
+            engine.stopped.lock().expect("stopped").is_empty(),
+            "nothing is shut down twice"
+        );
+        assert!(engine.removed.lock().expect("removed").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_keep_stop_without_a_handle_succeeds_for_a_vm_that_is_really_gone() {
+        let directory = tempfile::tempdir().expect("directory");
+        let cache = tempfile::tempdir().expect("cache");
+        let engine = Arc::new(FakeVmEngine::default());
+        let (vm_executor, workload_id, _handle, key) =
+            deployed_without_handle(engine.clone(), directory.path(), cache.path()).await;
+        std::fs::remove_file(cloud_hypervisor::name_file(
+            &vm_executor.settings.vm_sockets_dir,
+            &key,
+        ))
+        .expect("the VM's name is gone");
+        engine
+            .fail_stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        vm_executor
+            .stop_keeping_volumes(&workload_id)
+            .await
+            .expect("a VM with no name is not running under this workload");
+        vm_executor
+            .stop_keeping_volumes(&workload_id)
+            .await
+            .expect("and a repeat stop of it is not a failure either");
+        assert!(engine.removed.lock().expect("removed").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_keep_data_stop_without_a_handle_fails_while_the_vm_cannot_be_seen_down() {
+        let directory = tempfile::tempdir().expect("directory");
+        let cache = tempfile::tempdir().expect("cache");
+        let engine = Arc::new(FakeVmEngine::default());
+        let (vm_executor, workload_id, _handle, _key) =
+            deployed_without_handle(engine.clone(), directory.path(), cache.path()).await;
+        engine
+            .fail_stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        assert!(vm_executor
+            .stop_keeping_data(&workload_id, 0)
+            .await
+            .is_err());
+        assert_ne!(
+            vm_executor
+                .state
+                .workload(&workload_id)
+                .expect("record")
+                .phase,
+            WorkloadPhase::Failed
+        );
+        assert!(engine.removed.lock().expect("removed").is_empty());
+    }
+
     #[tokio::test]
     async fn stop_keeping_data_kills_a_vmm_that_does_not_answer_and_keeps_its_data() {
         let directory = tempfile::tempdir().expect("directory");
@@ -5677,7 +5886,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deploy_does_not_apply_a_rate_limit_when_none_was_declared() {
+    async fn deploy_holds_a_vm_with_no_declared_limit_to_the_providers_default() {
         let directory = tempfile::tempdir().expect("dir");
         let cache = directory.path().join("cache");
         let (bytes, digest) = image_fixture();
@@ -5689,14 +5898,9 @@ mod tests {
             .await
             .expect("deploy");
 
-        assert!(
-            engine
-                .rate_limit_calls
-                .lock()
-                .expect("rate limit calls")
-                .is_empty(),
-            "no bandwidth reservation was declared; rate_limit() must never be called"
-        );
+        let calls = engine.rate_limit_calls.lock().expect("rate limit calls");
+        assert_eq!(calls.len(), 1, "one ceiling, from the default: {calls:?}");
+        assert_eq!(calls[0].1, vm_executor.settings.default_egress_mbps);
     }
 
     #[tokio::test]

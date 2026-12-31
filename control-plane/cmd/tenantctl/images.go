@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/openinfra/network/internal/blockchainbridge"
-	"github.com/openinfra/network/internal/tenantsecrets"
 	"github.com/openinfra/network/pkg/imagelayers"
 	"github.com/openinfra/network/pkg/tenantclient"
 	"github.com/openinfra/network/pkg/tenantobjects"
@@ -107,7 +106,7 @@ func runImages(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	secrets, err := tenantsecrets.LoadRoot(root)
+	secrets, err := loadTenantRoot(root)
 	if err != nil {
 		return err
 	}
@@ -190,7 +189,7 @@ func runImages(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(out, append(encoded, '\n'), 0o600); err != nil {
+	if err := writeFileDurable(out, append(encoded, '\n')); err != nil {
 		return err
 	}
 	_, err = fmt.Fprintf(stdout, "stored %d layer(s); manifest written to %s\n", len(manifest.Layers), out)
@@ -294,7 +293,7 @@ func writeCanonicalManifestOrdered(path string, pushed imagelayers.Manifest, con
 		return "", err
 	}
 	sum := sha256.Sum256(bytes)
-	if err := os.WriteFile(path, bytes, 0o600); err != nil {
+	if err := writeFileDurable(path, bytes); err != nil {
 		return "", err
 	}
 	return "sha256:" + hex.EncodeToString(sum[:]), nil

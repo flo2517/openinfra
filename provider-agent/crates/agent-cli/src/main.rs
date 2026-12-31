@@ -342,6 +342,24 @@ enum Commands {
     /// Control Plane, and clear a stop (ADR-039 Amendment 1, EA7).
     #[command(subcommand)]
     Attestation(AttestationCommand),
+    /// Database volumes this Agent keeps with no owner: list them, or end one by its exact name.
+    /// Run while the Agent is stopped. Nothing is removed unless the name is typed again.
+    #[command(subcommand)]
+    DatabaseVolumes(DatabaseVolumesCommand),
+}
+
+#[derive(Subcommand)]
+enum DatabaseVolumesCommand {
+    /// List the database volumes that were kept because nothing names their customer.
+    List,
+    /// End one of them: its data is overwritten, then the volume is removed. `--confirm` must repeat the volume's exact name.
+    End {
+        /// The volume's exact name, as `list` prints it.
+        name: String,
+        /// The same name again, typed by the operator.
+        #[arg(long)]
+        confirm: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -474,6 +492,21 @@ fn payment_status(config: Option<&AgentConfig>) -> String {
     }
 }
 
+/// The `doctor` line about fees (ADR-044 Amendment 11), from what the running
+/// Agent last read on the chain.
+fn fees_status(config: Option<&AgentConfig>, now_unix: u64) -> String {
+    let Some(config) = config else {
+        return "UNKNOWN (no readable config.yaml)".to_string();
+    };
+    match agent_core::fees::read_status(&config.executor.state_path, now_unix) {
+        None => "UNKNOWN (no running Agent read the chain in the last 10 minutes)".to_string(),
+        Some(status) if status.takes_orders => format!("OK ({status})"),
+        Some(status) => format!(
+            "NO NEW ORDER IS TAKEN ({status}). Fund this Agent's account (`agent-cli account`)"
+        ),
+    }
+}
+
 async fn handle_doctor() -> Result<()> {
     let identity_ok = std::path::Path::new("identity.key").exists();
     let config_ok = std::path::Path::new("config.yaml").exists();
@@ -485,7 +518,12 @@ async fn handle_doctor() -> Result<()> {
     println!("Identity: {}", if identity_ok { "OK" } else { "MISSING" });
     println!("Config: {}", if config_ok { "OK" } else { "MISSING" });
     println!("Docker: {}", if docker_ok { "OK" } else { "UNAVAILABLE" });
-    println!("Payment: {}", payment_status(load_config().ok().as_ref()));
+    let config = load_config().ok();
+    println!("Payment: {}", payment_status(config.as_ref()));
+    println!(
+        "Fees: {}",
+        fees_status(config.as_ref(), lease_records::unix_now())
+    );
     println!("Network isolation: {}", isolation_status().await);
     println!("Disk quota: {}", disk_quota_status().await);
     Ok(())
@@ -624,7 +662,7 @@ async fn chain_account_from_identity(identity: &Ed25519IdentityManager) -> Resul
 /// `build_verifier_any_mode`, used by these one-shot commands, constructs
 /// the configured source regardless of mode).
 async fn handle_bond(amount: Option<u64>) -> Result<()> {
-    let config = load_config()?;
+    let config = load_trusted_config()?;
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     let account = chain_account_from_identity(&identity).await?;
     let bond_amount = bond_amount_for(&config, amount)?;
@@ -651,7 +689,7 @@ async fn handle_bond(amount: Option<u64>) -> Result<()> {
 /// chain mode, `off` included, through the same one-shot source construction as
 /// `bond`. Idempotent: an already-registered provider submits nothing.
 async fn handle_register() -> Result<()> {
-    let config = load_config()?;
+    let config = load_trusted_config()?;
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     let account = chain_account_from_identity(&identity).await?;
     let verifier = agent_chain::build_verifier_any_mode(&config.chain).await?;
@@ -687,7 +725,7 @@ async fn handle_register() -> Result<()> {
 /// `bond` and `register`. The runtime refuses it unless the provider is
 /// Verified and bonded; the error then names what is missing.
 async fn handle_activate() -> Result<()> {
-    let config = load_config()?;
+    let config = load_trusted_config()?;
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     let account = chain_account_from_identity(&identity).await?;
     let verifier = agent_chain::build_verifier_any_mode(&config.chain).await?;
@@ -770,10 +808,51 @@ fn spawn_left_offer_withdrawal(config: &AgentConfig, identity: Arc<Ed25519Identi
     });
 }
 
+/// Lists or ends the unowned database volumes (agent-pgdb `volumes`). The Agent must be stopped: a running
+/// Agent holds the local state.
+async fn handle_database_volumes(command: DatabaseVolumesCommand) -> Result<()> {
+    let config = load_trusted_config()?;
+    let state_path = &config.executor.state_path;
+    // Opening makes an empty state where there is none, and an empty state names no volume.
+    if !state_path.is_dir() {
+        anyhow::bail!(
+            "there is no Agent state at {}: run this with the Agent's own configuration",
+            state_path.display()
+        );
+    }
+    let state = LocalState::open(state_path).map_err(|error| {
+        anyhow::anyhow!("the local state cannot be opened (is the Agent stopped?): {error}")
+    })?;
+    match command {
+        DatabaseVolumesCommand::List => {
+            let volumes = agent_pgdb::volumes::list_unowned(&state)?;
+            if volumes.is_empty() {
+                println!("No unowned database volume on this Agent.");
+            }
+            for (_, name) in volumes {
+                println!("{name}");
+            }
+        }
+        DatabaseVolumesCommand::End { name, confirm } => {
+            let engine = agent_executor::BollardEngine::connect()
+                .map_err(|error| anyhow::anyhow!("connect to Docker: {error}"))?;
+            if !engine.sees_volume_files(&name).await? {
+                anyhow::bail!(
+                    "the files of {name} cannot be read from here, so they would not be overwritten: \
+                     run this on the Docker host itself, as root"
+                );
+            }
+            agent_pgdb::volumes::end_unowned(&engine, &state, &name, &confirm).await?;
+            println!("Ended the unowned database volume {name}.");
+        }
+    }
+    Ok(())
+}
+
 /// ADR-044 Amendment 7: the pause is recorded first, so that it holds even if
 /// the chain cannot be reached now; a running Agent then withdraws the offer.
 async fn handle_pause() -> Result<()> {
-    let config = load_config()?;
+    let config = load_trusted_config()?;
     let state_path = &config.executor.state_path;
     agent_core::pause::pause(state_path)
         .map_err(|error| anyhow::anyhow!("nothing is paused, the pause was not saved: {error}"))?;
@@ -812,7 +891,7 @@ async fn handle_pause() -> Result<()> {
 /// Ends a pause. In `verify` and `pull` the Agent's own loop offers again, since
 /// only it knows whether it takes new work; `off` offers nothing.
 async fn handle_resume() -> Result<()> {
-    let config = load_config()?;
+    let config = load_trusted_config()?;
     agent_core::pause::resume(&config.executor.state_path)
         .map_err(|error| anyhow::anyhow!("still paused, the pause was not removed: {error}"))?;
     if config.chain.chain_mode != agent_core::ChainMode::Off {
@@ -974,7 +1053,7 @@ fn rotation_allowed_with_control_plane(enrolled: bool, mode: agent_core::ChainMo
 /// before anything is signed, and becomes the identity key once the finalized
 /// chain shows it.
 async fn handle_rotate_key() -> Result<()> {
-    let config = load_config()?;
+    let config = load_trusted_config()?;
     // Held for the whole rotation: a running Agent has this lock, and would go
     // on signing with the key the chain is about to refuse.
     let state = LocalState::open(&config.executor.state_path)
@@ -1013,19 +1092,18 @@ async fn handle_rotate_key() -> Result<()> {
         &agent_chain::submit::SubmitTiming::default(),
     )
     .await?;
-    agent_chain::rotation::write_marker(&config.security.key_path)?;
-    let identity = identity.adopt_next_key()?;
+    // Whoever had the old key may have had the encryption key and the ML-DSA seed too: they go with it.
+    let identity = agent_chain::rotation::adopt(
+        identity,
+        &config.security.key_path,
+        &config.chain.encryption_key_path,
+    )?;
     println!(
         "Rotated: the provider account {} is now signed for by the key {}",
         hex::encode(identity.account().await?),
         identity.get_public_key().await?
     );
     println!("Start the Agent again: it signs and publishes its records under this key from its next start.");
-    // Whoever had the old key may have had this one too.
-    agent_chain::encryption::replace_key_pair(&config.chain.encryption_key_path).map_err(
-        |error| anyhow::anyhow!("the signing key rotated, but not the encryption key: {error}"),
-    )?;
-    agent_chain::rotation::clear_marker(&config.security.key_path)?;
     println!(
         "New encryption key: it is published when the Agent starts. The replaced ones stay in {} \
          to open running leases; delete that file once they have ended, and not before the \
@@ -1033,9 +1111,10 @@ async fn handle_rotate_key() -> Result<()> {
         agent_chain::encryption::previous_key_path(&config.chain.encryption_key_path).display()
     );
     println!(
-        "Not replaced: the ML-DSA seed ({}) and any TLS key file of this host.",
-        identity.mldsa_seed_path().display()
+        "New ML-DSA seed: the composite public key of this provider changed with it. Whoever pins that key \
+         needs a new statement: run `provider-key-statement`."
     );
+    println!("Not replaced: any TLS key file of this host.");
     Ok(())
 }
 
@@ -1134,6 +1213,9 @@ async fn run_bond_once(
             "bond released after being satisfied -- automatic re-bond disabled; explicit \
              `agent-cli bond` re-places it (owner directive 2026-12-09)"
         ),
+        Err(error @ BondError::SubmissionPending { .. }) => {
+            anyhow::bail!("{error} -- wait for the Agent's loop or the chain, then re-run")
+        }
         Err(BondError::Chain(error)) => Err(anyhow::anyhow!("bond submission failed: {error}")),
     }
 }
@@ -2092,7 +2174,14 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
             Some(_) => own_public_key(identity_manager.as_ref()).await?,
             None => account,
         };
-        float::spawn_monitor(Arc::clone(verifier), payer, config.chain.float_threshold);
+        float::spawn_monitor(
+            Arc::clone(verifier),
+            payer,
+            config.chain.float_threshold,
+            account,
+            Arc::clone(&local_state),
+            config.executor.state_path.clone(),
+        );
     }
     // design §4.1/§4.4: the confirmation queue (single-flight per lease,
     // sequential nonces, bounded finality wait, restart rescan). Submissions
@@ -2623,6 +2712,8 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     }
     let watched_executor = Arc::clone(&docker_executor);
     tokio::spawn(async move { watched_executor.watch_containers().await });
+    let read_executor = Arc::clone(&docker_executor);
+    tokio::spawn(async move { read_executor.read_usage().await });
 
     // Managed databases share the executor's operation lock with the gate.
     let managed_operations = docker_executor.operation_lock();
@@ -3056,6 +3147,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                             let state = Arc::clone(&local_state);
                             let board = Arc::clone(&epoch_board);
                             let pause = pause_gate.clone();
+                            let confirmations = confirmation_submitter.clone();
                             tokio::spawn(async move {
                                 loop {
                                     match managed_database_admission(
@@ -3067,6 +3159,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                                         account,
                                         pause.clone(),
                                         Arc::clone(&board),
+                                        confirmations.clone(),
                                     )
                                     .await
                                     {
@@ -4116,7 +4209,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
 async fn handle_join(dev: bool) -> Result<()> {
     let mut failed = None;
     // ADR-064 Amendment 2: each Portal is joined on its own and issues its own certificate.
-    for portal in load_config()?.control_plane.contacted_portals() {
+    for portal in load_trusted_config()?.control_plane.contacted_portals() {
         if let Some(account) = portal {
             println!("Joining the Portal of account {}", hex::encode(account));
         }
@@ -4137,7 +4230,7 @@ async fn join_with_state(
     daemon_chain: Option<Arc<dyn agent_chain::ChainVerifier>>,
     portal: Option<[u8; 32]>,
 ) -> Result<()> {
-    let mut config = load_config()?;
+    let mut config = load_trusted_config()?;
     config.control_plane = config.control_plane.for_portal(portal);
     warn_if_unpaid(config.chain.chain_mode, "join");
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
@@ -5185,7 +5278,7 @@ fn parse_genesis(genesis_hex: &str) -> Result<[u8; 32]> {
 
 fn handle_confirm_chain(genesis_hex: &str) -> Result<()> {
     let genesis = parse_genesis(genesis_hex)?;
-    let state_path = load_config()?.executor.state_path;
+    let state_path = load_trusted_config()?.executor.state_path;
     let pending = agent_core::chain_change::confirm(&state_path, genesis)?;
     println!(
         "confirmed: the Agent will stop {} workload(s) of another chain and keep their data until \
@@ -5254,7 +5347,7 @@ async fn handle_replica_certificate(
     not_after: u64,
     out: &std::path::Path,
 ) -> Result<()> {
-    let config = load_config()?;
+    let config = load_trusted_config()?;
     let genesis = parse_hex32("--genesis-hex", genesis_hex)?;
     let account = parse_hex32("--account-hex", account_hex)?;
     let node_key = parse_hex32("--node-key-hex", node_key_hex)?;
@@ -5288,7 +5381,7 @@ async fn handle_provider_key_statement(
     genesis_hex: &str,
     out: Option<&std::path::Path>,
 ) -> Result<()> {
-    let config = load_config()?;
+    let config = load_trusted_config()?;
     let genesis = parse_genesis(genesis_hex)?;
     let identity = Ed25519IdentityManager::new(config.security.key_path.clone())?;
     let key = identity.composite_identity()?;
@@ -5325,7 +5418,12 @@ async fn handle_provider_key_statement(
 }
 
 async fn handle_heartbeat(dev: bool) -> Result<()> {
-    let config = load_config()?;
+    // It signs, so it reads config.yaml as `start` does.
+    let config = if dev {
+        load_config()?
+    } else {
+        load_trusted_config()?
+    };
     let state = LocalState::open(&config.executor.state_path)?;
     // A one-shot `heartbeat` CLI invocation has no running mTLS server to
     // update, so this allowlist handle is discarded after the call; it
@@ -5768,10 +5866,13 @@ fn resource_capability(
         } else {
             None
         };
-    // Paused, or in `off`: nothing is free, so the Control Plane's scheduler places
-    // nothing here either. The totals stay, and with them what already runs.
+    // Paused, in `off`, or short of fees: nothing is free, so the Control Plane's
+    // scheduler places nothing here either. The totals stay, and with them what
+    // already runs.
     let paused = config.chain.chain_mode == agent_core::ChainMode::Off
-        || !agent_core::pause::takes_work(&config.executor.state_path);
+        || !agent_core::pause::takes_work(&config.executor.state_path)
+        || agent_core::fees::read_status(&config.executor.state_path, lease_records::unix_now())
+            .is_some_and(|fees| !fees.takes_orders);
     sharedv1::ResourceCapability {
         cpu_total: inventory.cpu_cores,
         cpu_available: if paused { 0.0 } else { inventory.cpu_cores },
@@ -5920,6 +6021,9 @@ fn apply_executor_env_overrides(config: &mut AgentConfig) -> Result<()> {
     if let Some(value) = parse_env("OPENINFRA_AGENT_MAX_EGRESS_MBPS")? {
         config.executor.max_egress_mbps = value;
     }
+    if let Some(value) = parse_env("OPENINFRA_AGENT_DEFAULT_EGRESS_MBPS")? {
+        config.executor.default_egress_mbps = value;
+    }
     if let Some(value) = parse_env("OPENINFRA_AGENT_MAX_CONTAINER_DISK_MB")? {
         config.executor.max_container_disk_mb = value;
     }
@@ -6045,7 +6149,11 @@ fn persist_config_at(path: &std::path::Path, config: &AgentConfig) -> Result<()>
 /// names the id is not written: an Agent with several Portals may join them
 /// again at the same moment, and those joins share one temporary file.
 fn record_provider_id(path: &std::path::Path, provider_id: &str) -> Result<()> {
-    let mut config = parse_config(&fs::read_to_string(path)?)?;
+    // The second reading of the file is strict too: a join never writes an id into a file another account can write.
+    let mut config = parse_config(&agent_core::trusted_file::read_trusted(
+        path,
+        MAX_CONFIG_BYTES,
+    )?)?;
     if config.agent.id.as_deref() == Some(provider_id) {
         return Ok(());
     }
@@ -6713,9 +6821,14 @@ async fn main() -> Result<()> {
             account_hex,
         } => {
             let account = parse_hex32("--account-hex", &account_hex)?;
-            give_volume_account(&load_config()?.executor.state_path, &volume_id, account)?;
+            give_volume_account(
+                &load_trusted_config()?.executor.state_path,
+                &volume_id,
+                account,
+            )?;
             println!("volume {volume_id} now belongs to account {account_hex}");
         }
+        Commands::DatabaseVolumes(command) => handle_database_volumes(command).await?,
         Commands::Pause => handle_pause().await?,
         Commands::Resume => handle_resume().await?,
         Commands::Start { lease_records } => handle_start(cli.dev, lease_records).await?,
@@ -7342,6 +7455,31 @@ mod tests {
         assert_eq!(free(&config), (0.0, 0, 0));
         agent_core::pause::resume(&config.executor.state_path).expect("resume");
         assert_eq!(free(&config), (8.0, 12_000, 40));
+        let mut fees = agent_core::fees::FeeStatus {
+            free: 20,
+            open_orders: 1,
+            reserved: 15,
+            needed: 34,
+            takes_orders: false,
+            read_at_unix: lease_records::unix_now(),
+        };
+        let path = &config.executor.state_path;
+        agent_core::fees::write_status(path, &fees).expect("status");
+        assert_eq!(free(&config), (0.0, 0, 0));
+        assert_eq!(
+            fees_status(Some(&config), lease_records::unix_now()),
+            "NO NEW ORDER IS TAKEN (20 units free, 15 kept to close and collect 1 open order(s), \
+             34 needed for a new one). Fund this Agent's account (`agent-cli account`)"
+        );
+        fees.free = 34;
+        fees.takes_orders = true;
+        agent_core::fees::write_status(path, &fees).expect("status");
+        assert_eq!(free(&config), (8.0, 12_000, 40));
+        assert!(
+            fees_status(Some(&config), lease_records::unix_now()).starts_with("OK (34 units free")
+        );
+        // An Agent that stopped long ago says nothing about now.
+        assert!(fees_status(Some(&config), lease_records::unix_now() + 3600).starts_with("UNKNOWN"));
         config.chain.chain_mode = agent_core::ChainMode::Off;
         assert_eq!(free(&config), (0.0, 0, 0));
     }
@@ -7869,15 +8007,24 @@ fn missing_chown_right() -> Option<&'static str> {
 
 /// The security-group step of a managed database start: the tenant's groups, then Running (agent-pgdb
 /// `started`, executor `managed_started`).
-struct TenantGroupsHook(Arc<DockerExecutor>);
+struct TenantGroupsHook(
+    Arc<DockerExecutor>,
+    Option<Arc<agent_chain::submit::ConfirmationSubmitter>>,
+);
 
 #[async_trait::async_trait]
 impl agent_pgdb::started::StartedHook for TenantGroupsHook {
     async fn starting(&self, container_id: &str) -> Result<(), String> {
-        self.0.owe_managed_groups(container_id).map(|_| ())
+        self.0.owe_managed_groups(container_id).await.map(|_| ())
     }
     async fn started(&self, container_id: &str) -> Result<(), String> {
-        self.0.managed_started(container_id).await
+        let lease_id = self.0.managed_started(container_id).await?;
+        // ADR-058 Amendment 7: the first successful start confirms the lease. The submitter dedupes
+        // in flight and the chain refuses a second confirmation, so a later start only repeats a no-op.
+        if let (Some(submitter), Ok(lease)) = (self.1.as_ref(), lease_id.parse::<u64>()) {
+            submitter.enqueue(lease);
+        }
+        Ok(())
     }
 }
 
@@ -7894,6 +8041,7 @@ async fn managed_database_admission(
     account: [u8; 32],
     pause_gate: agent_core::gate::Gate,
     board: Arc<agent_pgdb::epoch_source::EpochBoard>,
+    confirmations: Option<Arc<agent_chain::submit::ConfirmationSubmitter>>,
 ) -> Result<Arc<dyn agent_api::specdelivery::DatabaseAdmission>> {
     // a database's server key goes to the image's user, which needs chown: root or CAP_CHOWN.
     // Checked here, so a missing right is named at start, not at the first database.
@@ -7940,7 +8088,7 @@ async fn managed_database_admission(
     // Every start of a managed database goes through the tenant's groups (fail closed: the hook is set).
     let engine = agent_pgdb::started::GuardedEngine::new(
         Arc::new(engine),
-        Some(Arc::new(TenantGroupsHook(executor))),
+        Some(Arc::new(TenantGroupsHook(executor, confirmations))),
     );
     let admission = Arc::new(agent_pgdb::epoch_source::PgDatabaseAdmission {
         engine: Arc::new(engine),
@@ -8770,5 +8918,34 @@ mod missing_payment_tests {
         }
         config.chain.payment = Some(terms(1));
         assert_eq!(payment_status(Some(&config)), "OK (chain_mode pull)");
+    }
+}
+
+mod signing_config_read_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A join records its id in a config.yaml another account can write: refused, and nothing is written.
+    #[test]
+    fn recording_the_id_refuses_a_config_another_account_can_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        persist_config_at(&path, &AgentConfig::default()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+        assert!(record_provider_id(&path, "provider-1").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    }
+
+    /// The same record on an owner-only config.yaml goes through.
+    #[test]
+    fn recording_the_id_writes_an_owner_only_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        persist_config_at(&path, &AgentConfig::default()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        record_provider_id(&path, "provider-1").unwrap();
+        let config = parse_config(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(config.agent.id.as_deref(), Some("provider-1"));
     }
 }

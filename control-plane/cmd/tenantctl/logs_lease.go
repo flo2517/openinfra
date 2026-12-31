@@ -16,7 +16,6 @@ import (
 
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/observationbatch"
-	"github.com/openinfra/network/internal/tenantsecrets"
 	"github.com/openinfra/network/pkg/tenantlogs"
 	"github.com/openinfra/network/pkg/tenantobjects"
 )
@@ -109,11 +108,25 @@ func reportLeaseListing(out io.Writer, leaseID uint64, nodes int, union tenantlo
 	}
 	if union.Incomplete {
 		fmt.Fprintln(out, "incomplete: a node did not answer")
-		if strict {
+		if strict || cannotRuleOutCopies(nodes, union) {
 			return exitCodeError{code: exitIncomplete, msg: "incomplete listing"}
+		}
+		if len(union.Names) == 0 {
+			// Fewer silent nodes than the write quorum: every name with a quorum of copies is on an answering node.
+			fmt.Fprintln(out, "nothing stored on the nodes that answered")
 		}
 	}
 	return nil
+}
+
+// cannotRuleOutCopies reports whether an empty listing can hide a copy: no node answered, or at least the
+// write quorum did not, since a name is written to WriteQuorum nodes.
+func cannotRuleOutCopies(nodes int, union tenantlogs.Union) bool {
+	if len(union.Names) != 0 {
+		return false
+	}
+	silent := len(union.Unanswered)
+	return silent > 0 && (silent >= tenantobjects.WriteQuorum || silent >= nodes)
 }
 
 // leaseLogStreams are the streams `logs --lease` reads when --stream names none. Metrics are read when asked for.
@@ -129,7 +142,7 @@ func runLogsLease(args []string) error {
 	indexPath := flags.String("index", "", "the tenant's object index")
 	rootPath := flags.String("root", "", "the tenant's secrets root file")
 	keyPath := flags.String("key", "", "the wallet seed file, for the storage client key")
-	strict := flags.Bool("strict", false, "exit 6 when a node did not answer (incomplete)")
+	strict := flags.Bool("strict", false, "exit 6 when a node did not answer (incomplete); without it, exit 6 also when no name is listed and the silent nodes could hold a copy")
 	statementPath := flags.String("statement", "", "the provider's key statement file")
 	pinPath := flags.String("pin", "", "the file that pins each provider's key per chain, on first use")
 	oldStatements := flags.String("old-statement", "", "key statements the provider signed under earlier key counters, comma-separated")
@@ -200,9 +213,14 @@ func runLogsLease(args []string) error {
 	defer cancel()
 	// One time budget per node for the listing and the reads together (SG93).
 	ctx = withNodeClock(ctx)
-	copies, unanswered, err := listLeaseCopies(ctx, store, nodes, *leaseID)
+	copies, unanswered, listReasons, err := listLeaseCopiesWithReasons(ctx, store, nodes, *leaseID)
 	if err != nil {
 		return err
+	}
+	for _, node := range unanswered {
+		if why := listReasons[node]; why != "" {
+			fmt.Fprintf(os.Stdout, "refused: listing of %s: %s\n", node, why)
+		}
 	}
 	// The newest heads only are downloaded (SG112); the batches are all read.
 	saved, err := savedHeadHeights(*pinPath, sig.genesis, sig.leaseID)
@@ -239,7 +257,7 @@ func openLeaseStore(chainRPC, indexPath, rootPath, keyPath string, trustRPC bool
 	}
 	key := ed25519.NewKeyFromSeed(seed)
 	zeroBytes(seed)
-	root, err := tenantsecrets.LoadRoot(rootPath)
+	root, err := loadTenantRoot(rootPath)
 	if err != nil {
 		return nil, err
 	}
@@ -300,6 +318,13 @@ func keepStatement(recordPath string, rec tenantlogs.Record, v verifiedStatement
 			return fmt.Errorf("the record holds another key for counter %d: refused, no read made", v.Counter)
 		}
 		return nil
+	}
+	// A counter below the record's highest is refused even when the pin file is gone: a node that is
+	// behind, or lies, could otherwise hand back an older statement and be believed.
+	for _, k := range kept {
+		if v.Counter < k.Counter {
+			return fmt.Errorf("the record already holds counter %d, a statement of counter %d is refused: no read made", k.Counter, v.Counter)
+		}
 	}
 	entry, err := tenantlogs.NewEntry(tenantlogs.KindStatement, tenantlogs.StatementBody{
 		Counter:   v.Counter,

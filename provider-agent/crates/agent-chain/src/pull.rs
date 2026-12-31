@@ -95,7 +95,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent_core::local_state::{LocalState, WorkloadPhase};
+use agent_core::local_state::{LocalState, LocalStateError, WorkloadPhase};
 use async_trait::async_trait;
 use tracing::{debug, info, warn};
 
@@ -899,7 +899,17 @@ impl PullWatcher {
         //
         // Nothing new starts while a change of chain waits for the operator:
         // `chain_records` says so in the log.
-        let takes_work = self.local_state.check_new_work().is_ok();
+        // The same for an order the account can't pay to the end (Amendment 11).
+        let takes_work = match self.local_state.check_new_order(&lease_id.to_string()) {
+            Ok(()) => true,
+            Err(error @ LocalStateError::NotEnoughForFees(_)) => {
+                if self.mark_once(&WatcherSetsRef::DeliveryRefused, lease_id) {
+                    warn!(lease_id, %error, "pull watcher: order not taken");
+                }
+                false
+            }
+            Err(_) => false,
+        };
         if let Some(delivery) = self.delivery.as_ref().filter(|_| takes_work) {
             match delivery.try_deliver(lease_id).await {
                 Ok(DeliveryOutcome::Handed) => {
@@ -2776,6 +2786,46 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst)
         );
         assert_eq!(specs[0].scheduled.cpu, 1000);
+    }
+
+    /// ADR-044 Amendment 11: short of fees, an order is not fetched. It is once
+    /// the account is funded, or abandoned at its timeout.
+    #[tokio::test]
+    async fn an_order_waits_while_the_account_cannot_pay_to_end_it() {
+        let envelope = {
+            let private = crate::hybridkem::PrivateKey::from_seed(&[0x44; 32]).expect("test seed");
+            let info = crate::hybridkem::envelope_info(&[0xaa; 32], 7);
+            crate::hybridkem::seal(&private.public_key(), &info, &delivery_spec_bytes())
+                .expect("seal")
+        };
+        let (fx, _senders) = delivery_fixture(0x44, vec![MailboxMode::Envelope(envelope)]).await;
+        let short = agent_core::fees::NEW_ORDER_FEES - 1;
+        let state = &fx.watcher.local_state;
+        state.record_fees(short, Default::default()).expect("fees");
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(outcome.specs_delivered, 0);
+        assert!(fx.handler.specs.lock().unwrap().is_empty());
+
+        state.record_fees(1_000, Default::default()).expect("fees");
+        // A pass reads the leases again at a new finalized head.
+        fx.chain
+            .finalized_number
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(outcome.specs_delivered, 1, "taken once funded");
+        until_settled(&fx.watcher, 7).await;
+
+        let (fx, _senders) = delivery_fixture(0x44, vec![MailboxMode::NotFound]).await;
+        fx.watcher
+            .local_state
+            .record_fees(short, Default::default())
+            .expect("fees");
+        fx.chain.finalized_number.store(
+            90 + u64::from(DEPLOYMENT_TIMEOUT_BLOCKS),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        let outcome = fx.watcher.scan_once().await.expect("scan");
+        assert_eq!(outcome.abandon_enqueued, 1, "its capacity is released");
     }
 
     #[tokio::test]

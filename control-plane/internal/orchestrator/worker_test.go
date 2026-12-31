@@ -686,6 +686,7 @@ type recordingStore struct {
 	busyWaiting         bool
 	firstRefusal        time.Time
 	refused             bool
+	failedMessage       string
 }
 
 type onChainAssignment struct {
@@ -738,7 +739,8 @@ func (s *recordingStore) BusyWaitSince(_ context.Context, _ string) (time.Time, 
 func (s *recordingStore) FirstRefusalSince(_ context.Context, _ string) (time.Time, bool, error) {
 	return s.firstRefusal, s.refused, nil
 }
-func (s *recordingStore) MarkFailed(_ context.Context, item workloadapi.Workload, _, _ string) error {
+func (s *recordingStore) MarkFailed(_ context.Context, item workloadapi.Workload, _, message string) error {
+	s.failedMessage = message
 	s.record("mark-failed", item)
 	return nil
 }
@@ -881,4 +883,11 @@ func TestAStopMeetingABusyLineIsNotFailedAtTheWaitLimit(t *testing.T) {
 	if store.action != "retry-busy" {
 		t.Fatalf("a stop past the wait limit recorded %q, want retry-busy", store.action)
 	}
+}
+
+// absentLease: the chain has no such lease in finalized storage.
+type absentLease struct{ successfulLeases }
+
+func (absentLease) EnsureLeaseCompleted(context.Context, uint64, [32]byte) (blockchainbridge.FinalizedLease, error) {
+	return blockchainbridge.FinalizedLease{}, fmt.Errorf("lease 4294967301 does not exist in finalized storage: %w", blockchainbridge.ErrLeaseAbsent)
 }

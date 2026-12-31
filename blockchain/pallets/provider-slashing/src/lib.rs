@@ -40,7 +40,11 @@ pub use pallet::*;
 use frame_support::{
     pallet_prelude::*,
     sp_runtime::traits::{AtLeast32BitUnsigned, Saturating},
-    traits::{EnsureOrigin, Get},
+    traits::{
+        fungible::MutateHold,
+        tokens::{Fortitude, Precision},
+        EnsureOrigin, Get,
+    },
     weights::Weight,
 };
 use frame_system::pallet_prelude::*;
@@ -145,11 +149,16 @@ impl<AccountId, BlockNumber: Default> AvailabilityRoundOracle<AccountId, BlockNu
 /// `(amount_actually_slashed, force_suspended)`.
 pub trait ProviderStakeSlasher<AccountId, Balance> {
     fn slash(provider: &AccountId, amount: Balance) -> (Balance, bool);
+    /// Whether [`Self::slash`] would find anything to take.
+    fn has_bond(provider: &AccountId) -> bool;
 }
 
 impl<AccountId, Balance: Default> ProviderStakeSlasher<AccountId, Balance> for () {
     fn slash(_: &AccountId, _: Balance) -> (Balance, bool) {
         (Balance::default(), false)
+    }
+    fn has_bond(_: &AccountId) -> bool {
+        false
     }
 }
 
@@ -182,14 +191,17 @@ impl WeightInfo for () {
 pub mod pallet {
     use super::*;
 
+    #[pallet::composite_enum]
+    pub enum HoldReason {
+        /// The deposit of an open slash appeal (ADR-036 Amendment 2).
+        AppealDeposit,
+    }
+
     #[pallet::config]
     pub trait Config: frame_system::Config<RuntimeEvent: From<Event<Self>>> {
-        /// Balance-shaped type for [`Config::ProviderSlashAmount`]. This
-        /// pallet never reserves or holds currency itself -- only
-        /// `pallet-provider-registry` does, through
-        /// [`Config::ProviderStakeSlasher`] -- so no `Currency` association
-        /// of its own is needed, only a numeric type wide enough to name an
-        /// amount.
+        /// The unit of [`Config::ProviderSlashAmount`] and
+        /// [`Config::AppealDeposit`]. The bond itself is moved only by
+        /// `pallet-provider-registry`, through [`Config::ProviderStakeSlasher`].
         type Balance: Parameter + Member + AtLeast32BitUnsigned + Default + Copy + MaxEncodedLen;
         /// Backs every breach-eligibility read (ADR-036 §2); the runtime
         /// wires this to `pallet-network-validator::Rounds`.
@@ -228,6 +240,22 @@ pub mod pallet {
         /// proceed unopposed (ADR-036 §3: `SlashAppealWindow`).
         #[pallet::constant]
         type SlashAppealWindow: Get<BlockNumberFor<Self>>;
+        /// Blocks governance has, after `SlashAppealWindow`, to answer an
+        /// appeal. An unanswered one is then rejected by
+        /// [`Pallet::execute_slash`] (ADR-036 Amendment 2).
+        #[pallet::constant]
+        type AppealResolutionPeriod: Get<BlockNumberFor<Self>>;
+        /// Held from the provider's free balance while its appeal is open.
+        /// Burned if governance rejects the appeal, returned otherwise.
+        #[pallet::constant]
+        type AppealDeposit: Get<Self::Balance>;
+        /// Holds that deposit under its own reason (ADR-046 §3).
+        type Currency: MutateHold<
+            Self::AccountId,
+            Reason = Self::RuntimeHoldReason,
+            Balance = Self::Balance,
+        >;
+        type RuntimeHoldReason: From<HoldReason>;
         type WeightInfo: WeightInfo;
     }
 
@@ -293,6 +321,18 @@ pub mod pallet {
         OptionQuery,
     >;
 
+    /// What is held for an open appeal.
+    #[pallet::storage]
+    pub type AppealDeposits<T: Config> = StorageNMap<
+        _,
+        (
+            NMapKey<Blake2_128Concat, T::AccountId>,
+            NMapKey<Twox64Concat, ScoreDimension>,
+        ),
+        T::Balance,
+        OptionQuery,
+    >;
+
     #[pallet::event]
     #[pallet::generate_deposit(pub(super) fn deposit_event)]
     pub enum Event<T: Config> {
@@ -349,6 +389,10 @@ pub mod pallet {
         AppealWindowClosed,
         /// `SlashAppealWindow` has not yet elapsed.
         AppealWindowNotElapsed,
+        /// The provider cannot pay [`Config::AppealDeposit`].
+        InsufficientFreeBalance,
+        /// The provider has no bond, so no penalty can be opened against it.
+        NoBond,
     }
 
     #[pallet::call]
@@ -371,6 +415,10 @@ pub mod pallet {
             ensure!(
                 !PendingSlashes::<T>::contains_key((&provider, dimension)),
                 Error::<T>::SlashAlreadyPending
+            );
+            ensure!(
+                T::ProviderStakeSlasher::has_bond(&provider),
+                Error::<T>::NoBond
             );
 
             let last_slashed = LastSlashedRound::<T>::get((&provider, dimension));
@@ -396,8 +444,10 @@ pub mod pallet {
                     ),
                     Error::<T>::RoundNotEligible
                 );
+                // Strictly after: a dispute is still accepted at the last block
+                // of the window (ADR-036 Amendment 2).
                 ensure!(
-                    now >= view.closed_at.saturating_add(dispute_window),
+                    now > view.closed_at.saturating_add(dispute_window),
                     Error::<T>::RoundNotEligible
                 );
                 ensure!(view.counts_toward_breach, Error::<T>::RoundNotEligible);
@@ -442,6 +492,8 @@ pub mod pallet {
         /// letting a permissionless `execute_slash` race a same-block appeal
         /// and silently foreclose it -- exactly the race an internal
         /// security review reproduced against this pallet before merge.
+        ///
+        /// Holds `AppealDeposit` from the provider (ADR-036 Amendment 2).
         #[pallet::call_index(1)]
         #[pallet::weight(T::WeightInfo::appeal_slash())]
         pub fn appeal_slash(
@@ -465,6 +517,10 @@ pub mod pallet {
                 pending.state = SlashState::Appealed;
                 Ok(())
             })?;
+            let deposit = T::AppealDeposit::get();
+            T::Currency::hold(&HoldReason::AppealDeposit.into(), &provider, deposit)
+                .map_err(|_| Error::<T>::InsufficientFreeBalance)?;
+            AppealDeposits::<T>::insert((&provider, dimension), deposit);
             Self::deposit_event(Event::SlashAppealed {
                 provider,
                 dimension,
@@ -474,8 +530,9 @@ pub mod pallet {
 
         /// `SlashAppealOrigin`-gated (`EnsureRoot` for the MVP).
         /// `uphold = true` removes the pending slash with no funds ever
-        /// moved -- nothing to reverse, because none were ever taken.
-        /// `uphold = false` proceeds straight to execution. Either way,
+        /// moved -- nothing to reverse, because none were ever taken -- and
+        /// returns the deposit. `uphold = false` proceeds straight to
+        /// execution and burns it. Either way,
         /// `LastSlashedRound` advances past the streak so it cannot be
         /// re-litigated by a fresh `record_breach`.
         #[pallet::call_index(2)]
@@ -495,6 +552,7 @@ pub mod pallet {
             );
 
             Self::advance_watermark(&provider, dimension, pending.first_round);
+            Self::settle_deposit(&provider, dimension, uphold);
             if !uphold {
                 Self::do_execute_slash(&provider, dimension, pending.first_round);
             }
@@ -507,10 +565,11 @@ pub mod pallet {
             Ok(())
         }
 
-        /// Permissionless, same reasoning as `record_breach`. Requires the
-        /// pending slash to still be `Proposed` (never `Appealed` -- an
-        /// open appeal blocks execution outright) and
-        /// `SlashAppealWindow` to have elapsed unopposed.
+        /// Permissionless, same reasoning as `record_breach`. A `Proposed`
+        /// slash runs once `SlashAppealWindow` has elapsed unopposed. An
+        /// `Appealed` one waits for governance until `AppealResolutionPeriod`
+        /// after that; an appeal nobody answered by then lapses: the slash runs
+        /// and the deposit goes back.
         #[pallet::call_index(3)]
         #[pallet::weight(T::WeightInfo::execute_slash())]
         pub fn execute_slash(
@@ -521,33 +580,69 @@ pub mod pallet {
             let _ = ensure_signed(origin)?;
             let pending = PendingSlashes::<T>::get((&provider, dimension))
                 .ok_or(Error::<T>::NoPendingSlash)?;
-            ensure!(
-                matches!(pending.state, SlashState::Proposed),
-                Error::<T>::UnexpectedSlashState
-            );
             let now = frame_system::Pallet::<T>::block_number();
-            let deadline = pending
+            let appeals_end = pending
                 .created_at
                 .saturating_add(T::SlashAppealWindow::get());
-            ensure!(now >= deadline, Error::<T>::AppealWindowNotElapsed);
+            let appealed = matches!(pending.state, SlashState::Appealed);
+            if appealed {
+                ensure!(
+                    now >= appeals_end.saturating_add(T::AppealResolutionPeriod::get()),
+                    Error::<T>::UnexpectedSlashState
+                );
+            } else {
+                ensure!(now >= appeals_end, Error::<T>::AppealWindowNotElapsed);
+            }
 
             Self::advance_watermark(&provider, dimension, pending.first_round);
             Self::do_execute_slash(&provider, dimension, pending.first_round);
             PendingSlashes::<T>::remove((&provider, dimension));
+            if appealed {
+                // Nobody ruled against the provider: its deposit goes back.
+                Self::settle_deposit(&provider, dimension, true);
+                Self::deposit_event(Event::SlashAppealResolved {
+                    provider,
+                    dimension,
+                    upheld: false,
+                });
+            }
             Ok(())
         }
     }
 
     impl<T: Config> Pallet<T> {
+        /// No round up to `round` counts for a breach of `provider` any more.
+        pub fn count_rounds_after(provider: &T::AccountId, dimension: ScoreDimension, round: u64) {
+            LastSlashedRound::<T>::mutate((provider, dimension), |last| {
+                *last = Some(last.map_or(round, |last| last.max(round)));
+            });
+        }
+
+        /// Returns or burns what is held for this appeal. Best effort: the bond
+        /// decision never waits for the deposit. An appeal opened before there
+        /// were deposits has none.
+        fn settle_deposit(provider: &T::AccountId, dimension: ScoreDimension, returned: bool) {
+            let Some(deposit) = AppealDeposits::<T>::take((provider, dimension)) else {
+                return;
+            };
+            let reason = HoldReason::AppealDeposit.into();
+            let _ = if returned {
+                T::Currency::release(&reason, provider, deposit, Precision::BestEffort)
+            } else {
+                T::Currency::burn_held(
+                    &reason,
+                    provider,
+                    deposit,
+                    Precision::BestEffort,
+                    Fortitude::Force,
+                )
+            };
+        }
+
         fn advance_watermark(provider: &T::AccountId, dimension: ScoreDimension, first_round: u64) {
             let breach_rounds = T::BreachRounds::get();
             let last_round = first_round.saturating_add(u64::from(breach_rounds.saturating_sub(1)));
-            LastSlashedRound::<T>::mutate((provider, dimension), |maybe| {
-                *maybe = Some(match maybe {
-                    Some(current) => (*current).max(last_round),
-                    None => last_round,
-                });
-            });
+            Self::count_rounds_after(provider, dimension, last_round);
         }
 
         fn do_execute_slash(provider: &T::AccountId, dimension: ScoreDimension, first_round: u64) {

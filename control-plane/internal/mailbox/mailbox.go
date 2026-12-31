@@ -368,11 +368,30 @@ func keyInForceAt(ctx context.Context, rpc *blockchainbridge.RPCClient, head str
 // the block argument of every read).
 type RPCValidator struct {
 	rpc *blockchainbridge.RPCClient
+	// lookups holds and bounds what LeaseSigner reads.
+	lookups leaseLookups
+	// headsBounded makes AtHead take one lookup: set by NewRouteValidator, for the routes that read the head
+	// for every request. The other validators leave it false, so their AtHead is unchanged.
+	headsBounded bool
 }
 
 // NewRPCValidator builds the chain validator over the bridge's RPC client.
 func NewRPCValidator(rpc *blockchainbridge.RPCClient) *RPCValidator {
-	return &RPCValidator{rpc: rpc}
+	validator := &RPCValidator{rpc: rpc}
+	validator.lookups.limit(DefaultLeaseLookupsPerSecond)
+	return validator
+}
+
+// NewRouteValidator builds the chain validator of a route that reads the head for every request (the peer
+// records and the snapshot returns). It has its own lookup bound, of perSecond, so those routes never use up
+// the lookups of the envelopes and the secrets, and its AtHead takes one lookup from that bound.
+func NewRouteValidator(rpc *blockchainbridge.RPCClient, perSecond int) (*RPCValidator, error) {
+	validator := NewRPCValidator(rpc)
+	if err := validator.SetLeaseLookupLimit(perSecond); err != nil {
+		return nil, err
+	}
+	validator.headsBounded = true
+	return validator, nil
 }
 
 // Lease reads pallet_lease::Leases[lease_id] at the finalized head and
@@ -389,21 +408,31 @@ func (v *RPCValidator) Lease(ctx context.Context, leaseID uint64) (LeaseFacts, b
 }
 
 // LeaseSigner reads the lease and the key in force for its consumer at one finalized head (ADR-045 Amendment 12).
-// The key starts from the lease's consumer, never from the request.
+// The key starts from the lease's consumer, never from the request. The head's read starts after the call; the
+// lease and its key are read once per head, and within the bound of leaselookups.go. A failed read is not kept.
 func (v *RPCValidator) LeaseSigner(ctx context.Context, leaseID uint64) (LeaseFacts, bool, [32]byte, error) {
-	head, err := v.rpc.FinalizedHead(ctx)
+	head, err := v.lookups.head.get(ctx, v.rpc.FinalizedHead)
 	if err != nil {
 		return LeaseFacts{}, false, [32]byte{}, fmt.Errorf("%w: finalized head: %v", ErrChainUnavailable, err)
 	}
-	facts, found, err := leaseAt(ctx, v.rpc, head, leaseID)
-	if err != nil || !found {
-		return facts, found, [32]byte{}, err
+	if held, ok := v.lookups.held(head, leaseID); ok {
+		return held.facts, held.exists, held.key, nil
 	}
-	key, err := keyInForceAt(ctx, v.rpc, head, facts.Consumer)
+	if !v.lookups.take(time.Now(), ctx.Value(knownSourceKey{}) != nil) {
+		return LeaseFacts{}, false, [32]byte{}, ErrTooManyLookups
+	}
+	var read leaseSigner
+	read.facts, read.exists, err = leaseAt(ctx, v.rpc, head, leaseID)
 	if err != nil {
-		return facts, true, [32]byte{}, err
+		return read.facts, read.exists, [32]byte{}, err
 	}
-	return facts, true, key, nil
+	if read.exists {
+		if read.key, err = keyInForceAt(ctx, v.rpc, head, read.facts.Consumer); err != nil {
+			return read.facts, true, [32]byte{}, err
+		}
+	}
+	v.lookups.keep(head, leaseID, read)
+	return read.facts, read.exists, read.key, nil
 }
 
 func leaseAt(ctx context.Context, rpc *blockchainbridge.RPCClient, head string, leaseID uint64) (LeaseFacts, bool, error) {
@@ -535,8 +564,11 @@ type Server struct {
 	mesh      MeshValidator
 	validator ChainValidator
 	log       Logger
-	// puts limits the PUTs of each source, maxHeld the bytes of all stores.
+	// puts limits the PUTs of each source, unproven those without a valid signature (leaselookups.go),
+	// maxHeld the bytes of all stores.
 	puts     putLimit
+	unproven putLimit
+	known    knownSources
 	budgetMu sync.Mutex
 	maxHeld  int
 }
@@ -549,7 +581,9 @@ func NewServer(store *Store, validator ChainValidator, log Logger) *Server {
 		validator: validator,
 		log:       log,
 		puts:      putLimit{max: DefaultPutsPerSourcePerMinute},
-		maxHeld:   DefaultMaxHeldBytes,
+		unproven: putLimit{max: DefaultUnprovenPutsPerSourcePerMinute,
+			sourcesPer48: unprovenSourcesPer48, sourcesPer32: unprovenSourcesPer32},
+		maxHeld: DefaultMaxHeldBytes,
 	}
 }
 
@@ -657,8 +691,9 @@ func leaseIDFromPath(path string) (uint64, error) {
 // the envelope's digest (the X-OpenInfra-Consumer-Signature header). A
 // chain read that cannot complete refuses the Put (validation is the gate --
 // fail closed); a Get is not blocked by the same failure (the package doc's
-// deletion note). The signature is verified after the lease-state conditions
-// and the size bound, but BEFORE the store's own first-write-wins check --
+// deletion note). The signature is verified after the lease's state and the
+// size bound, before the confirmation is read (a PUT without a valid one
+// causes no further read), and BEFORE the store's own first-write-wins check --
 // the "has no envelope yet" condition lives in Store.Put, which runs after
 // the signature -- so a well-formed signature that does not verify is a
 // named 403 even at a FULL mailbox, where a valid signature would get the
@@ -684,7 +719,11 @@ func (s *Server) putEnvelope(w http.ResponseWriter, r *http.Request, leaseID uin
 		writeError(w, http.StatusBadRequest, ErrTooSmall.Error())
 		return
 	}
-	facts, exists, signer, err := s.validator.LeaseSigner(r.Context(), leaseID)
+	ctx, proven, ok := s.provePut(w, r, leaseID)
+	if !ok {
+		return
+	}
+	facts, exists, signer, err := s.validator.LeaseSigner(ctx, leaseID)
 	if err != nil {
 		s.log.Warn("PutEnvelope validation failed (chain unavailable); refusing",
 			"lease_id", leaseID, "err", err)
@@ -699,19 +738,8 @@ func (s *Server) putEnvelope(w http.ResponseWriter, r *http.Request, leaseID uin
 		writeError(w, http.StatusConflict, ErrLeaseTerminal.Error())
 		return
 	}
-	confirmed, err := s.validator.Confirmed(r.Context(), leaseID)
-	if err != nil {
-		s.log.Warn("PutEnvelope validation failed (chain unavailable); refusing",
-			"lease_id", leaseID, "err", err)
-		writeError(w, http.StatusServiceUnavailable, ErrChainUnavailable.Error())
-		return
-	}
-	if confirmed {
-		writeError(w, http.StatusConflict, ErrLeaseConfirmed.Error())
-		return
-	}
-	// Amendment 1's condition, the last gate before the store: the
-	// signature must verify against the lease's consumer over sha256(domain
+	// Amendment 1's condition: the signature must verify against the lease's
+	// consumer over sha256(domain
 	// || genesis || lease_id || sha256(envelope)) -- the consumer from the
 	// SAME Leases read above (no new chain storage read), the genesis from
 	// the node's own metadata. Fail closed: an unverifiable lease or an
@@ -727,6 +755,18 @@ func (s *Server) putEnvelope(w http.ResponseWriter, r *http.Request, leaseID uin
 		s.log.Warn("PutEnvelope refused: the signature does not verify against the lease's consumer",
 			"lease_id", leaseID)
 		writeError(w, http.StatusForbidden, ErrSignatureInvalid.Error())
+		return
+	}
+	proven()
+	confirmed, err := s.validator.Confirmed(r.Context(), leaseID)
+	if err != nil {
+		s.log.Warn("PutEnvelope validation failed (chain unavailable); refusing",
+			"lease_id", leaseID, "err", err)
+		writeError(w, http.StatusServiceUnavailable, ErrChainUnavailable.Error())
+		return
+	}
+	if confirmed {
+		writeError(w, http.StatusConflict, ErrLeaseConfirmed.Error())
 		return
 	}
 	if err := s.admit(len(body), func() error { return s.store.PutFor(leaseID, body, signer) }); err != nil {

@@ -226,10 +226,10 @@ stack, whose Agent is not root and whose image does not install `tc`.
 **Usage and billing: unchanged.** The network usage counts what the workload sent, including what the
 policer then drops. A workload that keeps sending over its limit is charged for the dropped traffic too.
 
-**No limit declared.** Today `egress_mbps: 0` means no rule at all, even above the provider's
-`max_egress_mbps`. A workload that declares none is to be held to the provider's `max_egress_mbps`. This
-needs its own change, before a provider takes orders from customers it does not know. A managed
-database's container gets neither rule yet; the same change covers it.
+**No limit declared.** `egress_mbps: 0` in an order means that none was declared, not that there is none.
+The workload, container or VM, is held to the provider's `default_egress_mbps`: 100 Mbit/s unless the
+provider sets another value, and never above its `max_egress_mbps`. A managed database's container gets
+both rules at each start. An order placed before this rule keeps the value it was recorded with.
 
 **Teardown: unchanged.** Both rules belong to the interface and go away with it.
 

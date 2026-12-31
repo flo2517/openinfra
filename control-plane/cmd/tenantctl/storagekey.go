@@ -5,15 +5,13 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
-
-	"github.com/openinfra/network/internal/tenantsecrets"
 )
 
 // writeStorageKey derives the storage client key from the secrets root
 // (ADR-074 §6) into an encrypted keystore, so that recovering the root
 // recovers the key the nodes know.
 func writeStorageKey(rootPath, out string, stdout io.Writer) error {
-	root, err := tenantsecrets.LoadRoot(rootPath)
+	root, err := loadTenantRoot(rootPath)
 	if err != nil {
 		return err
 	}

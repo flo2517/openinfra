@@ -169,6 +169,22 @@ func (q *quorumSendSetup) close() {
 	}
 }
 
+// checkSendBundle refuses a bundle that is not the version the finalized chain holds for its queue.
+func checkSendBundle(bundle *queueregistry.Bundle, held queueregistry.Record) error {
+	switch {
+	case !held.Found:
+		return errors.New("the queue is not registered on the finalized chain")
+	case held.Retired:
+		return errors.New("the queue is retired on the finalized chain")
+	case bundle.Version != held.Version:
+		return fmt.Errorf("the bundle is version %d, the chain's record is version %d: refusing; use the bundle and the replicas file the queue's owner made for the chain's version", bundle.Version, held.Version)
+	}
+	if err := bundle.VerifyRecorded(held.Commitment, held.Version); err != nil {
+		return fmt.Errorf("--bundle-file: %w", err)
+	}
+	return nil
+}
+
 // openQuorumSend resolves the replica list against the finalized registry, checks the chain
 // clock, opens the pins and dials every replica. It sends nothing. Five replicas must be
 // listed, each entry is checked, and fewer than W usable replicas refuses here.
@@ -190,9 +206,6 @@ func openQuorumSend(ctx context.Context, bundle *queueregistry.Bundle, routes []
 	leaseOf := map[[32]byte]uint64{}
 	for _, r := range routes {
 		leaseOf[r.entry.Provider] = r.lease
-	}
-	if err := bundle.Verify(); err != nil {
-		return nil, fmt.Errorf("--bundle-file: %w", err)
 	}
 	endpoints, err := tenantclient.ParseEndpoints(chainURL)
 	if err != nil {
@@ -230,6 +243,15 @@ func openQuorumSend(ctx context.Context, bundle *queueregistry.Bundle, routes []
 	}
 
 	owner := bundle.Policy.Owner
+	// The bundle is checked against the version the finalized chain holds, before its replica list is used. The key
+	// that signed it may have been replaced since: the owner need not sign it again (ADR-045 Amendment 12).
+	held, err := reader.Read(signCtx, nil, owner, tenantclient.QueueIDHash(owner, bundle.QueueID))
+	if err != nil {
+		return nil, fmt.Errorf("the queue cannot be read on the finalized chain; not sending: %w", err)
+	}
+	if err := checkSendBundle(bundle, held.Record); err != nil {
+		return nil, err
+	}
 	policyHash, err := tenantclient.PolicyHash(bundle.Policy)
 	if err != nil {
 		return nil, err

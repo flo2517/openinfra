@@ -89,6 +89,8 @@ impl WeightInfo for () {
 /// millicores, available ram MB, available storage GB).
 pub trait CandidateSource<AccountId> {
     fn candidate_info(provider: &AccountId) -> Option<(alloc::vec::Vec<u8>, bool, u32, u64, u64)>;
+    /// Whether the provider has an offer, however much of it is reserved.
+    fn has_offer(provider: &AccountId) -> bool;
     /// ADR-054: offered GPUs not yet reserved. The default is fail-closed.
     fn available_gpus(_provider: &AccountId) -> u8 {
         0
@@ -181,6 +183,10 @@ pub trait LeaseCreator<AccountId, BlockNumber> {
     /// after abandonment there is no lease left to activate). A no-op for
     /// a lease in any other state. `reason` is what the lease's end record says.
     fn close_unstarted_lease(lease_id: u64, reason: EndReason);
+    /// The provider gives up a started lease whose deployment it never
+    /// confirmed (ADR-045 Amendment 13): it ends like any lease the provider
+    /// closes, so nothing more is billed on it.
+    fn close_started_lease(lease_id: u64);
     /// The tenant cancelled this unstarted lease (ADR-045 Amendment 7):
     /// cleanup beyond what abandonment does, such as closing its escrow.
     /// Required, so that no runtime cancels a lease and keeps the tenant's
@@ -1023,6 +1029,8 @@ pub mod pallet {
         EmptyReplicaDelivery,
         /// A custodial (v1) group takes no delivery argument.
         CustodialGroupTakesNoDelivery,
+        /// The lease is disputed: it ends with its term or with the ruling.
+        LeaseDisputed,
     }
 
     #[pallet::call]
@@ -1219,7 +1227,7 @@ pub mod pallet {
             origin: OriginFor<T>,
             lease_id: u64,
         ) -> DispatchResultWithPostInfo {
-            ensure_signed(origin)?;
+            let caller = ensure_signed(origin)?;
             let record = ScheduledLeases::<T>::get(lease_id).ok_or(Error::<T>::UnknownLease)?;
             ensure!(
                 DeployConfirmations::<T>::get(lease_id) == BlockNumberFor::<T>::zero(),
@@ -1236,6 +1244,19 @@ pub mod pallet {
                 Error::<T>::DeploymentTimeoutNotElapsed
             );
 
+            // ADR-045 Amendment 13: a started lease is its provider's to give up,
+            // and it ends. A disputed one waits for its end or for the ruling.
+            match T::LeaseCreator::lease_state(lease_id) {
+                Some(LeaseState::Active) => {
+                    ensure!(
+                        caller == record.provider,
+                        Error::<T>::NotTheScheduledProvider
+                    );
+                    T::LeaseCreator::close_started_lease(lease_id);
+                }
+                Some(LeaseState::Disputed) => return Err(Error::<T>::LeaseDisputed.into()),
+                _ => {}
+            }
             Self::release_unstarted(lease_id, &record, EndReason::AbandonedBeforeStart);
             // ADR-046 §3/§4 (issue #230): the scheduling-side end of the
             // lease's life -- deposit released, pending slot freed. The
@@ -1719,8 +1740,8 @@ pub mod pallet {
         /// exists); order among members is insertion order and preserved
         /// on removal (the ActiveValidatorSet precedent's own discipline).
         pub fn on_eligibility_changed(provider: &T::AccountId) -> DispatchResult {
-            let eligible = T::Eligibility::is_active(provider)
-                && T::CandidateSource::candidate_info(provider).is_some();
+            let eligible =
+                T::Eligibility::is_active(provider) && T::CandidateSource::has_offer(provider);
             if eligible {
                 SchedulableProviders::<T>::try_mutate(|set| -> DispatchResult {
                     if set.iter().any(|existing| existing == provider) {

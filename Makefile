@@ -57,7 +57,7 @@ fmt:
 	cd control-plane && test -f go.mod && test -z "$$($(GOFMT) -l .)"
 	cd blockchain && test -f Cargo.toml && cargo fmt --all -- --check
 
-lint:
+lint: proto-tools
 	cd provider-agent && cargo clippy --workspace --all-targets -- -D warnings
 	cd control-plane && $(GO) vet ./...
 	cd blockchain && cargo clippy --workspace --all-targets -- -D warnings
@@ -187,7 +187,7 @@ dev-up:
 		echo "dev-up: the core stack is up and healthy -- this failure is only in dev account funding (see the errors above)." >&2; \
 		exit 1; \
 	fi; \
-	GO=$(GO) deployments/scripts/fund-dev-providers.sh "$$agent_account:compose-provider-agent" --tenant || { \
+	GO=$(GO) FEE_FLOAT=$${FEE_FLOAT:-1000} deployments/scripts/fund-dev-providers.sh "$$agent_account:compose-provider-agent" --tenant || { \
 		echo "dev-up: the core stack is up and healthy -- this failure is only in dev account funding (see the errors above)." >&2; \
 		echo "dev-up: rerun \`make dev-up\` to retry funding; no need to \`make dev-clean\` first." >&2; \
 		exit 1; \

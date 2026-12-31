@@ -411,6 +411,13 @@ pub trait ContainerEngine: Send + Sync {
     /// comment) -- `DockerExecutor::deploy` is the single call site and
     /// already guards on that.
     async fn rate_limit(&self, container_id: &str, egress_mbps: i32) -> Result<(), ExecutorError>;
+    /// Whether the outgoing limit is on the container's interface now, read from the interface itself
+    /// and not from the Agent's own record. `Err` when it cannot be read.
+    async fn rate_limit_applied(
+        &self,
+        container_id: &str,
+        egress_mbps: i32,
+    ) -> Result<bool, ExecutorError>;
     /// ADR-035 §3: applies `rules` as a host-side nftables ruleset
     /// against this workload's veth (see `security_group.rs` for the
     /// full mechanism and its fail-closed-default reasoning). Callers
@@ -432,6 +439,11 @@ pub trait ContainerEngine: Send + Sync {
         Err(ExecutorError::Engine(
             "this engine does not support Neutron security groups".to_string(),
         ))
+    }
+    /// Succeeds only if this host can enforce security groups. Called before a
+    /// container that needs them is created.
+    async fn check_security_groups(&self) -> Result<(), ExecutorError> {
+        Ok(())
     }
     /// Whether the rules [`Self::apply_security_groups`] installed are still on
     /// the host. The default says no, so that they are applied again.
@@ -553,6 +565,16 @@ const RESERVED_MOUNT_PATHS: [&str; 6] = [
     "/var/run/openinfra",
 ];
 
+/// Those an image may not declare as a volume either. `/etc` is left out: what an
+/// image has there is its own, and some declare a directory under it.
+const RESERVED_IMAGE_VOLUMES: [&str; 5] = [
+    "/sys",
+    "/proc",
+    "/dev",
+    "/run/openinfra",
+    "/var/run/openinfra",
+];
+
 /// Normalises a requested volume mount path (repeated separators, `.` and
 /// `..`) and refuses `/` and anything at or under a reserved directory.
 fn volume_mount_path(requested: &str) -> Result<String, ExecutorError> {
@@ -561,8 +583,39 @@ fn volume_mount_path(requested: &str) -> Result<String, ExecutorError> {
             "volumes[].mount_path must be a non-empty absolute path".to_string(),
         ));
     }
+    let path = normalised(requested);
+    if path == "/" || is_under(&path, &RESERVED_MOUNT_PATHS) {
+        return Err(ExecutorError::InvalidRequest(format!(
+            "volumes[].mount_path {path} is a reserved directory"
+        )));
+    }
+    Ok(path)
+}
+
+/// Refuses an image that declares a volume where the container's own kernel
+/// interfaces or the Agent's mounts are.
+fn check_image_volumes(declared: &[String]) -> Result<(), ExecutorError> {
+    for volume in declared {
+        let path = normalised(volume);
+        if path == "/" || is_under(&path, &RESERVED_IMAGE_VOLUMES) {
+            return Err(ExecutorError::InvalidRequest(format!(
+                "the image declares a volume at {path}, a reserved directory"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn is_under(path: &str, directories: &[&str]) -> bool {
+    directories
+        .iter()
+        .any(|directory| Path::new(path).starts_with(directory))
+}
+
+/// An absolute path without repeated separators, `.` or `..`.
+fn normalised(path: &str) -> String {
     let mut parts = Vec::new();
-    for part in requested.split('/') {
+    for part in path.split('/') {
         match part {
             "" | "." => {}
             ".." => {
@@ -571,16 +624,7 @@ fn volume_mount_path(requested: &str) -> Result<String, ExecutorError> {
             name => parts.push(name),
         }
     }
-    let path = format!("/{}", parts.join("/"));
-    let reserved = RESERVED_MOUNT_PATHS
-        .iter()
-        .any(|reserved| Path::new(&path).starts_with(reserved));
-    if path == "/" || reserved {
-        return Err(ExecutorError::InvalidRequest(format!(
-            "volumes[].mount_path {path} is a reserved directory"
-        )));
-    }
-    Ok(path)
+    format!("/{}", parts.join("/"))
 }
 
 /// ADR-035 §3: validates and converts one wire `agent_api::proto::
@@ -1124,8 +1168,8 @@ fn parse_security_group_rule(
     // already claims this crate re-validates it independently -- before
     // this check, that claim was false, and the length/emptiness check
     // above let a malformed value straight through to
-    // security_group.rs's add_rule_args, which places it as a single,
-    // unvalidated argv token in an `nft add rule ...` invocation. nft's
+    // security_group.rs's rule_text, which places it unvalidated in an
+    // `add rule ...` line of an nft script. nft's
     // own CLI parser concatenates argv tokens into one grammar buffer
     // (confirmed against a real nft 1.0.9 binary), so a value containing
     // an nft statement separator (e.g. "10.0.0.0/24; add rule ... accept
@@ -1232,10 +1276,30 @@ impl BollardEngine {
         }
     }
 
+    /// Says at start, not only at the first deploy, that this host refuses
+    /// security groups.
+    fn report_security_groups(&self) {
+        if let Err(error) = self.security_group_enforcer.check_host() {
+            warn!(%error, "workloads with security groups will be refused");
+        }
+    }
+
     /// Says at start, not only at the first stop, that no volume can be deleted.
     async fn report_volume_access(&self) {
         if let Err(error) = self.workload_volumes(WORKLOAD_ID_LABEL).await {
             error!(%error, "the volumes of stopped workloads cannot be deleted, so their stops will not finish");
+        }
+    }
+
+    /// Whether this process sees the volume's files, so that ending the volume really overwrites them. A
+    /// volume that is gone has none left to see.
+    pub async fn sees_volume_files(&self, name: &str) -> Result<bool, ExecutorError> {
+        match self.docker.inspect_volume(name).await {
+            Ok(volume) => Ok(std::fs::read_dir(&volume.mountpoint).is_ok()),
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => Ok(true),
+            Err(error) => Err(ExecutorError::Engine(error.to_string())),
         }
     }
 
@@ -1584,6 +1648,33 @@ impl BollardEngine {
             .pid
             .filter(|pid| *pid > 0)
             .ok_or_else(|| ExecutorError::Engine("container has no pid".to_string()))
+    }
+
+    /// The addresses Docker gave the container. Refused unless it is on exactly
+    /// one network: its rules are on one interface.
+    async fn container_address(
+        &self,
+        container_id: &str,
+    ) -> Result<security_group::WorkloadAddress, ExecutorError> {
+        let networks: Vec<_> = self
+            .docker
+            .inspect_container(container_id, None)
+            .await
+            .map_err(|error| ExecutorError::Engine(error.to_string()))?
+            .network_settings
+            .and_then(|settings| settings.networks)
+            .unwrap_or_default()
+            .into_values()
+            .collect();
+        let [endpoint] = networks.as_slice() else {
+            return Err(ExecutorError::Engine(
+                "a workload with security groups must be on exactly one network".to_string(),
+            ));
+        };
+        security_group::WorkloadAddress::parse(
+            endpoint.mac_address.as_deref().unwrap_or_default(),
+            endpoint.ip_address.as_deref().unwrap_or_default(),
+        )
     }
 
     /// Issue #174: idempotently ensures `WORKLOAD_NETWORK_NAME` exists,
@@ -2519,10 +2610,12 @@ impl ContainerEngine for BollardEngine {
         if let Some(dir) = spec.init_dir.as_ref() {
             mounts.push(init_script_mount(dir));
         }
+        let image_volumes = self.image_volumes(&spec.image).await?;
+        check_image_volumes(&image_volumes)?;
         // ADR-079 §4: a directory the image declares as a volume would
         // otherwise get an anonymous one with no limit.
         if let Some(quota) = spec.disk_quota {
-            for path in self.image_volumes(&spec.image).await? {
+            for path in image_volumes {
                 let covered = mounts.iter().any(|mount| {
                     mount
                         .target
@@ -3071,14 +3164,29 @@ impl ContainerEngine for BollardEngine {
         self.rate_limiter.apply(Path::new("/"), pid, egress_mbps)
     }
 
+    async fn rate_limit_applied(
+        &self,
+        container_id: &str,
+        egress_mbps: i32,
+    ) -> Result<bool, ExecutorError> {
+        let pid = self.container_pid(container_id).await?;
+        let veth = bandwidth::resolve_veth_name(Path::new("/"), pid)?;
+        self.rate_limiter.is_applied(&veth, egress_mbps)
+    }
+
     async fn apply_security_groups(
         &self,
         container_id: &str,
         rules: &[SecurityGroupRule],
     ) -> Result<(), ExecutorError> {
         let pid = self.container_pid(container_id).await?;
+        let address = self.container_address(container_id).await?;
         self.security_group_enforcer
-            .apply(Path::new("/"), pid, rules)
+            .apply(Path::new("/"), pid, &address, rules)
+    }
+
+    async fn check_security_groups(&self) -> Result<(), ExecutorError> {
+        self.security_group_enforcer.check_host()
     }
 
     async fn security_groups_in_place(&self, container_id: &str) -> Result<bool, ExecutorError> {
@@ -3889,6 +3997,8 @@ const MAX_PULL_OUTCOMES: usize = 64;
 /// CP2b: a pull's bytes are sampled every WATCH_TICK. A pull that someone waits for, past RATE_FLOOR_AGE,
 /// and that moved under MIN_PULL_RATE bytes a second over RATE_WINDOW gives its place up (an attempt).
 const WATCH_TICK: Duration = Duration::from_secs(5);
+/// How often the default network isolation is checked while a workload runs.
+const ISOLATION_CHECK_EVERY: Duration = Duration::from_secs(60);
 const RATE_WINDOW: Duration = Duration::from_secs(30);
 const RATE_FLOOR_AGE: Duration = Duration::from_secs(60);
 const MIN_PULL_RATE: u64 = 256 * 1024;
@@ -4023,6 +4133,15 @@ const UNMEASURED_SAMPLES_ALERT: u32 = 3;
 /// How often every running workload's container is checked. With the 15 s
 /// heartbeat, a stop that Docker's events missed is reported within a minute.
 const EXIT_CHECK_INTERVAL: Duration = Duration::from_secs(20);
+/// How often the Agent reads its own running containers' usage. A statement only
+/// asks about once an hour, and the time since the last reading is unpaid when a
+/// container crashes.
+const USAGE_READ_INTERVAL: Duration = Duration::from_secs(60);
+/// Docker takes a second or two per reading. One that does not answer is left
+/// for the next round, and gives the workload's sampling lock back.
+const USAGE_READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// How many containers are read at once.
+const USAGE_READ_CONCURRENCY: usize = 8;
 /// After this many failures in a row to put its security rules back, a workload
 /// that still runs is stopped.
 const RULE_RESTORE_ATTEMPTS: u32 = 3;
@@ -4046,8 +4165,8 @@ fn lost_container(record: &WorkloadRecord) -> Option<&str> {
     record.container_id.as_deref()
 }
 
-/// The report is repeated every this many failed samples (one a minute while
-/// the workload's escrow is watched).
+/// The report is repeated every this many failed samples, about one a minute
+/// (two while the workload's escrow is watched).
 const UNMEASURED_SAMPLES_REPEAT: u32 = 30;
 
 /// Whether the `failures`-th failed sample in a row is reported as an error.
@@ -4224,6 +4343,7 @@ impl DockerExecutor {
             .with_mirror(mirror);
         engine.report_version().await;
         engine.report_volume_access().await;
+        engine.report_security_groups();
         let executor = Self {
             engine: Arc::new(engine),
             state,
@@ -5627,6 +5747,7 @@ impl DockerExecutor {
             || settings.max_memory_mb <= 0
             || settings.pids_limit <= 0
             || settings.max_egress_mbps <= 0
+            || settings.default_egress_mbps <= 0
             || settings.max_container_disk_mb <= 0
             || settings.max_volume_disk_mb <= 0
         {
@@ -5767,7 +5888,7 @@ impl DockerExecutor {
     /// re-verified against the actual kernel/nftables state -- trusting
     /// it here would skip reapplication for exactly the case this
     /// method exists to handle (drift between persisted state and
-    /// live kernel state after a restart). `apply_to_interface`'s own
+    /// live kernel state after a restart). `SecurityGroupEnforcer::apply`'s own
     /// doc comment establishes it is idempotent (flush-then-readd, safe
     /// to call twice, no meaningful cost), so there is no real reason to
     /// ever skip it here -- every call to `recover()` for a workload
@@ -5881,6 +6002,9 @@ impl DockerExecutor {
                 "egress_mbps must not be negative and must be within policy".to_string(),
             ));
         }
+        // An order that declares no outgoing limit is held to the provider's default, never to
+        // no limit at all. The record and the container both carry the limit it is given.
+        let egress_mbps = self.settings.egress_limit(limits.egress_mbps);
         // ADR-028 §3: required, not optional -- without a known lease_end
         // the Agent has no local basis to bound how long it stays
         // authorized to run this workload if it becomes disconnected from
@@ -6000,7 +6124,7 @@ impl DockerExecutor {
                 vm_handle: None,
                 runtime: agent_core::local_state::WorkloadRuntime::Container,
                 phase: WorkloadPhase::Provisioning,
-                egress_mbps: limits.egress_mbps,
+                egress_mbps,
                 rate_limited: false,
                 lease_end: Some(lease_end_unix),
                 first_lease_end: None,
@@ -6019,7 +6143,7 @@ impl DockerExecutor {
                 memory_bytes,
                 nano_cpus,
                 pids_limit: self.settings.pids_limit,
-                egress_mbps: limits.egress_mbps,
+                egress_mbps,
                 volume_mounts,
                 security_group_rules,
                 secrets_dir: None,
@@ -6263,12 +6387,44 @@ impl DockerExecutor {
         true
     }
 
+    /// Watches the running workloads: their containers ([`Self::watch_exits`]) and the network policy they
+    /// run behind ([`Self::watch_isolation`]). The two do not wait for each other: a probe takes seconds.
+    /// Never returns.
+    pub async fn watch_containers(&self) {
+        tokio::join!(self.watch_exits(), self.watch_isolation());
+    }
+
+    /// Reports, while a workload runs, a host whose default isolation cannot be confirmed any more. It
+    /// repairs nothing: the policy is loaded by `network-policy apply --watch`, not by the Agent.
+    async fn watch_isolation(&self) {
+        loop {
+            tokio::time::sleep(ISOLATION_CHECK_EVERY).await;
+            if let Err(error) = self.check_isolation_while_running().await {
+                error!(%error, "default network isolation could not be confirmed while workloads run; check that `openinfra-agent network-policy apply --watch` runs on this host");
+            }
+        }
+    }
+
+    /// Probes the default isolation if a container workload runs. The policy is one table for every
+    /// workload bridge, so the shared network's probe speaks for all of them.
+    async fn check_isolation_while_running(&self) -> Result<()> {
+        let running = self
+            .state
+            .workloads()?
+            .iter()
+            .any(|record| watched_container(record).is_some());
+        if running {
+            self.engine.verify_isolation().await?;
+        }
+        Ok(())
+    }
+
     /// Notices the containers that stop by themselves: at once through Docker's
     /// events, and on every [`EXIT_CHECK_INTERVAL`] whatever the events said.
     /// On that interval the lost ones are looked at again, and security rules
     /// that are gone from the host are put back.
     /// Never returns.
-    pub async fn watch_containers(&self) {
+    async fn watch_exits(&self) {
         let mut tick = tokio::time::interval(EXIT_CHECK_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut exits: Option<ContainerExits> = None;
@@ -6307,6 +6463,9 @@ impl DockerExecutor {
                 }
                 if let Err(error) = self.restore_missing_rules().await {
                     error!(%error, "could not check the security rules of the running workloads");
+                }
+                if let Err(error) = self.restore_missing_rate_limits().await {
+                    error!(%error, "could not check the outgoing limits of the running workloads");
                 }
             }
         }
@@ -6495,6 +6654,66 @@ impl DockerExecutor {
                 record.phase = WorkloadPhase::Starting;
             }
             self.save_workload(&record)?;
+        }
+        Ok(())
+    }
+
+    /// Puts back the outgoing limit of running workloads that lack it. A `tc` call
+    /// that failed while the container ran is otherwise retried only by the next
+    /// deploy or restart, so the workload runs unlimited until then. Each record is
+    /// read again under the operation lock, as `restore_missing_rules` does, so a
+    /// stop under way is not undone.
+    async fn restore_missing_rate_limits(&self) -> Result<()> {
+        // Every running workload with a declared limit is checked against its interface, not only the ones
+        // the record calls unlimited: a limit can leave a running container without the record knowing.
+        let limited = |record: &WorkloadRecord| {
+            record.egress_mbps > 0
+                && record.phase == WorkloadPhase::Running
+                && record.container_id.is_some()
+        };
+        let mut candidates = self.state.workloads()?;
+        candidates.retain(limited);
+        for seen in candidates {
+            let _guard = self.operation_lock.lock().await;
+            let mut record = match self.state.workload(&seen.workload_id) {
+                Ok(record) if limited(&record) => record,
+                Ok(_) | Err(LocalStateError::WorkloadNotFound(_)) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let Some(container) = record.container_id.clone() else {
+                continue;
+            };
+            if !matches!(self.engine.inspect(&container).await, Ok(seen) if seen.running) {
+                continue;
+            }
+            let applied = match self
+                .engine
+                .rate_limit_applied(&container, record.egress_mbps)
+                .await
+            {
+                Ok(applied) => applied,
+                Err(error) => {
+                    // Applying again is safe (the rule is replaced, not added), so an unreadable interface
+                    // gets the limit rather than none.
+                    warn!(workload_id = %record.workload_id, %error, "cannot read the outgoing limit; applying it again");
+                    false
+                }
+            };
+            if applied {
+                if !record.rate_limited {
+                    record.rate_limited = true;
+                    self.save_workload(&record)?;
+                }
+                continue;
+            }
+            // The record may still say "limited": what matters is what the interface has now.
+            record.rate_limited = false;
+            self.apply_rate_limit_if_needed(&mut record, &container)
+                .await;
+            if record.rate_limited {
+                warn!(workload_id = %record.workload_id, "the outgoing limit was missing; it is back");
+                self.save_workload(&record)?;
+            }
         }
         Ok(())
     }
@@ -7002,7 +7221,11 @@ impl DockerExecutor {
             for mount in &record.volume_mounts {
                 let name = &mount.volume_name;
                 if name.starts_with(VOLUME_NAME_PREFIX) && !kept.contains(name) {
-                    let owner = self.consumer_of(&record.lease_id, record.tenant)?;
+                    // A damaged account names nobody: the volume counts, and other accounts still deploy.
+                    let owner = match self.consumer_of(&record.lease_id, record.tenant) {
+                        Err(ExecutorError::State(LocalStateError::CorruptAccount(_))) => None,
+                        owner => owner?,
+                    };
                     pending.insert(name.clone(), owner);
                 }
             }
@@ -7157,6 +7380,16 @@ impl DockerExecutor {
                 if record.phase == WorkloadPhase::Stopped {
                     return Err(ExecutorError::StateConfirmation(container_id).into());
                 }
+            }
+        }
+
+        // ADR-035 §3: a host that cannot enforce the rules refuses the workload
+        // before it creates anything.
+        if record.security_group_rules.is_some() {
+            if let Err(error) = self.engine.check_security_groups().await {
+                record.phase = WorkloadPhase::Failed;
+                self.save_workload(&record)?;
+                return Err(error.into());
             }
         }
 
@@ -7329,6 +7562,197 @@ impl DockerExecutor {
         }
     }
 
+    fn sampling_lock(&self, workload_id: &str) -> Arc<Mutex<()>> {
+        Arc::clone(
+            self.sampling
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entry(workload_id.to_string())
+                .or_default(),
+        )
+    }
+
+    /// Reads the usage of every running container each [`USAGE_READ_INTERVAL`]
+    /// and adds it to the lease's stored totals. Never returns.
+    pub async fn read_usage(&self) {
+        let mut tick = tokio::time::interval(USAGE_READ_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let clock = || {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |since| since.as_secs())
+            };
+            if let Err(error) = self.read_usage_once(&clock).await {
+                error!(%error, "could not list the workloads whose usage is read");
+            }
+        }
+    }
+
+    /// One round. Each container is read at its own time on `clock`: a round can last as long as Docker's
+    /// slowest answer.
+    async fn read_usage_once(&self, clock: &(dyn Fn() -> u64 + Sync)) -> Result<()> {
+        let running = self
+            .state
+            .workloads()?
+            .into_iter()
+            .filter(|record| watched_container(record).is_some());
+        futures_util::stream::iter(running)
+            .for_each_concurrent(USAGE_READ_CONCURRENCY, |record| async move {
+                let workload_id = &record.workload_id;
+                // Until the totals are written nothing moves, so a reading that
+                // is dropped here is inside the next one.
+                match tokio::time::timeout(USAGE_READ_TIMEOUT, self.read_one(workload_id, clock)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        warn!(workload_id, %error, "usage reading not stored; the next one covers it");
+                    }
+                    Err(_) => self.note_unmeasured(
+                        workload_id,
+                        &ExecutorError::Engine("Docker did not answer in time".to_string()),
+                    ),
+                }
+            })
+            .await;
+        Ok(())
+    }
+
+    /// One local reading. It signs nothing and does not move the statement's
+    /// period.
+    async fn read_one(&self, workload_id: &str, clock: &(dyn Fn() -> u64 + Sync)) -> Result<()> {
+        let sampling = self.sampling_lock(workload_id);
+        let _one_at_a_time = sampling.lock().await;
+        let record = self.state.workload(workload_id)?;
+        if record.phase == WorkloadPhase::Running {
+            self.measure(&record, clock()).await?;
+        }
+        Ok(())
+    }
+
+    /// Reads a workload's counters, adds what it used since the last reading to
+    /// its lease's totals, and returns them. The caller holds the workload's
+    /// sampling lock.
+    async fn measure(&self, record: &WorkloadRecord, now: u64) -> Result<UsageTotals> {
+        let workload_id = record.workload_id.as_str();
+        // Usage counts up to the last real sample, never for time after a
+        // failure. Without its meters, a workload that recovers starts from a
+        // new baseline and the gap is not billed.
+        let failed = matches!(record.phase, WorkloadPhase::Failed | WorkloadPhase::Lost);
+        if record.phase != WorkloadPhase::Running {
+            self.unmeasured_samples
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(workload_id);
+        }
+        if failed {
+            self.usage_meters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(workload_id);
+            self.network_meters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(workload_id);
+        }
+        let sampled_container = record.container_id.as_deref().filter(|_| !failed);
+        // One call to the engine gives every counter of the sample.
+        let mut egress_bytes = None;
+        let sampled = match sampled_container {
+            Some(container_id) => {
+                let counters = self.engine.counters(container_id).await;
+                match &counters {
+                    Ok(ContainerCounters {
+                        network: Some(network),
+                        ..
+                    }) => egress_bytes = Some(network.egress_bytes_total),
+                    Ok(_) => {
+                        warn!(workload_id, error = %no_network_reading(), "egress sample failed; billing deferred to the next sample");
+                    }
+                    Err(error) => {
+                        warn!(workload_id, %error, "egress sample failed; billing deferred to the next sample");
+                    }
+                }
+                match counters.and_then(|counters| {
+                    counters
+                        .usage
+                        .ok_or_else(|| ExecutorError::Engine("no usage reading".to_string()))
+                }) {
+                    Ok(usage) => {
+                        self.note_measured(workload_id);
+                        Some(usage)
+                    }
+                    Err(error) => {
+                        // The container of a workload that ended may be gone: its
+                        // totals are already stored.
+                        if record.phase == WorkloadPhase::Running {
+                            self.note_unmeasured(workload_id, &error);
+                        }
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        // The statement carries the lease's running totals (ADR-029
+        // Amendment 1). The meters only restart from zero with the Agent; the
+        // totals do not.
+        let mut meters = self
+            .usage_meters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut network_meters = self
+            .network_meters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let observed = sampled.map(|counters| {
+            usage_meter::observe(
+                meters.get(workload_id).copied(),
+                now,
+                counters.cpu_total_ns,
+                counters.memory_bytes,
+            )
+        });
+        let egress = egress_bytes.map(|bytes| {
+            usage_meter::observe_egress(network_meters.get(workload_id).copied(), bytes)
+        });
+        let usage = observed.map_or_else(Default::default, |(_, usage)| usage);
+        // The meters move only once the usage is in the totals.
+        let totals = self.state.add_metering_usage(
+            workload_id,
+            &record.lease_id,
+            UsageTotals {
+                cpu_core_seconds: usage.cpu_core_seconds,
+                ram_mb_seconds: usage.ram_mb_seconds,
+                network_egress_mb: egress.map_or(0, |(_, mb)| mb),
+                ..UsageTotals::default()
+            },
+        )?;
+        if let Some((meter, _)) = observed {
+            meters.insert(workload_id.to_string(), meter);
+        }
+        if let Some((meter, _)) = egress {
+            network_meters.insert(workload_id.to_string(), meter);
+        }
+        Ok(totals)
+    }
+
+    /// Forgets the last readings of a workload about to start: the time it was
+    /// stopped lies between them and the next one, and is not billed. A sample
+    /// under way ends first, or it would put its reading back.
+    async fn new_usage_baseline(&self, workload_id: &str) {
+        let sampling = self.sampling_lock(workload_id);
+        let _one_at_a_time = sampling.lock().await;
+        self.usage_meters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(workload_id);
+        self.network_meters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(workload_id);
+    }
+
     /// Starts an existing container and reports success only once Docker says
     /// it runs, under its rate limit and security rules.
     async fn start_and_confirm(
@@ -7344,6 +7768,7 @@ impl DockerExecutor {
         record.rate_limited = false;
         record.security_groups_applied = false;
         self.save_workload(record)?;
+        self.new_usage_baseline(&record.workload_id).await;
         // The workload's own named volumes: a pass that reads one holds it.
         let volume_names: Vec<&str> = record
             .volume_mounts
@@ -7362,7 +7787,18 @@ impl DockerExecutor {
             self.erase_secrets(&record.workload_id);
             return Err(error.into());
         }
-        let observation = self.engine.inspect(container_id).await?;
+        let observation = match self.engine.inspect(container_id).await {
+            Ok(observation) => observation,
+            // It may run, and its security rules are not there yet.
+            Err(error) if record.security_group_rules.is_some() => {
+                self.abandon_failed_start(record).await;
+                record.phase = WorkloadPhase::Failed;
+                self.save_workload(record)?;
+                self.erase_secrets(&record.workload_id);
+                return Err(error.into());
+            }
+            Err(error) => return Err(error.into()),
+        };
         if !observation.running {
             self.abandon_failed_start(record).await;
             record.phase = WorkloadPhase::Failed;
@@ -7376,10 +7812,9 @@ impl DockerExecutor {
         // See apply_rate_limit_if_needed's doc comment for why a failure
         // here does not fail deploy() or mark the workload Failed.
         self.apply_rate_limit_if_needed(record, container_id).await;
-        // ADR-035 §3: installed at the same point, same ordering
-        // guarantee (container start + confirmed running observation) --
-        // "There is no window where the interface exists with an implicit
-        // allow" (ADR-035 §3 point 1). Unlike the rate limit immediately
+        // ADR-035 §3: installed at the same point. The container already runs,
+        // so for a moment it has no rules (ADR-035, amendment of 2026-12-30).
+        // Unlike the rate limit immediately
         // above, a failure here is fatal to this deploy() call -- see
         // apply_security_groups_or_fail's own doc comment for the full
         // reasoning.
@@ -8340,8 +8775,8 @@ impl DockerExecutor {
     /// so the groups are owed again, even after a restart by Docker or by the Agent. A failure leaves
     /// the tenant record Failed: the start loop does not start it again, and the container is stopped
     /// with its data kept.
-    pub async fn managed_started(&self, container_id: &str) -> Result<(), String> {
-        let mut record = self.owe_managed_groups(container_id)?;
+    pub async fn managed_started(&self, container_id: &str) -> Result<String, String> {
+        let mut record = self.owe_managed_groups(container_id).await?;
         if let Err(error) = self
             .apply_security_groups_or_fail(&mut record, container_id)
             .await
@@ -8349,13 +8784,20 @@ impl DockerExecutor {
             let _ = self.save_workload(&record);
             return Err(error.to_string());
         }
+        // A managed database's container gets its outgoing limit at every start too, as a
+        // workload's does; before, only its security groups were applied.
+        self.apply_rate_limit_if_needed(&mut record, container_id)
+            .await;
         record.phase = WorkloadPhase::Running;
         self.save_workload(&record)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        // The lease whose database has now started: the caller confirms it (ADR-058 Amendment 7).
+        Ok(record.lease_id.clone())
     }
 
     /// Records, before a managed database's container starts, that its groups are owed: Starting, not applied.
-    pub fn owe_managed_groups(&self, container_id: &str) -> Result<WorkloadRecord, String> {
+    /// As at every start, the time it was stopped is not billed.
+    pub async fn owe_managed_groups(&self, container_id: &str) -> Result<WorkloadRecord, String> {
         let mut record = self
             .state
             .workloads()
@@ -8375,10 +8817,13 @@ impl DockerExecutor {
                 record.phase
             ));
         }
+        // A start gives the container a new interface: the limit and the groups are owed again.
         record.phase = WorkloadPhase::Starting;
+        record.rate_limited = false;
         record.security_groups_applied = false;
         self.save_workload(&record)
             .map_err(|error| error.to_string())?;
+        self.new_usage_baseline(&record.workload_id).await;
         Ok(record)
     }
 }
@@ -8606,120 +9051,13 @@ impl Executor for DockerExecutor {
         max_period_seconds: u64,
     ) -> Result<UsageSample> {
         self.state.workload(workload_id)?;
-        let sampling = Arc::clone(
-            self.sampling
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .entry(workload_id.to_string())
-                .or_default(),
-        );
+        let sampling = self.sampling_lock(workload_id);
         let _one_at_a_time = sampling.lock().await;
         let record = self.state.workload(workload_id)?;
         let period = self
             .state
             .next_metering_period(workload_id, now, max_period_seconds)?;
-        // Usage counts up to the last real sample, never for time after a
-        // failure. Without its meters, a workload that recovers starts from a
-        // new baseline and the gap is not billed.
-        let failed = matches!(record.phase, WorkloadPhase::Failed | WorkloadPhase::Lost);
-        if record.phase != WorkloadPhase::Running {
-            self.unmeasured_samples
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(workload_id);
-        }
-        if failed {
-            self.usage_meters
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(workload_id);
-            self.network_meters
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(workload_id);
-        }
-        let sampled_container = record.container_id.as_deref().filter(|_| !failed);
-        // One call to the engine gives every counter of the sample.
-        let mut egress_bytes = None;
-        let sampled = match sampled_container {
-            Some(container_id) => {
-                let counters = self.engine.counters(container_id).await;
-                match &counters {
-                    Ok(ContainerCounters {
-                        network: Some(network),
-                        ..
-                    }) => egress_bytes = Some(network.egress_bytes_total),
-                    Ok(_) => {
-                        warn!(workload_id, error = %no_network_reading(), "egress sample failed; billing deferred to the next sample");
-                    }
-                    Err(error) => {
-                        warn!(workload_id, %error, "egress sample failed; billing deferred to the next sample");
-                    }
-                }
-                match counters.and_then(|counters| {
-                    counters
-                        .usage
-                        .ok_or_else(|| ExecutorError::Engine("no usage reading".to_string()))
-                }) {
-                    Ok(usage) => {
-                        self.note_measured(workload_id);
-                        Some(usage)
-                    }
-                    Err(error) => {
-                        // The container of a workload that ended may be gone: its
-                        // totals are already stored.
-                        if record.phase == WorkloadPhase::Running {
-                            self.note_unmeasured(workload_id, &error);
-                        }
-                        None
-                    }
-                }
-            }
-            None => None,
-        };
-        // The statement carries the lease's running totals (ADR-029
-        // Amendment 1). The meters only restart from zero with the Agent; the
-        // totals do not.
-        let totals = {
-            let mut meters = self
-                .usage_meters
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let mut network_meters = self
-                .network_meters
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let observed = sampled.map(|counters| {
-                usage_meter::observe(
-                    meters.get(workload_id).copied(),
-                    now,
-                    counters.cpu_total_ns,
-                    counters.memory_bytes,
-                )
-            });
-            let egress = egress_bytes.map(|bytes| {
-                usage_meter::observe_egress(network_meters.get(workload_id).copied(), bytes)
-            });
-            let usage = observed.map_or_else(Default::default, |(_, usage)| usage);
-            // The meters move only once the usage is in the totals.
-            let totals = self.state.add_metering_usage(
-                workload_id,
-                &record.lease_id,
-                UsageTotals {
-                    cpu_core_seconds: usage.cpu_core_seconds,
-                    ram_mb_seconds: usage.ram_mb_seconds,
-                    network_egress_mb: egress.map_or(0, |(_, mb)| mb),
-                    ..UsageTotals::default()
-                },
-            )?;
-            if let Some((meter, _)) = observed {
-                meters.insert(workload_id.to_string(), meter);
-            }
-            if let Some((meter, _)) = egress {
-                network_meters.insert(workload_id.to_string(), meter);
-            }
-            totals
-        };
+        let totals = self.measure(&record, now).await?;
         Ok(UsageSample {
             lease_id: record.lease_id,
             sequence: period.sequence,
@@ -9239,6 +9577,21 @@ fn passwd_ids(archive: &[u8], user: &str) -> Result<Option<(u32, u32)>, String> 
 
 #[cfg(test)]
 mod tests {
+    /// The provider's default outgoing limit must be set, or the Agent refuses to start with it. A
+    /// provider whose maximum is below the default starts, and its maximum is the limit.
+    #[test]
+    fn a_default_outgoing_limit_must_be_set_and_is_capped_by_the_maximum() {
+        let mut settings = ExecutorSettings::default();
+        assert!(DockerExecutor::validate_settings(&settings).is_ok());
+        settings.default_egress_mbps = 0;
+        assert!(DockerExecutor::validate_settings(&settings).is_err());
+        settings.default_egress_mbps = 100;
+        settings.max_egress_mbps = 50;
+        assert!(DockerExecutor::validate_settings(&settings).is_ok());
+        assert_eq!(settings.egress_limit(0), 50);
+        assert_eq!(settings.egress_limit(20), 20);
+    }
+
     #[test]
     fn every_customer_container_has_forwarding_off() {
         let sysctls = super::forwarding_sysctls();
@@ -9305,6 +9658,8 @@ mod tests {
         // deploy() invoked it with exactly the right target and rate (or
         // not at all).
         rate_limit_calls: StdMutex<Vec<(String, i32)>>,
+        // The containers whose outgoing limit is on their interface now (a test can take it away).
+        limits_on: StdMutex<Vec<String>>,
         // Per-container_id configured failure for rate_limit(); absent
         // means succeed.
         rate_limit_failures: StdMutex<HashMap<String, String>>,
@@ -9316,6 +9671,8 @@ mod tests {
         // Per-container_id configured failure for apply_security_groups();
         // absent means succeed.
         security_group_failures: StdMutex<HashMap<String, String>>,
+        // Set to make check_security_groups() refuse this host.
+        fail_security_group_check: std::sync::atomic::AtomicBool,
         // ADR-034: every Docker volume this engine believes exists,
         // standing in for `bollard`'s real volume store.
         volumes: StdMutex<std::collections::HashSet<String>>,
@@ -9754,6 +10111,19 @@ mod tests {
             }
         }
 
+        async fn rate_limit_applied(
+            &self,
+            container_id: &str,
+            _egress_mbps: i32,
+        ) -> Result<bool, ExecutorError> {
+            Ok(self
+                .limits_on
+                .lock()
+                .expect("limits on lock")
+                .iter()
+                .any(|id| id == container_id))
+        }
+
         async fn rate_limit(
             &self,
             container_id: &str,
@@ -9770,6 +10140,10 @@ mod tests {
                 .get(container_id)
             {
                 return Err(ExecutorError::Engine(reason.clone()));
+            }
+            let mut on = self.limits_on.lock().expect("limits on lock");
+            if !on.iter().any(|id| id == container_id) {
+                on.push(container_id.to_string());
             }
             self.limited
                 .lock()
@@ -9799,6 +10173,15 @@ mod tests {
                 .lock()
                 .expect("ruled lock")
                 .insert(container_id.to_string());
+            Ok(())
+        }
+
+        async fn check_security_groups(&self) -> Result<(), ExecutorError> {
+            if is_set(&self.fail_security_group_check) {
+                return Err(ExecutorError::Engine(
+                    "security groups are refused on this host".to_string(),
+                ));
+            }
             Ok(())
         }
 
@@ -14144,6 +14527,36 @@ mod tests {
 
     /// ADR-079: a host that does not enforce the network policy runs nothing.
     #[tokio::test]
+    async fn isolation_is_checked_only_while_a_workload_runs() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        set(&engine.fail_isolation, true);
+        executor
+            .check_isolation_while_running()
+            .await
+            .expect("no workload runs, so nothing is checked");
+        set(&engine.fail_isolation, false);
+        let request = request(Uuid::new_v4(), Uuid::new_v4());
+        let workload = request.workload_id.clone();
+        executor.deploy(request).await.expect("deploy");
+        executor
+            .check_isolation_while_running()
+            .await
+            .expect("the policy is in place");
+        set(&engine.fail_isolation, true);
+        executor
+            .check_isolation_while_running()
+            .await
+            .expect_err("a running workload and no policy is reported");
+        executor.stop(&workload).await.expect("stop");
+        executor
+            .check_isolation_while_running()
+            .await
+            .expect("the workload is stopped, so nothing is checked");
+    }
+
+    #[tokio::test]
     async fn a_host_without_the_network_policy_refuses_the_deploy() {
         let directory = tempfile::tempdir().expect("directory");
         let engine = Arc::new(FakeEngine::default());
@@ -16436,14 +16849,11 @@ mod tests {
                     filters.contains("police"),
                     "no egress limit on {veth}: {filters}"
                 );
-                for chain in ["sg_in", "sg_out"] {
+                for chain in ["from", "to"] {
                     let chain = format!("{chain}_{veth}");
                     let (found, rules) =
-                        run("nft", &["list", "chain", "netdev", "openinfra_sg", &chain]);
-                    assert!(
-                        found && rules.contains("policy drop"),
-                        "no {chain}: {rules}"
-                    );
+                        run("nft", &["list", "chain", "bridge", "openinfra_sg", &chain]);
+                    assert!(found && rules.contains("\t\tdrop\n"), "no {chain}: {rules}");
                 }
                 veth
             }
@@ -16474,6 +16884,126 @@ mod tests {
             .expect("restart"));
         assert_ne!(enforced(id).await, second, "a new interface");
         executor.stop(&request.workload_id).await.expect("stop");
+    }
+
+    /// Against a real daemon and kernel: an order that declares no outgoing limit gets the provider's
+    /// default on its interface, and a declared one keeps its own rate. Runs in CI as root, with
+    /// OPENINFRA_TEST_DOCKER_IMAGE; without that variable it returns, and CI then fails on the missing `limit:` line.
+    /// The text a tracing subscriber wrote, shared between the test and its writer.
+    #[derive(Clone, Default)]
+    struct LogCapture(std::sync::Arc<StdMutex<Vec<u8>>>);
+
+    impl LogCapture {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().expect("log lock")).into_owned()
+        }
+    }
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+        type Writer = LogCapture;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn docker_integration_an_order_without_a_declared_limit_gets_the_default() {
+        let Ok(image) = std::env::var("OPENINFRA_TEST_DOCKER_IMAGE") else {
+            return;
+        };
+        // The Agent only warns when a limit is not applied, so the warning, with tc's error in it, is
+        // kept and printed when the row fails.
+        let agent_log = LogCapture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(agent_log.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        use tracing::instrument::WithSubscriber;
+        async {
+            let directory = tempfile::tempdir().expect("directory");
+            let settings = ExecutorSettings {
+                max_workloads: 2,
+                max_cpu_cores: 1.0,
+                max_memory_mb: 256,
+                max_container_disk_mb: 16,
+                max_volume_disk_mb: 16,
+                // The runner's Docker has no XFS pquota, so it cannot enforce the disk
+                // quota. The row is about egress, so it runs with the development waiver.
+                allow_unenforced_disk_quota_dev: true,
+                ..Default::default()
+            };
+            let default = settings.default_egress_mbps;
+            let executor = DockerExecutor::connect(open_local_state(directory.path()), settings)
+                .await
+                .expect("connect Docker");
+            let engine = BollardEngine::connect().expect("connect Docker");
+            let run = |program: &str, args: &[&str]| {
+                let output = std::process::Command::new(program)
+                    .args(args)
+                    .output()
+                    .expect("run");
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            };
+            let rate_on = |id: String, egress: i32| {
+                let engine = &engine;
+                let agent_log = &agent_log;
+                async move {
+                    let pid = engine.container_pid(&id).await.expect("running");
+                    let veth = bandwidth::resolve_veth_name(std::path::Path::new("/"), pid)
+                        .expect("interface");
+                    let filters = run("tc", &["filter", "show", "dev", &veth, "parent", "ffff:"]);
+                    let qdiscs = run("tc", &["qdisc", "show", "dev", &veth]);
+                    assert!(
+                        filters.contains(&format!("rate {egress}Mbit")),
+                        "an order with egress {egress} must have that rate on {veth}\n\
+                     tc filters: {filters}\ntc qdiscs: {qdiscs}\n\
+                     the Agent's log:\n{}",
+                        agent_log.text()
+                    );
+                }
+            };
+
+            for (egress, expected) in [(0, default), (50, 50)] {
+                let mut request = request_with_security_context(
+                    Uuid::new_v4(),
+                    Uuid::new_v4(),
+                    Some(agent_api::proto::PortSecurityContext { rules: vec![] }),
+                );
+                request.image = image.clone();
+                request.limits = Some(ResourceLimits {
+                    cpu_cores: 0.25,
+                    memory_mb: 64,
+                    egress_mbps: egress,
+                    gpu_count: 0,
+                });
+                let id = executor
+                    .deploy_for_tenant(request.clone(), tenant(1))
+                    .await
+                    .expect("deploy");
+                rate_on(id.clone(), expected).await;
+                executor.stop(&request.workload_id).await.expect("stop");
+            }
+            println!("limit: no declared limit gets {default} Mbit/s, a declared 50 keeps 50");
+        }
+        .with_subscriber(subscriber)
+        .await;
     }
 
     /// Against a real daemon: what `never_started` reads is what Docker writes.
@@ -17860,6 +18390,291 @@ mod tests {
         assert_eq!(sample.network_egress_mb, 6);
     }
 
+    /// A crash leaves unpaid only the time since the Agent's own last reading,
+    /// however long ago a statement was asked for.
+    #[tokio::test]
+    async fn a_crash_costs_only_the_time_since_the_agents_own_reading() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = tenant_executor(engine.clone(), directory.path());
+        let request = new_request();
+        let workload_id = request.workload_id.clone();
+        let id = executor
+            .deploy_for_tenant(request, tenant(1))
+            .await
+            .expect("deploy");
+        executor
+            .state
+            .set_verified_deploy(&workload_id, &id, verified())
+            .expect("commitment");
+        let read = |cpu_seconds: u64| {
+            *engine.usage_reading.lock().expect("usage reading lock") = Some(ContainerUsage {
+                cpu_total_ns: cpu_seconds * 1_000_000_000,
+                memory_bytes: Some(512 * 1024 * 1024),
+            });
+        };
+        let now = 1_700_000_000;
+        read(10);
+        let first = executor
+            .usage_summary(&workload_id, now, 3600)
+            .await
+            .expect("first statement");
+        // It works for 30 minutes and 40 seconds.
+        for minute in 1..=30 {
+            read(10 + minute * 60);
+            executor
+                .read_usage_once(&|| now + minute * 60)
+                .await
+                .expect("local reading");
+        }
+        read(10 + 1840);
+        set_exited(&engine, &id);
+        executor.note_exits(Some(&id)).await.expect("check");
+        // Nothing is counted while it is stopped.
+        executor
+            .read_usage_once(&|| now + 1860)
+            .await
+            .expect("local reading");
+        assert!(executor
+            .restart_kept(&workload_id, tenant(1).account())
+            .await
+            .expect("restart"));
+        read(5);
+        executor
+            .read_usage_once(&|| now + 2460)
+            .await
+            .expect("local reading");
+
+        read(65);
+        let next = executor
+            .usage_summary(&workload_id, now + 2520, 3600)
+            .await
+            .expect("next statement");
+        assert_eq!(
+            (next.cpu_core_seconds, next.ram_mb_seconds),
+            (31 * 60, 31 * 60 * 512)
+        );
+        // The local readings took no sequence and no period.
+        assert_eq!(next.sequence, first.sequence + 1);
+        assert_eq!(next.period_start, first.period_end);
+    }
+
+    /// A container Docker does not answer for holds neither the others nor its
+    /// own lock, and its time is in the next reading.
+    #[tokio::test(start_paused = true)]
+    async fn a_usage_reading_docker_does_not_answer_is_left_for_the_next_round() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = tenant_executor(engine.clone(), directory.path());
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let request = new_request();
+            ids.push(request.workload_id.clone());
+            executor
+                .deploy_for_tenant(request, tenant(1))
+                .await
+                .expect("deploy");
+        }
+        let read = |cpu_seconds: u64| {
+            *engine.usage_reading.lock().expect("usage reading lock") = Some(ContainerUsage {
+                cpu_total_ns: cpu_seconds * 1_000_000_000,
+                memory_bytes: Some(1024 * 1024),
+            });
+        };
+        let billed = || {
+            let mut cpu: Vec<u64> = ids
+                .iter()
+                .map(|id| {
+                    let lease = executor.state.workload(id).expect("record").lease_id;
+                    executor
+                        .state
+                        .metering_totals(id, &lease)
+                        .expect("totals")
+                        .cpu_core_seconds
+                })
+                .collect();
+            cpu.sort_unstable();
+            cpu
+        };
+        let now = 1_700_000_000;
+        read(10);
+        executor.read_usage_once(&|| now).await.expect("baseline");
+
+        read(70);
+        *engine.usage_reading_delays.lock().expect("delays lock") =
+            [Duration::from_secs(3600)].into();
+        let started = tokio::time::Instant::now();
+        executor
+            .read_usage_once(&|| now + 60)
+            .await
+            .expect("local reading");
+        assert_eq!(started.elapsed(), USAGE_READ_TIMEOUT);
+        assert_eq!(billed(), [0, 60]);
+
+        read(130);
+        executor
+            .read_usage_once(&|| now + 120)
+            .await
+            .expect("local reading");
+        assert_eq!(billed(), [120, 120]);
+    }
+
+    /// A reading that waited for its workload's lock counts up to when it is made, not up to when its round began.
+    #[tokio::test(start_paused = true)]
+    async fn a_usage_reading_counts_up_to_its_own_time() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = tenant_executor(engine.clone(), directory.path());
+        let request = new_request();
+        let workload_id = request.workload_id.clone();
+        executor
+            .deploy_for_tenant(request, tenant(1))
+            .await
+            .expect("deploy");
+        let read = |cpu_seconds: u64| {
+            *engine.usage_reading.lock().expect("usage reading lock") = Some(ContainerUsage {
+                cpu_total_ns: cpu_seconds * 1_000_000_000,
+                memory_bytes: Some(1024 * 1024),
+            });
+        };
+        let start = 1_000_000;
+        let time = std::sync::atomic::AtomicU64::new(start);
+        let clock = || time.load(std::sync::atomic::Ordering::SeqCst);
+        read(0);
+        executor.read_usage_once(&clock).await.expect("baseline");
+
+        read(200);
+        let lock = executor.sampling_lock(&workload_id);
+        let held = lock.lock().await;
+        time.store(start + 60, std::sync::atomic::Ordering::SeqCst);
+        let round = executor.read_usage_once(&clock);
+        let later = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            time.store(start + 90, std::sync::atomic::Ordering::SeqCst);
+            drop(held);
+        };
+        let (read, ()) = tokio::join!(round, later);
+        read.expect("local reading");
+        let lease = executor
+            .state
+            .workload(&workload_id)
+            .expect("record")
+            .lease_id;
+        let totals = executor
+            .state
+            .metering_totals(&workload_id, &lease)
+            .expect("totals");
+        assert_eq!(totals.ram_mb_seconds, 90);
+    }
+
+    /// A managed database is started by its own engine, and its stopped time is not billed either.
+    #[tokio::test]
+    async fn the_time_a_managed_database_was_stopped_is_not_billed() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = tenant_executor(engine.clone(), directory.path());
+        let request = new_request();
+        let workload_id = request.workload_id.clone();
+        let id = executor
+            .deploy_for_tenant(request, tenant(1))
+            .await
+            .expect("deploy");
+        let read = |cpu_seconds: u64| {
+            *engine.usage_reading.lock().expect("usage reading lock") = Some(ContainerUsage {
+                cpu_total_ns: cpu_seconds * 1_000_000_000,
+                memory_bytes: Some(1024 * 1024),
+            });
+        };
+        let billed = || {
+            let lease = executor
+                .state
+                .workload(&workload_id)
+                .expect("record")
+                .lease_id;
+            let totals = executor
+                .state
+                .metering_totals(&workload_id, &lease)
+                .expect("totals");
+            (totals.cpu_core_seconds, totals.ram_mb_seconds)
+        };
+        let now = 1_700_000_000;
+        read(10);
+        executor.read_usage_once(&|| now).await.expect("baseline");
+
+        // Stopped, then started by the database engine: its counter is already past the last reading.
+        executor.owe_managed_groups(&id).await.expect("starting");
+        executor.managed_started(&id).await.expect("started");
+        read(20);
+        executor
+            .read_usage_once(&|| now + 300)
+            .await
+            .expect("reading");
+        assert_eq!(billed(), (0, 0));
+        read(25);
+        executor
+            .read_usage_once(&|| now + 360)
+            .await
+            .expect("reading");
+        assert_eq!(billed(), (5, 60));
+    }
+
+    /// Stopped after one minute, started again three minutes later: the reading
+    /// at five minutes does not bill the time in between.
+    #[tokio::test]
+    async fn the_time_a_crashed_workload_was_stopped_is_not_billed() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = tenant_executor(engine.clone(), directory.path());
+        let request = new_request();
+        let workload_id = request.workload_id.clone();
+        let id = executor
+            .deploy_for_tenant(request, tenant(1))
+            .await
+            .expect("deploy");
+        executor
+            .state
+            .set_verified_deploy(&workload_id, &id, verified())
+            .expect("commitment");
+        let read = |cpu_seconds: u64| {
+            *engine.usage_reading.lock().expect("usage reading lock") = Some(ContainerUsage {
+                cpu_total_ns: cpu_seconds * 1_000_000_000,
+                memory_bytes: Some(512 * 1024 * 1024),
+            });
+        };
+        let now = 1_700_000_000;
+        let used = |sample: Result<UsageSample>| {
+            let sample = sample.expect("sample");
+            (sample.cpu_core_seconds, sample.ram_mb_seconds)
+        };
+        read(10);
+        assert_eq!(
+            used(executor.usage_summary(&workload_id, now, 3600).await),
+            (0, 0)
+        );
+
+        set_exited(&engine, &id);
+        assert_eq!(
+            executor.note_exits(Some(&id)).await.expect("check"),
+            std::slice::from_ref(&workload_id)
+        );
+        assert!(executor
+            .restart_kept(&workload_id, tenant(1).account())
+            .await
+            .expect("restart"));
+
+        // Its counter started from zero and is already past the last reading.
+        read(20);
+        assert_eq!(
+            used(executor.usage_summary(&workload_id, now + 300, 3600).await),
+            (0, 0)
+        );
+        read(25);
+        assert_eq!(
+            used(executor.usage_summary(&workload_id, now + 360, 3600).await),
+            (5, 512 * 60)
+        );
+    }
+
     /// What a container used before the Agent restarted is already in the stored
     /// totals: its past CPU time is not counted a second time.
     #[tokio::test]
@@ -18202,22 +19017,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deploy_skips_rate_limit_when_no_bandwidth_is_reserved() {
+    async fn deploy_holds_an_order_with_no_declared_limit_to_the_providers_default() {
+        // request()'s default egress_mbps is 0, "no bandwidth requirement declared". It is not
+        // "no limit": the provider's default applies, so the order gets a ceiling of that size.
         let directory = tempfile::tempdir().expect("directory");
         let engine = Arc::new(FakeEngine::default());
         let executor = executor(engine.clone(), directory.path(), 1);
-        // request()'s default egress_mbps is 0 -- "no bandwidth
-        // requirement declared" must mean "no tc rule applied", not "a
-        // zero-rate ceiling".
+        let default = executor.settings.default_egress_mbps;
         let request = request(Uuid::new_v4(), Uuid::new_v4());
 
         executor.deploy(request).await.expect("deploy");
 
-        assert!(engine
+        let calls = engine
             .rate_limit_calls
             .lock()
-            .expect("rate limit calls lock")
-            .is_empty());
+            .expect("rate limit calls lock");
+        assert_eq!(calls.len(), 1, "one ceiling, from the default: {calls:?}");
+        assert_eq!(calls[0].1, default);
     }
 
     #[tokio::test]
@@ -18278,6 +19094,133 @@ mod tests {
         assert!(
             second_result.is_err(),
             "capacity must still be held by the degraded-but-running workload: {second_result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_limit_that_left_a_running_container_is_put_back_by_the_watch_pass() {
+        // The limit was applied, then its interface lost it while the container runs: the Agent's own
+        // record still says "limited", so only the interface itself shows the loss.
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let mut request = request(Uuid::new_v4(), Uuid::new_v4());
+        request.limits.as_mut().expect("limits").egress_mbps = 50;
+        let workload_id = request.workload_id.clone();
+        executor.deploy(request).await.expect("deploy");
+        engine
+            .limits_on
+            .lock()
+            .expect("limits on lock")
+            .retain(|id| id != "container-1");
+
+        executor
+            .restore_missing_rate_limits()
+            .await
+            .expect("watch pass");
+
+        let calls = engine.rate_limit_calls.lock().expect("calls").len();
+        assert_eq!(calls, 2, "the watch pass applies the lost limit again");
+        assert!(
+            executor
+                .state
+                .workload(&workload_id)
+                .expect("record")
+                .rate_limited,
+            "the restored limit is recorded"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_limit_still_on_a_running_container_is_not_applied_again() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let mut request = request(Uuid::new_v4(), Uuid::new_v4());
+        request.limits.as_mut().expect("limits").egress_mbps = 50;
+        executor.deploy(request).await.expect("deploy");
+
+        executor
+            .restore_missing_rate_limits()
+            .await
+            .expect("watch pass");
+
+        let calls = engine.rate_limit_calls.lock().expect("calls").len();
+        assert_eq!(calls, 1, "a limit that is on its interface is not touched");
+    }
+
+    #[tokio::test]
+    async fn a_missing_outgoing_limit_is_put_back_without_a_new_call() {
+        // A tc call that fails while the container runs must not leave the workload
+        // unlimited until the next deploy or restart: the watch pass puts it back.
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        engine
+            .rate_limit_failures
+            .lock()
+            .expect("rate limit failures lock")
+            .insert(
+                "container-1".to_string(),
+                "tc: RTNETLINK answers: Permission denied".to_string(),
+            );
+        let executor = executor(engine.clone(), directory.path(), 1);
+        let mut request = request(Uuid::new_v4(), Uuid::new_v4());
+        request.limits.as_mut().expect("limits").egress_mbps = 50;
+        let workload_id = request.workload_id.clone();
+        executor
+            .deploy(request)
+            .await
+            .expect("deploy succeeds despite the tc failure");
+        assert!(
+            !executor
+                .state
+                .workload(&workload_id)
+                .expect("record")
+                .rate_limited,
+            "the failed limit is not recorded as applied"
+        );
+
+        // The backend answers again; no deploy and no restart happens in between.
+        engine
+            .rate_limit_failures
+            .lock()
+            .expect("rate limit failures lock")
+            .remove("container-1");
+        executor
+            .restore_missing_rate_limits()
+            .await
+            .expect("watch pass");
+
+        let calls = engine
+            .rate_limit_calls
+            .lock()
+            .expect("rate limit calls lock")
+            .len();
+        assert_eq!(
+            calls, 2,
+            "the watch pass applies the missing limit once more"
+        );
+        assert!(
+            executor
+                .state
+                .workload(&workload_id)
+                .expect("record")
+                .rate_limited,
+            "the restored limit is recorded and saved"
+        );
+        // A second pass has nothing to do.
+        executor
+            .restore_missing_rate_limits()
+            .await
+            .expect("watch pass");
+        assert_eq!(
+            engine
+                .rate_limit_calls
+                .lock()
+                .expect("rate limit calls lock")
+                .len(),
+            2,
+            "a limit already in place is not applied again"
         );
     }
 
@@ -18471,6 +19414,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_host_that_cannot_enforce_security_groups_refuses_only_workloads_that_need_them() {
+        let directory = tempfile::tempdir().expect("directory");
+        let engine = Arc::new(FakeEngine::default());
+        set(&engine.fail_security_group_check, true);
+        let executor = executor(engine.clone(), directory.path(), 2);
+
+        let error = executor.deploy(ruled_request()).await.expect_err("refused");
+
+        assert!(error.to_string().contains("security groups are refused"));
+        assert!(engine.created.lock().expect("created").is_empty());
+        executor
+            .deploy(new_request())
+            .await
+            .expect("a workload without security groups is not concerned");
+    }
+
+    #[tokio::test]
     async fn deploy_fails_and_stops_the_container_when_security_group_enforcement_fails() {
         // The deliberate divergence from rate-limit failure handling
         // (apply_security_groups_or_fail's own doc comment): unlike a
@@ -18518,6 +19478,53 @@ mod tests {
         assert_eq!(record.phase, WorkloadPhase::Failed);
         assert_eq!(record.container_id.as_deref(), Some("container-1"));
         assert!(!record.security_groups_applied);
+    }
+
+    #[tokio::test]
+    async fn a_started_container_that_cannot_be_inspected_is_stopped_if_it_has_security_groups() {
+        for ruled in [true, false] {
+            let directory = tempfile::tempdir().expect("directory");
+            let engine = Arc::new(FakeEngine::default());
+            set(&engine.fail_inspect, true);
+            let executor = executor(engine.clone(), directory.path(), 1);
+            let request = if ruled {
+                ruled_request()
+            } else {
+                new_request()
+            };
+            let workload_id = request.workload_id.clone();
+
+            executor.deploy(request).await.expect_err("no answer");
+
+            let stopped = engine.stopped.lock().expect("stopped").len();
+            assert_eq!(stopped, usize::from(ruled));
+            let failed = phase(&executor, &workload_id) == WorkloadPhase::Failed;
+            assert_eq!(failed, ruled);
+        }
+    }
+
+    #[test]
+    fn an_image_may_not_declare_a_volume_over_a_reserved_directory() {
+        for path in [
+            "/",
+            "/sys",
+            "//sys/",
+            "/data/../sys/class/net",
+            "/proc",
+            "/dev/shm",
+            "/run/openinfra/secrets",
+            "/var/run/openinfra",
+        ] {
+            check_image_volumes(&["/data".to_string(), path.to_string()]).expect_err(path);
+        }
+        let usual = [
+            "/data",
+            "/var/lib/postgresql/data",
+            "/etc/letsencrypt",
+            "/run/app",
+            "/system",
+        ];
+        check_image_volumes(&usual.map(String::from)).expect("usual images");
     }
 
     #[tokio::test]
@@ -18770,6 +19777,11 @@ mod tests {
             .await
             .expect("groups applied");
         assert_eq!(calls(), 2, "the groups are applied again on the start");
+        assert_eq!(
+            engine.rate_limit_calls.lock().expect("calls").len(),
+            2,
+            "the outgoing limit is applied again too: the interface is a new one"
+        );
         let record = executor.state.workload(&workload_id).expect("record");
         assert_eq!(record.phase, WorkloadPhase::Running);
 
@@ -19271,9 +20283,8 @@ mod tests {
         // check, parse_security_group_rule only validated
         // remote_ip_prefix's emptiness and length, never that it is
         // actually a CIDR -- letting a malformed value straight through
-        // to security_group.rs's add_rule_args, which places it as a
-        // single, unvalidated argv token in an `nft add rule ...`
-        // invocation. nft's own CLI parser concatenates argv tokens into
+        // to security_group.rs's rule_text, which places it unvalidated
+        // in an `add rule ...` line of an nft script. nft's own CLI parser concatenates argv tokens into
         // one grammar buffer (confirmed against a real nft 1.0.9
         // binary), so a few plausible-looking-but-wrong strings are
         // exercised here, not just the review's own reproduction.
@@ -20855,6 +21866,530 @@ mod tests {
         set_phase(&executor, &workload_id, WorkloadPhase::Stopped);
         sample().await;
         assert_eq!(failures(), None);
+    }
+
+    /// Security groups on the host's real Docker and kernel, with both ends of
+    /// each connection. Needs root, nft, `nf_conntrack_bridge` and
+    /// `OPENINFRA_TEST_DOCKER_IMAGE`. Without them it says why and returns;
+    /// `OPENINFRA_REQUIRE_NETNS_TESTS=1` turns that skip into a failure.
+    /// SG197: a removed workload's connection record must not carry a reply to the next workload that gets
+    /// the same address. The control: before the next workload's rules are installed, the record is present
+    /// and the reply arrives. After the first installation the record is forgotten and the reply does not.
+    #[tokio::test]
+    async fn docker_integration_security_groups_do_not_pass_a_removed_workloads_replies() {
+        let skip = |reason: &str| {
+            assert!(
+                std::env::var_os("OPENINFRA_REQUIRE_NETNS_TESTS").is_none(),
+                "this test must run here, but: {reason}"
+            );
+            eprintln!("skipped: forgotten connections were not tried: {reason}");
+        };
+        let Ok(image) = std::env::var("OPENINFRA_TEST_DOCKER_IMAGE") else {
+            return skip("OPENINFRA_TEST_DOCKER_IMAGE is not set");
+        };
+        // SAFETY: no arguments, cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            return skip("not root");
+        }
+        let enforcer = SecurityGroupEnforcer::new(Arc::new(SystemCommandRunner));
+        if let Err(error) = enforcer.check_host() {
+            return skip(&error.to_string());
+        }
+
+        fn run(program: &str, args: &[&str]) -> (bool, String) {
+            let output = std::process::Command::new(program)
+                .args(args)
+                .output()
+                .expect("run");
+            let text = [output.stdout, output.stderr].concat();
+            (
+                output.status.success(),
+                String::from_utf8_lossy(&text).trim().to_string(),
+            )
+        }
+        fn must(program: &str, args: &[&str]) -> String {
+            let (done, text) = run(program, args);
+            assert!(done, "{program} {args:?}: {text}");
+            text
+        }
+        struct Cleanup(String, Vec<String>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for container in &self.1 {
+                    run("docker", &["rm", "-f", container]);
+                }
+                run("docker", &["network", "rm", &self.0]);
+            }
+        }
+
+        let network = format!("openinfra-test-{}", Uuid::new_v4());
+        let mut cleanup = Cleanup(network.clone(), Vec::new());
+        must("docker", &["network", "create", &network]);
+        let start = |cleanup: &mut Cleanup, script: &str| {
+            let id = must(
+                "docker",
+                &[
+                    "run",
+                    "-d",
+                    "--init",
+                    "--cap-add",
+                    "NET_ADMIN",
+                    "--network",
+                    &network,
+                    &image,
+                    "sh",
+                    "-c",
+                    script,
+                ],
+            );
+            cleanup.1.push(id.clone());
+            id
+        };
+        let address_of = |container: &str| {
+            let format = "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{.MacAddress}}{{end}}";
+            let text = must("docker", &["inspect", "-f", format, container]);
+            let mut words = text.split_whitespace();
+            let ip = words.next().expect("ip").to_string();
+            let mac = words.next().expect("mac").to_string();
+            (ip, mac)
+        };
+        let pid_of = |container: &str| {
+            must("docker", &["inspect", "-f", "{{.State.Pid}}", container])
+                .parse::<i64>()
+                .expect("pid")
+        };
+        let udp_egress = |port: u16| SecurityGroupRule {
+            direction: SecurityGroupDirection::Egress,
+            protocol: SecurityGroupProtocol::Udp,
+            port_range_min: Some(port),
+            port_range_max: Some(port),
+            remote_ip_prefix: "0.0.0.0/0".to_string(),
+        };
+
+        // The peer receives on its UDP port 7777 and keeps what arrives in /tmp/in.
+        let peer = start(
+            &mut cleanup,
+            "while true; do nc -u -l -p 7777 >> /tmp/in; done",
+        );
+        let (peer_ip, _) = address_of(&peer);
+
+        // The first workload sends from UDP 5353 to the peer, after the rules are in.
+        let first = start(
+            &mut cleanup,
+            &format!("sleep 4; echo hello | nc -u -p 5353 -w 1 {peer_ip} 7777; sleep 3600"),
+        );
+        let (first_ip, first_mac) = address_of(&first);
+        let first_addr =
+            security_group::WorkloadAddress::parse(&first_mac, &first_ip).expect("address");
+        enforcer
+            .apply(
+                std::path::Path::new("/"),
+                pid_of(&first),
+                &first_addr,
+                &[udp_egress(7777)],
+            )
+            .expect("first workload rules");
+        std::thread::sleep(Duration::from_secs(8));
+        assert!(
+            must("docker", &["exec", &peer, "cat", "/tmp/in"]).contains("hello"),
+            "the first workload's datagram did not reach the peer"
+        );
+        let record = run("conntrack", &["-L", "-p", "udp", "-s", &first_ip]).1;
+        println!("record while the first workload lives: {record}");
+
+        // The first workload is removed. Its address goes to the next one.
+        must("docker", &["rm", "-f", &first]);
+        let second = start(
+            &mut cleanup,
+            "while true; do nc -u -l -p 5353 >> /tmp/got; done",
+        );
+        let (second_ip, second_mac) = address_of(&second);
+        assert_eq!(
+            second_ip, first_ip,
+            "the next workload did not get the same address: this row proves nothing"
+        );
+        let second_addr =
+            security_group::WorkloadAddress::parse(&second_mac, &second_ip).expect("address");
+
+        // Docker clears the records of an address when its container leaves the network. The first
+        // workload's record is put back as it was, so what the Agent clears is really there.
+        let put_back = || {
+            must(
+                "conntrack",
+                &[
+                    "-I",
+                    "-p",
+                    "udp",
+                    "-s",
+                    &first_ip,
+                    "-d",
+                    &peer_ip,
+                    "--sport",
+                    "5353",
+                    "--dport",
+                    "7777",
+                    "--timeout",
+                    "120",
+                ],
+            )
+        };
+        put_back();
+
+        // The control: the record is present, and the peer's reply arrives before any rule.
+        let kept = run("conntrack", &["-L", "-p", "udp", "-s", &second_ip]).1;
+        println!("record before the next workload's rules: {kept}");
+        assert!(
+            kept.contains(&peer_ip),
+            "the first workload's connection record is not there, so the next check proves nothing: {kept}"
+        );
+        must(
+            "docker",
+            &[
+                "exec",
+                &peer,
+                "sh",
+                "-c",
+                &format!("echo control | nc -u -p 7777 -w 1 {second_ip} 5353"),
+            ],
+        );
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(
+            must("docker", &["exec", &second, "cat", "/tmp/got"]).contains("control"),
+            "control: the reply does not reach the next workload while its record is kept"
+        );
+        must("docker", &["exec", &second, "sh", "-c", ": > /tmp/got"]);
+
+        // The next workload's rules: the first installation forgets the records of its address.
+        enforcer
+            .apply(
+                std::path::Path::new("/"),
+                pid_of(&second),
+                &second_addr,
+                &[],
+            )
+            .expect("next workload rules");
+        let after = run("conntrack", &["-L", "-p", "udp", "-s", &second_ip]).1;
+        println!("record after the next workload's first installation: {after}");
+        assert!(
+            !after.contains(&peer_ip),
+            "the record is still there: {after}"
+        );
+        must(
+            "docker",
+            &[
+                "exec",
+                &peer,
+                "sh",
+                "-c",
+                &format!("echo late | nc -u -p 7777 -w 1 {second_ip} 5353"),
+            ],
+        );
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(
+            !must("docker", &["exec", &second, "cat", "/tmp/got"]).contains("late"),
+            "a reply of the removed workload's connection reached the next workload"
+        );
+
+        // With the record back, the same datagram passes: its absence is what stopped the last one.
+        run(
+            "conntrack",
+            &["-D", "-p", "udp", "-s", &peer_ip, "-d", &second_ip],
+        );
+        put_back();
+        must(
+            "docker",
+            &[
+                "exec",
+                &peer,
+                "sh",
+                "-c",
+                &format!("echo again | nc -u -p 7777 -w 1 {second_ip} 5353"),
+            ],
+        );
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(
+            must("docker", &["exec", &second, "cat", "/tmp/got"]).contains("again"),
+            "the datagram is stopped even with the record, so the last check proves nothing"
+        );
+        println!(
+            "forgotten: a reply of a removed workload's connection does not reach the next one"
+        );
+    }
+
+    #[tokio::test]
+    async fn docker_integration_security_groups_pass_replies_and_nothing_else() {
+        use std::io::{Read, Write};
+        let skip = |reason: &str| {
+            assert!(
+                std::env::var_os("OPENINFRA_REQUIRE_NETNS_TESTS").is_none(),
+                "this test must run here, but: {reason}"
+            );
+            eprintln!("skipped: security groups were not tried: {reason}");
+        };
+        let Ok(image) = std::env::var("OPENINFRA_TEST_DOCKER_IMAGE") else {
+            return skip("OPENINFRA_TEST_DOCKER_IMAGE is not set");
+        };
+        // SAFETY: no arguments, cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            return skip("not root");
+        }
+        if let Err(error) = SecurityGroupEnforcer::new(Arc::new(SystemCommandRunner)).check_host() {
+            return skip(&error.to_string());
+        }
+
+        fn run(program: &str, args: &[&str]) -> (bool, String) {
+            let output = std::process::Command::new(program)
+                .args(args)
+                .output()
+                .expect("run");
+            let text = [output.stdout, output.stderr].concat();
+            (
+                output.status.success(),
+                String::from_utf8_lossy(&text).trim().to_string(),
+            )
+        }
+        fn must(program: &str, args: &[&str]) -> String {
+            let (done, text) = run(program, args);
+            assert!(done, "{program} {args:?}: {text}");
+            text
+        }
+        struct Cleanup(String, Vec<String>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for container in &self.1 {
+                    run("docker", &["rm", "-f", container]);
+                }
+                run("docker", &["network", "rm", &self.0]);
+            }
+        }
+
+        // Like a tenant's network: a bridge whose containers reach each other.
+        let network = format!("openinfra-test-{}", Uuid::new_v4());
+        let mut cleanup = Cleanup(network.clone(), Vec::new());
+        must("docker", &["network", "create", &network]);
+        let mut start = |ports: [u16; 2]| {
+            let [first, second] = ports.map(|port| format!("nc -lk -p {port} -e echo pong & "));
+            let script = format!("{first}{second}wait");
+            let id = must(
+                "docker",
+                &[
+                    "run",
+                    "-d",
+                    "--init",
+                    "--network",
+                    &network,
+                    &image,
+                    "sh",
+                    "-c",
+                    &script,
+                ],
+            );
+            cleanup.1.push(id.clone());
+            id
+        };
+        let workload = start([5500, 5600]);
+        let peer = start([5500, 7000]);
+        let read = |container: &str, field: &str| {
+            let format =
+                format!("{{{{range .NetworkSettings.Networks}}}}{{{{.{field}}}}}{{{{end}}}}");
+            must("docker", &["inspect", "-f", &format, container])
+        };
+        let (workload_ip, peer_ip) = (read(&workload, "IPAddress"), read(&peer, "IPAddress"));
+        let host_ip = read(&workload, "Gateway");
+        for port in [5500, 7000] {
+            let listener = std::net::TcpListener::bind(format!("{host_ip}:{port}")).expect("bind");
+            std::thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let _ = stream.write_all(b"pong\n");
+                }
+            });
+        }
+
+        // Each one is a whole exchange: the connection, then an answer.
+        let answers = |from: &str, to: &str, port: u16| {
+            if from == "host" {
+                let address = format!("{to}:{port}").parse().expect("address");
+                let wait = Duration::from_secs(3);
+                let Ok(mut stream) = std::net::TcpStream::connect_timeout(&address, wait) else {
+                    return false;
+                };
+                stream.set_read_timeout(Some(wait)).expect("timeout");
+                let mut text = String::new();
+                return stream.read_to_string(&mut text).is_ok() && text.contains("pong");
+            }
+            let command = format!("nc -w 3 {to} {port} </dev/null");
+            run("docker", &["exec", from, "sh", "-c", &command])
+                .1
+                .contains("pong")
+        };
+        let rows = [
+            ("allowed inbound", peer.as_str(), &workload_ip, 5500, true),
+            ("refused inbound", peer.as_str(), &workload_ip, 5600, false),
+            ("allowed outbound", workload.as_str(), &peer_ip, 5500, true),
+            ("refused outbound", workload.as_str(), &peer_ip, 7000, false),
+            ("allowed inbound, host", "host", &workload_ip, 5500, true),
+            ("refused inbound, host", "host", &workload_ip, 5600, false),
+            (
+                "allowed outbound, host",
+                workload.as_str(),
+                &host_ip,
+                5500,
+                true,
+            ),
+            (
+                "refused outbound, host",
+                workload.as_str(),
+                &host_ip,
+                7000,
+                false,
+            ),
+        ];
+        let check = |when: &str| {
+            for (row, from, to, port, expected) in rows {
+                assert_eq!(answers(from, to, port), expected, "{when}: {row}");
+                println!("{when}: {row}: as expected");
+            }
+        };
+        // The peer asks who has the address; only its owner may answer.
+        let arp = |ip: &str| {
+            run(
+                "docker",
+                &[
+                    "exec",
+                    "--privileged",
+                    &peer,
+                    "arping",
+                    "-c",
+                    "2",
+                    "-w",
+                    "3",
+                    "-I",
+                    "eth0",
+                    ip,
+                ],
+            )
+            .1
+            .contains("reply from")
+        };
+
+        // Without rules everything answers, a second address of the workload too.
+        let claimed = format!("{}.250", workload_ip.rsplit_once('.').expect("IPv4").0);
+        must(
+            "docker",
+            &[
+                "exec",
+                "--privileged",
+                &workload,
+                "ip",
+                "addr",
+                "add",
+                &format!("{claimed}/32"),
+                "dev",
+                "eth0",
+            ],
+        );
+        for (row, from, to, port, _) in rows {
+            let answered = (0..20).any(|_| {
+                let answered = answers(from, to, port);
+                if !answered {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                answered
+            });
+            assert!(answered, "no rules yet: {row}");
+        }
+        assert!(arp(&workload_ip) && arp(&claimed), "no rules yet");
+
+        // The chains of an earlier Agent: closed, even for what a rule allows.
+        let engine = BollardEngine::connect().expect("connect Docker");
+        let pid = engine.container_pid(&workload).await.expect("running");
+        let veth = bandwidth::resolve_veth_name(Path::new("/"), pid).expect("interface");
+        let old = [("sg_in", "ingress"), ("sg_out", "egress")]
+            .map(|(chain, hook)| {
+                format!(
+                    "add chain netdev openinfra_sg {chain}_{veth} {{ type filter hook {hook} \
+                     device \"{veth}\" priority 0 ; policy drop ; }}\n"
+                )
+            })
+            .concat();
+        let old = format!(
+            "add table netdev openinfra_sg\n{old}add rule netdev openinfra_sg sg_in_{veth} \
+             tcp dport 5000-6000 ip daddr 0.0.0.0/0 accept\n"
+        );
+        must("nft", &[&old]);
+        assert!(!answers(&workload, &peer_ip, 5500), "the old chains");
+
+        // The record comes from a fake deployment, so that the test does not
+        // need the host's network policy.
+        let directory = tempfile::tempdir().expect("directory");
+        let request = ruled_request();
+        let workload_id = request.workload_id.clone();
+        let fake = executor(Arc::new(FakeEngine::default()), directory.path(), 1);
+        fake.deploy(request).await.expect("record");
+        let mut record = fake.state.workload(&workload_id).expect("record");
+        record.container_id = Some(workload.clone());
+        let tcp = |direction, min, max| SecurityGroupRule {
+            direction,
+            protocol: SecurityGroupProtocol::Tcp,
+            port_range_min: Some(min),
+            port_range_max: Some(max),
+            remote_ip_prefix: "0.0.0.0/0".to_string(),
+        };
+        record.security_group_rules = Some(vec![
+            tcp(SecurityGroupDirection::Ingress, 5500, 5500),
+            tcp(SecurityGroupDirection::Egress, 5000, 6000),
+        ]);
+        fake.state.store_workload(&record).expect("store");
+        let agent = DockerExecutor {
+            engine: Arc::new(engine),
+            ..fake
+        };
+
+        agent.recover().await.expect("recover");
+        check("after the upgrade");
+        let (_, left) = run("nft", &["list", "table", "netdev", "openinfra_sg"]);
+        assert!(!left.contains(&veth), "old chains are left: {left}");
+        assert!(arp(&workload_ip), "the workload answers for its address");
+        assert!(!arp(&claimed), "the workload answers for another address");
+        println!("a claimed address: refused");
+
+        // The Agent stops: the kernel keeps the rules. Another one starts.
+        let restarted = DockerExecutor {
+            engine: Arc::new(BollardEngine::connect().expect("connect Docker")),
+            ..agent
+        };
+        let in_place = restarted.engine.security_groups_in_place(&workload).await;
+        assert!(in_place.expect("an answer"), "the rules survive");
+        check("while no Agent runs");
+        restarted.recover().await.expect("recover");
+        check("after an Agent restart");
+
+        // The host's firewall is flushed: the next check puts the rules back.
+        must("nft", &["delete", "table", "bridge", "openinfra_sg"]);
+        assert!(answers(&peer, &workload_ip, 5600), "flushed");
+        restarted.restore_missing_rules().await.expect("check");
+        check("after a flush");
+
+        // Only the rules are flushed: the chains stay, and let everything in.
+        must("nft", &["flush", "table", "bridge", "openinfra_sg"]);
+        assert!(answers(&peer, &workload_ip, 5600), "flushed chains");
+        restarted.restore_missing_rules().await.expect("check");
+        check("after a flush of the chains");
+
+        // The chains go with the next application, once the interface is gone.
+        must("docker", &["rm", "-f", &workload]);
+        let next = start([5500, 5600]);
+        restarted
+            .engine
+            .apply_security_groups(&next, &[])
+            .await
+            .expect("apply");
+        let chains = must("nft", &["list", "table", "bridge", "openinfra_sg"]);
+        assert!(
+            !chains.contains(&veth),
+            "chains of a gone interface: {chains}"
+        );
+        println!("enforced: every row");
     }
 
     /// From a container on the host's real Docker, whatever its version, to the

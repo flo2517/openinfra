@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/openinfra/network/internal/tenantdbkeys"
+	"github.com/openinfra/network/pkg/tenantclient"
 )
 
 // `tenantctl database create` makes a managed database (ADR-058): it writes the tenant's keys into a new
@@ -109,4 +111,64 @@ func databaseProviderNotice() string {
 func databaseSameProviderNotice() string {
 	return "For now only a container on the database's own provider can reach it, and you cannot choose a container's provider yet (issue #1577): " +
 		"with several providers, yours may land on another one, where it is billed and cannot connect."
+}
+
+// errOtherProvider says that the chain placed a connecting container away from its database.
+var errOtherProvider = errors.New("a container there cannot reach the database")
+
+// finalizedLeases reads a lease at the finalized head.
+type finalizedLeases interface {
+	Lease(ctx context.Context, leaseID uint64) (tenantclient.FinalizedLease, bool, error)
+}
+
+// databaseLeaseProvider is the provider that runs the database of a directory, read from the database's own lease.
+// A connecting container is only ordered when it is known, so every error here comes before anything is paid.
+func databaseLeaseProvider(ctx context.Context, chain finalizedLeases, dir string) ([32]byte, error) {
+	leaseID, specHash, err := readDatabaseLease(dir)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	if leaseID == 0 {
+		return [32]byte{}, errors.New("the database of this directory is not placed yet: order it first")
+	}
+	lease, found, err := chain.Lease(ctx, leaseID)
+	if err != nil {
+		return [32]byte{}, fmt.Errorf("read the database's lease %d: %w", leaseID, err)
+	}
+	if !found || lease.ResourceHash != specHash {
+		return [32]byte{}, fmt.Errorf("the database's lease %d is not on this chain", leaseID)
+	}
+	if lease.State != tenantclient.LeaseStateCreated && lease.State != tenantclient.LeaseStateActive {
+		return [32]byte{}, fmt.Errorf("the database's lease %d is no longer running (state %d)", leaseID, lease.State)
+	}
+	return lease.Provider, nil
+}
+
+// connectProviderNotice is the connecting container's notice, read before it is paid for. It names the database's
+// provider. The chain chooses the container's own provider, so it may be another one.
+func connectProviderNotice(provider [32]byte) string {
+	return fmt.Sprintf("the database runs on provider %x, and for now only a container on that provider can reach it. "+
+		"The chain chooses this container's provider when the order is placed (issue #1577). If it chooses another one, this command "+
+		"delivers nothing and says how to get the deposit back; the transaction fees are not returned. "+
+		"Fund the escrow only after this command has succeeded.", provider)
+}
+
+// sameProviderCheck refuses a provider other than the database's, before the spec is delivered. first is another
+// check of the same provider, or nil.
+func sameProviderCheck(database [32]byte, first func(context.Context, [32]byte) error) func(context.Context, [32]byte) error {
+	return func(ctx context.Context, chosen [32]byte) error {
+		if chosen != database {
+			return fmt.Errorf("the database runs on provider %x: %w", database, errOtherProvider)
+		}
+		if first != nil {
+			return first(ctx, chosen)
+		}
+		return nil
+	}
+}
+
+// otherProviderAdvice is what follows a container that landed away from its database.
+func otherProviderAdvice(leaseID uint64) string {
+	return refusedLeaseMoney(leaseID) +
+		" To try again, place a new order without --workload-id: the chain may choose the same provider again."
 }

@@ -26,7 +26,9 @@ the schema it describes.
 
 Run manually (against a real database, never against `$POSTGRES_DB` in the
 Compose dev stack unless you mean it) with `psql -f`, applying each block in
-the order below, top to bottom.
+descending migration number: 000048 first, 000001 last. The sections are not
+in that order in this file (some later migrations come first), so take each
+block by its heading number, not by its position.
 
 ## 000033_drop_escrow_settlements.sql
 ```sql
@@ -558,5 +560,41 @@ with `INSERT INTO metering_epoch (starts_at) VALUES ('<the accepted date>');` be
 ```sql
 BEGIN;
 DROP TABLE IF EXISTS metering_epoch;
+COMMIT;
+```
+
+## 000048_final_statement_windows.sql
+
+Rolling back forgets how long the Control Plane has asked for each final statement. Roll the Control Plane back to a
+version from before this table in the same step: the later one cannot collect usage without it.
+
+```sql
+BEGIN;
+DROP TABLE IF EXISTS final_statement_windows;
+COMMIT;
+```
+
+## 000049_cinder_create_keys.sql
+
+Rolling back forgets which volume each Idempotency-Key made: a client that repeats a create after it makes a second
+volume. The volumes themselves stay. Roll the Control Plane back in the same step: the later one cannot create a volume
+with a key without this table.
+
+```sql
+BEGIN;
+DROP TABLE IF EXISTS cinder_create_keys;
+COMMIT;
+```
+
+## 000050_openstack_create_keys.sql
+
+Rolling back forgets the idempotency keys of the other OpenStack-style creates (networks, subnets, ports, security
+groups, rules and images). Resources already made stay as they are. A client that repeats a keyed create after the
+rollback gets a new resource, so a rollback during a retry storm can create a second one. Roll the Control Plane back
+to a version from before this table in the same step: the later one reads the table on every keyed create.
+
+```sql
+BEGIN;
+DROP TABLE IF EXISTS openstack_create_keys;
 COMMIT;
 ```

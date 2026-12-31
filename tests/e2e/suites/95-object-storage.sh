@@ -49,7 +49,7 @@ for name in storage other; do
 done
 tenant_key="$("$tenantctl" object key --key "$work/storage.key" 2>/dev/null)"
 [[ "$tenant_key" =~ ^[0-9a-f]{64}$ ]] || fail "no storage public key"
-"$tenantctl" secrets init --root "$work/root.seed" >/dev/null
+head -c 32 /dev/urandom >"$work/root.seed" && chmod 600 "$work/root.seed" # a plain 32-byte root: secrets init now seals it under a passphrase, which these suites do not use
 # What the operators list so that the tenant may grant reads.
 grant_key_id="$("$tenantctl" object grant-key --key "$work/storage.key")"
 [[ "$grant_key_id" =~ ^[0-9a-f]{64}$ ]] || fail "no grant key id"

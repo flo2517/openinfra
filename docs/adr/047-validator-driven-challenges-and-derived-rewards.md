@@ -509,6 +509,17 @@ back with empty storage.
 Tests required: indices 1 to 3 do not decode; the migration clears both maps, keeps the heartbeats
 and runs once.
 
+## Amendment 7: the reward waits while the escrows are paused
+
+Status: Accepted, 2026-12-30, by the coordinator under the repository owner's delegation. In force from runtime version 48.
+
+§4 settles the reward once the payer can no longer contest the escrow. The payer's window stops while the
+escrows are paused and starts again when the pause ends (ADR-029). The reward now follows the same
+clock: during a pause it is refused with `DisputeWindowOpen`, and after it the window counts from the
+block the pause ended, if that is later than the settlement.
+
+Test: with a pause that covers the whole window, the reward is refused until a full window after the pause.
+
 ## Verification
 
 Checked against source: `blockchain/pallets/network-validator/src/lib.rs:485-500,549-800,988-1010`;

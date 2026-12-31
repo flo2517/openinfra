@@ -65,10 +65,12 @@ dependency is unavailable the suite fails loudly (`require_stack_up` in
 | `105-storage-commitments.sh` | ADR-080 (issue #58): three joined Agents with their storage node on and five validators on the host. A tenant stores an object and commits two nodes to it: both accept, the deposits are held, and each counts passed rounds; the node that then loses its copy gets failed rounds and no bond moves; `uncommit` returns the commitment deposits and dates the history deposit; `object claim` returns it once due. Needs a stack built with `fast-challenges` (`make dev-clean`, then `make dev-up COMPOSE_EXTRA="-f deployments/docker-compose.fast-challenges.yml"`) and `host.docker.internal` resolving on the host; skips cleanly otherwise. About half an hour. In CI through the manual workflow only, alone on its stack (the fast node is built when it is asked for), and not in its default groups: run it before a runtime change to the storage pallet (`blockchain/pallets/storage`). |
 | `111-usage-metering.sh` | ADR-078 and ADR-029 on the running stack: a real workload on a pull-mode Agent, its CPU time and working set read from Docker by the suite and compared with what the Control Plane records at three readings, each taken by restarting the Control Plane. Also: nothing recorded with collection off, nothing counted twice or lost across restarts, nothing after a stop or for a workload that never ran, no network billed without reserved bandwidth (reported NOT PROVEN when the Agent measures none), no invoice line with no billing date; then with a date set for the test, nothing begun before it is billed and each later line is its statement at the price. It recreates the Compose Control Plane with collection on and puts the default back. Needs the full stack, about 10 minutes. In CI through the manual workflow only, and not in its default groups. |
 | `113-two-portals.sh` | ADR-064 Amendment 2: one Agent serving two independent Portals, the Compose Control Plane and a second one with its own database, certificate authority, name and chain account. A workload of each runs; neither reads, stops or bills the other's, nor deletes its volume; each holds only its own heartbeat entries and signed events. Certificates are renewed with each. While one answers late (a stopped TCP proxy), the other gets heartbeats, events and a renewal. A restart with events waiting, and a key rotation after which both accept the Agent again. It recreates the Compose Control Plane with a short certificate lifetime and puts the default back. Needs the full stack, about 15 minutes. In CI through the manual workflow only, and not in its default groups. |
+| `118-agent-joins-again.sh` | ADR-027 and ADR-045 Amendment 9: a provider that has rotated its key comes back by itself, with its workload running all along. Row 1: it was off for longer than its certificate's life, so it joins again and gets a new certificate. Row 2: the Control Plane can't read the chain for more than 5 minutes, so it accepts no heartbeat and no join, and accepts the same certificate again once it can. Row 3: the operator has asked for the bond back, so the automatic join stops and sends nothing to the chain. It recreates the Compose Control Plane behind a proxy to the node and puts the default back. Needs the full stack, about 25 minutes. In CI through the manual workflow only, and not in its default groups. |
 
 Not a suite: `finality-recovery.sh` rehearses `docs/blockchain/finality-recovery.md` on a chain of its own, with no
-Compose stack: finality is stopped by destroying two of three voter keys, then recovered with the emergency
-runtime, and full nodes that joined before, during and after the stall must follow. `run.sh` does not start it; its
+Compose stack: finality is stopped by destroying two of four voter keys, then recovered with the emergency
+runtime, which also replaces the block authors, and full nodes that joined before, during and after the stall must
+follow. `run.sh` does not start it; its
 header says how to.
 
 ## What is out of scope here, and why
@@ -188,16 +190,15 @@ provider's own Agent activates its lease (ADR-045 Amendment 2), and
 stack's network (`start_compose_controlplane_worker`), where the Agents' names
 resolve.
 
-**Still open** (Go-side, more invasive, deliberately not fixed here -- see
-the follow-up issue filed alongside this suite matrix): both
-`internal/orchestrator/worker.go`'s workload retry (`RetryLater`) and
-`internal/resourcemarket/reconciler.go`'s offer-withdrawal retry have no
-maximum attempt count or backoff -- a workload whose Agent has permanently
-died, or a provider that has permanently vanished, retries every 5s/30s
-forever rather than ever reaching a terminal state. `20-chaos-injection.sh`'s
-`scenario_agent_timeout` asserts the safe property this system does
-guarantee today (never falsely reports `RUNNING`, recovers cleanly once the
-Agent comes back) rather than "reaches FAILED", which is still false.
+**Still open:** the workload retry in `internal/orchestrator/worker.go`
+(`RetryLater`) is capped by `RetryPolicy.MaxAttempts` (default 10, with
+backoff from 5 s to 10 min). Once the cap is reached the workload is marked
+`FAILED`. It is not placed on another provider, so a provider that has died
+for good still ends its workload as `FAILED` rather than moving it.
+`20-chaos-injection.sh`'s `scenario_agent_timeout` asserts the safe property
+this system does guarantee today (never falsely reports `RUNNING`, recovers
+cleanly once the Agent comes back). It does not assert that the workload
+reaches `FAILED` within a fixed time.
 Confirmed live: enough accumulated retry traffic from repeated E2E runs
 that each left an orphaned provider behind produced a `1014: Priority is
 too low` transaction pool collision that needed a Control Plane restart to

@@ -203,3 +203,14 @@ provider's score and for one that lowers it. In force from runtime version 46.
   only for the round in dispute. `Rounds` keeps the committee's score, and
   `DisputeResolved` says the score in force afterwards.
 - Rejecting a dispute, and one that nobody ruled on, behave as before.
+
+## Amendment 4: no way back without a bond
+
+Status: Accepted, 2026-12-30, by the coordinator under the repository owner's delegation. In force from runtime version 48.
+
+`reinstate` refuses a validator whose bond is zero (`InsufficientStake`). A penalty that takes the
+whole bond leaves nothing that answers for the next score. Such a validator leaves (`request_exit`,
+then `withdraw_unbonded`) and registers again with a new bond; its suspension follows it (Amendment 1)
+until governance reinstates it.
+
+Test: a suspended validator with no bond is refused, one with any bond left is reinstated.

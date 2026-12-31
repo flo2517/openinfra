@@ -38,9 +38,17 @@ The Control Plane calls `openinfra.agent.v1.ProviderAgentService` for inventory,
 
 `SubmitWorkload` accepts an idempotency UUID, a `WorkloadDefinition`, and an OCI image pinned with a lowercase SHA-256 digest. A successful response means only that PostgreSQL durably contains the request in `WORKLOAD_STATE_REQUESTED`; it does not imply scheduling or deployment. Retrying the same request ID and payload returns the same workload, while reusing it with another payload fails.
 
+The dashboard's `POST /api/v1/my/workloads` takes an optional `request_id` (a UUID). With one, the same owner who sends the same id and the same order gets the workload the first call created; the same id with another order is refused with 409 and no workload is returned; another owner's id never finds this owner's workload. The dashboard form keeps its id across a timeout or a lost answer and sends a new one only after a successful submission or when the order changes. A client that sends no `request_id` keeps the previous behaviour: every call creates a new workload.
+
 `GetWorkload` returns the authoritative persisted state. `provider_id`, `lease_id`, and `container_id` remain empty until their corresponding scheduler, finalized blockchain, and Provider Agent confirmations have been committed. The dashboard displays this same projection.
 
-`StopWorkload` accepts a new idempotency UUID and a workload UUID. Only a running workload enters `STOPPING`. `STOPPED` is committed after the Agent confirms the exact Docker container is no longer running and the corresponding on-chain lease is `Completed` at a finalized head. Reusing the same request is safe; a competing request while stopping is rejected.
+`StopWorkload` accepts a new idempotency UUID and a workload UUID. Only a running workload enters `STOPPING`. `STOPPED` is committed after the Agent confirms the exact Docker container is no longer running and the corresponding on-chain lease is `Completed` at a finalized head. Reusing the same request is safe; a competing request while stopping is rejected. A stop that keeps failing past the Control Plane's retry cap ends `FAILED`: its container is stopped again when its provider answers, and its lease is ended unless the lease has an escrow. If the Agent confirmed the stop and the chain has no such lease at the last try, the stop ends `STOPPED`.
+
+## OpenStack-style creates: `Idempotency-Key`
+
+`POST` to create a server (Nova) or a volume (Cinder) takes an optional `Idempotency-Key` header, a UUID (ADR-087).
+With a key, a repeat of the same create returns the first answer and takes no new quota. The same key with another
+request is `409`. Without a key, each call creates a new resource, as before. A key that is not a UUID is `400`.
 
 ## Blockchain Bridge API
 

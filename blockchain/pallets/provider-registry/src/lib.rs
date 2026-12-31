@@ -112,12 +112,16 @@ impl<AccountId> ValidatorRegistrationInspector<AccountId> for () {
 /// slash-then-exit race guard (ADR-036 §6).
 pub trait ProviderSlashInspector<AccountId> {
     fn has_pending_slash(provider: &AccountId) -> bool;
+    /// `provider` has just placed a new bond: it answers for the rounds after
+    /// this one, not for those it was scored in without a bond.
+    fn newly_bonded(provider: &AccountId);
 }
 
 impl<AccountId> ProviderSlashInspector<AccountId> for () {
     fn has_pending_slash(_: &AccountId) -> bool {
         false
     }
+    fn newly_bonded(_: &AccountId) {}
 }
 
 /// Narrow, read-only check for whether a provider currently has an open
@@ -610,6 +614,7 @@ pub mod pallet {
                                 stake: amount,
                                 status: BondStatus::Active,
                             });
+                            T::SlashInspector::newly_bonded(&who);
                             Ok(amount)
                         }
                         Some(record) => {
@@ -619,6 +624,10 @@ pub mod pallet {
                             );
                             T::Currency::reserve(&who, amount)
                                 .map_err(|_| Error::<T>::InsufficientFreeBalance)?;
+                            // A bond that was used up starts again as a new one.
+                            if record.stake.is_zero() {
+                                T::SlashInspector::newly_bonded(&who);
+                            }
                             record.stake = record.stake.saturating_add(amount);
                             Ok(record.stake)
                         }
