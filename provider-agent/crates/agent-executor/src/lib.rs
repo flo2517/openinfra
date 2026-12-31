@@ -22608,13 +22608,17 @@ mod tests {
     /// The Docker daemon, a real one, with a deployed workload on the policy and its data written to it.
     /// Returns the executor, the workload and its container.
     async fn deployed_on_the_real_daemon(image: String) -> (DockerExecutor, String, String) {
-        let engine = BollardEngine::connect().expect("connect Docker");
         let directory = tempfile::tempdir().expect("directory").keep();
-        let fake = executor(Arc::new(FakeEngine::default()), &directory, 1);
-        let real = DockerExecutor {
-            engine: Arc::new(engine),
-            ..fake
+        // The runner's Docker has no XFS pquota, so it cannot enforce the disk quota: as in the egress row,
+        // the row runs with the development waiver.
+        let settings = ExecutorSettings {
+            max_workloads: 1,
+            allow_unenforced_disk_quota_dev: true,
+            ..Default::default()
         };
+        let real = DockerExecutor::connect(open_local_state(&directory), settings)
+            .await
+            .expect("connect Docker");
         let mut deploy = request(Uuid::new_v4(), Uuid::new_v4());
         deploy.image = image;
         let workload_id = deploy.workload_id.clone();
