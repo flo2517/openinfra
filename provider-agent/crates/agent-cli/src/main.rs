@@ -4198,11 +4198,7 @@ async fn join_with_state(
     // predates ADR-050 ignores the two extra fields (dual-accept).
     let composite_identity = identity.composite_identity()?;
     let inventory = storage::host_inventory(&InventoryManager::new(), &config)?;
-    // ADR-075 Amendment 1: the disk the kept database volumes hold comes off the storage this join reports.
-    let retained_gb = match open_state {
-        Some(state) => retained_storage_gb(state)?,
-        None => retained_storage_gb(&LocalState::open_bounded(&config.executor.state_path)?)?,
-    };
+    let retained_gb = retained_gb_at_join(open_state, &bond_access);
 
     // ADR-027 §2/§6 migration: TLS_CERT_FILE configured means this Agent
     // is deliberately still on the pre-ADR-027 static-cert deployment
@@ -4943,15 +4939,9 @@ fn offer_reader(
         offer.virtualization_capable =
             vm_capable && VM_BACKEND_UP.load(std::sync::atomic::Ordering::SeqCst);
         // ADR-075 Amendment 1: read at each pass, so a volume kept after its lease leaves the offer
-        // and returns to it once it is wiped. A read that fails offers no storage at all.
-        let retained_gb = match retained_storage_gb(&state) {
-            Ok(gb) => gb,
-            Err(error) => {
-                warn!(%error, "the retained database volumes could not be read: no storage is offered");
-                i64::MAX
-            }
-        };
-        offer.storage_gb = offer.storage_gb.saturating_sub(retained_gb.max(0) as u64);
+        // and returns to it once it is wiped.
+        let retained_gb = retained_storage_gb(&state);
+        offer.storage_gb = offer.storage_gb.saturating_sub(retained_gb as u64);
         offer
     }
 }
@@ -5464,7 +5454,7 @@ async fn report_heartbeat_with_state(
         capabilities: Some(resource_capability(
             config,
             &inventory,
-            retained_storage_gb(state)?,
+            retained_storage_gb(state),
         )),
         workload_bandwidth,
         workload_status,
@@ -5818,10 +5808,28 @@ fn map_workload_phase(
 
 /// ADR-075 Amendment 1: the disk the kept database volumes hold, in whole GB (rounded up). A kept volume
 /// counts against the capacity until it is wiped, so the storage offered and reported free leaves it out.
-fn retained_storage_gb(state: &LocalState) -> Result<i64> {
+/// When it can't be read, all the storage counts as held: nothing new is sold, and the heartbeat goes on,
+/// since the workloads that run still need it.
+fn retained_storage_gb(state: &LocalState) -> i64 {
     const GIB: i64 = 1024 * 1024 * 1024;
-    let bytes = state.retained_volume_bytes()?;
-    Ok(bytes.saturating_add(GIB - 1) / GIB)
+    match state.retained_volume_bytes() {
+        Ok(bytes) => bytes.saturating_add(GIB - 1) / GIB,
+        Err(error) => {
+            warn!(%error, "the kept database volumes can't be read: no storage is offered or reported free");
+            i64::MAX
+        }
+    }
+}
+
+/// The same for a join, on the handle this process already has: a second one is refused, and it would fail
+/// the join. When a running Agent holds the state, the kept volumes are not read here: its own heartbeat and
+/// offer loop take them off at their next turn.
+fn retained_gb_at_join(open_state: Option<&LocalState>, bond_access: &BondStateAccess) -> i64 {
+    match (open_state, bond_access) {
+        (Some(state), _) => retained_storage_gb(state),
+        (None, BondStateAccess::Writer(state)) => retained_storage_gb(state),
+        (None, _) => 0,
+    }
 }
 
 /// Builds the ResourceCapability reported on both CompleteJoin and every
@@ -7445,7 +7453,7 @@ mod tests {
                 chain_until: None,
             }
         };
-        assert_eq!(retained_storage_gb(&state).expect("none kept"), 0);
+        assert_eq!(retained_storage_gb(&state), 0);
         state
             .begin_volume_retention("db-kept", &entry("v-kept", Some(1_000), GIB + 1))
             .expect("kept");
@@ -7453,9 +7461,44 @@ mod tests {
             .begin_volume_retention("db-pending", &entry("v-pending", None, 5 * GIB))
             .expect("pending");
         assert_eq!(
-            retained_storage_gb(&state).expect("one kept volume"),
+            retained_storage_gb(&state),
             2,
             "a pending volume is a live placement, already in the lease's commitment; a kept one rounds up"
+        );
+        // The join reads them on the handle it already holds, and goes on when a running Agent has it.
+        assert_eq!(
+            retained_gb_at_join(Some(&state), &BondStateAccess::HeldByAgent),
+            2
+        );
+        let access = BondStateAccess::Writer(Box::new(state));
+        assert_eq!(retained_gb_at_join(None, &access), 2);
+        assert_eq!(retained_gb_at_join(None, &BondStateAccess::HeldByAgent), 0);
+    }
+
+    #[test]
+    fn kept_volumes_that_cannot_be_read_leave_nothing_to_sell_and_do_not_stop_the_heartbeat() {
+        let dir = tempfile::tempdir().expect("dir");
+        let state = LocalState::open(dir.path().join("state")).expect("state");
+        state.drop_tree_for_tests("database-volume-retention-v1");
+        let retained = retained_storage_gb(&state);
+        assert_eq!(retained, i64::MAX);
+        let mut config = AgentConfig::default();
+        config.executor.state_path = dir.path().join("state");
+        config.chain.chain_mode = agent_core::ChainMode::Pull;
+        let inventory = agent_inventory::SystemResources {
+            cpu_cores: 8.0,
+            total_memory_mb: 16_000,
+            available_memory_mb: 12_000,
+            total_storage_gb: 100,
+            available_storage_gb: 40,
+            virtualization_capable: false,
+            gpu: Default::default(),
+        };
+        assert_eq!(inventory_offer(&config, &inventory, retained).storage_gb, 0);
+        let reported = resource_capability(&config, &inventory, retained);
+        assert_eq!(
+            (reported.storage_total_gb, reported.storage_available_gb),
+            (100, 0)
         );
     }
 
