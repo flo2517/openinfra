@@ -142,6 +142,22 @@ Rules:
    Before using either folder, check `git -C <folder> rev-parse HEAD` (the hash above) and
    `git -C <folder> status --porcelain` (empty). The wipe of a rehearsal removes both folders:
    clone them again afterwards.
+
+   **The image already built is the one that runs.** The compose files name it
+   `openinfra-node:testnet`, and `--build` would compile the node again for hours, without the
+   commit in its version. Check the image, give it that name, take the node's program out of it
+   for the next steps, and build only the Control Plane's image, which the faucet uses too:
+
+   ```bash
+   cd /home/openinfra/src-f69b109a/deployments/testnet
+   docker run --rm --entrypoint openinfra-node openinfra-node:testnet-50 --version   # must show f69b109a4c3
+   docker tag openinfra-node:testnet-50 openinfra-node:testnet
+   mkdir -p ../../blockchain/target/release
+   id=$(docker create openinfra-node:testnet)
+   docker cp "$id":/usr/local/bin/openinfra-node ../../blockchain/target/release/openinfra-node
+   docker rm "$id"
+   docker build -f ../../control-plane/Dockerfile -t openinfra-control-plane:testnet ../..
+   ```
 2. Read the boot node's peer id from its key (`openinfra-node key inspect-node-key --file
    material/bootnode.key`), then write the chain spec with
    `deployments/testnet/scripts/export-spec.sh` (README step 2). The files of keys hold bare
@@ -159,11 +175,11 @@ Rules:
    keys as constants, which gives nobody any right, and zeros are ordinary empty fields there.
 3. Create `.env` from `.env.example` (mode 0600), fill in the passwords and
    `OPENINFRA_TESTNET_BOOTNODE=/dns4/bootnode/tcp/30333/ws/p2p/<peer id>`, then start the chain:
-   `docker compose -f docker-compose.yml up -d --build --wait`. Go on only when the boot node
+   `docker compose -f docker-compose.yml up -d --no-build --wait`. Go on only when the boot node
    counts its three peers (`system_health`) and the finalized head moves
    (`chain_getFinalizedHead`, twice, a minute apart).
 4. Start the Control Plane layer:
-   `docker compose -f docker-compose.yml -f control-plane.yml up -d --build --wait`.
+   `docker compose -f docker-compose.yml -f control-plane.yml up -d --no-build --wait`.
    PostgreSQL, Redis and IPFS are on the `data` network only, and the Control Plane is
    the only container that joins it.
 5. Check: the two commands of section 1, point 4; `docker network inspect` shows
@@ -344,7 +360,9 @@ and the data services in Docker. Findings, in the order a new operator meets the
    day (execution delay). Plan one day.
 6. **Fees and the new runtime.** Runtime 47 changes the fees (about 210 units free for an
    order). Joining costs about 41 units and each order about 19 (read from the runtime code), so a
-   provider needs its bond plus fees for many orders before it earns anything. The real network must start on runtime 47.
+   provider needs its bond plus fees for many orders before it earns anything. The real network starts on
+   the runtime of its image (50 at `f69b109a`), and these figures were read on 47: read the balance after
+   the join and after the first order.
 
 ## Commissioning on the real network (what the code says, 30 December)
 
