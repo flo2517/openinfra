@@ -256,7 +256,6 @@ pub struct ContainerCounters {
 /// See [`ContainerEngine::exits`].
 pub type ContainerExits = futures_util::stream::BoxStream<'static, Result<String, ExecutorError>>;
 
-#[async_trait]
 /// The label of the helper that gives a new volume to its image's user, and where it mounts the volume.
 const VOLUME_OWNER_HELPER_LABEL: &str = "openinfra.helper=volume-owner";
 const VOLUME_OWNER_MOUNT: &str = "/mnt";
@@ -264,6 +263,7 @@ const VOLUME_OWNER_PIDS_LIMIT: i64 = 32;
 const VOLUME_OWNER_MEMORY_BYTES: i64 = 64 * 1024 * 1024;
 const VOLUME_OWNER_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[async_trait]
 pub trait ContainerEngine: Send + Sync {
     /// Makes `image` present under its pinned digest before `create`. Called outside
     /// `operation_lock` (see `deploy_pulling_outside_lock`), so a slow pull does not hold up
@@ -9028,57 +9028,7 @@ impl DockerExecutor {
     }
 }
 
-#[async_trait]
-impl Executor for DockerExecutor {
-    /// The place is taken under the lock here; the pull and the start are the returned future.
-    async fn begin_deploy(self: Arc<Self>, req: DeployRequest) -> DeployFinish {
-        let workload_id = req.workload_id.clone();
-        // CP2: the failure of an earlier background pull goes to this ask, once. It is an attempt.
-        if let Some(error) = self.take_pull_outcome(&workload_id) {
-            return Box::pin(async move { Err(error) });
-        }
-        let image_held = self.image_held_locally(&req).await;
-        let reserved = {
-            let _guard = self.operation_lock.lock().await;
-            match self.check_request_volumes(&req, None).await {
-                Ok(()) => self.reserve_before_pull(&req, None, image_held),
-                Err(error) => Err(error),
-            }
-        };
-        match reserved {
-            // CP2: a deploy that needs its pull answers at once; the pull and the deploy go on in the
-            // background, and the next ask finds them (the pulling answer, or the kept outcome).
-            Ok(Some(pull)) => {
-                self.spawn_pull_deploy(req, pull);
-                Box::pin(async { Err(agent_api::BusyRefusal(PULLING_MESSAGE.to_string()).into()) })
-            }
-            reserved => Box::pin(async move {
-                let result = match reserved {
-                    Ok(pull) => self.finish_deploy(req, None, pull).await,
-                    Err(error) => Err(error),
-                };
-                if result.is_err() {
-                    self.release_after_failure(&workload_id).await;
-                }
-                result
-            }),
-        }
-    }
-
-    async fn check_deploy(&self, req: &DeployRequest) -> anyhow::Result<()> {
-        self.deployment(req).map(|_| ()).map_err(Into::into)
-    }
-
-    fn refused_for_good(&self, error: &anyhow::Error) -> bool {
-        // CP31: a final pull end (an image too large, a start limit) is GaveUpRefusal on the pull path, and it is
-        // refused for good on the mailbox path as well.
-        error.is::<agent_api::GaveUpRefusal>()
-            || matches!(
-                error.downcast_ref::<ExecutorError>(),
-                Some(ExecutorError::InvalidRequest(_))
-            )
-    }
-
+impl DockerExecutor {
     /// Gives a volume that this deploy created, or that a crash left without an owner, to the image's
     /// own user before any container receives it. A volume that already existed is never marked, so a
     /// kept volume or one restored from a snapshot is never changed. A root or unreadable owner leaves
@@ -9136,6 +9086,58 @@ impl Executor for DockerExecutor {
             return Ok(None);
         }
         Ok(Some(owner))
+    }
+}
+
+#[async_trait]
+impl Executor for DockerExecutor {
+    /// The place is taken under the lock here; the pull and the start are the returned future.
+    async fn begin_deploy(self: Arc<Self>, req: DeployRequest) -> DeployFinish {
+        let workload_id = req.workload_id.clone();
+        // CP2: the failure of an earlier background pull goes to this ask, once. It is an attempt.
+        if let Some(error) = self.take_pull_outcome(&workload_id) {
+            return Box::pin(async move { Err(error) });
+        }
+        let image_held = self.image_held_locally(&req).await;
+        let reserved = {
+            let _guard = self.operation_lock.lock().await;
+            match self.check_request_volumes(&req, None).await {
+                Ok(()) => self.reserve_before_pull(&req, None, image_held),
+                Err(error) => Err(error),
+            }
+        };
+        match reserved {
+            // CP2: a deploy that needs its pull answers at once; the pull and the deploy go on in the
+            // background, and the next ask finds them (the pulling answer, or the kept outcome).
+            Ok(Some(pull)) => {
+                self.spawn_pull_deploy(req, pull);
+                Box::pin(async { Err(agent_api::BusyRefusal(PULLING_MESSAGE.to_string()).into()) })
+            }
+            reserved => Box::pin(async move {
+                let result = match reserved {
+                    Ok(pull) => self.finish_deploy(req, None, pull).await,
+                    Err(error) => Err(error),
+                };
+                if result.is_err() {
+                    self.release_after_failure(&workload_id).await;
+                }
+                result
+            }),
+        }
+    }
+
+    async fn check_deploy(&self, req: &DeployRequest) -> anyhow::Result<()> {
+        self.deployment(req).map(|_| ()).map_err(Into::into)
+    }
+
+    fn refused_for_good(&self, error: &anyhow::Error) -> bool {
+        // CP31: a final pull end (an image too large, a start limit) is GaveUpRefusal on the pull path, and it is
+        // refused for good on the mailbox path as well.
+        error.is::<agent_api::GaveUpRefusal>()
+            || matches!(
+                error.downcast_ref::<ExecutorError>(),
+                Some(ExecutorError::InvalidRequest(_))
+            )
     }
 
     async fn deploy(&self, request: DeployRequest) -> Result<String> {
