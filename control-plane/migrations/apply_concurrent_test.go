@@ -1,8 +1,10 @@
 package migrations_test
 
 import (
+	"context"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/openinfra/network/migrations"
@@ -33,5 +35,22 @@ func TestConcurrentApplyBothSucceed(t *testing.T) {
 		if err != nil {
 			t.Fatalf("replica %d: Apply() while another replica migrates: %v", i, err)
 		}
+	}
+}
+
+// A pool of one connection migrates too: the lock and the migrations share that connection.
+func TestApplyNeedsOneConnection(t *testing.T) {
+	ctx, pool := newScratchSchema(t)
+	config := pool.Config()
+	config.MaxConns = 1
+	single, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(single.Close)
+	bounded, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := migrations.Apply(bounded, single); err != nil {
+		t.Fatal(err)
 	}
 }
