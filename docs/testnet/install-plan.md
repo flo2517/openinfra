@@ -282,7 +282,11 @@ and the data services in Docker. Findings, in the order a new operator meets the
    `controlplane-admin fund-account <account-hex> <amount>` (this binary is built from the same
    commit as the scripts: `fund-account` and `set-escrow-pause` are in `controlplane-admin`, not in
    the node image, and they take no `--expect-genesis` flag until a later commit adds it; when
-   it does, the plan adds the flag with that build). The Agent's account is the public
+   it does, the plan adds the flag with that build). Every binary built from the repository for
+   the installation (`controlplane-admin`, the Agent, `tenantctl`) comes from the image's commit,
+   `f69b109a4c3ed6283a5cd1c606a792e9d40bdbba`, never from the current `main`. Check it before
+   using any of them: `git -C <source tree> rev-parse HEAD` must print that hash, and
+   `git -C <source tree> status --porcelain` must print nothing.) The Agent's account is the public
    half of its `identity.key`. That file is the private seed: never copy or print it.
 4c. **A provider is verified by the validators** before its join completes (a governance
    proposal, two thirds of the active validators, then a delay). The governance members must
