@@ -180,6 +180,13 @@ else
   lease_a=""
 fi
 
+# The key change period (rows 8 and 9) starts from the key the Agent read before the change, and its pass over the
+# leases runs every 30 s: the change waits until the Agent has written that key down.
+if [[ -n "$lease_a" ]]; then
+  wait_until 120 2 "the Agent to record the account's present key" test -s "$agent_dir/key-changes/$account.json" \
+    || fail "the Agent never recorded the account's key before the change"
+fi
+
 # --- row 2: the key changes ------------------------------------------------------------------------
 new_keystore="$test_dir/tenant-new.keystore"
 if "$tenantctl" keys rotate --wallet "$old_seed" --new-keystore "$new_seed" --chain "$chain_rpc" --yes \
