@@ -74,10 +74,15 @@ func NewUnaryInterceptor(repository Repository, limiter RateLimiter) grpc.UnaryS
 			defer cancel()
 		}
 
-		user, err := authenticate(ctx, repository)
+		user, projectID, err := authenticateScoped(ctx, repository)
 		if err != nil {
 			slog.Warn("userauth: rejected unauthenticated request", "method", info.FullMethod, "correlation_id", correlationID, "error", err)
 			return nil, err
+		}
+		// A project-scoped credential is refused on every console RPC. The
+		// console and workloadctl use unscoped credentials.
+		if projectID != nil {
+			return nil, status.Error(codes.PermissionDenied, "a project-scoped credential cannot call this method")
 		}
 
 		if limiter != nil {
