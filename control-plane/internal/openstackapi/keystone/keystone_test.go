@@ -688,3 +688,69 @@ func TestAScopedTokenRenewalNeverOutlivesTheOriginal(t *testing.T) {
 		t.Fatalf("renewal expires at %s, after the original at %s", renewedExpiry, originalExpiry)
 	}
 }
+
+// issueUnscoped issues a token and returns the new token and its stated expiry.
+func issueUnscoped(t *testing.T, server testServer, body []byte) (string, time.Time) {
+	t.Helper()
+	request := httptest.NewRequest(http.MethodPost, "/v3/auth/tokens", bytes.NewReader(body))
+	recorder := httptest.NewRecorder()
+	server.handler.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusCreated {
+		t.Fatalf("unscoped issue: status = %d, body=%s", recorder.Code, recorder.Body.String())
+	}
+	var parsed tokenResponseBody
+	if err := json.Unmarshal(recorder.Body.Bytes(), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	expires, err := time.Parse(time.RFC3339Nano, parsed.Token.ExpiresAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return recorder.Header().Get("X-Subject-Token"), expires
+}
+
+// An unscoped token renews to one that never outlives it: renewing again cannot extend it.
+func TestAnUnscopedRenewalNeverOutlivesTheFirstToken(t *testing.T) {
+	ctx, server := newTestServer(t)
+	user, err := server.users.CreateUser(ctx, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := server.users.CreateAPIKey(ctx, user.UserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, firstExpiry := issueUnscoped(t, server, passwordAuthBody(key.Raw))
+	renewBody := func(token string) []byte {
+		encoded, _ := json.Marshal(map[string]any{
+			"auth": map[string]any{"identity": map[string]any{"methods": []string{"token"}, "token": map[string]any{"id": token}}},
+		})
+		return encoded
+	}
+	second, secondExpiry := issueUnscoped(t, server, renewBody(first))
+	if secondExpiry.After(firstExpiry) {
+		t.Fatalf("first renewal expires at %s, after the first token at %s", secondExpiry, firstExpiry)
+	}
+	_, thirdExpiry := issueUnscoped(t, server, renewBody(second))
+	if thirdExpiry.After(firstExpiry) {
+		t.Fatalf("second renewal expires at %s, after the first token at %s", thirdExpiry, firstExpiry)
+	}
+}
+
+// A key without an expiry gives an unscoped token one hour.
+func TestAPermanentKeyGivesAnUnscopedTokenOneHour(t *testing.T) {
+	ctx, server := newTestServer(t)
+	user, err := server.users.CreateUser(ctx, "bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := server.users.CreateAPIKey(ctx, user.UserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := time.Now()
+	_, expires := issueUnscoped(t, server, passwordAuthBody(key.Raw))
+	if d := expires.Sub(before); d < 59*time.Minute || d > 61*time.Minute {
+		t.Fatalf("unscoped token expires in %s, want about one hour", d)
+	}
+}
