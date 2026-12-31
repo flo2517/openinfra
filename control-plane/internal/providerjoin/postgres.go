@@ -240,9 +240,9 @@ func (r *PostgresRepository) CompleteJoin(ctx context.Context, completion Comple
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return Completion{}, err
 	}
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, pgx.ErrNoRows) && !completion.ChainRegistered {
 		// A new provider has never been active, so it takes one of the places for such providers. A repeat
-		// join of a provider already stored takes none.
+		// join of a provider already stored, or one the chain already shows as registered, needs none.
 		if err = reserveNeverActiveSlot(ctx, tx); err != nil {
 			return Completion{}, err
 		}
