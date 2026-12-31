@@ -13,7 +13,24 @@ import (
 //go:embed *.sql
 var files embed.FS
 
+// migrationLockKey is the advisory lock that serialises Apply across replicas:
+// two Control Planes that start together must not run the same DDL at once.
+const migrationLockKey int64 = 7431955188471109
+
 func Apply(ctx context.Context, pool *pgxpool.Pool) error {
+	// The session lock is held on one connection for the whole run, from before the
+	// ledger is created until every migration is applied.
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire a connection for the migration lock: %w", err)
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, migrationLockKey); err != nil {
+		return fmt.Errorf("take the migration lock: %w", err)
+	}
+	defer func() {
+		_, _ = conn.Exec(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock($1)`, migrationLockKey)
+	}()
 	if _, err := pool.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`); err != nil {
 		return fmt.Errorf("create migration ledger: %w", err)
 	}

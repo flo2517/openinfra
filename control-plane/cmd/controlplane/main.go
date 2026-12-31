@@ -83,7 +83,8 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("configure singleton gate: %w", err)
 	}
-	if err := migrations.Apply(pingCtx, pool); err != nil {
+	// Migrations run on the process context: the ping's five-second deadline must not cut one short.
+	if err := migrations.Apply(ctx, pool); err != nil {
 		return fmt.Errorf("migrate PostgreSQL: %w", err)
 	}
 	// ADR-078: the date from which collected usage is priced, unset by default.
