@@ -48,6 +48,9 @@ pub trait LogSink: Send {
 pub struct SignedBy {
     pub lease_id: u64,
     pub still_open: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// A cheap check, with no read of the chain, run on each line before it is accepted: false once the
+    /// replaced key's period has passed (ADR-044 Amendment 10). `still_open` is only read each minute.
+    pub accepting: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// Why a start did not produce a session.
@@ -445,7 +448,11 @@ mod tests {
                         stops,
                         signed_by: SignedBy {
                             lease_id: 5,
-                            still_open: Arc::new(move || open.load(Ordering::SeqCst)),
+                            still_open: Arc::new({
+                                let open = Arc::clone(&open);
+                                move || open.load(Ordering::SeqCst)
+                            }),
+                            accepting: Arc::new(move || open.load(Ordering::SeqCst)),
                         },
                     })))
                 }

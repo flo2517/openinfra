@@ -160,6 +160,34 @@ impl KeyWatch {
         }
     }
 
+    /// Starts the watch at the period the grant's first reading gave, so its end is known before the first
+    /// periodic check: a line read after the end is not accepted, whatever the check's timing.
+    fn seed(&self, end_block: u64, end_unix: u64) {
+        let left = end_unix.saturating_sub(self.sources.now_unix());
+        let until = Instant::now() + Duration::from_secs(left.min(period_seconds()));
+        *self
+            .end
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((until, Some(end_block)));
+    }
+
+    /// Whether a line may be accepted under this grant now. Cheap: no read of the chain, only the watch's own
+    /// instant and the finalized head the cache holds. False once the period has passed, or the key was closed.
+    fn accepting(&self) -> bool {
+        let end = self
+            .end
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some((until, end_block)) = *end else {
+            return true;
+        };
+        if Instant::now() >= until {
+            return false;
+        }
+        let head = self.sources.finalized().map(|(number, _)| number);
+        !end_block.zip(head).is_some_and(|(end, head)| head >= end)
+    }
+
     fn still_open(&self) -> bool {
         let standing = self.sources.standing(self.lease_id, self.signer);
         let mut end = self
@@ -172,7 +200,10 @@ impl KeyWatch {
                 *end = None;
                 return true;
             }
-            Ok(Standing::Closed) => return false,
+            Ok(Standing::Closed) => {
+                *end = Some((Instant::now(), None));
+                return false;
+            }
             Ok(Standing::Open {
                 end_block,
                 end_unix,
@@ -242,10 +273,21 @@ impl SessionStarter for LogStarter {
         )
         .map_err(refusal)?;
         let expiry = replaced_end.map_or(expiry, |end| expiry.min(end));
-        let watch = KeyWatch::new(Arc::clone(&self.sources), lease_id, consumer);
+        let watch = Arc::new(KeyWatch::new(Arc::clone(&self.sources), lease_id, consumer));
+        if let Standing::Open {
+            end_block,
+            end_unix,
+        } = standing
+        {
+            watch.seed(end_block, end_unix);
+        }
         let signed_by = SignedBy {
             lease_id,
-            still_open: Arc::new(move || watch.still_open()),
+            still_open: {
+                let watch = Arc::clone(&watch);
+                Arc::new(move || watch.still_open())
+            },
+            accepting: Arc::new(move || watch.accepting()),
         };
         // SG53: the grant's streams decide which streams are written; no other stream gets a writer.
         let granted_streams = agent_storage::write::verify_grant(&part.grant)
@@ -509,7 +551,13 @@ impl PumpedSession {
         let (stop_tx, stop_rx) = oneshot::channel();
         let pump_session = Arc::clone(&session);
         let pump_container = container.clone();
-        let pump = thread::spawn(move || run_pump(docker, pump_container, pump_session, stop_rx));
+        let accepting: Arc<dyn Fn() -> bool + Send + Sync> = match &signed_by {
+            Some(key) => Arc::clone(&key.accepting),
+            None => Arc::new(|| true),
+        };
+        let pump = thread::spawn(move || {
+            run_pump(docker, pump_container, pump_session, stop_rx, accepting)
+        });
         // The sampler starts only when the session has a metrics stream. It never ends the pump.
         let (sampler_stop, sampler) = if let (true, Some(engine)) = (session.metrics_open(), engine)
         {
@@ -584,6 +632,7 @@ fn run_pump(
     container: String,
     session: Arc<LeaseLogSession>,
     stop: oneshot::Receiver<()>,
+    accepting: Arc<dyn Fn() -> bool + Send + Sync>,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -617,7 +666,7 @@ fn run_pump(
                 }
             }
         };
-        pump_container(open, &container, &session, running, REOPEN_WAIT, stop).await;
+        pump_container_gated(open, &container, &session, running, REOPEN_WAIT, stop, &*accepting).await;
     });
 }
 
@@ -669,13 +718,32 @@ const SLOTS: [Stream; 2] = [Stream::Stdout, Stream::Stderr];
 /// resumes from the last line passed on, which the pump keeps in memory, and the restart filter
 /// does not offer that line again. A line is written at most once and no line is skipped. Only the
 /// container's end, a stop, or a stream that never reached its last line stops the pump.
+#[cfg(test)]
 async fn pump_container<F, S, R, Fut>(
+    open: F,
+    container: &str,
+    session: &LeaseLogSession,
+    running: R,
+    waits: ReopenWait,
+    stop: oneshot::Receiver<()>,
+) where
+    F: FnMut(i64) -> S,
+    S: tokio_stream::Stream<Item = Result<LogFrame, LogCaptureError>> + Unpin,
+    R: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Liveness>,
+{
+    pump_container_gated(open, container, session, running, waits, stop, &|| true).await;
+}
+
+/// [`pump_container`] with the check each line must pass before it is accepted (see [`SignedBy::accepting`]).
+async fn pump_container_gated<F, S, R, Fut>(
     mut open: F,
     container: &str,
     session: &LeaseLogSession,
     mut running: R,
     waits: ReopenWait,
     stop: oneshot::Receiver<()>,
+    accepting: &(dyn Fn() -> bool + Sync),
 ) where
     F: FnMut(i64) -> S,
     S: tokio_stream::Stream<Item = Result<LogFrame, LogCaptureError>> + Unpin,
@@ -745,6 +813,10 @@ async fn pump_container<F, S, R, Fut>(
         let mut delivered = false;
         let push =
             |stream: Stream, received_at: u64, stamp: Option<DockerTime>, payload: Vec<u8>| {
+                // ADR-044 Amendment 10: a line read once the replaced key's period has passed is not accepted.
+                if !accepting() {
+                    return Ok(0);
+                }
                 let index = stream_slot(stream);
                 if let (Some(index), Some(time)) = (index, stamp) {
                     let verdict = filters[index].decide(time, &payload);
@@ -1286,6 +1358,45 @@ mod tests {
             starter.start(LEASE, "c1"),
             Err(StartError::Refused(reason)) if reason.contains("no open period")
         ));
+    }
+
+    /// ADR-044 Amendment 10: a line is not accepted once the replaced key's period has passed, without waiting for
+    /// the periodic check; a period still open accepts.
+    #[test]
+    fn a_replaced_key_accepts_no_line_once_its_period_has_passed() {
+        struct Clock;
+        impl LogSources for Clock {
+            fn grant_part(&self, _: u64) -> Result<Option<(LogGrantPart, [u8; 32])>, String> {
+                Ok(None)
+            }
+            fn standing(&self, _: u64, _: [u8; 32]) -> Result<Standing, String> {
+                Ok(Standing::Current)
+            }
+            fn storage_nodes(&self) -> Result<Vec<StorageNode>, String> {
+                Ok(Vec::new())
+            }
+            fn finalized(&self) -> Option<(u64, [u8; 32])> {
+                Some((1, [0; 32]))
+            }
+            fn genesis(&self) -> Result<[u8; 32], String> {
+                Ok([9; 32])
+            }
+            fn now_unix(&self) -> u64 {
+                NOW
+            }
+        }
+        let watch = KeyWatch::new(Arc::new(Clock), LEASE, [1; 32]);
+        assert!(
+            watch.accepting(),
+            "no period has been read: nothing has ended"
+        );
+        watch.seed(100, NOW + 3600);
+        assert!(watch.accepting(), "an open period accepts");
+        watch.seed(100, NOW);
+        assert!(
+            !watch.accepting(),
+            "a period that has ended accepts nothing"
+        );
     }
 
     /// ADR-044 Amendment 10: the key of a running session is watched from its start, so a change made while
