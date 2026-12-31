@@ -636,6 +636,9 @@ func writeGrant(ctx context.Context, store *tenantobjects.Store, rpc *blockchain
 	} else if ttl > lease.Remaining {
 		return fmt.Errorf("--ttl %s goes past the end of lease %d, which has %s left", ttl, terms.Lease, lease.Remaining)
 	}
+	if err := refuseSpentGrantTTL(ttl, lease.Remaining); err != nil {
+		return err
+	}
 	terms.NotAfter = time.Now().Add(ttl)
 
 	grant, objects, err := store.Delegate(f.names, grantKey, terms)
@@ -654,5 +657,15 @@ func writeGrant(ctx context.Context, store *tenantobjects.Store, rpc *blockchain
 	}
 	fmt.Fprintf(stdout, "wrote %s: reader %x may read %d object(s) for lease %d (provider %x, consumer %x) until %s\n",
 		f.out, terms.Reader, len(objects), terms.Lease, lease.Provider, lease.Consumer, terms.NotAfter.UTC().Format(time.RFC3339))
+	return nil
+}
+
+// refuseSpentGrantTTL refuses a grant that would be over the moment it is made.
+// The default TTL is the lease's remaining term, so a lease with no time left
+// would otherwise print a success for a grant nobody can use.
+func refuseSpentGrantTTL(ttl, remaining time.Duration) error {
+	if ttl <= 0 {
+		return fmt.Errorf("the lease has %s left: a grant with a TTL of %s would be over at once; no grant made", remaining, ttl)
+	}
 	return nil
 }
