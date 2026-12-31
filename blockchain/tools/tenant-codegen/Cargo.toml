@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 publish = false
+# `cargo run -p tenant-codegen` is the call manifest; the storage layout is `--bin storage_layout`.
+default-run = "tenant-codegen"
 description = "Build-time generator: reads the runtime's SCALE metadata and writes the tenant call manifest (ADR-062 §5). Not shipped in any SDK."
 
 [dependencies]
