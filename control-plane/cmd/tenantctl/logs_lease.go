@@ -16,7 +16,6 @@ import (
 
 	"github.com/openinfra/network/internal/blockchainbridge"
 	"github.com/openinfra/network/internal/observationbatch"
-	"github.com/openinfra/network/internal/tenantsecrets"
 	"github.com/openinfra/network/pkg/tenantlogs"
 	"github.com/openinfra/network/pkg/tenantobjects"
 )
@@ -239,7 +238,7 @@ func openLeaseStore(chainRPC, indexPath, rootPath, keyPath string, trustRPC bool
 	}
 	key := ed25519.NewKeyFromSeed(seed)
 	zeroBytes(seed)
-	root, err := tenantsecrets.LoadRoot(rootPath)
+	root, err := loadTenantRoot(rootPath)
 	if err != nil {
 		return nil, err
 	}
@@ -300,6 +299,13 @@ func keepStatement(recordPath string, rec tenantlogs.Record, v verifiedStatement
 			return fmt.Errorf("the record holds another key for counter %d: refused, no read made", v.Counter)
 		}
 		return nil
+	}
+	// A counter below the record's highest is refused even when the pin file is gone: a node that is
+	// behind, or lies, could otherwise hand back an older statement and be believed.
+	for _, k := range kept {
+		if v.Counter < k.Counter {
+			return fmt.Errorf("the record already holds counter %d, a statement of counter %d is refused: no read made", k.Counter, v.Counter)
+		}
 	}
 	entry, err := tenantlogs.NewEntry(tenantlogs.KindStatement, tenantlogs.StatementBody{
 		Counter:   v.Counter,

@@ -188,6 +188,11 @@ func (f *fakeOwnRoutes) PreviousDigest(string, uint64) ([32]byte, uint64, bool) 
 	return [32]byte{}, 0, false
 }
 
+// OwnAccount is the lease number as an account: each fake lease has its own customer.
+func (f *fakeOwnRoutes) OwnAccount(_ string, lease uint64) ([32]byte, bool) {
+	return [32]byte{byte(lease)}, true
+}
+
 // HeadNumber is the fake chain's finalized block.
 func (f *fakeOwnRoutes) HeadNumber() uint64 {
 	if f.head == 0 {

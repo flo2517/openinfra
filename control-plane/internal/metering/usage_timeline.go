@@ -98,7 +98,8 @@ func unread(runs []Run, from, to time.Time) []UsagePeriod {
 // workload ran, as billing reads it (runsFrom): nothing outside them is called
 // unavailable. previousPage is when the statements before this page reached.
 // last is true on the final page, which also says what has not been read since.
-func periodsOf(runs []Run, rows []statementRow, previousPage *time.Time, last bool, now time.Time) []UsagePeriod {
+// awaited is true while the final statement is still asked for.
+func periodsOf(runs []Run, rows []statementRow, previousPage *time.Time, last, awaited bool, now time.Time) []UsagePeriod {
 	periods := []UsagePeriod{}
 	if len(runs) == 0 {
 		return periods
@@ -124,7 +125,7 @@ func periodsOf(runs []Run, rows []statementRow, previousPage *time.Time, last bo
 	if !last {
 		return periods
 	}
-	for _, run := range runs {
+	for i, run := range runs {
 		start := reached
 		if run.From.After(start) {
 			start = run.From
@@ -135,6 +136,8 @@ func periodsOf(runs []Run, rows []statementRow, previousPage *time.Time, last bo
 			if now.Sub(start) > unreadAfter {
 				periods = append(periods, unread([]Run{run}, start, now)...)
 			}
+		case awaited && i == len(runs)-1:
+			// The statement may still come.
 		case now.Sub(run.To) > FinalStatementGraceSeconds*time.Second && run.To.Sub(start) > stopMargin:
 			periods = append(periods, unread([]Run{run}, start, run.To)...)
 		}
@@ -212,5 +215,14 @@ func (r *PostgresRepository) UsageTimelineFor(ctx context.Context, consumerID, w
 		}
 		runs = runsFrom(entries, createdAt, state, updatedAt)
 	}
-	return periodsOf(runs, rows, reached, last, now), next, nil
+	// Only a window that the collector counts says that the statement is awaited
+	// for longer than the usual hour.
+	var awaited bool
+	if err := r.pool.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM workloads w `+joinWindow+`
+			WHERE w.workload_id = $1 AND f.workload_id IS NOT NULL AND `+awaitsFinalStatement+`)`,
+		workloadID).Scan(&awaited); err != nil {
+		return nil, 0, err
+	}
+	return periodsOf(runs, rows, reached, last, awaited, now), next, nil
 }

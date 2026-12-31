@@ -1,7 +1,9 @@
 use crate::{
     self as pallet_provider_slashing, RoundView, RoundViewStatus, ScoreDimension, SlashState,
 };
-use frame_support::{assert_noop, assert_ok, derive_impl, parameter_types};
+use frame_support::{
+    assert_noop, assert_ok, derive_impl, parameter_types, traits::fungible::InspectHold,
+};
 use sp_runtime::BuildStorage;
 use std::{cell::RefCell, collections::BTreeMap};
 
@@ -10,6 +12,7 @@ type Block = frame_system::mocking::MockBlock<Test>;
 frame_support::construct_runtime!(
     pub enum Test {
         System: frame_system,
+        Balances: pallet_balances,
         ProviderSlashing: pallet_provider_slashing,
     }
 );
@@ -17,10 +20,17 @@ frame_support::construct_runtime!(
 #[derive_impl(frame_system::config_preludes::TestDefaultConfig)]
 impl frame_system::Config for Test {
     type Block = Block;
+    type AccountData = pallet_balances::AccountData<u64>;
+}
+
+#[derive_impl(pallet_balances::config_preludes::TestDefaultConfig)]
+impl pallet_balances::Config for Test {
+    type AccountStore = System;
 }
 
 const PROVIDER: u64 = 1;
 const OTHER_PROVIDER: u64 = 2;
+const BALANCE: u64 = 500;
 const DIM: ScoreDimension = ScoreDimension::Availability;
 
 /// Fixed dispute window the mock oracle reports -- mirrors
@@ -80,7 +90,7 @@ fn set_round(provider: u64, round: u64, dimension: ScoreDimension, view: RoundVi
 
 /// A round that satisfies every ADR-036 §2 condition on its own:
 /// `Final`, closed long enough ago that `DISPUTE_WINDOW` has elapsed by
-/// block `closed_at + DISPUTE_WINDOW`, scored well under the breach
+/// block `closed_at + DISPUTE_WINDOW + 1`, scored well under the breach
 /// threshold, and at exactly the confidence threshold (4 of a
 /// 5-target committee, 80%).
 fn eligible_round(closed_at: u64) -> RoundView<u64> {
@@ -115,6 +125,8 @@ parameter_types! {
     pub const BreachRounds: u32 = 3;
     pub const ProviderSlashAmount: u64 = 150;
     pub const SlashAppealWindow: u64 = 100;
+    pub const AppealResolutionPeriod: u64 = 700;
+    pub const AppealDeposit: u64 = 100;
 }
 
 impl crate::Config for Test {
@@ -127,6 +139,10 @@ impl crate::Config for Test {
     type BreachRounds = BreachRounds;
     type ProviderSlashAmount = ProviderSlashAmount;
     type SlashAppealWindow = SlashAppealWindow;
+    type AppealResolutionPeriod = AppealResolutionPeriod;
+    type AppealDeposit = AppealDeposit;
+    type Currency = Balances;
+    type RuntimeHoldReason = RuntimeHoldReason;
     type WeightInfo = ();
 }
 
@@ -135,9 +151,15 @@ fn new_test_ext() -> sp_io::TestExternalities {
     SLASH_CALLS.with(|calls| calls.borrow_mut().clear());
     FORCE_SUSPENDED.with(|f| *f.borrow_mut() = false);
 
-    let storage = frame_system::GenesisConfig::<Test>::default()
+    let mut storage = frame_system::GenesisConfig::<Test>::default()
         .build_storage()
         .unwrap();
+    pallet_balances::GenesisConfig::<Test> {
+        balances: vec![(PROVIDER, BALANCE), (OTHER_PROVIDER, BALANCE)],
+        ..Default::default()
+    }
+    .assimilate_storage(&mut storage)
+    .unwrap();
     let mut ext: sp_io::TestExternalities = storage.into();
     ext.execute_with(|| System::set_block_number(1));
     ext
@@ -160,7 +182,7 @@ fn record_breach_ok(provider: u64, first_round: u64) {
 fn record_breach_succeeds_for_three_consecutive_eligible_rounds() {
     new_test_ext().execute_with(|| {
         set_eligible_streak(PROVIDER, 1, 5);
-        System::set_block_number(5 + DISPUTE_WINDOW);
+        System::set_block_number(6 + DISPUTE_WINDOW);
         record_breach_ok(PROVIDER, 1);
 
         let pending = ProviderSlashing::pending_slash((PROVIDER, DIM)).expect("pending exists");
@@ -182,7 +204,7 @@ fn record_breach_fails_if_a_round_in_the_streak_is_missing() {
         set_round(PROVIDER, 1, DIM, eligible_round(5));
         set_round(PROVIDER, 3, DIM, eligible_round(5));
         // Round 2 never closed.
-        System::set_block_number(5 + DISPUTE_WINDOW);
+        System::set_block_number(6 + DISPUTE_WINDOW);
         assert_noop!(
             ProviderSlashing::record_breach(RuntimeOrigin::signed(9), PROVIDER, DIM, 1),
             crate::Error::<Test>::RoundNotEligible
@@ -196,7 +218,7 @@ fn record_breach_fails_if_a_round_in_the_streak_is_missing() {
 fn record_breach_fails_while_a_round_is_still_within_its_own_dispute_window() {
     new_test_ext().execute_with(|| {
         set_eligible_streak(PROVIDER, 1, 5);
-        System::set_block_number(5 + DISPUTE_WINDOW - 1);
+        System::set_block_number(6 + DISPUTE_WINDOW - 1);
         assert_noop!(
             ProviderSlashing::record_breach(RuntimeOrigin::signed(9), PROVIDER, DIM, 1),
             crate::Error::<Test>::RoundNotEligible
@@ -208,7 +230,7 @@ fn record_breach_fails_while_a_round_is_still_within_its_own_dispute_window() {
 fn record_breach_succeeds_exactly_when_dispute_window_elapses() {
     new_test_ext().execute_with(|| {
         set_eligible_streak(PROVIDER, 1, 5);
-        System::set_block_number(5 + DISPUTE_WINDOW);
+        System::set_block_number(6 + DISPUTE_WINDOW);
         record_breach_ok(PROVIDER, 1);
     });
 }
@@ -230,7 +252,7 @@ fn record_breach_fails_for_a_disputed_round() {
                 ..eligible_round(5)
             },
         );
-        System::set_block_number(5 + DISPUTE_WINDOW);
+        System::set_block_number(6 + DISPUTE_WINDOW);
         assert_noop!(
             ProviderSlashing::record_breach(RuntimeOrigin::signed(9), PROVIDER, DIM, 1),
             crate::Error::<Test>::RoundNotEligible
@@ -254,7 +276,7 @@ fn record_breach_fails_for_a_round_whose_dispute_was_upheld() {
             },
         );
         set_round(PROVIDER, 3, DIM, eligible_round(5));
-        System::set_block_number(5 + DISPUTE_WINDOW);
+        System::set_block_number(6 + DISPUTE_WINDOW);
         assert_noop!(
             ProviderSlashing::record_breach(RuntimeOrigin::signed(9), PROVIDER, DIM, 1),
             crate::Error::<Test>::RoundNotEligible
@@ -277,7 +299,7 @@ fn record_breach_succeeds_for_a_round_whose_dispute_was_rejected() {
             },
         );
         set_round(PROVIDER, 3, DIM, eligible_round(5));
-        System::set_block_number(5 + DISPUTE_WINDOW);
+        System::set_block_number(6 + DISPUTE_WINDOW);
         record_breach_ok(PROVIDER, 1);
     });
 }
@@ -296,7 +318,7 @@ fn record_breach_fails_if_score_is_not_below_the_breach_threshold() {
         );
         set_round(PROVIDER, 2, DIM, eligible_round(5));
         set_round(PROVIDER, 3, DIM, eligible_round(5));
-        System::set_block_number(5 + DISPUTE_WINDOW);
+        System::set_block_number(6 + DISPUTE_WINDOW);
         assert_noop!(
             ProviderSlashing::record_breach(RuntimeOrigin::signed(9), PROVIDER, DIM, 1),
             crate::Error::<Test>::RoundNotEligible
@@ -320,7 +342,7 @@ fn record_breach_fails_if_confidence_is_below_the_slash_threshold() {
         set_round(PROVIDER, 1, DIM, low_confidence.clone());
         set_round(PROVIDER, 2, DIM, low_confidence.clone());
         set_round(PROVIDER, 3, DIM, low_confidence);
-        System::set_block_number(5 + DISPUTE_WINDOW);
+        System::set_block_number(6 + DISPUTE_WINDOW);
         assert_noop!(
             ProviderSlashing::record_breach(RuntimeOrigin::signed(9), PROVIDER, DIM, 1),
             crate::Error::<Test>::RoundNotEligible
@@ -333,7 +355,7 @@ fn record_breach_fails_if_confidence_is_below_the_slash_threshold() {
 fn record_breach_fails_for_a_round_that_does_not_count() {
     new_test_ext().execute_with(|| {
         set_eligible_streak(1, 10, 1);
-        System::set_block_number(1 + DISPUTE_WINDOW);
+        System::set_block_number(2 + DISPUTE_WINDOW);
         set_round(
             1,
             12,
@@ -361,7 +383,7 @@ fn record_breach_fails_for_a_round_that_does_not_count() {
 fn record_breach_fails_if_already_pending() {
     new_test_ext().execute_with(|| {
         set_eligible_streak(PROVIDER, 1, 5);
-        System::set_block_number(5 + DISPUTE_WINDOW);
+        System::set_block_number(6 + DISPUTE_WINDOW);
         record_breach_ok(PROVIDER, 1);
         assert_noop!(
             ProviderSlashing::record_breach(RuntimeOrigin::signed(9), PROVIDER, DIM, 1),
@@ -377,9 +399,9 @@ fn record_breach_fails_if_already_pending() {
 fn record_breach_rejects_a_round_already_consumed_by_a_slashed_streak() {
     new_test_ext().execute_with(|| {
         set_eligible_streak(PROVIDER, 1, 5);
-        System::set_block_number(5 + DISPUTE_WINDOW);
+        System::set_block_number(6 + DISPUTE_WINDOW);
         record_breach_ok(PROVIDER, 1);
-        System::set_block_number(5 + DISPUTE_WINDOW + SlashAppealWindow::get());
+        System::set_block_number(6 + DISPUTE_WINDOW + SlashAppealWindow::get());
         assert_ok!(ProviderSlashing::execute_slash(
             RuntimeOrigin::signed(9),
             PROVIDER,
@@ -407,7 +429,7 @@ fn record_breach_rejects_a_round_already_consumed_by_a_slashed_streak() {
 fn record_breach_is_scoped_per_provider() {
     new_test_ext().execute_with(|| {
         set_eligible_streak(PROVIDER, 1, 5);
-        System::set_block_number(5 + DISPUTE_WINDOW);
+        System::set_block_number(6 + DISPUTE_WINDOW);
         assert_noop!(
             ProviderSlashing::record_breach(RuntimeOrigin::signed(9), OTHER_PROVIDER, DIM, 1),
             crate::Error::<Test>::RoundNotEligible
@@ -433,7 +455,7 @@ fn appeal_slash_requires_pending_slash() {
 fn appeal_slash_rejects_a_caller_other_than_the_provider() {
     new_test_ext().execute_with(|| {
         set_eligible_streak(PROVIDER, 1, 5);
-        System::set_block_number(5 + DISPUTE_WINDOW);
+        System::set_block_number(6 + DISPUTE_WINDOW);
         record_breach_ok(PROVIDER, 1);
         assert_noop!(
             ProviderSlashing::appeal_slash(RuntimeOrigin::signed(OTHER_PROVIDER), PROVIDER, DIM),
@@ -446,7 +468,7 @@ fn appeal_slash_rejects_a_caller_other_than_the_provider() {
 fn appeal_slash_succeeds_within_window_and_blocks_execution() {
     new_test_ext().execute_with(|| {
         set_eligible_streak(PROVIDER, 1, 5);
-        System::set_block_number(5 + DISPUTE_WINDOW);
+        System::set_block_number(6 + DISPUTE_WINDOW);
         record_breach_ok(PROVIDER, 1);
         assert_ok!(ProviderSlashing::appeal_slash(
             RuntimeOrigin::signed(PROVIDER),
@@ -475,7 +497,7 @@ fn appeal_slash_succeeds_within_window_and_blocks_execution() {
 fn appeal_slash_one_block_before_the_deadline_still_succeeds() {
     new_test_ext().execute_with(|| {
         set_eligible_streak(PROVIDER, 1, 5);
-        let created_at = 5 + DISPUTE_WINDOW;
+        let created_at = 6 + DISPUTE_WINDOW;
         System::set_block_number(created_at);
         record_breach_ok(PROVIDER, 1);
         System::set_block_number(created_at + SlashAppealWindow::get() - 1);
@@ -499,7 +521,7 @@ fn appeal_slash_one_block_before_the_deadline_still_succeeds() {
 fn appeal_slash_exactly_at_the_deadline_fails() {
     new_test_ext().execute_with(|| {
         set_eligible_streak(PROVIDER, 1, 5);
-        let created_at = 5 + DISPUTE_WINDOW;
+        let created_at = 6 + DISPUTE_WINDOW;
         System::set_block_number(created_at);
         record_breach_ok(PROVIDER, 1);
         System::set_block_number(created_at + SlashAppealWindow::get());
@@ -514,7 +536,7 @@ fn appeal_slash_exactly_at_the_deadline_fails() {
 fn appeal_slash_one_block_past_the_deadline_fails() {
     new_test_ext().execute_with(|| {
         set_eligible_streak(PROVIDER, 1, 5);
-        let created_at = 5 + DISPUTE_WINDOW;
+        let created_at = 6 + DISPUTE_WINDOW;
         System::set_block_number(created_at);
         record_breach_ok(PROVIDER, 1);
         System::set_block_number(created_at + SlashAppealWindow::get() + 1);
@@ -538,7 +560,7 @@ fn appeal_slash_one_block_past_the_deadline_fails() {
 fn adversarial_execute_slash_before_appeal_at_the_exact_deadline_forecloses_the_appeal() {
     new_test_ext().execute_with(|| {
         set_eligible_streak(PROVIDER, 1, 5);
-        let created_at = 5 + DISPUTE_WINDOW;
+        let created_at = 6 + DISPUTE_WINDOW;
         System::set_block_number(created_at);
         record_breach_ok(PROVIDER, 1);
         System::set_block_number(created_at + SlashAppealWindow::get());
@@ -561,7 +583,7 @@ fn adversarial_execute_slash_before_appeal_at_the_exact_deadline_forecloses_the_
 fn appeal_slash_twice_fails() {
     new_test_ext().execute_with(|| {
         set_eligible_streak(PROVIDER, 1, 5);
-        System::set_block_number(5 + DISPUTE_WINDOW);
+        System::set_block_number(6 + DISPUTE_WINDOW);
         record_breach_ok(PROVIDER, 1);
         assert_ok!(ProviderSlashing::appeal_slash(
             RuntimeOrigin::signed(PROVIDER),
@@ -583,7 +605,7 @@ fn appeal_slash_twice_fails() {
 fn resolve_slash_appeal_requires_root() {
     new_test_ext().execute_with(|| {
         set_eligible_streak(PROVIDER, 1, 5);
-        System::set_block_number(5 + DISPUTE_WINDOW);
+        System::set_block_number(6 + DISPUTE_WINDOW);
         record_breach_ok(PROVIDER, 1);
         assert_ok!(ProviderSlashing::appeal_slash(
             RuntimeOrigin::signed(PROVIDER),
@@ -606,7 +628,7 @@ fn resolve_slash_appeal_requires_root() {
 fn resolve_slash_appeal_requires_appealed_state() {
     new_test_ext().execute_with(|| {
         set_eligible_streak(PROVIDER, 1, 5);
-        System::set_block_number(5 + DISPUTE_WINDOW);
+        System::set_block_number(6 + DISPUTE_WINDOW);
         record_breach_ok(PROVIDER, 1);
         assert_noop!(
             ProviderSlashing::resolve_slash_appeal(RuntimeOrigin::root(), PROVIDER, DIM, true),
@@ -622,7 +644,7 @@ fn resolve_slash_appeal_requires_appealed_state() {
 fn resolve_slash_appeal_uphold_true_removes_pending_and_slashes_nothing() {
     new_test_ext().execute_with(|| {
         set_eligible_streak(PROVIDER, 1, 5);
-        System::set_block_number(5 + DISPUTE_WINDOW);
+        System::set_block_number(6 + DISPUTE_WINDOW);
         record_breach_ok(PROVIDER, 1);
         assert_ok!(ProviderSlashing::appeal_slash(
             RuntimeOrigin::signed(PROVIDER),
@@ -655,7 +677,7 @@ fn resolve_slash_appeal_uphold_true_removes_pending_and_slashes_nothing() {
 fn resolve_slash_appeal_uphold_false_executes_the_slash() {
     new_test_ext().execute_with(|| {
         set_eligible_streak(PROVIDER, 1, 5);
-        System::set_block_number(5 + DISPUTE_WINDOW);
+        System::set_block_number(6 + DISPUTE_WINDOW);
         record_breach_ok(PROVIDER, 1);
         assert_ok!(ProviderSlashing::appeal_slash(
             RuntimeOrigin::signed(PROVIDER),
@@ -691,7 +713,7 @@ fn execute_slash_requires_pending_slash() {
 fn execute_slash_fails_before_the_appeal_window_elapses() {
     new_test_ext().execute_with(|| {
         set_eligible_streak(PROVIDER, 1, 5);
-        let created_at = 5 + DISPUTE_WINDOW;
+        let created_at = 6 + DISPUTE_WINDOW;
         System::set_block_number(created_at);
         record_breach_ok(PROVIDER, 1);
         System::set_block_number(created_at + SlashAppealWindow::get() - 1);
@@ -707,7 +729,7 @@ fn execute_slash_fails_before_the_appeal_window_elapses() {
 fn execute_slash_succeeds_exactly_at_the_deadline() {
     new_test_ext().execute_with(|| {
         set_eligible_streak(PROVIDER, 1, 5);
-        let created_at = 5 + DISPUTE_WINDOW;
+        let created_at = 6 + DISPUTE_WINDOW;
         System::set_block_number(created_at);
         record_breach_ok(PROVIDER, 1);
         System::set_block_number(created_at + SlashAppealWindow::get());
@@ -724,7 +746,7 @@ fn execute_slash_succeeds_exactly_at_the_deadline() {
 fn execute_slash_removes_pending_advances_watermark_and_slashes_the_full_amount() {
     new_test_ext().execute_with(|| {
         set_eligible_streak(PROVIDER, 10, 5);
-        let created_at = 5 + DISPUTE_WINDOW;
+        let created_at = 6 + DISPUTE_WINDOW;
         System::set_block_number(created_at);
         record_breach_ok(PROVIDER, 10);
         System::set_block_number(created_at + SlashAppealWindow::get());
@@ -756,7 +778,7 @@ fn execute_slash_removes_pending_advances_watermark_and_slashes_the_full_amount(
 fn execute_slash_fails_while_appealed() {
     new_test_ext().execute_with(|| {
         set_eligible_streak(PROVIDER, 1, 5);
-        let created_at = 5 + DISPUTE_WINDOW;
+        let created_at = 6 + DISPUTE_WINDOW;
         System::set_block_number(created_at);
         record_breach_ok(PROVIDER, 1);
         assert_ok!(ProviderSlashing::appeal_slash(
@@ -778,7 +800,7 @@ fn execute_slash_propagates_force_suspended_from_the_slasher() {
     new_test_ext().execute_with(|| {
         FORCE_SUSPENDED.with(|f| *f.borrow_mut() = true);
         set_eligible_streak(PROVIDER, 1, 5);
-        let created_at = 5 + DISPUTE_WINDOW;
+        let created_at = 6 + DISPUTE_WINDOW;
         System::set_block_number(created_at);
         record_breach_ok(PROVIDER, 1);
         System::set_block_number(created_at + SlashAppealWindow::get());
@@ -796,5 +818,120 @@ fn execute_slash_propagates_force_suspended_from_the_slasher() {
                 force_suspended: true,
             },
         ));
+    });
+}
+
+// ---------------------------------------------------------------------
+// ADR-036 Amendment 2: the deposit and the deadline of an appeal
+// ---------------------------------------------------------------------
+
+/// A breach recorded at the present block, appealed at once. Returns the block
+/// from which the appeal lapses.
+fn appealed() -> u64 {
+    set_eligible_streak(PROVIDER, 1, 5);
+    System::set_block_number(6 + DISPUTE_WINDOW);
+    record_breach_ok(PROVIDER, 1);
+    assert_ok!(ProviderSlashing::appeal_slash(
+        RuntimeOrigin::signed(PROVIDER),
+        PROVIDER,
+        DIM,
+    ));
+    System::block_number() + SlashAppealWindow::get() + AppealResolutionPeriod::get()
+}
+
+#[test]
+fn an_appeal_takes_a_deposit_and_a_provider_without_it_cannot_appeal() {
+    new_test_ext().execute_with(|| {
+        appealed();
+        assert_eq!(Balances::free_balance(PROVIDER), BALANCE - 100);
+        assert_eq!(Balances::total_balance_on_hold(&PROVIDER), 100);
+
+        set_eligible_streak(9, 1, 5);
+        record_breach_ok(9, 1);
+        assert_noop!(
+            ProviderSlashing::appeal_slash(RuntimeOrigin::signed(9), 9, DIM),
+            crate::Error::<Test>::InsufficientFreeBalance
+        );
+    });
+}
+
+#[test]
+fn a_ruling_returns_or_burns_the_deposit() {
+    for upheld in [true, false] {
+        new_test_ext().execute_with(|| {
+            appealed();
+            assert_ok!(ProviderSlashing::resolve_slash_appeal(
+                RuntimeOrigin::root(),
+                PROVIDER,
+                DIM,
+                upheld,
+            ));
+            assert_eq!(Balances::total_balance_on_hold(&PROVIDER), 0);
+            assert_eq!(
+                Balances::free_balance(PROVIDER),
+                if upheld { BALANCE } else { BALANCE - 100 }
+            );
+            assert!(!crate::AppealDeposits::<Test>::contains_key((
+                PROVIDER, DIM
+            )));
+        });
+    }
+}
+
+/// Nobody ruled: the slash runs, by anyone's call and with no governance needed,
+/// and a new breach can be recorded.
+#[test]
+fn an_unanswered_appeal_lapses() {
+    new_test_ext().execute_with(|| {
+        let lapses_at = appealed();
+        System::set_block_number(lapses_at - 1);
+        assert_noop!(
+            ProviderSlashing::execute_slash(RuntimeOrigin::signed(9), PROVIDER, DIM),
+            crate::Error::<Test>::UnexpectedSlashState
+        );
+        System::set_block_number(lapses_at);
+        assert_ok!(ProviderSlashing::execute_slash(
+            RuntimeOrigin::signed(9),
+            PROVIDER,
+            DIM
+        ));
+        assert_eq!(slash_calls(), vec![(PROVIDER, 150)]);
+        assert_eq!(Balances::free_balance(PROVIDER), BALANCE);
+        assert_eq!(
+            ProviderSlashing::last_slashed_round((PROVIDER, DIM)),
+            Some(3)
+        );
+        System::assert_last_event(RuntimeEvent::ProviderSlashing(
+            crate::Event::SlashAppealResolved {
+                provider: PROVIDER,
+                dimension: DIM,
+                upheld: false,
+            },
+        ));
+        set_eligible_streak(PROVIDER, 4, 6);
+        record_breach_ok(PROVIDER, 4);
+    });
+}
+
+#[test]
+fn rounds_before_a_new_bond_do_not_count() {
+    new_test_ext().execute_with(|| {
+        set_eligible_streak(PROVIDER, 1, 5);
+        set_eligible_streak(PROVIDER, 4, 5);
+        System::set_block_number(6 + DISPUTE_WINDOW);
+        ProviderSlashing::count_rounds_after(&PROVIDER, DIM, 3);
+        for first in 1..=3 {
+            assert_noop!(
+                ProviderSlashing::record_breach(RuntimeOrigin::signed(9), PROVIDER, DIM, first),
+                crate::Error::<Test>::RoundAlreadySlashed
+            );
+        }
+        // It never moves back.
+        ProviderSlashing::count_rounds_after(&PROVIDER, DIM, 1);
+        assert_eq!(
+            ProviderSlashing::last_slashed_round((PROVIDER, DIM)),
+            Some(3)
+        );
+        record_breach_ok(PROVIDER, 4);
     });
 }

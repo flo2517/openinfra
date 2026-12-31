@@ -46,6 +46,7 @@ func (d *Declared) noteOnce(lease uint64, reason, format string, args ...any) {
 type declaredRoute struct {
 	revision uint64
 	open     bool
+	consumer [32]byte // the lease's consumer, set while the route is open
 	port     uint16
 	expiry   uint64
 	digest   [32]byte // SHA-256 of the declaration's payload, named by the opening
@@ -79,15 +80,28 @@ func (d *Declared) Decide(ctx context.Context, c *IngressCaller, decl IngressDec
 	// returns an error (a refused port or expiry). Otherwise the old route stays
 	// listed after a newer declaration was recorded. The tenant must sign a new
 	// revision to open it again.
-	if dec.Recorded {
-		d.mu.Lock()
-		berr := d.record(decl, dec)
-		d.mu.Unlock()
-		if berr != nil && err == nil {
-			// GC16: the join is full. The declaration is not applied, and the answer is
-			// a retryable 503 (ErrIngressDecision), not a 204 that never routes.
-			return Decision{Recorded: true}, fmt.Errorf("%w: %v", ErrIngressDecision, berr)
-		}
+	if !dec.Recorded {
+		return dec, err
+	}
+	return d.apply(c, decl, dec, err)
+}
+
+// apply puts one recorded decision in the join. The served set is read again under the join's lock:
+// a consumer can be taken out while its declaration is being decided, and StopServing comes before
+// CloseConsumer. So an opening is either seen here as no longer served, or already in the join when
+// CloseConsumer runs.
+func (d *Declared) apply(c *IngressCaller, decl IngressDeclaration, dec Decision, err error) (Decision, error) {
+	d.mu.Lock()
+	if dec.Open && !c.serves(dec.Consumer) {
+		dec = Decision{Reason: "the lease is not in the group this gateway serves", Recorded: true}
+		err = ErrIngressRefused
+	}
+	berr := d.record(decl, dec)
+	d.mu.Unlock()
+	if berr != nil && err == nil {
+		// GC16: the join is full. The declaration is not applied, and the answer is
+		// a retryable 503 (ErrIngressDecision), not a 204 that never routes.
+		return Decision{Recorded: true}, fmt.Errorf("%w: %v", ErrIngressDecision, berr)
 	}
 	return dec, err
 }
@@ -110,7 +124,7 @@ func (d *Declared) record(decl IngressDeclaration, dec Decision) error {
 			d.routes[decl.Lease] = declaredRoute{revision: decl.Revision}
 			return nil
 		}
-		d.routes[decl.Lease] = declaredRoute{revision: decl.Revision, open: true, port: dec.Port, expiry: decl.Expiry, digest: digest}
+		d.routes[decl.Lease] = declaredRoute{revision: decl.Revision, open: true, consumer: dec.Consumer, port: dec.Port, expiry: decl.Expiry, digest: digest}
 	case dec.Recorded:
 		// GC18: a closed decision is stored for a new lease too, so a withdrawal reaches the
 		// join before an earlier opening can be applied (GJ1). Under the bound: a full join
@@ -124,6 +138,24 @@ func (d *Declared) record(decl IngressDeclaration, dec Decision) error {
 }
 
 var errJoinFull = errors.New("the join holds the maximum number of leases")
+
+// CloseConsumer closes every open entry of a consumer that is taken out of the served set, and
+// returns how many it closed. The revision of each entry stays, so an older opening cannot reopen
+// a route. Only new declarations were refused before; this ends what is already open.
+func (d *Declared) CloseConsumer(consumer [32]byte) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	closed := 0
+	for lease, r := range d.routes {
+		if r.open && r.consumer == consumer {
+			r.open = false
+			r.consumer = [32]byte{}
+			d.routes[lease] = r
+			closed++
+		}
+	}
+	return closed
+}
 
 // Joined is the RouteSource the route builder reads. It passes the chain's view
 // of a group through, but keeps only the leases whose latest applied declaration

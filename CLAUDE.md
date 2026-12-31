@@ -27,7 +27,7 @@ make test-agent       # cd provider-agent && cargo test --workspace
 make test-control-plane   # cd control-plane && go test ./...
 make test-blockchain  # cd blockchain && cargo test --workspace
 make proto            # buf lint + buf generate, then gofmt/vet/test the generated Go
-make e2e              # tests/e2e/run.sh: all suites in tests/e2e/suites/ (only 30-migrations-rollback runs in CI — see Known gaps below)
+make e2e              # tests/e2e/run.sh: all suites in tests/e2e/suites/ (CI job `e2e-migrations` runs `30-migrations-rollback`; the other suites run from the manual `E2E suites` workflow — see Known gaps below)
 make e2e-happy-path   # tests/e2e/run.sh 00-happy-path (single suite; see tests/e2e/AGENTS.md for the rest)
 ```
 
@@ -66,8 +66,10 @@ make dev-up            # builds + waits on healthchecks: postgres, redis, blockc
 - `agent-cli` subcommands: `init`, `doctor`, `start`, `join`, `heartbeat`, `status` (the last is a
   stub — `status is not implemented`, don't rely on it).
 
-CI (`.github/workflows/ci.yml`) runs four independent jobs — control-plane, provider-agent,
-protocol, blockchain — each with its own fmt/lint/test steps matching the `make` targets above.
+CI (`.github/workflows/ci.yml`) runs independent jobs: the four core jobs control-plane,
+provider-agent, protocol and blockchain (each with its own fmt/lint/test steps matching the `make`
+targets above), plus `console`, `tenant-sdk`, `e2e-migrations`, `benchmarks`, `adr-048-denylist` and
+cache-pruning jobs.
 The protocol job also verifies `git diff --exit-code -- protocol/generated`, i.e. generated
 bindings must be committed and in sync with the `.proto` sources.
 
@@ -106,13 +108,13 @@ Provider Agent starts -> loads/creates Ed25519 identity (agent-core::identity)
 
 ### Where things live
 
-**`provider-agent/`** (Cargo workspace, 5 crates): `agent-core` (Ed25519 identity, local state,
+**`provider-agent/`** (Cargo workspace, 12 crates; besides the ones below, `agent-chain` does the pull dispatch and the chain reads/writes, and `agent-mesh`, `agent-operator`, `agent-pgdb`, `agent-snapshot`, `agent-storage` and `agent-tls` exist): `agent-core` (Ed25519 identity, local state,
 errors), `agent-api` (gRPC server implementing `ProviderAgentService`), `agent-executor` (bollard
 Docker execution), `agent-inventory` (sysinfo-based hardware inventory), `agent-cli` (the binary;
 `init`/`join`/`heartbeat`/`start` are real, `status` is not implemented).
 
-**`control-plane/`** (Go module `github.com/openinfra/network`): three binaries under `cmd/`
-(`controlplane`, `scheduler`, `provideragent`); logic under `internal/`:
+**`control-plane/`** (Go module `github.com/openinfra/network`): many binaries under `cmd/`
+(among them `controlplane`, `controlplane-admin`, `networkvalidator`, `queuenode`, `tenantctl`, `gateway`, `mailbox`; there is no `scheduler` or `provideragent` binary); logic under `internal/`:
 - `providerjoin` — Join/heartbeat handlers, signature verification (the most test-covered package)
 - `agentmanager` — tracks known agents/connections
 - `blockchainbridge` — JSON-RPC client into the Substrate node (real, non-trivial: ~950 LOC)
@@ -121,15 +123,15 @@ Docker execution), `agent-inventory` (sysinfo-based hardware inventory), `agent-
   reference implementation
 - `orchestrator` — drives workload deploy lifecycle against the Agent
 - `workloadapi` — user-facing workload submission/status API
-- `wireguard` — lease-gated overlay networking (added post-MVP-baseline)
+- `wireguard` — overlay networking code; ADR-035 is the design record, check its status there before relying on it
 - `dashboard` — the ops dashboard served at `/dashboard/`, with tenant POST routes (submit, stop) as well as read routes
 - `protocolcontract` — contract-conformance tests against the generated proto types, not a
   runtime package
-- `migrations/` — 7 sequential SQL files (Postgres is authoritative off-chain state)
+- `migrations/` — 48 sequential SQL files, applied by `migrations.go` (Postgres is authoritative off-chain state)
 
-**`blockchain/`** (Cargo workspace: `node`, `runtime`, 6 pallets): `provider-registry`,
-`resource-market`, `lease`, `reputation`, `rewards`, `availability` — all six exist with real
-`src/lib.rs` + `src/tests.rs`, not scaffolds. Local dev chain uses manual sealing / a local Aura
+**`blockchain/`** (Cargo workspace: `node`, `runtime`, and the pallets under `pallets/`, among them `provider-registry`,
+`resource-market`, `lease`, `reputation`, `rewards`, `availability`, `escrow`, `governance`, `mesh`, `storage`,
+`queue-registry`, `epoch`, `gateway`, `keys`, `scheduling`, `network-validator` and `provider-slashing`). Local dev chain uses manual sealing / a local Aura
 GRANDPA testnet with an endowed sudo bridge account — development-only, not production consensus.
 Runtime rules from `AGENTS.md` apply strictly here: no floats, no unchecked arithmetic, no
 network/std access, explicit origin checks on every extrinsic.
@@ -142,10 +144,9 @@ lint/breaking-change checks and generation.
 
 **`tests/`**: `tests/e2e/` is a matrix of independent suites (`tests/e2e/suites/*.sh`, shared
 fixtures/cleanup in `tests/e2e/lib/common.sh`, own `AGENTS.md`), dispatched by `tests/e2e/run.sh`
-(`make e2e`). Only `30-migrations-rollback` (Postgres-only, no Rust/Go build) runs in CI today, as
-its own `e2e-migrations` job; the other three suites still need the full Compose stack, a
-from-source Substrate node build, and real container/network chaos, none of which fit a shared,
-time-boxed CI runner without a larger investment (see `tests/e2e/AGENTS.md`).
+(`make e2e`). `30-migrations-rollback` (Postgres-only, no Rust/Go build) runs on every CI push as its own
+`e2e-migrations` job. The other suites need the full Compose stack and run from the manual
+`E2E suites` workflow (`.github/workflows/e2e-suites.yml`), not on every push (see `tests/e2e/AGENTS.md`).
 
 **`docs/adr/`**: numbered ADRs are the record of accepted architecture decisions (language choices,
 Postgres/Redis split, on-chain/off-chain boundary, WireGuard, the local testnet, etc.). Any
@@ -159,7 +160,8 @@ implementation, per `AGENTS.md`.
   the architecture docs describe.
 - `tests/e2e/` (dispatched by `tests/e2e/run.sh`, invoked via `make e2e`) is only partly in CI:
   `30-migrations-rollback` runs as its own job (`e2e-migrations`); `00-happy-path`,
-  `10-multi-provider-concurrency`, `20-chaos-injection`, and `40-content-addressed-frontend` do not.
+  `10-multi-provider-concurrency`, `20-chaos-injection`, and `40-content-addressed-frontend` run only
+  from the manual `E2E suites` workflow, not on push.
 - `internal/orchestrator/worker.go`'s retry path is capped by `RetryPolicy.MaxAttempts` (default 10,
   issue #138): once the cap is reached the workload is marked `FAILED` rather than re-queued. The cap
   does not reschedule the workload onto another provider, so a permanently dead provider still ends

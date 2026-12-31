@@ -57,7 +57,7 @@ fmt:
 	cd control-plane && test -f go.mod && test -z "$$($(GOFMT) -l .)"
 	cd blockchain && test -f Cargo.toml && cargo fmt --all -- --check
 
-lint:
+lint: proto-tools
 	cd provider-agent && cargo clippy --workspace --all-targets -- -D warnings
 	cd control-plane && $(GO) vet ./...
 	cd blockchain && cargo clippy --workspace --all-targets -- -D warnings

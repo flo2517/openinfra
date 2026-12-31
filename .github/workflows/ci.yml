@@ -451,6 +451,57 @@ jobs:
             cargo test --locked -p agent-executor --lib \
             docker_integration_the_relay_serves -- --nocapture | tee served.log
           grep -q '^served: ' served.log
+      - name: Security groups between real containers (ADR-035)
+        if: steps.guard.outputs.run == 'true'
+        working-directory: provider-agent
+        env:
+          # The test skips without root, nft or nf_conntrack_bridge: a skip fails here.
+          OPENINFRA_REQUIRE_NETNS_TESTS: "1"
+          OPENINFRA_TEST_DOCKER_IMAGE: alpine:3.20
+        # Built as this user, run as root.
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -qq conntrack
+          docker pull -q alpine:3.20
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' \
+            cargo test --locked -p agent-executor --lib \
+            docker_integration_security_groups -- --nocapture | tee groups.log
+          grep -q '^enforced: ' groups.log
+      - name: Outgoing limit of a workload with none declared, in a network namespace
+        if: steps.guard.outputs.run == 'true'
+        working-directory: provider-agent
+        # Built as this user, run as root: tc needs CAP_NET_ADMIN.
+        run: |
+          set -euo pipefail
+          # The Agent takes only a digest-pinned image, and starts it with its own command: alpine's
+          # shell ends at once, so the row needs an image that keeps running.
+          image=nginxinc/nginx-unprivileged:1.27-alpine
+          docker pull -q "$image"
+          OPENINFRA_TEST_DOCKER_IMAGE="$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")"
+          export OPENINFRA_TEST_DOCKER_IMAGE
+          # A deploy on the shared network is refused unless the ADR-079 policy is loaded on the host.
+          cargo build --locked -p agent-cli
+          sudo ./target/debug/agent-cli network-policy apply
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' \
+            cargo test --locked -p agent-executor --lib \
+            docker_integration_an_order_without_a_declared_limit_gets_the_default -- --nocapture | tee limit.log
+          grep -q '^limit: ' limit.log
+      - name: Measure the egress limit of a workload in a network namespace (ADR-025)
+        if: steps.guard.outputs.run == 'true'
+        working-directory: provider-agent
+        env:
+          # The test skips without root, tc or the police action: a skip fails here.
+          OPENINFRA_REQUIRE_NETNS_TESTS: "1"
+        # Built as this user, run as root.
+        run: |
+          set -euo pipefail
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' \
+            cargo test --locked -p agent-executor --lib -- \
+            a_workload_cannot_send_faster_than_its_egress_limit \
+            the_interface_is_read_from_the_containers_sysfs_and_nowhere_else \
+            --nocapture | tee egress.log
+          grep -q '2 passed' egress.log
+          grep -q 'measured with a 50 Mbit/s limit: ' egress.log
       - name: Test the snapshot pause against the Docker daemon (ADR-057)
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent
@@ -575,7 +626,9 @@ jobs:
         run: gofmt -w .
       - name: Verify generated bindings are committed
         if: steps.guard.outputs.run == 'true'
-        run: git diff --exit-code -- protocol/generated
+        run: |
+          git diff --exit-code -- protocol/generated
+          test -z "$(git status --porcelain --untracked-files=all -- protocol/generated)" || { echo "::error::protocol/generated has files that are not committed (git diff ignores new files). Run make proto and commit the result."; exit 1; }
       - name: Vet generated Go
         if: steps.guard.outputs.run == 'true'
         working-directory: protocol/generated/go
@@ -670,6 +723,18 @@ jobs:
       - name: Check on-chain scheduling Compose wiring
         if: steps.guard.outputs.run == 'true'
         run: deployments/tests/onchain-scheduling-compose.sh
+      - name: Run the e2e helper self-tests (no Docker)
+        if: steps.guard.outputs.run == 'true'
+        # These checks ran only by hand before. They need no Docker and no
+        # network. chain-source-selftest.sh is left out: it reads the repo's
+        # .env and a live chain.
+        run: |
+          set -euo pipefail
+          for t in tests/e2e/lib/genesis_gate_test.sh tests/e2e/lib/line_sequence_test.sh \
+                   tests/e2e/lib/probe_image_test.sh tests/e2e/lib/test_k67_results.sh; do
+            bash "$t"
+          done
+          (cd tests/e2e/tools && python3 -m unittest test_image_store)
       - name: Start Postgres via the real Compose stack
         if: steps.guard.outputs.run == 'true'
         # This suite deliberately drives against the actual Compose
@@ -1303,6 +1368,7 @@ jobs:
         run: |
           node tools/generate-calls.mjs
           git diff --exit-code -- src/generated || { echo "::error::src/generated differs from the generator output. Run make sdk-sync from the repository root and commit the result."; exit 1; }
+          test -z "$(git status --porcelain --untracked-files=all -- src/generated)" || { echo "::error::src/generated has files that are not committed (git diff ignores new files). Run make sdk-sync from the repository root and commit the result."; exit 1; }
       - name: Build and test the TypeScript SDK against the Go vectors
         working-directory: sdk/typescript
         run: npm test

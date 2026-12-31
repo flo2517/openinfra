@@ -111,7 +111,11 @@ func (s *Server) putSecretUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusRequestEntityTooLarge, err.Error())
 		return
 	}
-	facts, exists, signer, err := s.validator.LeaseSigner(r.Context(), leaseID)
+	ctx, proven, ok := s.provePut(w, r, leaseID)
+	if !ok {
+		return
+	}
+	facts, exists, signer, err := s.validator.LeaseSigner(ctx, leaseID)
 	if err != nil {
 		s.log.Warn("SecretUpdate PUT validation failed (chain unavailable); refusing", "lease_id", leaseID)
 		writeError(w, http.StatusServiceUnavailable, "mailbox: the finalized chain is unavailable; refusing")
@@ -143,6 +147,7 @@ func (s *Server) putSecretUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "mailbox: the signature does not verify against the lease's consumer")
 		return
 	}
+	proven()
 	head, err := s.validator.FinalizedBlock(r.Context())
 	if err != nil {
 		s.log.Warn("SecretUpdate PUT validation failed (finalized head unavailable); refusing", "lease_id", leaseID)

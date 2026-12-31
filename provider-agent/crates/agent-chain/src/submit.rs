@@ -92,7 +92,7 @@
 //!   default until `OPENINFRA_ORCHESTRATOR_ONCHAIN_SCHEDULING_ENABLED=true`.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -100,11 +100,11 @@ use agent_core::{identity::IdentityManager, local_state::LocalState};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use crate::codec::LeaseState;
 use crate::codec::{
     build_signed_extrinsic, extrinsic_extra, extrinsic_signing_payload, RuntimeVersionPair,
     RUNTIME_EXTRINSIC_VERSION,
 };
+use crate::codec::{LeaseState, MORTAL_ERA_PERIOD};
 use crate::rotation::act_as_call;
 use crate::verifier::{ChainError, ChainVerifier};
 
@@ -280,6 +280,7 @@ impl ConfirmationSubmitter {
             account,
             timing,
             in_flight: Arc::clone(&in_flight),
+            requeue: tx.downgrade(),
         };
         tokio::spawn(async move {
             worker.run(rx).await;
@@ -348,9 +349,30 @@ impl ConfirmationSubmitter {
     /// answer, which is an explicit refusal, never a silent pass.
     pub async fn rescan(&self, local_state: &LocalState) -> Result<usize, RescanError> {
         let records = local_state.chain_workloads()?;
+        // ADR-058 Amendment 7: a managed database's lease is confirmed at its first start, not at
+        // placement. Its record is still Provisioning or Starting until then, and is not confirmed here.
+        let database_leases: std::collections::HashSet<String> = local_state
+            .workloads()?
+            .into_iter()
+            .filter(|r| agent_core::local_state::is_database_record_id(&r.workload_id))
+            .map(|r| r.lease_id)
+            .collect();
         let mut enqueued = 0;
         for record in records {
             if !record.phase.consumes_capacity() {
+                continue;
+            }
+            if database_leases.contains(&record.lease_id)
+                && matches!(
+                    record.phase,
+                    agent_core::local_state::WorkloadPhase::Provisioning
+                        | agent_core::local_state::WorkloadPhase::Starting
+                )
+            {
+                info!(
+                    workload_id = %record.workload_id,
+                    "restart rescan: the database has not started yet; its lease is not confirmed"
+                );
                 continue;
             }
             let lease_id: u64 = match record.lease_id.parse() {
@@ -427,6 +449,20 @@ pub(crate) async fn sign_and_submit(
     account: &[u8; 32],
     call: &[u8],
 ) -> Result<(), ChainError> {
+    sign_and_submit_noting(verifier, identity, account, call, &|_| {}).await
+}
+
+/// [`sign_and_submit`], telling `before_send` the first block that can no
+/// longer include the extrinsic, just before it leaves. From that call on the
+/// extrinsic may be on its way, even when this function returns an error or is
+/// cancelled: a lost reply is not a refusal.
+pub(crate) async fn sign_and_submit_noting(
+    verifier: &dyn ChainVerifier,
+    identity: &dyn IdentityManager,
+    account: &[u8; 32],
+    call: &[u8],
+    before_send: &(dyn Fn(u64) + Sync),
+) -> Result<(), ChainError> {
     // One extrinsic in flight per account (the rule stated above): when the
     // source keeps a ledger, it is held from the nonce read through the
     // submission, so two loops of this Agent (publication, bond, activation,
@@ -439,8 +475,11 @@ pub(crate) async fn sign_and_submit(
         None => None,
     };
     let chain_nonce = verifier.account_nonce(account).await?;
-    let last_submitted = ledger.as_ref().and_then(|map| map.get(account).copied());
-    let nonce = select_nonce(chain_nonce, last_submitted, Instant::now());
+    let submitted_at = Instant::now();
+    let nonce = match ledger.as_mut() {
+        Some(map) => select_nonce(chain_nonce, map.entry(*account).or_default(), submitted_at),
+        None => chain_nonce,
+    };
     let genesis = verifier.signing_genesis_hash().await?;
     let version = verifier.runtime_version().await?;
     // ADR-046/#230 (the #277 review note): the mortal era, anchored at
@@ -494,9 +533,10 @@ pub(crate) async fn sign_and_submit(
     // via smoldot-light's transactions service (p2p to the boot peers);
     // operator_node relays over JSON-RPC to the operator's own node. No
     // separate RPC client exists on either path (design §4.2).
+    before_send(head.number.saturating_add(MORTAL_ERA_PERIOD));
     verifier.submit_extrinsic(&extrinsic).await?;
     if let Some(map) = ledger.as_mut() {
-        map.insert(*account, (nonce, Instant::now()));
+        map.entry(*account).or_default().insert(nonce, submitted_at);
     }
     Ok(())
 }
@@ -529,31 +569,70 @@ async fn signer_and_call<'a>(
 /// whether or not it was ever included.
 const SUBMITTED_NONCE_TTL: Duration = Duration::from_secs(240);
 
-/// Per-source record of the last nonce this process submitted for each
-/// account, and when. Each real source owns one (see
+/// Nonces this process submitted for one account and when, each with its own
+/// clock.
+pub(crate) type SubmittedNonces = BTreeMap<u64, Instant>;
+
+/// Per-source record of the nonces this process submitted for each account.
+/// Each real source owns one (see
 /// [`ChainVerifier::submit_ledger`](crate::verifier::ChainVerifier::submit_ledger)),
 /// so the Agent's loops, which share one source and one account, see each
 /// other's submissions. The chain's nonce read cannot see a submission that
 /// has not landed yet, so without this two loops reading it together would
 /// sign the same nonce.
 #[derive(Default)]
-pub struct SubmitLedger(tokio::sync::Mutex<HashMap<[u8; 32], (u64, Instant)>>);
+pub struct SubmitLedger(
+    tokio::sync::Mutex<HashMap<[u8; 32], SubmittedNonces>>,
+    // Per account: the first block that can no longer include the last
+    // bond_stake sent (bond.rs). Kept here so the loop and the explicit bond
+    // path of one source see each other's bond, the same way they see each
+    // other's nonces.
+    std::sync::Mutex<HashMap<[u8; 32], u64>>,
+);
 
-/// The nonce to sign with. The chain's view is the floor; while this
-/// process's last submission is inside [`SUBMITTED_NONCE_TTL`], the next
-/// free nonce is one past it, because that submission may not be visible
-/// in the chain's read yet.
-pub(crate) fn select_nonce(
-    chain_nonce: u64,
-    last_submitted: Option<(u64, Instant)>,
-    now: Instant,
-) -> u64 {
-    match last_submitted {
-        Some((submitted, at)) if now.saturating_duration_since(at) < SUBMITTED_NONCE_TTL => {
-            chain_nonce.max(submitted + 1)
-        }
-        _ => chain_nonce,
+impl SubmitLedger {
+    fn bonds(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; 32], u64>> {
+        self.1
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+
+    /// The first block that can no longer include a bond_stake sent for
+    /// `account` through this source, or `None` when none was sent.
+    pub(crate) fn bond_held_until(&self, account: &[u8; 32]) -> Option<u64> {
+        self.bonds().get(account).copied()
+    }
+
+    /// Records a bond_stake that is about to be sent for `account`.
+    pub(crate) fn hold_bond_until(&self, account: &[u8; 32], block: u64) {
+        let mut bonds = self.bonds();
+        let held = bonds.entry(*account).or_insert(block);
+        *held = (*held).max(block);
+    }
+
+    /// Forgets the bond record once the finalized chain shows the bond.
+    pub(crate) fn forget_bond_submission(&self, account: &[u8; 32]) {
+        self.bonds().remove(account);
+    }
+}
+
+/// The nonce to sign with: the lowest one, from the chain's view up, that no
+/// live submission of this process uses. A submission is live for
+/// [`SUBMITTED_NONCE_TTL`]; it may not be visible in the chain's read yet.
+///
+/// Each nonce has its own clock. A lost extrinsic leaves a gap the chain waits
+/// at: once that extrinsic is dead its nonce is the lowest free one, so the
+/// next submission fills the gap, while the later ones, still live, are not
+/// signed twice.
+pub(crate) fn select_nonce(chain_nonce: u64, submitted: &mut SubmittedNonces, now: Instant) -> u64 {
+    submitted.retain(|nonce, at| {
+        *nonce >= chain_nonce && now.saturating_duration_since(*at) < SUBMITTED_NONCE_TTL
+    });
+    let mut nonce = chain_nonce;
+    while submitted.contains_key(&nonce) {
+        nonce += 1;
+    }
+    nonce
 }
 
 /// The sequential worker behind [`ConfirmationSubmitter`]: one confirmation
@@ -565,12 +644,27 @@ struct ConfirmationWorker {
     account: [u8; 32],
     timing: SubmitTiming,
     in_flight: Arc<Mutex<HashSet<u64>>>,
+    /// The worker's own queue: a lease whose attempts ran out is queued
+    /// again once the nonce window has ended (see [`MAX_CONFIRMATION_ROUNDS`]).
+    /// Weak, so the worker still ends when its submitter is dropped.
+    requeue: mpsc::WeakUnboundedSender<u64>,
 }
+
+/// How many rounds of bounded attempts a lease gets in this process. A round
+/// is a few attempts over about three minutes; between rounds the worker waits
+/// out [`SUBMITTED_NONCE_TTL`], the window in which a lost extrinsic's nonce
+/// still counts as taken. Six rounds cover about 40 minutes; after that the
+/// restart rescan is the recovery, as before.
+pub(crate) const MAX_CONFIRMATION_ROUNDS: u32 = 6;
 
 impl ConfirmationWorker {
     async fn run(self, mut rx: mpsc::UnboundedReceiver<u64>) {
+        let mut rounds: HashMap<u64, u32> = HashMap::new();
         while let Some(lease_id) = rx.recv().await {
             let outcome = self.process(lease_id).await;
+            if !matches!(outcome, Outcome::Pending(_)) {
+                rounds.remove(&lease_id);
+            }
             match outcome {
                 Outcome::Confirmed(block) => {
                     info!(
@@ -592,14 +686,39 @@ impl ConfirmationWorker {
                     );
                 }
                 Outcome::Pending(last_error) => {
-                    warn!(
-                        lease_id,
-                        error = ?last_error,
-                        attempts = self.timing.max_attempts,
-                        "lease activation / deploy confirmation still pending after bounded \
-                         attempts; the restart rescan resumes it (the workload keeps running -- \
-                         a slow finality never fails a deploy, design J4)"
-                    );
+                    let round = rounds.entry(lease_id).or_insert(0);
+                    *round += 1;
+                    if *round < MAX_CONFIRMATION_ROUNDS {
+                        // A lost extrinsic leaves its nonce taken for one
+                        // mortal era; queued again after that window, the
+                        // chain's nonce is free and the retry fills the gap.
+                        warn!(
+                            lease_id,
+                            error = ?last_error,
+                            round = *round,
+                            "lease activation / deploy confirmation still pending after bounded \
+                             attempts; queued again once the submitted nonce window has ended \
+                             (the workload keeps running -- a slow finality never fails a deploy, \
+                             design J4)"
+                        );
+                        let requeue = self.requeue.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(SUBMITTED_NONCE_TTL).await;
+                            if let Some(queue) = requeue.upgrade() {
+                                let _ = queue.send(lease_id);
+                            }
+                        });
+                    } else {
+                        rounds.remove(&lease_id);
+                        warn!(
+                            lease_id,
+                            error = ?last_error,
+                            "lease activation / deploy confirmation still pending after {} rounds; \
+                             the restart rescan resumes it (the workload keeps running -- a slow \
+                             finality never fails a deploy, design J4)",
+                            MAX_CONFIRMATION_ROUNDS
+                        );
+                    }
                 }
                 Outcome::NotConfirmable(reason) => {
                     warn!(
@@ -1418,6 +1537,56 @@ mod tests {
         assert_eq!(chain.nonce.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 
+    /// A confirmation that stays pending is queued again once the submitted
+    /// nonce window has ended, so a lost extrinsic does not wait for a restart.
+    #[tokio::test(start_paused = true)]
+    async fn a_pending_confirmation_is_queued_again_once_the_nonce_window_ends() {
+        let (identity, account, _dir) = test_identity(0x34);
+        let chain = Arc::new(MockChain {
+            confirm_on_submit: false,
+            ..MockChain::new()
+        });
+        chain.with_lease(7, &chain.active_lease(account, [0x34; 32]));
+        // The finality wait is measured on std's clock, which paused tokio time
+        // does not move, so it is zero here: each attempt ends at once.
+        let timing = SubmitTiming {
+            max_attempts: 3,
+            finality_wait: Duration::ZERO,
+            ..fast_timing()
+        };
+        let submitter = ConfirmationSubmitter::with_timing(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            identity,
+            account,
+            timing,
+        );
+        submitter.enqueue(7);
+        wait_drained(&submitter).await;
+        assert_eq!(chain.submission_count(), 3, "the first round: max_attempts");
+
+        // Nothing is queued again before the window has ended.
+        tokio::time::sleep(super::SUBMITTED_NONCE_TTL / 2).await;
+        assert_eq!(
+            chain.submission_count(),
+            3,
+            "no second round inside the nonce window"
+        );
+
+        // After the window, the worker's own queue runs the second round.
+        tokio::time::sleep(super::SUBMITTED_NONCE_TTL).await;
+        for _ in 0..500 {
+            if chain.submission_count() >= 6 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            chain.submission_count(),
+            6,
+            "the second round runs once the nonce window has ended"
+        );
+    }
+
     // --- ADR-045 Amendment 2: the provider activates the lease first ------
 
     #[tokio::test]
@@ -1792,6 +1961,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_database_that_never_started_is_not_confirmed_by_the_rescan() {
+        // ADR-058 Amendment 7: placed, never started, Created on chain: the restart rescan leaves it alone.
+        let (identity, account, _dir) = test_identity(0x59);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_state =
+            Arc::new(agent_core::local_state::LocalState::open(dir.path()).expect("open state"));
+        local_state
+            .reserve_workload(
+                &test_record(
+                    "pgdb-59",
+                    "59",
+                    agent_core::local_state::WorkloadPhase::Provisioning,
+                ),
+                8,
+            )
+            .expect("reserve database");
+        local_state
+            .reserve_workload(
+                &test_record(
+                    "workload-59",
+                    "59",
+                    agent_core::local_state::WorkloadPhase::Provisioning,
+                ),
+                8,
+            )
+            .expect("reserve workload");
+        let chain = Arc::new(MockChain::new());
+        chain.with_lease(59, &chain.created_lease(account, [0x59; 32]));
+        let submitter = ConfirmationSubmitter::with_timing(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            identity,
+            account,
+            fast_timing(),
+        );
+        assert_eq!(submitter.rescan(&local_state).await.expect("rescan"), 0);
+        wait_drained(&submitter).await;
+        assert!(chain.submitted_calls().is_empty());
+        assert_eq!(chain.lease_state(59), Some(codec::LeaseState::Created));
+    }
+
+    #[tokio::test]
+    async fn a_database_that_started_before_a_restart_is_confirmed_by_the_rescan() {
+        // ADR-058 Amendment 7: its first start was recorded on disk before the restart, so the rescan confirms it.
+        let (identity, account, _dir) = test_identity(0x5a);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_state =
+            Arc::new(agent_core::local_state::LocalState::open(dir.path()).expect("open state"));
+        local_state
+            .reserve_workload(
+                &test_record(
+                    "pgdb-5a",
+                    "90",
+                    agent_core::local_state::WorkloadPhase::Running,
+                ),
+                8,
+            )
+            .expect("reserve database");
+        local_state
+            .reserve_workload(
+                &test_record(
+                    "workload-5a",
+                    "90",
+                    agent_core::local_state::WorkloadPhase::Running,
+                ),
+                8,
+            )
+            .expect("reserve workload");
+        let chain = Arc::new(MockChain::new());
+        chain.with_lease(90, &chain.created_lease(account, [0x5a; 32]));
+        let submitter = ConfirmationSubmitter::with_timing(
+            Arc::clone(&chain) as Arc<dyn ChainVerifier>,
+            identity,
+            account,
+            fast_timing(),
+        );
+        assert_eq!(submitter.rescan(&local_state).await.expect("rescan"), 1);
+        wait_drained(&submitter).await;
+        assert_eq!(chain.lease_state(90), Some(codec::LeaseState::Active));
+    }
+
+    #[tokio::test]
     async fn rescan_resumes_a_created_lease_by_activating_then_confirming() {
         // An Agent killed after local RUNNING but before (or during) the
         // provider-signed activation leaves the lease `Created` with no
@@ -2139,28 +2389,51 @@ mod tests {
 
 #[cfg(test)]
 mod nonce_selection_tests {
-    use super::{select_nonce, SUBMITTED_NONCE_TTL};
-    use std::time::Instant;
+    use super::{select_nonce, SubmittedNonces, SUBMITTED_NONCE_TTL};
+    use std::time::{Duration, Instant};
+
+    fn submitted(entries: &[(u64, Instant)]) -> SubmittedNonces {
+        entries.iter().copied().collect()
+    }
+
+    #[test]
+    fn a_gap_left_by_a_lost_submission_is_refilled_and_live_nonces_are_not_reused() {
+        // Nonce 7 is submitted at t0 and never lands. 8 follows 100 s later
+        // and 9 at 200 s, while the chain still reads 7. When 7 is dead it is
+        // the next nonce; 8 and 9 are still live, so the one after is 10.
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        let mut live = submitted(&[(7, t0)]);
+        assert_eq!(select_nonce(7, &mut live, at(100)), 8);
+        live.insert(8, at(100));
+        assert_eq!(select_nonce(7, &mut live, at(200)), 9);
+        live.insert(9, at(200));
+        let after = t0 + SUBMITTED_NONCE_TTL + Duration::from_secs(1);
+        assert_eq!(select_nonce(7, &mut live, after), 7, "the gap is filled");
+        live.insert(7, after);
+        assert_eq!(select_nonce(7, &mut live, after), 10, "8 and 9 are live");
+    }
 
     #[test]
     fn without_a_recent_submission_the_chain_view_is_the_nonce() {
-        let now = Instant::now();
-        assert_eq!(select_nonce(7, None, now), 7);
+        assert_eq!(select_nonce(7, &mut submitted(&[]), Instant::now()), 7);
     }
 
     #[test]
     fn a_pending_submission_the_chain_does_not_show_yet_is_not_reused() {
         // Submitted nonce 7, the chain still reads 7: the next free nonce is 8.
         let now = Instant::now();
-        assert_eq!(select_nonce(7, Some((7, now)), now), 8);
+        assert_eq!(select_nonce(7, &mut submitted(&[(7, now)]), now), 8);
     }
 
     #[test]
     fn a_chain_already_past_the_submission_wins() {
         // Submitted 7 and the chain now reads 9 (more pool or block activity):
-        // never move backwards onto a consumed nonce.
+        // never move backwards onto a consumed nonce, and forget the old one.
         let now = Instant::now();
-        assert_eq!(select_nonce(9, Some((7, now)), now), 9);
+        let mut live = submitted(&[(7, now)]);
+        assert_eq!(select_nonce(9, &mut live, now), 9);
+        assert!(live.is_empty());
     }
 
     #[test]
@@ -2168,7 +2441,7 @@ mod nonce_selection_tests {
         // Past the mortal era the extrinsic is dead; a stale record must not
         // skip a nonce the chain still expects.
         let then = Instant::now();
-        let later = then + SUBMITTED_NONCE_TTL + std::time::Duration::from_secs(1);
-        assert_eq!(select_nonce(7, Some((7, then)), later), 7);
+        let later = then + SUBMITTED_NONCE_TTL + Duration::from_secs(1);
+        assert_eq!(select_nonce(7, &mut submitted(&[(7, then)]), later), 7);
     }
 }

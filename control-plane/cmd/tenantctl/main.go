@@ -210,7 +210,7 @@ func run(args []string) error {
 	zone := flags.String("zone", "", "the required zone (\"\" = no zone constraint)")
 	minReputation := flags.Uint("min-reputation-bps", 0, "the reputation floor in basis points (0 = none)")
 	requiresVM := flags.Bool("requires-vm", false, "require a VM-capable provider (fail-closed candidate set)")
-	egressMbps := flags.Int("egress-mbps", 0, "the egress limit to declare (Mbps). NOT ENFORCED yet: what the workload sends is not limited")
+	egressMbps := flags.Int("egress-mbps", 0, "the egress limit to declare (Mbps): the provider drops what the workload sends over it, and also slows what it receives to the same rate. NOT ENFORCED where the provider's Agent cannot run tc, as on the local Compose stack. 0 means no limit")
 	gpuCount := flags.Int("gpu-count", 0, "whole GPUs the Agent must assign (0 = none). The chain only schedules on a provider with that many free")
 	saltHex := flags.String("salt-hex", "", "the spec's 32-byte salt in hex (default: generated; PASS THE ORIGINAL ON RETRY -- the same bytes are the same request)")
 	waitSeconds := flags.Int("wait-secs", 120, "how long to wait for the finalized scheduling decision")
@@ -434,6 +434,12 @@ func run(args []string) error {
 	if err := checkDeliveryLocators(locators); err != nil {
 		return err
 	}
+	// An https mailbox is verified against its own --mailbox-ca certificate, for the envelope and for the grant,
+	// and a submit without it is refused here, before anything is paid.
+	locatorClients, err := mailboxClients(*mailboxesRaw, *mailboxCA)
+	if err != nil {
+		return fmt.Errorf("%w (refused before paying)", err)
+	}
 
 	var explicitSalt []byte
 	if *saltHex != "" {
@@ -464,8 +470,6 @@ func run(args []string) error {
 			return err
 		}
 		secrets = append(secrets, connection...)
-		// Read before anything is paid.
-		fmt.Println("notice: " + databaseSameProviderNotice())
 	}
 	var database *tenantclient.DatabaseInputs
 	// With a database block the managed container is the lease's only container, so the lease's limits
@@ -548,6 +552,16 @@ func run(args []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// A connecting container is useful on the database's provider only, so that provider is known before anything is paid.
+	var databaseProvider [32]byte
+	if *connectDir != "" {
+		databaseProvider, err = databaseLeaseProvider(ctx, client, *connectDir)
+		if err != nil {
+			return fmt.Errorf("--database-connect-dir: %w (nothing was paid by this run)", err)
+		}
+		fmt.Println("notice: " + connectProviderNotice(databaseProvider))
+	}
 
 	// grantLogs issues the log grant of a lease that is placed and delivered. Its failure leaves the workload
 	// running; the command that issues the grant again is printed with the lease id.
@@ -693,6 +707,9 @@ func run(args []string) error {
 	if err != nil {
 		return fmt.Errorf("%w (nothing was paid by this run)", err)
 	}
+	if *connectDir != "" {
+		checkProvider = sameProviderCheck(databaseProvider, checkProvider)
+	}
 	spec := tenantclient.SpecInputs{
 		ImageSignerPolicy: signerPolicy,
 		WorkloadID:        workload,
@@ -736,14 +753,6 @@ func run(args []string) error {
 			if !won {
 				return errors.New("another submit with these flags saved its record at the same moment: nothing was paid by this run; run again with the same flags and --workload-id " + workload)
 			}
-		}
-	}
-	// An https mailbox is verified against its own --mailbox-ca certificate, for the envelope and for the grant.
-	var locatorClients map[string]*http.Client
-	if *mailboxCA != "" {
-		locatorClients, err = mailboxClients(*mailboxesRaw, *mailboxCA)
-		if err != nil {
-			return err
 		}
 	}
 	// A --logs submit checks the storage nodes before it pays: a grant needs two.
@@ -798,6 +807,9 @@ func run(args []string) error {
 		fmt.Printf("lease:        %d\n", result.LeaseID)
 		fmt.Printf("provider:     %x\n", result.Provider)
 		fmt.Printf("check it:     tenantctl status --chain <rpc> --lease-id %d (it says what to do if the lease does not start)\n", result.LeaseID)
+		if errors.Is(err, errOtherProvider) {
+			return fmt.Errorf("%w\n%s", err, otherProviderAdvice(result.LeaseID))
+		}
 		if errors.Is(err, tenantclient.ErrProviderRefused) {
 			return fmt.Errorf("%w\n%s", err, signerRefusalMoney(result.LeaseID, workload))
 		}
@@ -976,8 +988,9 @@ func runPutEnvelope(args []string) error {
 	leaseID := flags.Uint64("lease-id", 0, "the lease id the envelope binds to (the signature binds it)")
 	envelopePath := flags.String("envelope", "", "the sealed envelope file (raw bytes -- exactly what gets signed and PUT)")
 	trustRPC := flags.Bool("trust-rpc", false, "accept a non-loopback --chain endpoint whose answers are NOT verified against finalized headers (ADR-062 §4 Stage A; prints a warning on every run)")
+	mailboxCA := flags.String("mailbox-ca", "", "with an https:// --mailbox: the PEM certificate of that mailbox (required there)")
 	flags.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: tenantctl put-envelope --wallet <seed-file> --chain <json-rpc> --mailbox <url> --lease-id <n> --envelope <file>")
+		fmt.Fprintln(os.Stderr, "usage: tenantctl put-envelope --wallet <seed-file> --chain <json-rpc> --mailbox <url> --lease-id <n> --envelope <file> [--mailbox-ca <file>]")
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(args); err != nil {
@@ -1001,6 +1014,11 @@ func runPutEnvelope(args []string) error {
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf("missing required flags: %s", strings.Join(missing, ", "))
+	}
+	// An https mailbox is trusted only through its own --mailbox-ca, as the other commands that write to one are.
+	mailboxClient, err := oneMailboxClient(*mailboxURL, *mailboxCA, &http.Client{Timeout: 15 * time.Second})
+	if err != nil {
+		return err
 	}
 	seed, err := loadWalletSeed(*walletPath)
 	if err != nil {
@@ -1034,7 +1052,7 @@ func runPutEnvelope(args []string) error {
 		return err
 	}
 	signature := client.SignEnvelope(genesis, *leaseID, envelope)
-	statusCode, err := tenantclient.PutEnvelope(ctx, client.HTTPClient(), *mailboxURL, *leaseID, envelope, signature)
+	statusCode, err := tenantclient.PutEnvelope(ctx, mailboxClient, *mailboxURL, *leaseID, envelope, signature)
 	if err != nil {
 		return fmt.Errorf("put the envelope: %w", err)
 	}

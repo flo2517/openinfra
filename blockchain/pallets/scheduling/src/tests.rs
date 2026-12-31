@@ -109,6 +109,7 @@ struct FakeState {
     lease_states: std::collections::HashMap<u64, pallet_openinfra_lease::LeaseState>,
     closed_leases: Vec<(u64, pallet_openinfra_lease::EndReason)>,
     cancelled_leases: Vec<u64>,
+    given_up_leases: Vec<u64>,
     /// ADR-054: offered GPUs and the reserved ones.
     gpus: std::collections::HashMap<u64, u8>,
     committed_gpus: std::collections::HashMap<u64, u8>,
@@ -162,6 +163,9 @@ impl CandidateSource<u64> for FakeCandidate {
                 avail_storage.checked_sub(committed.2)?,
             ))
         })
+    }
+    fn has_offer(provider: &u64) -> bool {
+        STATE.with(|s| s.borrow().offers.contains_key(provider))
     }
     fn available_gpus(provider: &u64) -> u8 {
         STATE.with(|s| {
@@ -283,6 +287,10 @@ impl LeaseCreator<u64, u64> for FakeLease {
     }
     fn close_unstarted_lease(lease_id: u64, reason: pallet_openinfra_lease::EndReason) {
         STATE.with(|s| s.borrow_mut().closed_leases.push((lease_id, reason)));
+    }
+    fn close_started_lease(lease_id: u64) {
+        STATE.with(|s| s.borrow_mut().given_up_leases.push(lease_id));
+        set_lease_state(lease_id, pallet_openinfra_lease::LeaseState::Completed);
     }
     fn lease_cancelled(lease_id: u64) {
         STATE.with(|s| s.borrow_mut().cancelled_leases.push(lease_id));
@@ -1140,6 +1148,95 @@ fn abandoning_an_ended_lease_does_not_release_its_capacity_again() {
     }
 }
 
+/// ADR-045 Amendment 13: a lease its provider started is the provider's to give
+/// up, and it ends. A disputed one stays as it is.
+#[test]
+fn only_the_provider_gives_up_a_started_lease_and_it_ends() {
+    use pallet_openinfra_lease::LeaseState;
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        System::set_block_number(5);
+        for hash in [[74u8; 32], [75u8; 32]] {
+            assert_ok!(Scheduling::schedule_workload(
+                RuntimeOrigin::signed(42),
+                hash,
+                PROFILE_COMPUTE_INTENSIVE,
+                req(1000, 100, 10),
+                no_constraints(),
+                100,
+                SPEC_VERSION_V1,
+                BoundedDelivery::default(),
+            ));
+        }
+        let started = Scheduling::scheduled_workload([74u8; 32]).unwrap().lease_id;
+        let disputed = Scheduling::scheduled_workload([75u8; 32]).unwrap().lease_id;
+        set_lease_state(started, LeaseState::Active);
+        set_lease_state(disputed, LeaseState::Disputed);
+        System::set_block_number(15);
+
+        for other in [7, 42] {
+            assert_noop!(
+                Scheduling::abandon_unstarted_lease(RuntimeOrigin::signed(other), started),
+                pallet_scheduling::Error::<Test>::NotTheScheduledProvider
+            );
+        }
+        for anyone in [1, 7, 42] {
+            assert_noop!(
+                Scheduling::abandon_unstarted_lease(RuntimeOrigin::signed(anyone), disputed),
+                pallet_scheduling::Error::<Test>::LeaseDisputed
+            );
+        }
+        assert_ok!(Scheduling::abandon_unstarted_lease(
+            RuntimeOrigin::signed(1),
+            started
+        ));
+        assert_eq!(
+            STATE.with(|s| s.borrow().given_up_leases.clone()),
+            vec![started]
+        );
+        assert!(Scheduling::scheduled_lease(started).is_none());
+        assert!(Scheduling::scheduled_lease(disputed).is_some());
+    });
+}
+
+/// ADR-038 Amendment 3: a provider keeps its place in the list while it is
+/// active with an offer, even one smaller than what its leases hold. It is a
+/// candidate again as soon as it has room.
+#[test]
+fn an_offer_below_what_is_reserved_keeps_the_place_in_the_list() {
+    reset_fakes();
+    new_test_ext().execute_with(|| {
+        System::set_block_number(1);
+        enable_scheduling();
+        seed_provider(1, (4000, 4096, 512), (4000, 4096, 512), b"", false, None);
+        FakeLedger::reserve(&1, 3000, 100, 10).unwrap();
+        STATE.with(|s| s.borrow_mut().candidates.get_mut(&1).unwrap().2 = 2000);
+        assert!(FakeCandidate::candidate_info(&1).is_none());
+        assert_ok!(Scheduling::on_eligibility_changed(&1));
+        assert_eq!(Scheduling::schedulable_providers().to_vec(), vec![1]);
+
+        FakeLedger::release(&1, 3000, 100, 10);
+        assert_ok!(Scheduling::schedule_workload(
+            RuntimeOrigin::signed(42),
+            [76u8; 32],
+            PROFILE_COMPUTE_INTENSIVE,
+            req(1000, 100, 10),
+            no_constraints(),
+            100,
+            SPEC_VERSION_V1,
+            BoundedDelivery::default(),
+        ));
+        assert_eq!(committed(1), (1000, 100, 10));
+
+        STATE.with(|s| s.borrow_mut().offers.remove(&1));
+        assert_ok!(Scheduling::on_eligibility_changed(&1));
+        assert!(Scheduling::schedulable_providers().is_empty());
+    });
+}
+
 #[test]
 fn a_confirmed_deployment_is_never_abandonable() {
     reset_fakes();
@@ -1239,7 +1336,7 @@ fn the_bounded_mirror_tracks_eligibility_and_fails_loudly_at_the_bound() {
 
         // Losing eligibility (offer removed or status suspended) removes.
         STATE.with(|s| {
-            s.borrow_mut().candidates.remove(&2);
+            s.borrow_mut().offers.remove(&2);
         });
         assert_ok!(Scheduling::on_eligibility_changed(&2));
         assert_eq!(Scheduling::schedulable_providers().len(), 3);

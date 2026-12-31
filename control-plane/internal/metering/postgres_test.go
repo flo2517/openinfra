@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/openinfra/network/internal/compositesig"
 	"github.com/openinfra/network/internal/eventlog"
+	"github.com/openinfra/network/internal/keyinforce"
 	agentv1 "github.com/openinfra/network/protocol/generated/go/agent/v1"
 	sharedv1 "github.com/openinfra/network/protocol/generated/go/shared/v1"
 
@@ -606,20 +608,187 @@ func TestPostgresCollectableWorkloadsFollowTheFinalStatement(t *testing.T) {
 	if len(found) != 0 {
 		t.Fatalf("a workload with its final statement must not be looked up, got %v", found)
 	}
+}
 
-	// A second workload stopped two hours ago, with no final statement, is
-	// outside the grace window and must not be read.
-	oldWorkloadID := uuid.NewString()
-	if _, err := f.pool.Exec(ctx, `
-		INSERT INTO workloads (workload_id, request_id, owner_id, request_hash, definition, image, state,
-		                        provider_id, lease_id, container_id, updated_at)
-		VALUES ($1,$2,$3,$4,$5,'test-image','STOPPED',$6,43,'container-2', now() - interval '2 hours')`,
-		oldWorkloadID, uuid.NewString(), f.ownerID, make([]byte, 32), []byte("definition"), f.providerID,
-	); err != nil {
+// Two Control Planes on one database count at the same moment. Each takes the
+// rows in the order of their ids: one that waits for the lowest id holds none of
+// the others, so the two can never wait for each other.
+func TestPostgresFinalStatementWindowsAreTakenInOneOrder(t *testing.T) {
+	ctx, f := newPostgresFixture(t)
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := f.pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`UPDATE workloads SET state='STOPPED', updated_at=now() WHERE workload_id=$1`, f.workloadID)
+	ids := []string{f.workloadID}
+	for range 20 {
+		id := uuid.NewString()
+		exec(`INSERT INTO workloads SELECT (jsonb_populate_record(w, jsonb_build_object('workload_id', $2::text, 'request_id', $3::text, 'lease_id', null))).*
+			FROM workloads w WHERE w.workload_id=$1`, f.workloadID, id, uuid.NewString())
+		ids = append(ids, id)
+	}
+	t.Cleanup(func() {
+		_, _ = f.pool.Exec(context.Background(), `DELETE FROM workloads WHERE workload_id = ANY($1::uuid[])`, ids[1:])
+	})
+	repository := NewPostgresRepository(f.pool)
+	if err := repository.CountFinalStatementWindows(ctx, time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	if contains(list(), oldWorkloadID) {
-		t.Fatalf("a workload that stopped beyond the grace window must not be collected")
+	slices.Sort(ids)
+
+	holder, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holder.Rollback(context.Background()) }()
+	if _, err := holder.Exec(ctx, `SELECT 1 FROM final_statement_windows WHERE workload_id=$1 FOR UPDATE`, ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	counted := make(chan error, 1)
+	go func() { counted <- repository.CountFinalStatementWindows(ctx, time.Minute) }()
+	deadline := time.Now().Add(10 * time.Second)
+	for waiting := false; !waiting; time.Sleep(20 * time.Millisecond) {
+		if err := f.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+			WHERE wait_event_type='Lock' AND query LIKE '%INSERT INTO final_statement_windows%' AND pid <> pg_backend_pid())`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the count never waited for the held row")
+		}
+	}
+	var free int
+	if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM (SELECT 1 FROM final_statement_windows
+		WHERE workload_id = ANY($1::uuid[]) FOR UPDATE SKIP LOCKED) free`, ids).Scan(&free); err != nil {
+		t.Fatal(err)
+	}
+	if free != len(ids)-1 {
+		t.Fatalf("the waiting count holds %d other rows", len(ids)-1-free)
+	}
+	if err := holder.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-counted; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The hour of asking is time during which the Control Plane could accept the
+// statement: a chain it cannot read, a rotation that is not settled and its own
+// absence stop the clock. The end of the whole window does not move.
+func TestPostgresFinalStatementWindowCountsOnlyTimeItCouldBeAccepted(t *testing.T) {
+	ctx, f := newPostgresFixture(t)
+	keyinforce.SetMaxAge(5 * time.Minute)
+	t.Cleanup(func() { keyinforce.SetMaxAge(0) })
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := f.pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const step = 10 * time.Minute
+	// pass moves the stop and the last count into the past, then counts with a
+	// new repository, as a Control Plane that was restarted does.
+	pass := func(d time.Duration) {
+		t.Helper()
+		exec(`UPDATE workloads SET updated_at = updated_at - make_interval(secs => $2) WHERE workload_id=$1`, f.workloadID, d.Seconds())
+		exec(`UPDATE final_statement_windows SET stopped_at = stopped_at - make_interval(secs => $2),
+			counted_at = counted_at - make_interval(secs => $2) WHERE workload_id=$1`, f.workloadID, d.Seconds())
+		if err := NewPostgresRepository(f.pool).CountFinalStatementWindows(ctx, step); err != nil {
+			t.Fatalf("CountFinalStatementWindows: %v", err)
+		}
+	}
+	asked := func() bool {
+		t.Helper()
+		repository := NewPostgresRepository(f.pool)
+		listed, err := repository.ListFinalStatementWorkloads(ctx, "", 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found, err := repository.LookupWorkloads(ctx, []string{f.workloadID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(listed) != len(found) {
+			t.Fatalf("the list has %d workloads and the lookup %d", len(listed), len(found))
+		}
+		return len(listed) == 1
+	}
+	open := func() int64 {
+		t.Helper()
+		var seconds int64
+		if err := f.pool.QueryRow(ctx, `SELECT open_seconds FROM final_statement_windows WHERE workload_id=$1`, f.workloadID).Scan(&seconds); err != nil {
+			t.Fatal(err)
+		}
+		return seconds
+	}
+	provider := func(pending, unknown bool, readAgo time.Duration) {
+		t.Helper()
+		exec(`UPDATE providers SET composite_key_pending=$2, key_in_force_unknown=$3,
+			key_checked_at=now()-make_interval(secs => $4) WHERE provider_id=$1`, f.providerID, pending, unknown, readAgo.Seconds())
+	}
+	near := func(want int64) {
+		t.Helper()
+		if got := open(); got < want || got > want+30 {
+			t.Fatalf("open for %d s, want about %d", got, want)
+		}
+	}
+
+	provider(false, false, 0)
+	exec(`UPDATE workloads SET state='STOPPED', updated_at=now() WHERE workload_id=$1`, f.workloadID)
+	for range 5 {
+		pass(5 * time.Minute)
+	}
+	near(25 * 60)
+
+	// Three hours refused, for each of the three reasons in turn.
+	for _, refused := range []func(){
+		func() { provider(false, false, time.Hour) },
+		func() { provider(true, false, 0) },
+		func() { provider(false, true, 0) },
+	} {
+		refused()
+		for range 12 {
+			pass(5 * time.Minute)
+		}
+	}
+	near(25 * 60)
+	if !asked() {
+		t.Fatal("the statement must still be asked for after three hours of refusals")
+	}
+
+	// The Control Plane itself was off for four hours: one step counts, not four hours.
+	provider(false, false, 0)
+	pass(4 * time.Hour)
+	near(35 * 60)
+
+	for range 4 {
+		pass(5 * time.Minute)
+	}
+	if !asked() {
+		t.Fatal("asked for 55 minutes only: the hour is not over")
+	}
+	pass(5 * time.Minute)
+	if asked() {
+		t.Fatal("the hour is over: the statement must not be asked for any more")
+	}
+
+	// It runs again and stops again: a new hour.
+	exec(`UPDATE workloads SET updated_at=now() WHERE workload_id=$1`, f.workloadID)
+	pass(time.Minute)
+	if near(60); !asked() {
+		t.Fatal("a later stop has its own hour")
+	}
+	// Refused without end: the window still closes, before an escrow can be refunded.
+	provider(true, false, 0)
+	pass(22 * time.Hour)
+	if !asked() {
+		t.Fatal("22 hours after the stop the window is still open")
+	}
+	pass(time.Hour)
+	if asked() {
+		t.Fatal("23 hours after the stop nothing is asked for")
 	}
 }
 

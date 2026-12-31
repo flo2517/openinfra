@@ -36,11 +36,16 @@ const (
 	// DefaultCollectorInterval is the sweep cadence. Counters are cumulative,
 	// so a longer interval only delays evidence; it never loses usage.
 	DefaultCollectorInterval = 5 * time.Minute
-	// FinalStatementGraceSeconds is how long after a workload leaves RUNNING the
-	// collector keeps asking its Agent for a final statement (ADR-029 Amendment
-	// 1). The Agent signs the final statement when the workload is stopped, so
-	// one successful read is enough.
+	// FinalStatementGraceSeconds is how long the collector asks a workload's
+	// Agent for a final statement after the workload leaves RUNNING (ADR-029
+	// Amendment 1). The Agent signs the final statement when the workload is
+	// stopped, so one successful read is enough. Time during which the Control
+	// Plane could not accept the statement does not count (Amendment 4).
 	FinalStatementGraceSeconds = 3600
+	// FinalStatementLimitSeconds ends the asking whatever happened in between.
+	// A payer can take its escrow back one day after the lease ended
+	// (pallet-escrow's RefundWindow), so this stays an hour below it.
+	FinalStatementLimitSeconds = 23 * 3600
 )
 
 // RunningWorkload is one workload the collector reads, and the provider that
@@ -55,8 +60,12 @@ type CollectableWorkloadLister interface {
 	// ListRunningWorkloads returns RUNNING workloads in workload_id order, after
 	// afterWorkloadID ("" is the first page).
 	ListRunningWorkloads(ctx context.Context, afterWorkloadID string, limit int) ([]RunningWorkload, error)
-	// ListFinalStatementWorkloads returns workloads that left RUNNING within the
-	// grace window and have no accepted final statement yet, in workload_id
+	// CountFinalStatementWindows adds the time since the last count, at most
+	// maxStep, to the window of every stopped workload whose final statement is
+	// awaited. A workload whose provider is refused now adds nothing.
+	CountFinalStatementWindows(ctx context.Context, maxStep time.Duration) error
+	// ListFinalStatementWorkloads returns workloads that left RUNNING, whose
+	// window is still open and have no accepted final statement yet, in workload_id
 	// order after afterWorkloadID ("" is the first page).
 	ListFinalStatementWorkloads(ctx context.Context, afterWorkloadID string, limit int) ([]RunningWorkload, error)
 	// LookupWorkloads returns the eligible workloads among ids, so a retry the
@@ -150,6 +159,11 @@ func (c *Collector) Run(ctx context.Context) {
 // is retried by a later sweep, and the per-workload sequence cursor makes a
 // repeated summary idempotent.
 func (c *Collector) Sweep(ctx context.Context) error {
+	// More than two intervals since the last count is time the Control Plane was
+	// not asking, so it does not count.
+	if err := c.lister.CountFinalStatementWindows(ctx, 2*c.interval); err != nil {
+		return err
+	}
 	stopped, err := c.lister.ListFinalStatementWorkloads(ctx, c.stoppedCursor, collectorBatch)
 	if err != nil {
 		return err

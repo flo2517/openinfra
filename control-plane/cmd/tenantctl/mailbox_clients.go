@@ -20,7 +20,8 @@ func mailboxClients(list string, caFiles string) (map[string]*http.Client, error
 	}
 	clients := map[string]*http.Client{}
 	for index, item := range items {
-		if !strings.HasPrefix(item, "https://") {
+		// A scheme is the same in any case, as in the request that follows.
+		if len(item) < len("https://") || !strings.EqualFold(item[:len("https://")], "https://") {
 			continue
 		}
 		mailbox, err := networkvalidator.ParseMailbox(item, false)
@@ -43,4 +44,20 @@ func mailboxClients(list string, caFiles string) (map[string]*http.Client, error
 		clients[item] = mailbox.HTTPClient()
 	}
 	return clients, nil
+}
+
+// oneMailboxClient is the client for the only mailbox of a command. An address that is a list, or that has spaces
+// around it, is refused: it would name no client, and be sent to with the machine's own certificates.
+func oneMailboxClient(address, caFile string, plain *http.Client) (*http.Client, error) {
+	if items := splitLocators(address); len(items) != 1 || items[0] != address {
+		return nil, fmt.Errorf("--mailbox takes one address, with no space or comma")
+	}
+	clients, err := mailboxClients(address, caFile)
+	if err != nil {
+		return nil, err
+	}
+	if own, ok := clients[address]; ok {
+		return own, nil
+	}
+	return plain, nil
 }

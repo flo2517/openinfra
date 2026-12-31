@@ -26,7 +26,9 @@ the schema it describes.
 
 Run manually (against a real database, never against `$POSTGRES_DB` in the
 Compose dev stack unless you mean it) with `psql -f`, applying each block in
-the order below, top to bottom.
+descending migration number: 000048 first, 000001 last. The sections are not
+in that order in this file (some later migrations come first), so take each
+block by its heading number, not by its position.
 
 ## 000033_drop_escrow_settlements.sql
 ```sql
@@ -558,5 +560,16 @@ with `INSERT INTO metering_epoch (starts_at) VALUES ('<the accepted date>');` be
 ```sql
 BEGIN;
 DROP TABLE IF EXISTS metering_epoch;
+COMMIT;
+```
+
+## 000048_final_statement_windows.sql
+
+Rolling back forgets how long the Control Plane has asked for each final statement. Roll the Control Plane back to a
+version from before this table in the same step: the later one cannot collect usage without it.
+
+```sql
+BEGIN;
+DROP TABLE IF EXISTS final_statement_windows;
 COMMIT;
 ```

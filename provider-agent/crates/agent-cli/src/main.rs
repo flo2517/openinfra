@@ -342,6 +342,24 @@ enum Commands {
     /// Control Plane, and clear a stop (ADR-039 Amendment 1, EA7).
     #[command(subcommand)]
     Attestation(AttestationCommand),
+    /// Database volumes this Agent keeps with no owner: list them, or end one by its exact name.
+    /// Run while the Agent is stopped. Nothing is removed unless the name is typed again.
+    #[command(subcommand)]
+    DatabaseVolumes(DatabaseVolumesCommand),
+}
+
+#[derive(Subcommand)]
+enum DatabaseVolumesCommand {
+    /// List the database volumes that were kept because nothing names their customer.
+    List,
+    /// End one of them: its data is overwritten, then the volume is removed. `--confirm` must repeat the volume's exact name.
+    End {
+        /// The volume's exact name, as `list` prints it.
+        name: String,
+        /// The same name again, typed by the operator.
+        #[arg(long)]
+        confirm: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -726,6 +744,47 @@ fn spawn_left_offer_withdrawal(config: &AgentConfig, identity: Arc<Ed25519Identi
     });
 }
 
+/// Lists or ends the unowned database volumes (agent-pgdb `volumes`). The Agent must be stopped: a running
+/// Agent holds the local state.
+async fn handle_database_volumes(command: DatabaseVolumesCommand) -> Result<()> {
+    let config = load_config()?;
+    let state_path = &config.executor.state_path;
+    // Opening makes an empty state where there is none, and an empty state names no volume.
+    if !state_path.is_dir() {
+        anyhow::bail!(
+            "there is no Agent state at {}: run this with the Agent's own configuration",
+            state_path.display()
+        );
+    }
+    let state = LocalState::open(state_path).map_err(|error| {
+        anyhow::anyhow!("the local state cannot be opened (is the Agent stopped?): {error}")
+    })?;
+    match command {
+        DatabaseVolumesCommand::List => {
+            let volumes = agent_pgdb::volumes::list_unowned(&state)?;
+            if volumes.is_empty() {
+                println!("No unowned database volume on this Agent.");
+            }
+            for (_, name) in volumes {
+                println!("{name}");
+            }
+        }
+        DatabaseVolumesCommand::End { name, confirm } => {
+            let engine = agent_executor::BollardEngine::connect()
+                .map_err(|error| anyhow::anyhow!("connect to Docker: {error}"))?;
+            if !engine.sees_volume_files(&name).await? {
+                anyhow::bail!(
+                    "the files of {name} cannot be read from here, so they would not be overwritten: \
+                     run this on the Docker host itself, as root"
+                );
+            }
+            agent_pgdb::volumes::end_unowned(&engine, &state, &name, &confirm).await?;
+            println!("Ended the unowned database volume {name}.");
+        }
+    }
+    Ok(())
+}
+
 /// ADR-044 Amendment 7: the pause is recorded first, so that it holds even if
 /// the chain cannot be reached now; a running Agent then withdraws the offer.
 async fn handle_pause() -> Result<()> {
@@ -969,19 +1028,18 @@ async fn handle_rotate_key() -> Result<()> {
         &agent_chain::submit::SubmitTiming::default(),
     )
     .await?;
-    agent_chain::rotation::write_marker(&config.security.key_path)?;
-    let identity = identity.adopt_next_key()?;
+    // Whoever had the old key may have had the encryption key and the ML-DSA seed too: they go with it.
+    let identity = agent_chain::rotation::adopt(
+        identity,
+        &config.security.key_path,
+        &config.chain.encryption_key_path,
+    )?;
     println!(
         "Rotated: the provider account {} is now signed for by the key {}",
         hex::encode(identity.account().await?),
         identity.get_public_key().await?
     );
     println!("Start the Agent again: it signs and publishes its records under this key from its next start.");
-    // Whoever had the old key may have had this one too.
-    agent_chain::encryption::replace_key_pair(&config.chain.encryption_key_path).map_err(
-        |error| anyhow::anyhow!("the signing key rotated, but not the encryption key: {error}"),
-    )?;
-    agent_chain::rotation::clear_marker(&config.security.key_path)?;
     println!(
         "New encryption key: it is published when the Agent starts. The replaced ones stay in {} \
          to open running leases; delete that file once they have ended, and not before the \
@@ -989,9 +1047,10 @@ async fn handle_rotate_key() -> Result<()> {
         agent_chain::encryption::previous_key_path(&config.chain.encryption_key_path).display()
     );
     println!(
-        "Not replaced: the ML-DSA seed ({}) and any TLS key file of this host.",
-        identity.mldsa_seed_path().display()
+        "New ML-DSA seed: the composite public key of this provider changed with it. Whoever pins that key \
+         needs a new statement: run `provider-key-statement`."
     );
+    println!("Not replaced: any TLS key file of this host.");
     Ok(())
 }
 
@@ -1090,6 +1149,9 @@ async fn run_bond_once(
             "bond released after being satisfied -- automatic re-bond disabled; explicit \
              `agent-cli bond` re-places it (owner directive 2026-12-09)"
         ),
+        Err(error @ BondError::SubmissionPending { .. }) => {
+            anyhow::bail!("{error} -- wait for the Agent's loop or the chain, then re-run")
+        }
         Err(BondError::Chain(error)) => Err(anyhow::anyhow!("bond submission failed: {error}")),
     }
 }
@@ -2570,6 +2632,8 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
     }
     let watched_executor = Arc::clone(&docker_executor);
     tokio::spawn(async move { watched_executor.watch_containers().await });
+    let read_executor = Arc::clone(&docker_executor);
+    tokio::spawn(async move { read_executor.read_usage().await });
 
     // Managed databases share the executor's operation lock with the gate.
     let managed_operations = docker_executor.operation_lock();
@@ -3003,6 +3067,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                             let state = Arc::clone(&local_state);
                             let board = Arc::clone(&epoch_board);
                             let pause = pause_gate.clone();
+                            let confirmations = confirmation_submitter.clone();
                             tokio::spawn(async move {
                                 loop {
                                     match managed_database_admission(
@@ -3014,6 +3079,7 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                                         account,
                                         pause.clone(),
                                         Arc::clone(&board),
+                                        confirmations.clone(),
                                     )
                                     .await
                                     {
@@ -5867,6 +5933,9 @@ fn apply_executor_env_overrides(config: &mut AgentConfig) -> Result<()> {
     if let Some(value) = parse_env("OPENINFRA_AGENT_MAX_EGRESS_MBPS")? {
         config.executor.max_egress_mbps = value;
     }
+    if let Some(value) = parse_env("OPENINFRA_AGENT_DEFAULT_EGRESS_MBPS")? {
+        config.executor.default_egress_mbps = value;
+    }
     if let Some(value) = parse_env("OPENINFRA_AGENT_MAX_CONTAINER_DISK_MB")? {
         config.executor.max_container_disk_mb = value;
     }
@@ -6663,6 +6732,7 @@ async fn main() -> Result<()> {
             give_volume_account(&load_config()?.executor.state_path, &volume_id, account)?;
             println!("volume {volume_id} now belongs to account {account_hex}");
         }
+        Commands::DatabaseVolumes(command) => handle_database_volumes(command).await?,
         Commands::Pause => handle_pause().await?,
         Commands::Resume => handle_resume().await?,
         Commands::Start { lease_records } => handle_start(cli.dev, lease_records).await?,
@@ -7816,15 +7886,24 @@ fn missing_chown_right() -> Option<&'static str> {
 
 /// The security-group step of a managed database start: the tenant's groups, then Running (agent-pgdb
 /// `started`, executor `managed_started`).
-struct TenantGroupsHook(Arc<DockerExecutor>);
+struct TenantGroupsHook(
+    Arc<DockerExecutor>,
+    Option<Arc<agent_chain::submit::ConfirmationSubmitter>>,
+);
 
 #[async_trait::async_trait]
 impl agent_pgdb::started::StartedHook for TenantGroupsHook {
     async fn starting(&self, container_id: &str) -> Result<(), String> {
-        self.0.owe_managed_groups(container_id).map(|_| ())
+        self.0.owe_managed_groups(container_id).await.map(|_| ())
     }
     async fn started(&self, container_id: &str) -> Result<(), String> {
-        self.0.managed_started(container_id).await
+        let lease_id = self.0.managed_started(container_id).await?;
+        // ADR-058 Amendment 7: the first successful start confirms the lease. The submitter dedupes
+        // in flight and the chain refuses a second confirmation, so a later start only repeats a no-op.
+        if let (Some(submitter), Ok(lease)) = (self.1.as_ref(), lease_id.parse::<u64>()) {
+            submitter.enqueue(lease);
+        }
+        Ok(())
     }
 }
 
@@ -7841,6 +7920,7 @@ async fn managed_database_admission(
     account: [u8; 32],
     pause_gate: agent_core::gate::Gate,
     board: Arc<agent_pgdb::epoch_source::EpochBoard>,
+    confirmations: Option<Arc<agent_chain::submit::ConfirmationSubmitter>>,
 ) -> Result<Arc<dyn agent_api::specdelivery::DatabaseAdmission>> {
     // a database's server key goes to the image's user, which needs chown: root or CAP_CHOWN.
     // Checked here, so a missing right is named at start, not at the first database.
@@ -7887,7 +7967,7 @@ async fn managed_database_admission(
     // Every start of a managed database goes through the tenant's groups (fail closed: the hook is set).
     let engine = agent_pgdb::started::GuardedEngine::new(
         Arc::new(engine),
-        Some(Arc::new(TenantGroupsHook(executor))),
+        Some(Arc::new(TenantGroupsHook(executor, confirmations))),
     );
     let admission = Arc::new(agent_pgdb::epoch_source::PgDatabaseAdmission {
         engine: Arc::new(engine),

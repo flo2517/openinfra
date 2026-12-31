@@ -528,7 +528,8 @@ const (
 	// Amendment 2), an ended lease says why (ADR-045 Amendment 10), and close_unstarted_lease (Amendment 11).
 	// spec_version 45 -> 46: a ruling that upholds a dispute sets the provider's score (ADR-018 Amendment 3).
 	// spec_version 46 -> 47: what a signed call costs (ADR-046 Amendment 3).
-	supportedSpecVersion        = 47
+	// 47 -> 48: rules corrected after a review; no call changes (MIGRATION.md, "Spec 48").
+	supportedSpecVersion        = 48
 	supportedTransactionVersion = 29
 	runtimeExtrinsicVersion     = 4
 	sudoPalletIndex             = 2
