@@ -1,6 +1,8 @@
 package queuenode
 
 import (
+	"context"
+
 	"github.com/openinfra/network/internal/callerauth"
 	"github.com/openinfra/network/internal/queuereplica"
 	"github.com/openinfra/network/internal/queuestore"
@@ -16,7 +18,7 @@ const maxSettledCount = 64
 // doSettledState answers a replica's question about the state of a range (ADR-084 Amendment 3, proposed).
 // It is gated like a repair answer: the caller must be a replica of the queue's set with its certificate.
 // An older node has no such route and answers Unimplemented, which an asker counts as undecided.
-func (n *Node) doSettledState(msg []byte, caller callerauth.Request) (proto.Message, error) {
+func (n *Node) doSettledState(ctx context.Context, msg []byte, caller callerauth.Request) (proto.Message, error) {
 	var b queuev1.SettledStateRequest
 	if err := proto.Unmarshal(msg, &b); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
@@ -35,7 +37,7 @@ func (n *Node) doSettledState(msg []byte, caller callerauth.Request) (proto.Mess
 			return nil, status.Error(codes.InvalidArgument, "every entry hash must be 32 bytes")
 		}
 	}
-	admitted, err := n.repairCaller(b.QueueId, b.ReplicaSet, b.ReplicaCertificate, caller)
+	admitted, err := n.repairCaller(ctx, b.QueueId, b.ReplicaSet, b.ReplicaCertificate, caller)
 	if err != nil {
 		return nil, err
 	}
