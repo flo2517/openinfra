@@ -203,6 +203,9 @@ func (s *Server) createSecurityGroup(w http.ResponseWriter, r *http.Request) {
 	} else {
 		group, err = s.securityGroups.CreateSecurityGroup(ctx, SecurityGroup{SecurityGroupID: uuid.NewString(), ProjectID: identity, Name: name, Description: body.SecurityGroup.Description})
 	}
+	if writeCapRefusal(w, err) {
+		return
+	}
 	if err != nil {
 		slog.Error("neutron: security group creation failed", "error", err)
 		osauth.WriteError(w, http.StatusServiceUnavailable, "Service Unavailable", "security group creation unavailable")
@@ -346,6 +349,8 @@ func (s *Server) createSecurityGroupRule(w http.ResponseWriter, r *http.Request)
 	switch {
 	case errors.Is(err, ErrDuplicateRule):
 		osauth.WriteError(w, http.StatusConflict, "Conflict", ErrDuplicateRule.Error())
+	case writeCapRefusal(w, err):
+		return
 	case err != nil:
 		slog.Error("neutron: security group rule creation failed", "error", err)
 		osauth.WriteError(w, http.StatusServiceUnavailable, "Service Unavailable", "security group rule creation unavailable")
