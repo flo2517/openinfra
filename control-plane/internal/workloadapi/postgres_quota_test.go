@@ -252,3 +252,36 @@ func TestPostgresProjectWorkloadLimitCountsRequestedAcrossOwners(t *testing.T) {
 		t.Fatalf("second owner past the project's workload limit: err=%v", err)
 	}
 }
+
+// Submissions of several owners in one project at the same time take no more than the project's places.
+func TestPostgresProjectWorkloadLimitHoldsUnderConcurrentSubmissions(t *testing.T) {
+	ctx, pool := newCapacityTestPool(t)
+	repository := workloadapi.NewPostgresRepository(pool)
+	projectID := uuid.NewString()
+	if _, err := pool.Exec(ctx, `INSERT INTO projects (project_id, name, enabled) VALUES ($1, $2, true)`, projectID, "limit-"+projectID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO project_quotas (project_id, max_cpu_millicores, max_ram_mb, max_storage_gb, max_workloads, updated_at) VALUES ($1, 100000, 100000, 1000, 2, now())`, projectID); err != nil {
+		t.Fatal(err)
+	}
+	answers := make(chan error, 8)
+	for range cap(answers) {
+		candidate := quotaCandidate(insertOwner(t, ctx, pool))
+		candidate.ProjectID = projectID
+		go func() {
+			_, err := repository.CreateOrGet(ctx, candidate, 10)
+			answers <- err
+		}()
+	}
+	accepted := 0
+	for range cap(answers) {
+		if err := <-answers; err == nil {
+			accepted++
+		} else if !errors.Is(err, workloadapi.ErrQuotaExceeded) {
+			t.Fatal(err)
+		}
+	}
+	if accepted != 2 {
+		t.Fatalf("%d submissions accepted, want 2", accepted)
+	}
+}

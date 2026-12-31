@@ -12,8 +12,8 @@ import (
 
 // OpenWorkloadStates mirrors internal/workloadapi's own "open,
 // provider-assigned" state list (see migration 000008's covering index)
-// -- a workload that has left this set (COMPLETED, or never scheduled at
-// all) no longer holds a claim against its project's quota. A FAILED one
+// -- a workload that has left this set (COMPLETED, STOPPED)
+// no longer holds a claim against its project's quota. A FAILED one
 // does while its lease is open (holdsOpenLeaseSQL below), as it does against
 // its provider's capacity.
 //

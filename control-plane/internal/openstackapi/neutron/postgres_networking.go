@@ -6,7 +6,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/openinfra/network/internal/openstackapi/createkey"
 	"net"
-	"sort"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -270,6 +270,12 @@ func (r *PostgresNetworkRepository) ListSubnets(ctx context.Context, networkID, 
 // DeleteSubnet takes the same advisory lock on the subnet that createPortIn takes, so a port being created in this
 // subnet commits first (and this delete sees it), or waits for this delete and then finds the subnet gone.
 func (r *PostgresNetworkRepository) DeleteSubnet(ctx context.Context, subnetID, projectID string) error {
+	// The lock is taken on the text of the id, and an id has several spellings: both sides use the one the database gives.
+	parsed, err := uuid.Parse(subnetID)
+	if err != nil {
+		return ErrSubnetNotFound
+	}
+	subnetID = parsed.String()
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -747,16 +753,22 @@ func (r *PostgresSecurityGroupRepository) ReplacePortGroups(ctx context.Context,
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var portExists bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM neutron_ports WHERE port_id=$1 AND project_id=$2 AND deleted_at IS NULL)`, portID, projectID).Scan(&portExists); err != nil {
-		return err
-	}
-	if !portExists {
+	// The port row is locked first: two replaces of one port run one after the other, so the port ends with one of the
+	// two sets and never with both.
+	var lockedID string
+	err = tx.QueryRow(ctx, `SELECT port_id FROM neutron_ports WHERE port_id=$1 AND project_id=$2 AND deleted_at IS NULL FOR UPDATE`, portID, projectID).Scan(&lockedID)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrPortNotFound
+	}
+	if err != nil {
+		return err
 	}
 	// Every requested group is locked FOR SHARE, in id order (the order DeleteSecurityGroup's lock would also use), so
 	// a concurrent delete of one of them waits for this replace and a delete that already committed is seen here.
-	ids := uniqueSortedIDs(groupIDs)
+	ids, err := uniqueSortedIDs(groupIDs)
+	if err != nil {
+		return ErrSecurityGroupNotFound
+	}
 	if len(ids) > 0 {
 		rows, err := tx.Query(ctx, `SELECT security_group_id FROM neutron_security_groups WHERE project_id = $1 AND deleted_at IS NULL AND security_group_id = ANY($2) ORDER BY security_group_id FOR SHARE`, projectID, ids)
 		if err != nil {
@@ -778,7 +790,7 @@ func (r *PostgresSecurityGroupRepository) ReplacePortGroups(ctx context.Context,
 	if _, err := tx.Exec(ctx, `DELETE FROM neutron_port_security_groups WHERE port_id = $1`, portID); err != nil {
 		return err
 	}
-	for _, groupID := range groupIDs {
+	for _, groupID := range ids {
 		if _, err := tx.Exec(ctx, `INSERT INTO neutron_port_security_groups (port_id, security_group_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, portID, groupID); err != nil {
 			return err
 		}
@@ -836,16 +848,16 @@ func (r *PostgresSecurityGroupRepository) ListGroupIDsForPort(ctx context.Contex
 	return groupIDs, rows.Err()
 }
 
-// uniqueSortedIDs returns ids without duplicates, in ascending order.
-func uniqueSortedIDs(ids []string) []string {
-	out := append([]string(nil), ids...)
-	sort.Strings(out)
-	n := 0
-	for i, id := range out {
-		if i == 0 || id != out[n-1] {
-			out[n] = id
-			n++
+// uniqueSortedIDs returns ids in their one canonical spelling, without duplicates, in ascending order.
+func uniqueSortedIDs(ids []string) ([]string, error) {
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		parsed, err := uuid.Parse(id)
+		if err != nil {
+			return nil, err
 		}
+		out = append(out, parsed.String())
 	}
-	return out[:n]
+	slices.Sort(out)
+	return slices.Compact(out), nil
 }
