@@ -7,6 +7,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/openinfra/network/internal/pki"
 )
 
 // scriptedListener answers Accept from a script: script(n) is the n-th call, from 1.
@@ -62,7 +64,7 @@ func TestTheLimitListenerRetriesAfterAFailedAccept(t *testing.T) {
 		t.Cleanup(func() { _ = client.Close() })
 		return server, nil
 	}}
-	l := newLimitListener(s, &tls.Config{}, ConnLimits{})
+	l := newLimitListener(s, &tls.Config{CurvePreferences: pki.CurvePreferences()}, ConnLimits{})
 	t.Cleanup(func() { _ = l.Close() })
 	// The fifth call shows that the loop took the fourth one's connection and went on.
 	waitFor(t, 2*time.Second, "the fifth accept, after three failures and a connection", func() bool { return s.calls.Load() >= 5 })
@@ -76,7 +78,7 @@ func TestTheLimitListenerRetriesAfterAFailedAccept(t *testing.T) {
 // Close during the wait between two failed accepts ends the loop at once, not after the wait.
 func TestCloseDuringTheAcceptWaitReturnsAtOnce(t *testing.T) {
 	s := &scriptedListener{closed: make(chan struct{}), script: func(int32) (net.Conn, error) { return nil, tooManyFiles }}
-	l := newLimitListener(s, &tls.Config{}, ConnLimits{})
+	l := newLimitListener(s, &tls.Config{CurvePreferences: pki.CurvePreferences()}, ConnLimits{})
 	// Eight failures in a row: the wait is then up to 640 ms, so a loop that did not wake would take that long.
 	waitFor(t, 3*time.Second, "eight failed accepts", func() bool { return s.calls.Load() >= 8 })
 	closedAt := time.Now()
