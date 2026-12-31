@@ -51,7 +51,10 @@ type IngressCaller struct {
 	gateway    [32]byte
 	ownGenesis [32]byte
 	reader     LeaseReader
-	store      *RevisionStore
+	// reads, when set, limits the chain reads this caller makes, under the share of readKey.
+	reads   *ReadShare
+	readKey [32]byte
+	store   *RevisionStore
 	// present reads the key that signs for an account at the head pinned to ctx, the lease's head.
 	present OwnPresentKey
 	// served is the set of consumers whose groups this gateway serves. An empty set
@@ -148,6 +151,13 @@ func (c *IngressCaller) Decide(ctx context.Context, d IngressDeclaration, head u
 		return Decision{Reason: reason, Recorded: recorded}, err
 	}
 
+	if c.reads != nil {
+		release, err := c.reads.take(c.readKey)
+		if err != nil {
+			return Decision{}, fmt.Errorf("%w: %v", ErrIngressDecision, err)
+		}
+		defer release()
+	}
 	facts, found, err := c.reader.LeaseFacts(ctx, d.Lease)
 	if err != nil {
 		return Decision{}, fmt.Errorf("%w: %v", ErrIngressDecision, err)
