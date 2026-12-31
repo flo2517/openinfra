@@ -3059,6 +3059,33 @@ impl LocalState {
         Ok(serde_json::from_slice(&encoded)?)
     }
 
+    /// Marks a workload stopped if its record still says that it runs or stops. Nothing
+    /// else of the record changes, and a phase that whoever stopped it wrote stays. A
+    /// database keeps its volume for its retention, so its phase is `Retained`.
+    pub fn note_stopped(&self, workload_id: &str) -> Result<(), LocalStateError> {
+        let _guard = self
+            .workload_lock
+            .lock()
+            .map_err(|_| LocalStateError::LockPoisoned)?;
+        let mut record = self.workload(workload_id)?;
+        if !matches!(
+            record.phase,
+            WorkloadPhase::Running | WorkloadPhase::Stopping
+        ) {
+            return Ok(());
+        }
+        record.phase = if is_database_record_id(workload_id) {
+            WorkloadPhase::Retained
+        } else {
+            WorkloadPhase::Stopped
+        };
+        self.note_running(&record)?;
+        self.workloads
+            .insert(workload_id.as_bytes(), serde_json::to_vec(&record)?)?;
+        self.workloads.flush()?;
+        Ok(())
+    }
+
     pub fn store_workload(&self, record: &WorkloadRecord) -> Result<(), LocalStateError> {
         let _guard = self
             .workload_lock
@@ -4685,6 +4712,33 @@ mod event_head_tests {
             verified_deploy: None,
             chain: None,
         }
+    }
+
+    /// Only a record that still says that it runs changes, and only its phase.
+    #[test]
+    fn noting_a_stop_changes_the_phase_alone_and_keeps_one_already_written() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let state = LocalState::open(directory.path()).expect("open");
+        for (id, before, after) in [
+            ("w1", WorkloadPhase::Running, WorkloadPhase::Stopped),
+            ("w2", WorkloadPhase::Stopping, WorkloadPhase::Stopped),
+            ("w3", WorkloadPhase::Failed, WorkloadPhase::Failed),
+            ("pgdb-1", WorkloadPhase::Running, WorkloadPhase::Retained),
+            ("pgdb-2", WorkloadPhase::Retained, WorkloadPhase::Retained),
+        ] {
+            assert_eq!(id.starts_with("pgdb-"), is_database_record_id(id));
+            let mut record = leased(id, "7");
+            state.reserve_workload(&record, 8).expect("reserve");
+            record.phase = before;
+            state.store_workload(&record).expect("store");
+            state.note_stopped(id).expect("note");
+            record.phase = after;
+            assert_eq!(state.workload(id).expect("record"), record, "{id}");
+        }
+        assert!(matches!(
+            state.note_stopped("unknown"),
+            Err(LocalStateError::WorkloadNotFound(_))
+        ));
     }
 
     fn function(lease_id: u64) -> StoredFunction {

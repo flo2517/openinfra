@@ -136,14 +136,15 @@ const MAP_SETTLED_LIMIT: usize = 65_536;
 /// runtime until its config moves), never silently.
 pub const DEPLOYMENT_TIMEOUT_BLOCKS: u32 = 4096;
 
-/// Abandon enqueues per lease per process lifetime. The submitter's own
-/// bounded attempts (3 per enqueue) already bound submissions; this bounds
-/// the watcher's RE-enqueue loop so a persistently-refused abandonment
-/// (e.g. a confirmation landed in a way the effect re-read missed) cannot
-/// spin forever. Recovery: a restart re-discovers the lease (the record is
-/// still on chain) and resumes -- the same recovery shape the confirmation
-/// flow's restart rescan gives.
-const ABANDON_ENQUEUE_LIMIT: u32 = 3;
+/// Abandonments of one lease that follow each other without a wait. The
+/// submitter bounds the submissions of each (3).
+const ABANDON_TRIES_AT_ONCE: u32 = 3;
+/// The wait after them (ten minutes), doubled after each further try: one that
+/// is refused for good must not spend the account's fees, and one refused for
+/// want of fees lands once the account is funded.
+const ABANDON_FIRST_WAIT_BLOCKS: u64 = 200;
+/// The longest wait between two abandonments of a lease (six hours).
+const ABANDON_MAX_WAIT_BLOCKS: u64 = 7_200;
 
 /// The slice of the `Leases` map that the walk is in: a key prefix with about
 /// [`SLICE_LEASES`] leases or fewer. To answer one page, the light client fetches
@@ -272,11 +273,10 @@ struct WatcherState {
     /// at any candidate. Without this line a missing delivery was silent: a
     /// 404 at every locator, or no candidate at all, looked like nothing.
     delivery_pending: HashSet<u64>,
-    /// Successful abandon enqueues per lease (capped at
-    /// [`ABANDON_ENQUEUE_LIMIT`]).
-    abandon_enqueues: HashMap<u64, u32>,
-    /// Leases whose abandonment attempts are exhausted (logged once).
-    abandon_exhausted: HashSet<u64>,
+    /// Abandonments queued per lease, and the block from which the next may be.
+    abandon_tries: HashMap<u64, (u32, u64)>,
+    /// The finalized height went back below the last one scanned, and the log says so.
+    height_went_back: bool,
 }
 
 /// The first wait after a restart attempt, doubled after each further one.
@@ -450,6 +450,11 @@ impl PullWatcher {
         let Some(stop) = self.actions.as_ref() else {
             return Ok(0);
         };
+        // As for a scan: a lease is only read at a fresh head of a runtime this
+        // Agent was built for.
+        if self.verifier.readiness().await.is_err() {
+            return Ok(0);
+        }
         let records = self
             .local_state
             .chain_workloads()
@@ -577,10 +582,8 @@ impl PullWatcher {
                             ),
                         }
                     }
-                    let mut stopped_record = record.clone();
-                    stopped_record.phase = WorkloadPhase::Stopped;
                     // The other leases that ended must not wait for this write.
-                    if let Err(error) = self.local_state.store_workload(&stopped_record) {
+                    if let Err(error) = self.local_state.note_stopped(&record.workload_id) {
                         warn!(
                             lease_id,
                             workload_id = %record.workload_id,
@@ -727,8 +730,21 @@ impl PullWatcher {
             finalized_hash = %format!("0x{}", hex::encode(head.hash)),
             "pull watcher: scan at the finalized head"
         );
-        if head.number <= self.lock_state().last_scanned {
-            return Ok(outcome);
+        {
+            let mut state = self.lock_state();
+            if head.number <= state.last_scanned {
+                if head.number < state.last_scanned && !state.height_went_back {
+                    state.height_went_back = true;
+                    warn!(
+                        finalized = head.number,
+                        last_scanned = state.last_scanned,
+                        "pull watcher: the finalized height went back; no lease is read until it \
+                         passes the last one read (if the chain started over, restart the Agent)"
+                    );
+                }
+                return Ok(outcome);
+            }
+            state.height_went_back = false;
         }
         self.sweep_kept_layers(head.number).await;
 
@@ -1181,7 +1197,7 @@ impl PullWatcher {
             // the chain already released (and the runtime would refuse the
             // confirmation of an abandoned lease: its ScheduledLeases
             // record is gone).
-            self.maybe_enqueue_abandon(lease_id, outcome);
+            self.maybe_enqueue_abandon(lease_id, head_number, outcome);
             return Ok(());
         }
 
@@ -1504,42 +1520,38 @@ impl PullWatcher {
         }
     }
 
-    /// The fail-closed enqueue (ADR-044 §4): bounded per lease per process
-    /// lifetime (module doc's [`ABANDON_ENQUEUE_LIMIT`]); recovery is a
-    /// restart's re-discovery.
-    fn maybe_enqueue_abandon(&self, lease_id: u64, outcome: &mut ScanOutcome) {
+    /// Queues the abandonment of a lease past its deployment timeout, again and
+    /// again until the chain shows it, with a growing wait after the first tries.
+    fn maybe_enqueue_abandon(&self, lease_id: u64, head_number: u64, outcome: &mut ScanOutcome) {
         let mut state = self.lock_state();
-        let attempts = state.abandon_enqueues.entry(lease_id).or_insert(0);
-        if *attempts >= ABANDON_ENQUEUE_LIMIT {
-            if state.abandon_exhausted.insert(lease_id) {
-                warn!(
-                    lease_id,
-                    limit = ABANDON_ENQUEUE_LIMIT,
-                    "pull watcher: abandonment attempts exhausted for this lease in this \
-                     process lifetime; a restart's re-discovery resumes it (the lease stays \
-                     unconfirmed and its capacity stays reserved until one lands)"
-                );
-            }
+        let (tries, not_before) = state.abandon_tries.entry(lease_id).or_default();
+        // The submitter's single-flight dedupe: false = already in flight
+        // (the worker owns it; the next cycle re-checks).
+        if head_number < *not_before || !self.abandon.enqueue(lease_id) {
             return;
         }
-        // The submitter's single-flight dedupe: false = already in flight
-        // (the worker owns it; no wasted count, the next cycle re-checks).
-        if self.abandon.enqueue(lease_id) {
-            *attempts += 1;
-            outcome.abandon_enqueued += 1;
-            // IL7: past the timeout nothing deploys this lease, so what the delivery kept for it
-            // is given back now (the handler checks that no workload record holds it).
-            if let Some(delivery) = self.delivery.clone() {
-                tokio::spawn(async move { delivery.abandoned(lease_id).await });
-            }
-            info!(
-                lease_id,
-                attempt = *attempts,
-                "pull watcher: no spec by DeploymentTimeout -- failing closed: abandoning the \
-                 lease to release its capacity (reusing the permissionless \
-                 abandon_unstarted_lease path, ADR-044 §2/§4)"
-            );
+        *tries += 1;
+        let wait = match tries.checked_sub(ABANDON_TRIES_AT_ONCE) {
+            None => 0,
+            Some(waits) => ABANDON_FIRST_WAIT_BLOCKS
+                .saturating_mul(1 << waits.min(16))
+                .min(ABANDON_MAX_WAIT_BLOCKS),
+        };
+        *not_before = head_number + wait;
+        outcome.abandon_enqueued += 1;
+        // IL7: past the timeout nothing deploys this lease, so what the delivery kept for it
+        // is given back now (the handler checks that no workload record holds it).
+        if let Some(delivery) = self.delivery.clone() {
+            tokio::spawn(async move { delivery.abandoned(lease_id).await });
         }
+        info!(
+            lease_id,
+            attempt = *tries,
+            next_try_in_blocks = wait,
+            "pull watcher: no spec by DeploymentTimeout -- failing closed: abandoning the \
+             lease to release its capacity (reusing the permissionless \
+             abandon_unstarted_lease path, ADR-044 §2/§4)"
+        );
     }
 
     fn compare_with_lease(&self, lease_id: u64, lease: &codec::Lease) {
@@ -1908,25 +1920,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn abandonment_is_bounded_per_lease_per_process_lifetime() {
+    async fn an_abandonment_that_does_not_land_is_tried_again_after_a_growing_wait() {
         let fx = fixture(0x66);
         fx.chain
             .with_scheduled(LEASE_7, &scheduled_record(fx.account, 90));
         fx.chain.with_lease(LEASE_7, &active_lease(fx.account));
 
-        // The submitter never lands the effect (the mock does not simulate
-        // acceptance): each cycle re-enqueues until the bound, then stops.
-        // The head must ADVANCE each cycle -- the watcher scans only on a
-        // new finalized block (finalized-only, no re-scan of the same head).
-        let mut total = 0;
-        let mut head = 90 + u64::from(DEPLOYMENT_TIMEOUT_BLOCKS);
-        for _cycle in 0..(ABANDON_ENQUEUE_LIMIT + 2) {
-            head += 1;
+        // The effect never lands on this chain. A pass runs only at a new head.
+        let first = 91 + u64::from(DEPLOYMENT_TIMEOUT_BLOCKS);
+        for (after, tried) in [
+            (0, 1),
+            (1, 1),
+            (2, 1),
+            (3, 0),
+            (201, 0),
+            (202, 1),
+            (601, 0),
+            (602, 1),
+        ] {
             fx.chain
                 .finalized_number
-                .store(head, std::sync::atomic::Ordering::SeqCst);
-            // Drain the previous enqueue so the next cycle's enqueue is not
-            // deduped by the in-flight set.
+                .store(first + after, std::sync::atomic::Ordering::SeqCst);
+            // The queue is empty again, so only the wait can hold the next one back.
             for _ in 0..300 {
                 if fx.abandon.pending() == 0 {
                     break;
@@ -1934,12 +1949,49 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             let outcome = fx.watcher.scan_once().await.expect("scan");
-            total += outcome.abandon_enqueued;
+            assert_eq!(outcome.abandon_enqueued, tried, "{after} blocks later");
         }
-        assert_eq!(
-            total as u32, ABANDON_ENQUEUE_LIMIT,
-            "the watcher stops re-enqueueing at the bound"
-        );
+    }
+
+    /// A view that isn't fresh, or a runtime this Agent wasn't built for, stops nothing.
+    #[tokio::test]
+    async fn no_workload_is_stopped_on_a_view_that_is_not_ready() {
+        let fx = fixture(0x3b);
+        reserve_local(&fx.local_state, "w-42", 42);
+        let mut ended = active_lease(fx.account);
+        ended.state = LeaseState::Completed;
+        fx.chain.with_lease(42, &ended);
+        let stop = Arc::new(RecordingStop::default());
+        let watcher = PullWatcher {
+            actions: Some(Arc::clone(&stop) as Arc<dyn LeaseActions>),
+            ..fx.watcher
+        };
+        for (not_ready, stopped) in [(true, 0), (false, 1)] {
+            fx.chain
+                .not_ready
+                .store(not_ready, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(
+                watcher.stop_finished_leases().await.expect("sweep"),
+                stopped
+            );
+        }
+    }
+
+    /// The log says once that the height went back, and the next higher head is read.
+    #[tokio::test]
+    async fn a_height_that_goes_back_is_noticed_until_it_rises_again() {
+        let fx = fixture(0x3c);
+        for (height, noticed) in [(100, false), (90, true), (100, true), (101, false)] {
+            fx.chain
+                .finalized_number
+                .store(height, std::sync::atomic::Ordering::SeqCst);
+            fx.watcher.scan_once().await.expect("scan");
+            assert_eq!(
+                fx.watcher.lock_state().height_went_back,
+                noticed,
+                "{height}"
+            );
+        }
     }
 
     #[derive(Default)]

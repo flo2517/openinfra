@@ -994,23 +994,19 @@ impl SpecDelivery {
             let path = format!("/envelopes/{lease_id}/ingress/{slot}");
             for candidate in &candidates {
                 let base = &candidate.base;
-                let request = match self
-                    .channel
-                    .request(candidate, reqwest::Method::GET, &path)
-                    .await
-                {
-                    Ok(request) => request,
-                    Err(reason) => {
-                        warn!(lease_id, slot, locator = %base, %reason, "ingress slot locator refused; skipped");
-                        continue;
-                    }
-                };
                 // AW8: a mailbox that never answers costs this slot one bounded wait, not the lease.
+                // Its name is looked up within that wait.
                 let until = asked_until.min(tokio::time::Instant::now() + INGRESS_MAILBOX_LIMIT);
-                let fetched = match tokio::time::timeout_at(
-                    until,
-                    self.fetch_envelope(base, &path, request),
-                )
+                let fetched = match tokio::time::timeout_at(until, async {
+                    let request = self
+                        .channel
+                        .request(candidate, reqwest::Method::GET, &path)
+                        .await
+                        .map_err(|reason| format!("locator refused: {reason}"))?;
+                    self.fetch_envelope(base, &path, request)
+                        .await
+                        .map_err(|error| error.to_string())
+                })
                 .await
                 {
                     Ok(Ok(fetched)) => fetched,
@@ -2727,6 +2723,54 @@ mod tests {
             .expect("still this provider's lease");
         assert!(fetch.frames.iter().all(|f| f.is_none()));
         drop(listener);
+    }
+
+    /// Never answers a name lookup.
+    struct SilentResolver;
+
+    #[async_trait]
+    impl HostResolver for SilentResolver {
+        async fn resolve(&self, _: &str, _: u16) -> Result<Vec<IpAddr>, String> {
+            std::future::pending().await
+        }
+    }
+
+    /// A name lookup that never ends costs a slot the same bounded wait as a silent mailbox.
+    #[tokio::test(start_paused = true)]
+    async fn a_name_lookup_that_hangs_is_within_the_slot_limit() {
+        let (chain, private, _envelope) = scheduled_lease(7, &[0xa5; 64]);
+        let mut value = crate::codec::compact_encode(1);
+        let mut locator = [0u8; 128];
+        let url = b"http://mailbox.example";
+        locator[..url.len()].copy_from_slice(url);
+        value.extend_from_slice(&locator);
+        chain
+            .storage
+            .lock()
+            .unwrap()
+            .insert(crate::codec::delivery_locators_storage_key(7), value);
+        let delivery = SpecDelivery::with_options(
+            chain as Arc<dyn ChainVerifier>,
+            private,
+            Vec::new(),
+            Arc::new(RecordingHandler {
+                specs: Mutex::new(Vec::new()),
+            }),
+            DeliveryOptions {
+                resolver: Some(Arc::new(SilentResolver)),
+                ..Default::default()
+            },
+        )
+        .expect("delivery builds");
+        let started = tokio::time::Instant::now();
+        let fetch = delivery
+            .fetch_ingress_slots(7, [0x11; 32])
+            .await
+            .expect("an answer")
+            .expect("still this provider's lease");
+        assert!(fetch.frames.iter().all(Option::is_none));
+        assert!(started.elapsed() >= INGRESS_MAILBOX_LIMIT);
+        assert!(started.elapsed() <= INGRESS_FRAMES_LIMIT);
     }
 
     /// The frame of the key in force is taken before one of a replaced key with a higher revision, and
