@@ -35,6 +35,11 @@ var OpenWorkloadStates = []string{"LEASE_PENDING", "LEASED", "DEPLOYING", "STOPP
 // constant is unexported; both must change together.
 const holdsOpenLeaseSQL = `((w.state = 'FAILED' OR (w.state = 'STOPPED' AND w.lease_close_deferred)) AND w.lease_id IS NOT NULL AND w.lease_released_at IS NULL)`
 
+// HoldsQuotaSQL is the one rule for a workload (alias w) that counts toward its
+// project's quota; $2 is OpenWorkloadStates. CommittedUsage and the volume
+// quota check inside internal/openstackapi/cinder's own transaction both use it.
+const HoldsQuotaSQL = `(w.state = ANY($2) OR ` + holdsOpenLeaseSQL + `)`
+
 type PostgresRepository struct{ pool *pgxpool.Pool }
 
 func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
@@ -177,7 +182,7 @@ func (r *PostgresRepository) CommittedUsage(ctx context.Context, projectID strin
 				+ (SELECT COALESCE(SUM(size_gb), 0) FROM cinder_volumes WHERE project_id = $1 AND deleted_at IS NULL),
 			COUNT(*)
 		FROM workloads w
-		WHERE w.project_id = $1 AND (w.state = ANY($2) OR `+holdsOpenLeaseSQL+`)`,
+		WHERE w.project_id = $1 AND `+HoldsQuotaSQL,
 		projectID, OpenWorkloadStates).
 		Scan(&usage.CPUMillicores, &usage.RAMMB, &usage.StorageGB, &workloadCount)
 	if err != nil {
