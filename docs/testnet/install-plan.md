@@ -178,10 +178,18 @@ mailboxes. The files of `deployments/testnet/` do not start it.
 3. **State folder.** On a new chain the Agent starts with no `.openinfra-state`. If one is there
    from another chain, move it aside first. The Agent's folder goes on the data disk, the one
    Docker uses (`/srv/docker`), not on the system disk: the Agent announces the size of the disk
-   that holds its folder, and the quota is enforced on the data disk. Create it with
-   `mkdir -p /srv/docker/openinfra-agent` and run the Agent from there. Check that both are on
-   one device: `df --output=source /srv/docker /srv/docker/openinfra-agent` prints one line of
-   source, not two.
+   that holds its folder, and the quota is enforced on the data disk. `/srv/docker` belongs to
+   root, and the folder holds the Agent's private keys: create it for the user that runs the
+   Agent, closed to everyone else, and run the Agent from there:
+
+   ```bash
+   sudo install -d -m 0700 -o openinfra -g openinfra /srv/docker/openinfra-agent
+   [ "$(stat -c %d /srv/docker/data)" = "$(stat -c %d /srv/docker/openinfra-agent)" ] && echo 'same disk'
+   ```
+
+   The second command must print `same disk`. Never put the folder inside `/srv/docker/data`, which
+   is Docker's own. If the Agent is a systemd unit, give it
+   `RequiresMountsFor=/srv/docker/openinfra-agent`.
 4. **Configuration** (`config.yaml`, `chain:`): `mailboxes` lists both local mailboxes, and
    `payment` holds the provider's prices.
 5. **Checks**, from the Agent's folder, as the user that runs it. Start the Agent only when all pass:
@@ -235,7 +243,9 @@ Plane is not local, and on one VM it is local. Never set the waiver on this netw
 - Remove the containers, keep the data: `... down`.
 - Remove everything of this network: `... down -v`, then delete `material/` and `.env`
   (and the encrypted backups only when the operator says so), then
-  `docker image rm openinfra-node:testnet openinfra-control-plane:testnet`.
+  `docker image rm openinfra-node:testnet openinfra-control-plane:testnet`. The Agent's folder
+  (`/srv/docker/openinfra-agent`) isn't in a volume: stop the Agent, then delete it too, since it
+  holds the provider's keys.
 - Deleting a file does not erase it from the VM's virtual disk. The keys are gone only once
   the disk itself is destroyed, so none of them is ever used again.
 - Removing the VM itself is the operator's decision and is not part of this repository.
