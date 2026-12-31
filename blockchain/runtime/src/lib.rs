@@ -3047,7 +3047,7 @@ parameter_types! {
 pub struct QueueRegistryWeightInfo;
 impl pallet_queue_registry::WeightInfo for QueueRegistryWeightInfo {
     fn register() -> Weight {
-        measured(80_000_000, 4_000, 9, 7)
+        measured(120_000_000, 4_000, 9, 7)
     }
 
     fn update_commitment() -> Weight {
@@ -3059,7 +3059,7 @@ impl pallet_queue_registry::WeightInfo for QueueRegistryWeightInfo {
     }
 
     fn remove() -> Weight {
-        measured(80_000_000, 4_100, 9, 7)
+        measured(110_000_000, 4_100, 9, 7)
     }
 }
 
