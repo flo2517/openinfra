@@ -10,8 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"github.com/openinfra/network/internal/compositesig"
+	"github.com/openinfra/network/internal/privatefile"
 	"math/bits"
-	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -1057,7 +1057,7 @@ func NewRegistrarFromPKCS8File(rpc *RPCClient, path string) (*Registrar, error) 
 	if rpc == nil {
 		return nil, errors.New("Substrate RPC client is required")
 	}
-	encoded, err := os.ReadFile(path)
+	encoded, err := privatefile.Read(path)
 	if err != nil {
 		return nil, fmt.Errorf("read Substrate signer key: %w", err)
 	}
