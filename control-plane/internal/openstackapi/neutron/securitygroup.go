@@ -4,8 +4,8 @@
 // group with zero rules, denies ALL traffic, both directions" (ADR-035
 // §3). This file's Repository never stores or exposes any kind of
 // "allow" sentinel/default -- the only thing a caller can ever add is an
-// explicit, auditable, individually revocable accept rule
-// (SecurityGroupRule row). Absence of rows is the only way traffic is
+// explicit, auditable accept rule (SecurityGroupRule row), which can be
+// removed on its own while no deployed workload uses it. Absence of rows is the only way traffic is
 // ever denied, and there is no code path anywhere in this file that
 // treats "no rows" as "allow" -- ResolveForWorkload (this file) and
 // ListForPort both return an *empty slice*, never a nil-means-allow
@@ -293,10 +293,22 @@ func (s *Server) createSecurityGroupRule(w http.ResponseWriter, r *http.Request)
 			PortRangeMin    *int32 `json:"port_range_min"`
 			PortRangeMax    *int32 `json:"port_range_max"`
 			RemoteIPPrefix  string `json:"remote_ip_prefix"`
+			// Not supported. Left out, they would give a wider rule than the one asked for.
+			RemoteGroupID        string `json:"remote_group_id"`
+			RemoteAddressGroupID string `json:"remote_address_group_id"`
+			EtherType            string `json:"ethertype"`
 		} `json:"security_group_rule"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, maxNetworkingRequestBodyBytes)).Decode(&body); err != nil {
 		osauth.WriteError(w, http.StatusBadRequest, "Bad Request", "invalid request body")
+		return
+	}
+	if body.SecurityGroupRule.RemoteGroupID != "" || body.SecurityGroupRule.RemoteAddressGroupID != "" {
+		osauth.WriteError(w, http.StatusBadRequest, "Bad Request", "security_group_rule.remote_group_id and remote_address_group_id are not supported: use remote_ip_prefix")
+		return
+	}
+	if etherType := body.SecurityGroupRule.EtherType; etherType != "" && !strings.EqualFold(etherType, "IPv4") {
+		osauth.WriteError(w, http.StatusBadRequest, "Bad Request", "security_group_rule.ethertype must be IPv4")
 		return
 	}
 	// The target group must already be owned by the caller's own project
@@ -349,6 +361,10 @@ func (s *Server) createSecurityGroupRule(w http.ResponseWriter, r *http.Request)
 	switch {
 	case errors.Is(err, ErrDuplicateRule):
 		osauth.WriteError(w, http.StatusConflict, "Conflict", ErrDuplicateRule.Error())
+	case errors.Is(err, ErrRulesInForce):
+		osauth.WriteError(w, http.StatusConflict, "Conflict", ErrRulesInForce.Error())
+	case errors.Is(err, ErrSecurityGroupNotFound):
+		osauth.WriteError(w, http.StatusBadRequest, "Bad Request", "security_group_rule.security_group_id does not name a security group owned by this project")
 	case writeCapRefusal(w, err):
 		return
 	case err != nil:
@@ -458,6 +474,8 @@ func (s *Server) deleteSecurityGroupRule(w http.ResponseWriter, r *http.Request)
 	switch {
 	case errors.Is(err, ErrRuleNotFound):
 		osauth.WriteError(w, http.StatusNotFound, "Not Found", "security group rule not found")
+	case errors.Is(err, ErrRulesInForce):
+		osauth.WriteError(w, http.StatusConflict, "Conflict", ErrRulesInForce.Error())
 	case err != nil:
 		slog.Error("neutron: security group rule delete failed", "error", err)
 		osauth.WriteError(w, http.StatusServiceUnavailable, "Service Unavailable", "security group rule deletion unavailable")

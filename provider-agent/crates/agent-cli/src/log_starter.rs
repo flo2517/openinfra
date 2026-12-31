@@ -47,6 +47,8 @@ const BYTE_CAP: usize = 64 * 1024;
 const DEFAULT_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 /// SG57: written in a lease's folder once its streams are made, so their loss is noticed.
 const CREATED_MARKER: &str = "created";
+/// The log streams in a grant's stream bits: stdout and stderr.
+const LOG_STREAMS: u8 = 3;
 /// the metrics folder has its own marker, so a lease with logs can still start metrics. Its
 /// folder is made the first time, and refused only when it was made before and is gone.
 const METRICS_CREATED_MARKER: &str = "created-metrics";
@@ -304,6 +306,8 @@ impl SessionStarter for LogStarter {
         let metrics_on = self.config.metrics && self.engine.is_some();
         let open_writers = move |store: Arc<agent_chain::granted_store::GrantedStore>| {
             let mut writers = Vec::with_capacity(3);
+            // Which log streams this lease had before: a later grant may name one more.
+            let made_before = log_streams_made(&base)?;
             // The logs first: metrics come last, and a metrics failure never ends the logs.
             for stream in [Stream::Stdout, Stream::Stderr, Stream::Metrics] {
                 if granted_streams & stream_bit(stream) == 0 {
@@ -320,7 +324,7 @@ impl SessionStarter for LogStarter {
                         continue;
                     }
                 } else if !dir.join("chain.json").exists() {
-                    if folder_refused(stream, base.join(CREATED_MARKER).exists(), false) {
+                    if folder_refused(stream, made_before & stream_bit(stream) != 0, false) {
                         // a folder made before whose state is gone would restart at zero: refused.
                         return Err(agent_chain::observation_chain::ChainError::Store(
                             "the stream folder was made before, and its state is gone: not restarted at zero"
@@ -352,8 +356,9 @@ impl SessionStarter for LogStarter {
                 });
             }
             // SG57: the folder is recorded as made, so a later loss of its state is refused, not restarted.
-            if !base.join(CREATED_MARKER).exists() {
-                std::fs::write(base.join(CREATED_MARKER), b"")?;
+            let made = made_before | (granted_streams & LOG_STREAMS);
+            if made != made_before || !base.join(CREATED_MARKER).exists() {
+                std::fs::write(base.join(CREATED_MARKER), [made])?;
             }
             Ok(writers)
         };
@@ -429,13 +434,23 @@ fn record_metrics_folder(base: &std::path::Path) -> Result<(), String> {
     std::fs::write(marker, b"").map_err(|error| format!("the marker was not written: {error}"))
 }
 
+/// The log streams the lease's marker names as made before. A marker with no byte in it does not say
+/// which, so it counts for both.
+fn log_streams_made(base: &std::path::Path) -> std::io::Result<u8> {
+    match std::fs::read(base.join(CREATED_MARKER)) {
+        Ok(bytes) => Ok(bytes.first().map_or(LOG_STREAMS, |made| made & LOG_STREAMS)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error),
+    }
+}
+
 /// Whether a stream whose folder is missing must be refused, because its folder was made before and
 /// its state is gone. The log streams answer to the lease's marker, and metrics only to
 /// its own: a lease with logs can still start metrics, and a lost metrics folder never ends the logs.
-fn folder_refused(stream: Stream, lease_made_before: bool, metrics_made_before: bool) -> bool {
+fn folder_refused(stream: Stream, log_made_before: bool, metrics_made_before: bool) -> bool {
     match stream {
         Stream::Metrics => metrics_made_before,
-        Stream::Stdout | Stream::Stderr => lease_made_before,
+        Stream::Stdout | Stream::Stderr => log_made_before,
     }
 }
 
@@ -1010,6 +1025,19 @@ mod tests {
             !folder_refused(Stream::Stdout, false, false),
             "a new lease makes its folders"
         );
+    }
+
+    /// The marker names the streams it stands for: one that a later grant adds can start.
+    #[test]
+    fn the_leases_marker_names_the_log_streams_made_before() {
+        let base = tempfile::tempdir().expect("a base folder");
+        let made = || log_streams_made(base.path()).expect("the marker is read");
+        assert_eq!(made(), 0, "a new lease");
+        std::fs::write(base.path().join(CREATED_MARKER), [1]).expect("the marker");
+        assert_eq!(made(), stream_bit(Stream::Stdout));
+        // A marker of an earlier version says nothing about which: both count as made.
+        std::fs::write(base.path().join(CREATED_MARKER), b"").expect("the marker");
+        assert_eq!(made(), LOG_STREAMS);
     }
 
     /// Fake sources: the answers are set per test.

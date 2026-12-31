@@ -509,43 +509,60 @@ func (r *PostgresPortRepository) DeletePort(ctx context.Context, portID, project
 	return ErrPortNotFound
 }
 
+// BindPort binds the port to a workload whose port was not read yet (see rules_in_force.go). Binding a port again to the
+// workload it already has changes nothing.
 func (r *PostgresPortRepository) BindPort(ctx context.Context, portID, projectID, workloadID string) (Port, error) {
-	tag, err := r.pool.Exec(ctx, `
-		UPDATE neutron_ports SET workload_id = $3
-		WHERE port_id = $1 AND project_id = $2 AND deleted_at IS NULL AND (workload_id IS NULL OR workload_id = $3)`,
-		portID, projectID, workloadID)
+	parsed, err := uuid.Parse(workloadID)
 	if err != nil {
-		if isUniqueViolation(err) {
-			return Port{}, ErrWorkloadAlreadyHasPort
+		return Port{}, ErrWorkloadNotOwned
+	}
+	workloadID = parsed.String()
+	err = inTx(ctx, r.pool, func(q createkey.Querier) error {
+		bound, err := lockPort(ctx, q, portID, projectID)
+		if err != nil {
+			return err
 		}
-		return Port{}, err
-	}
-	if tag.RowsAffected() == 1 {
-		return r.GetPort(ctx, portID, projectID)
-	}
-	existing, err := r.GetPort(ctx, portID, projectID)
-	if errors.Is(err, ErrPortNotFound) {
-		return Port{}, ErrPortNotFound
-	}
+		if bound != nil {
+			if *bound == workloadID {
+				return nil
+			}
+			return ErrPortAlreadyBound
+		}
+		// The port's groups are held: a rule changes before this bind, or after it and then sees the workload.
+		if _, err := q.Exec(ctx, `
+			SELECT 1 FROM neutron_security_groups g
+			WHERE g.security_group_id IN (SELECT security_group_id FROM neutron_port_security_groups WHERE port_id = $1)
+			ORDER BY g.security_group_id FOR SHARE`, portID); err != nil {
+			return err
+		}
+		if err := lockWorkloadBeforeDeploy(ctx, q, workloadID); err != nil {
+			return err
+		}
+		_, err = q.Exec(ctx, `UPDATE neutron_ports SET workload_id = $2 WHERE port_id = $1`, portID, workloadID)
+		if err != nil && isUniqueViolation(err) {
+			return ErrWorkloadAlreadyHasPort
+		}
+		return err
+	})
 	if err != nil {
 		return Port{}, err
 	}
-	if existing.WorkloadID != nil {
-		return Port{}, ErrPortAlreadyBound
-	}
-	return Port{}, ErrPortNotFound
+	return r.GetPort(ctx, portID, projectID)
 }
 
 func (r *PostgresPortRepository) UnbindPort(ctx context.Context, portID, projectID string) (Port, error) {
-	tag, err := r.pool.Exec(ctx, `
-		UPDATE neutron_ports SET workload_id = NULL
-		WHERE port_id = $1 AND project_id = $2 AND deleted_at IS NULL`,
-		portID, projectID)
+	err := inTx(ctx, r.pool, func(q createkey.Querier) error {
+		if _, err := lockPort(ctx, q, portID, projectID); err != nil {
+			return err
+		}
+		if err := refusePortInForce(ctx, q, portID); err != nil {
+			return err
+		}
+		_, err := q.Exec(ctx, `UPDATE neutron_ports SET workload_id = NULL WHERE port_id = $1`, portID)
+		return err
+	})
 	if err != nil {
 		return Port{}, err
-	}
-	if tag.RowsAffected() == 0 {
-		return Port{}, ErrPortNotFound
 	}
 	return r.GetPort(ctx, portID, projectID)
 }
@@ -710,6 +727,9 @@ func insertRule(ctx context.Context, q createkey.Querier, rule SecurityGroupRule
 	if err := reserveNetworkObject(ctx, q, rule.ProjectID); err != nil {
 		return err
 	}
+	if err := lockGroupForRuleChange(ctx, q, rule.SecurityGroupID, rule.ProjectID); err != nil {
+		return err
+	}
 	_, err := q.Exec(ctx, `
 		INSERT INTO neutron_security_group_rules (rule_id, security_group_id, project_id, direction, protocol, port_range_min, port_range_max, remote_ip_prefix)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
@@ -759,14 +779,28 @@ func (r *PostgresSecurityGroupRepository) ListRules(ctx context.Context, groupID
 }
 
 func (r *PostgresSecurityGroupRepository) DeleteRule(ctx context.Context, ruleID, projectID string) error {
-	tag, err := r.pool.Exec(ctx, `DELETE FROM neutron_security_group_rules WHERE rule_id = $1 AND project_id = $2`, ruleID, projectID)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrRuleNotFound
-	}
-	return nil
+	return inTx(ctx, r.pool, func(q createkey.Querier) error {
+		var groupID string
+		err := q.QueryRow(ctx, `SELECT security_group_id FROM neutron_security_group_rules WHERE rule_id = $1 AND project_id = $2`, ruleID, projectID).Scan(&groupID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrRuleNotFound
+		}
+		if err != nil {
+			return err
+		}
+		// The rules of a deleted group are in no use: they may go.
+		if err := lockGroupForRuleChange(ctx, q, groupID, projectID); err != nil && !errors.Is(err, ErrSecurityGroupNotFound) {
+			return err
+		}
+		tag, err := q.Exec(ctx, `DELETE FROM neutron_security_group_rules WHERE rule_id = $1 AND project_id = $2`, ruleID, projectID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrRuleNotFound
+		}
+		return nil
+	})
 }
 
 // ReplacePortGroups atomically replaces portID's full attached-group set.
@@ -815,6 +849,20 @@ func (r *PostgresSecurityGroupRepository) ReplacePortGroups(ctx context.Context,
 		if found != len(ids) {
 			return ErrSecurityGroupNotFound
 		}
+	}
+	// A set that is already the port's own changes nothing; another one is refused while the port's workload runs.
+	var current []string
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(array_agg(security_group_id::text), '{}') FROM neutron_port_security_groups WHERE port_id = $1`, portID).Scan(&current); err != nil {
+		return err
+	}
+	if current, err = uniqueSortedIDs(current); err != nil {
+		return err
+	}
+	if slices.Equal(current, ids) {
+		return tx.Commit(ctx)
+	}
+	if err := refusePortInForce(ctx, tx, portID); err != nil {
+		return err
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM neutron_port_security_groups WHERE port_id = $1`, portID); err != nil {
 		return err

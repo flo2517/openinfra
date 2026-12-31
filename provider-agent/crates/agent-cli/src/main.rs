@@ -2196,33 +2196,6 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
                     identity_manager.clone(),
                     account,
                 ));
-                // design §4.4 / ADR-044 required test 7: the restart rescan
-                // resumes confirmations not yet recorded on chain -- an
-                // Agent killed between local RUNNING and the extrinsic
-                // confirms exactly once after restart (the chain, not a
-                // local flag, is the source of truth). A not-yet-synced
-                // light client refuses with NotSynced until it can answer:
-                // retry on a bounded cadence, never give up silently.
-                let rescan_submitter = Arc::clone(&submitter);
-                let rescan_state = Arc::clone(&local_state);
-                tokio::spawn(async move {
-                    loop {
-                        match rescan_submitter.rescan(&rescan_state).await {
-                            Ok(enqueued) => {
-                                info!(
-                                    enqueued,
-                                    "restart rescan complete: unconfirmed on-chain \
-                                     deployments resumed"
-                                );
-                                break;
-                            }
-                            Err(error) => {
-                                warn!(%error, "restart rescan failed; retrying in 30s");
-                                tokio::time::sleep(Duration::from_secs(30)).await;
-                            }
-                        }
-                    }
-                });
                 Some(submitter)
             }
             _ => None,
@@ -2695,6 +2668,35 @@ async fn handle_start(dev: bool, lease_records_flag: bool) -> Result<()> {
         }
         Arc::new(executor)
     };
+    // design §4.4 / ADR-044 required test 7: the restart rescan resumes the
+    // confirmations not yet recorded on chain -- an Agent killed between local
+    // RUNNING and the extrinsic confirms exactly once after restart (the chain,
+    // not a local flag, is the source of truth). It starts only here, once the
+    // executor has compared every record with its container: before that, a record
+    // may name a workload that never ran. A not-yet-synced light client refuses
+    // with NotSynced until it can answer: retry on a bounded cadence, never give
+    // up silently.
+    if let Some(submitter) = confirmation_submitter.as_ref() {
+        let rescan_submitter = Arc::clone(submitter);
+        let rescan_state = Arc::clone(&local_state);
+        tokio::spawn(async move {
+            loop {
+                match rescan_submitter.rescan(&rescan_state).await {
+                    Ok(enqueued) => {
+                        info!(
+                            enqueued,
+                            "restart rescan complete: unconfirmed on-chain deployments resumed"
+                        );
+                        break;
+                    }
+                    Err(error) => {
+                        warn!(%error, "restart rescan failed; retrying in 30s");
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
+                }
+            }
+        });
+    }
     // IL63: with the layers on and Docker's root not read at start (Docker not ready yet), the root
     // is read again every 10 seconds until it answers. Until then every layer deploy is refused.
     if image_layers.is_some() && !docker_executor.publish_docker_root().await {
@@ -4251,7 +4253,8 @@ async fn join_with_state(
     // predates ADR-050 ignores the two extra fields (dual-accept).
     let composite_identity = identity.composite_identity()?;
     let inventory = storage::host_inventory(&InventoryManager::new(), &config)?;
-    let retained_gb = retained_gb_at_join(open_state, &bond_access);
+    let retained_gb =
+        retained_gb_at_join(open_state, &bond_access, config.executor.max_volume_disk_mb);
 
     // ADR-027 §2/§6 migration: TLS_CERT_FILE configured means this Agent
     // is deliberately still on the pre-ADR-027 static-cert deployment
@@ -4987,13 +4990,14 @@ fn offer_reader(
     // Everything but the VM backend's state and the retained volumes is fixed for the Agent's life.
     let base = inventory_offer(config, inventory, 0);
     let vm_capable = inventory.virtualization_capable && config.executor.vm_enabled;
+    let volume_limit_mb = config.executor.max_volume_disk_mb;
     move || {
         let mut offer = base.clone();
         offer.virtualization_capable =
             vm_capable && VM_BACKEND_UP.load(std::sync::atomic::Ordering::SeqCst);
         // ADR-075 Amendment 1: read at each pass, so a volume kept after its lease leaves the offer
         // and returns to it once it is wiped.
-        let retained_gb = retained_storage_gb(&state);
+        let retained_gb = retained_storage_gb(&state, volume_limit_mb);
         offer.storage_gb = offer.storage_gb.saturating_sub(retained_gb as u64);
         offer
     }
@@ -5507,7 +5511,7 @@ async fn report_heartbeat_with_state(
         capabilities: Some(resource_capability(
             config,
             &inventory,
-            retained_storage_gb(state),
+            retained_storage_gb(state, config.executor.max_volume_disk_mb),
         )),
         workload_bandwidth,
         workload_status,
@@ -5712,6 +5716,13 @@ async fn attempt_renewal(
         .as_ref()
         .map(|timestamp| timestamp.seconds)
         .ok_or_else(|| anyhow::anyhow!("renewed certificate response has no expiry"))?;
+    // As at the join: a certificate this Agent could not use never replaces the one that works.
+    pki::check_leaf_identity(
+        &response.certificate_pem,
+        &new_keypair.public_key_raw,
+        &provider_id,
+    )
+    .context("the renewed certificate is not this Agent's: nothing was stored")?;
     state.store_leaf_certificate_of(
         config.control_plane.sole_portal(),
         &LeafCertificate {
@@ -5861,14 +5872,23 @@ fn map_workload_phase(
 
 /// ADR-075 Amendment 1: the disk the kept database volumes hold, in whole GB (rounded up). A kept volume
 /// counts against the capacity until it is wiped, so the storage offered and reported free leaves it out.
+/// The named volumes kept after their leases are over leave it out the same way (ADR-034 Amendment 1).
 /// When it can't be read, all the storage counts as held: nothing new is sold, and the heartbeat goes on,
 /// since the workloads that run still need it.
-fn retained_storage_gb(state: &LocalState) -> i64 {
+fn retained_storage_gb(state: &LocalState, volume_limit_mb: i64) -> i64 {
     const GIB: i64 = 1024 * 1024 * 1024;
-    match state.retained_volume_bytes() {
+    // A named volume made before sizes were recorded counts for the limit each volume has now, as it does
+    // when the Agent decides whether it has room for one more.
+    let volume_limit = volume_limit_mb.saturating_mul(1024 * 1024);
+    let bytes = state.retained_volume_bytes().and_then(|db| {
+        state
+            .kept_named_volume_bytes(volume_limit)
+            .map(|named| db.saturating_add(named))
+    });
+    match bytes {
         Ok(bytes) => bytes.saturating_add(GIB - 1) / GIB,
         Err(error) => {
-            warn!(%error, "the kept database volumes can't be read: no storage is offered or reported free");
+            warn!(%error, "the kept volumes can't be read: no storage is offered or reported free");
             i64::MAX
         }
     }
@@ -5877,10 +5897,14 @@ fn retained_storage_gb(state: &LocalState) -> i64 {
 /// The same for a join, on the handle this process already has: a second one is refused, and it would fail
 /// the join. When a running Agent holds the state, the kept volumes are not read here: its own heartbeat and
 /// offer loop take them off at their next turn.
-fn retained_gb_at_join(open_state: Option<&LocalState>, bond_access: &BondStateAccess) -> i64 {
+fn retained_gb_at_join(
+    open_state: Option<&LocalState>,
+    bond_access: &BondStateAccess,
+    volume_limit_mb: i64,
+) -> i64 {
     match (open_state, bond_access) {
-        (Some(state), _) => retained_storage_gb(state),
-        (None, BondStateAccess::Writer(state)) => retained_storage_gb(state),
+        (Some(state), _) => retained_storage_gb(state, volume_limit_mb),
+        (None, BondStateAccess::Writer(state)) => retained_storage_gb(state, volume_limit_mb),
         (None, _) => 0,
     }
 }
@@ -7492,8 +7516,9 @@ mod tests {
     }
 
     #[test]
-    fn only_kept_database_volumes_count_and_they_round_up_to_whole_gb() {
+    fn only_kept_volumes_count_and_they_round_up_to_whole_gb() {
         const GIB: i64 = 1024 * 1024 * 1024;
+        const LIMIT_MB: i64 = 3 * 1024;
         let dir = tempfile::tempdir().expect("dir");
         let state = LocalState::open(dir.path().join("state")).expect("state");
         let entry = |name: &str, retained_until: Option<i64>, volume_bytes: i64| {
@@ -7506,7 +7531,7 @@ mod tests {
                 chain_until: None,
             }
         };
-        assert_eq!(retained_storage_gb(&state), 0);
+        assert_eq!(retained_storage_gb(&state, LIMIT_MB), 0);
         state
             .begin_volume_retention("db-kept", &entry("v-kept", Some(1_000), GIB + 1))
             .expect("kept");
@@ -7514,18 +7539,37 @@ mod tests {
             .begin_volume_retention("db-pending", &entry("v-pending", None, 5 * GIB))
             .expect("pending");
         assert_eq!(
-            retained_storage_gb(&state),
+            retained_storage_gb(&state, LIMIT_MB),
             2,
             "a pending volume is a live placement, already in the lease's commitment; a kept one rounds up"
         );
+        // A customer's named volume, kept after its lease and made before sizes were recorded, counts for the
+        // limit of one volume: the rest of the disk stays on offer.
+        let name = "openinfra-volume-old";
+        state.note_volume_lease(name, "7").expect("lease");
+        assert_eq!(retained_storage_gb(&state, LIMIT_MB), 2, "still leased");
+        let seen = state.volume_lifetime(name).expect("read");
+        let mut idle = seen.clone();
+        idle.idle = Some(agent_core::local_state::VolumeDeadline {
+            chain_until: 100,
+            wall_until: 100,
+        });
+        assert!(state
+            .replace_volume_lifetime(name, &seen, &idle)
+            .expect("idle"));
+        assert_eq!(retained_storage_gb(&state, LIMIT_MB), 5);
+        state.forget_volume(name).expect("deleted");
         // The join reads them on the handle it already holds, and goes on when a running Agent has it.
         assert_eq!(
-            retained_gb_at_join(Some(&state), &BondStateAccess::HeldByAgent),
+            retained_gb_at_join(Some(&state), &BondStateAccess::HeldByAgent, LIMIT_MB),
             2
         );
         let access = BondStateAccess::Writer(Box::new(state));
-        assert_eq!(retained_gb_at_join(None, &access), 2);
-        assert_eq!(retained_gb_at_join(None, &BondStateAccess::HeldByAgent), 0);
+        assert_eq!(retained_gb_at_join(None, &access, LIMIT_MB), 2);
+        assert_eq!(
+            retained_gb_at_join(None, &BondStateAccess::HeldByAgent, LIMIT_MB),
+            0
+        );
     }
 
     #[test]
@@ -7533,7 +7577,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let state = LocalState::open(dir.path().join("state")).expect("state");
         state.drop_tree_for_tests("database-volume-retention-v1");
-        let retained = retained_storage_gb(&state);
+        let retained = retained_storage_gb(&state, 10 * 1024);
         assert_eq!(retained, i64::MAX);
         let mut config = AgentConfig::default();
         config.executor.state_path = dir.path().join("state");

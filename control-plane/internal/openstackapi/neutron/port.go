@@ -143,10 +143,16 @@ func (s *Server) createPort(w http.ResponseWriter, r *http.Request) {
 			NetworkID      string    `json:"network_id"`
 			SubnetID       string    `json:"subnet_id"`
 			SecurityGroups *[]string `json:"security_groups"`
+			DeviceID       string    `json:"device_id"`
 		} `json:"port"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, maxNetworkingRequestBodyBytes)).Decode(&body); err != nil {
 		osauth.WriteError(w, http.StatusBadRequest, "Bad Request", "invalid request body")
+		return
+	}
+	// Left out, the workload would run with no rules while its owner believes the port is bound.
+	if body.Port.DeviceID != "" {
+		osauth.WriteError(w, http.StatusBadRequest, "Bad Request", "port.device_id is not taken at creation: bind the port with PUT /v2.0/ports/{port_id}")
 		return
 	}
 	// The groups named at create are attached in the same transaction as the port (see attachGroupsIn). A nil
@@ -334,6 +340,15 @@ func (s *Server) updatePort(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, ErrWorkloadAlreadyHasPort):
 			osauth.WriteError(w, http.StatusConflict, "Conflict", ErrWorkloadAlreadyHasPort.Error())
 			return
+		case errors.Is(err, ErrWorkloadNotOwned):
+			osauth.WriteError(w, http.StatusBadRequest, "Bad Request", ErrWorkloadNotOwned.Error())
+			return
+		case errors.Is(err, ErrWorkloadAlreadyDeployed):
+			osauth.WriteError(w, http.StatusConflict, "Conflict", ErrWorkloadAlreadyDeployed.Error())
+			return
+		case errors.Is(err, ErrRulesInForce):
+			osauth.WriteError(w, http.StatusConflict, "Conflict", ErrRulesInForce.Error())
+			return
 		case err != nil:
 			slog.Error("neutron: port bind/unbind failed", "error", err)
 			osauth.WriteError(w, http.StatusServiceUnavailable, "Service Unavailable", "port update unavailable")
@@ -362,6 +377,10 @@ func (s *Server) updatePort(w http.ResponseWriter, r *http.Request) {
 		if err := s.securityGroups.ReplacePortGroups(ctx, port.PortID, identity, *body.Port.SecurityGroups); err != nil {
 			if errors.Is(err, ErrSecurityGroupNotFound) {
 				osauth.WriteError(w, http.StatusBadRequest, "Bad Request", "port.security_groups references a security group not owned by this project")
+				return
+			}
+			if errors.Is(err, ErrRulesInForce) {
+				osauth.WriteError(w, http.StatusConflict, "Conflict", ErrRulesInForce.Error())
 				return
 			}
 			slog.Error("neutron: port security-group update failed", "error", err)

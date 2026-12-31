@@ -759,6 +759,37 @@ mod tests {
     const LEASE: u64 = 4;
 
     #[test]
+    fn a_refused_start_runs_no_pass_and_sends_nothing() {
+        let spool = MemSpool::default();
+        let runner = Fake::ok();
+        let key = key();
+        let m = Arc::new(Mailbox::default());
+        let off = Driver::start(
+            false,
+            dispatch_for(named(&[("m", &m)])),
+            &spool,
+            &runner,
+            &key,
+            settings(Duration::ZERO),
+            1024,
+        );
+        assert!(matches!(off, Err(StartError::Disabled)));
+        let none = Driver::start(
+            true,
+            None,
+            &spool,
+            &runner,
+            &key,
+            settings(Duration::ZERO),
+            1024,
+        );
+        assert!(matches!(none, Err(StartError::NoDispatch)));
+        assert_eq!(runner.runs.load(Ordering::SeqCst), 0, "no pass ran");
+        assert!(m.attempts().is_empty(), "nothing was sent");
+        assert!(spool.sent().unwrap().is_empty());
+    }
+
+    #[test]
     fn the_loop_refuses_to_start_when_it_is_off_or_has_no_dispatch() {
         let spool = MemSpool::default();
         let runner = Fake::ok();

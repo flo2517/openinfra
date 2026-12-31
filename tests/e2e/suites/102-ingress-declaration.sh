@@ -265,6 +265,7 @@ openssl genpkey -algorithm ed25519 -out "$gw_dir/transport.pem" 2>/dev/null
 gw_account="$(openssl pkey -in "$gw_dir/gw-key.pem" -pubout -outform DER | tail -c 32 | od -An -tx1 -v | tr -d ' \n')"
 openssl pkey -in "$gw_dir/transport.pem" -pubout -outform DER | tail -c 32 >"$gw_dir/transport-public.bin"
 openssl pkey -in "$gw_dir/transport.pem" -outform DER | tail -c 32 | od -An -tx1 -v | tr -d ' \n' >"$gw_dir/transport.seed"
+chmod 600 "$gw_dir/transport.seed"
 SUBSTRATE_RPC_URL="$chain_rpc" "$repo_root/deployments/scripts/fund-dev-providers.sh" "$gw_account:suite102-gateway" >/dev/null 2>&1 \
   || fail "could not fund the gateway"
 "$stack_dir/gwtool" register "$chain_rpc" "$gw_dir/gw-key.pem" "$gw_dir/transport-public.bin" "127.0.0.1:28190" \

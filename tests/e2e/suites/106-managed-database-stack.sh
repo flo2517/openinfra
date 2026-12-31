@@ -219,7 +219,11 @@ log "1. the order prints the provider notice before anything is paid"
 notice_line="$(grep -n "a provider takes a managed database only when its database switch is on" "$work/order.txt" | head -1 | cut -d: -f1 || true)"
 [[ -n "$notice_line" ]] || fail "the notice was not printed by the order"
 db_lease="$(grep -oE 'lease[ =:]+[0-9]+' "$work/order.txt" | grep -oE '[0-9]+' | head -1 || true)"
-[[ -n "$db_lease" ]] || fail "the order does not name its lease (see $work/order.txt)"
+if [[ -z "$db_lease" ]]; then
+  echo "[106] the order's output:" >&2
+  grep -viE 'secret|password|seed|private|token|suri' "$work/order.txt" | tail -n 40 >&2 || true
+  fail "the order does not name its lease (its output is above)"
+fi
 lease_line="$(grep -nE 'lease[ =:]+[0-9]+' "$work/order.txt" | head -1 | cut -d: -f1 || true)"
 (( notice_line < lease_line )) || fail "the notice is not printed before the lease is named"
 

@@ -393,3 +393,22 @@ func TestAReadWhoseSlotCameLateKeepsItsFullLimit(t *testing.T) {
 		}
 	}
 }
+
+// TestARotationWithoutItsKeyNeverRestoresTheReplacedKey: a read that shows a rotation and no key is wrong.
+func TestARotationWithoutItsKeyNeverRestoresTheReplacedKey(t *testing.T) {
+	ctx, open := newScratch(t)
+	pool := open()
+	account := insertProvider(t, ctx, pool)
+	store := keyinforce.New(pool)
+	reader := &fakeReader{reads: []keyinforce.Read{{Account: account, Rotations: 1, Block: 100}}}
+	if err := keyinforce.NewSyncer(store, reader, quietLogger(), time.Minute).SyncOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Current(ctx, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Unknown || got.Rotations != 0 {
+		t.Fatalf("a rotation without its key was stored: %+v", got)
+	}
+}

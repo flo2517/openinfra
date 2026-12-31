@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -43,18 +44,16 @@ func mustParseCIDR(s string) *net.IPNet {
 	return network
 }
 
-// minSubnetPrefixLength/maxSubnetPrefixLength bound every subnet's size:
-// no more than a /16 (65536 addresses -- IPAM allocation, port.go's
-// CreatePort, scans this range for the lowest free address, so an
-// unbounded subnet would make that scan unbounded too) and no smaller
-// than a /29 (at least a handful of usable host addresses once the
-// network/broadcast/optional-gateway addresses are excluded -- ADR-035
-// itself does not set either bound; this is the smallest reasonable
-// choice consistent with keeping IPAM allocation a bounded operation,
-// flagged in the implementing PR's own description as a judgment call the
-// ADR did not make).
+// minSubnetPrefixLength/maxSubnetPrefixLength bound every subnet's size.
+// Subnet ranges are unique over all projects (ADR-035 §2), so a subnet takes
+// its addresses from everyone: at most a /22 (1,022 usable addresses), which
+// with the project's cap on networking objects leaves one project a few
+// percent of the private ranges. It also bounds CreatePort's scan for a free
+// address. At least a /29, for a handful of usable addresses once the
+// network, broadcast and optional gateway addresses are left out. ADR-035
+// sets neither bound.
 const (
-	minSubnetPrefixLength = 16
+	minSubnetPrefixLength = 22
 	maxSubnetPrefixLength = 29
 )
 
@@ -364,7 +363,7 @@ func validateSubnetCIDR(cidr string, gatewayIP *string) (normalizedCIDR string, 
 	}
 	prefixLength, _ := network.Mask.Size()
 	if prefixLength < minSubnetPrefixLength || prefixLength > maxSubnetPrefixLength {
-		return "", nil, ErrInvalidCIDR
+		return "", nil, fmt.Errorf("subnet.cidr must be between a /%d and a /%d", minSubnetPrefixLength, maxSubnetPrefixLength)
 	}
 	if network.Contains(legacyOverlayRange.IP) || legacyOverlayRange.Contains(network.IP) {
 		return "", nil, ErrSubnetOverlapsReservedRange
