@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sync"
 )
 
 // LeaseFacts is what the chain says about one lease at a finalized block.
@@ -50,15 +51,39 @@ type IngressCaller struct {
 	store      *RevisionStore
 	// present reads the key that signs for an account at the head pinned to ctx, the lease's head.
 	present OwnPresentKey
-	// served is the consumer of the group this gateway serves (GC16). Zero means not set,
-	// and then every declaration is refused.
-	served [32]byte
+	// served is the set of consumers whose groups this gateway serves. An empty set
+	// refuses every declaration; the zero account is never in it.
+	servedMu sync.RWMutex
+	served   map[[32]byte]bool
 }
 
-// SetServedConsumer names the consumer of the replica group this gateway serves. Only
+// SetServedConsumer names the one consumer of the replica group this gateway serves. Only
 // the leases of that consumer can be declared, so the join and the revision store are
-// filled by the group's own tenant and by no one else (GC16).
-func (c *IngressCaller) SetServedConsumer(consumer [32]byte) { c.served = consumer }
+// filled by the group's own tenant and by no one else.
+func (c *IngressCaller) SetServedConsumer(consumer [32]byte) {
+	c.SetServedConsumers([][32]byte{consumer})
+}
+
+// SetServedConsumers replaces the set of consumers this gateway serves. A zero account is
+// ignored. A lease of any other consumer is refused, before anything is stored.
+func (c *IngressCaller) SetServedConsumers(consumers [][32]byte) {
+	set := map[[32]byte]bool{}
+	for _, consumer := range consumers {
+		if consumer != ([32]byte{}) {
+			set[consumer] = true
+		}
+	}
+	c.servedMu.Lock()
+	c.served = set
+	c.servedMu.Unlock()
+}
+
+// serves reports whether the consumer is in the served set.
+func (c *IngressCaller) serves(consumer [32]byte) bool {
+	c.servedMu.RLock()
+	defer c.servedMu.RUnlock()
+	return consumer != ([32]byte{}) && c.served[consumer]
+}
 
 // NewIngressCaller returns a caller for one gateway account on one chain, named
 // by its genesis hash. present reads the key in force of the lease's consumer.
@@ -140,7 +165,7 @@ func (c *IngressCaller) Decide(ctx context.Context, d IngressDeclaration, head u
 	}
 	// GC16: a lease of another consumer is refused before anything is stored, so no other
 	// account can fill the join or the revision store.
-	if c.served == ([32]byte{}) || facts.Consumer != c.served {
+	if !c.serves(facts.Consumer) {
 		return refused("the lease is not in the group this gateway serves", ErrIngressRefused)
 	}
 	if err := c.store.Accept(d.Lease, floorID(c.gateway, facts.Consumer, present), d.Revision, digest); err != nil {
