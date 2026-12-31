@@ -14,21 +14,23 @@ import (
 	"github.com/openinfra/network/internal/projects"
 )
 
+// defaultNetworkObjectCap is the cap of a project with no quota row, and the default of the column (migration 000051).
+const defaultNetworkObjectCap = 500
+
 // quotaNetworkObjects is the dimension name a refusal reports: networks, subnets, ports, security groups and rules
 // together, counted per project.
 const quotaNetworkObjects = "network_objects"
 
 // reserveNetworkObject refuses one more networking object of the project when the project is at its cap. The count
 // runs under the project's quota row lock (FOR UPDATE), so every create that takes the lock sees the others'
-// objects; the caller's transaction makes a refusal leave nothing behind. A project with no quota row is unbounded,
-// as it is for storage.
+// objects; the caller's transaction makes a refusal leave nothing behind. A project with no quota row gets the
+// default cap: a missing row does not lift it. The lock is taken on the row when there is one.
 func reserveNetworkObject(ctx context.Context, q createkey.Querier, projectID string) error {
 	var limit int64
 	err := q.QueryRow(ctx, `SELECT max_network_objects FROM project_quotas WHERE project_id = $1 FOR UPDATE`, projectID).Scan(&limit)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
+		limit = defaultNetworkObjectCap
+	} else if err != nil {
 		return err
 	}
 	var used int64

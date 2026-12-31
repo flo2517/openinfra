@@ -94,14 +94,17 @@ func TestAKeyedCreateRefusedAtTheCapStoresNoKey(t *testing.T) {
 	}
 }
 
-// A project with no quota row has no cap, as it has no storage cap.
-func TestAProjectWithNoQuotaRowIsNotCapped(t *testing.T) {
+// A project with no quota row gets the default cap: its 501st object is refused.
+func TestAProjectWithNoQuotaRowGetsTheDefaultCap(t *testing.T) {
 	ctx, server := newTestServer(t, &fakeZoneLister{})
 	projectID := createTestProject(t, ctx, server.pool)
 	token := mintProjectScopedToken(t, ctx, server.pool, server.users, projectID)
-	for i := 0; i < 7; i++ {
-		if status, body := doJSON(t, server.handler, "POST", "/v2.0/security-groups", token, map[string]any{"security_group": map[string]any{"name": uuid.NewString()}}); status != http.StatusCreated {
-			t.Fatalf("create %d without a quota row: got %d: %v", i, status, body)
-		}
+	if _, err := server.pool.Exec(ctx, `INSERT INTO neutron_security_groups (security_group_id, project_id, name, description)
+		SELECT gen_random_uuid(), $1, 'bulk-' || g, '' FROM generate_series(1, $2) AS g`, projectID, 500); err != nil {
+		t.Fatal(err)
+	}
+	status, body := doJSON(t, server.handler, "POST", "/v2.0/security-groups", token, map[string]any{"security_group": map[string]any{"name": "over"}})
+	if status != http.StatusForbidden {
+		t.Fatalf("with no quota row, the default cap must refuse: got %d: %v", status, body)
 	}
 }
