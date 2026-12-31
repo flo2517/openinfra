@@ -397,9 +397,9 @@ Tests.
 - Agent, stored state: no mark without the note, nor with the note of another lease or workload; the note survives a restart between the end and the stop.
 - Reader: active and expired leases past their end, and a lease completed after it, read `not known`; a lease completed before its end is refused; a lease still running reads as before. A log cut before its signed STOPPED entry reads `not known` too.
 
-## Amendment 3 — the end of a term is compared with the chain's time while the chain moves (Proposed, draft, not decided)
+## Amendment 3 — the end of a term is compared with the chain's time while the chain moves (Accepted)
 
-Status: Proposed. This is a draft for the coordinator and the security review; nothing here is decided or implemented. It changes the clock rule of §3, and the sentence on the clock under "What stays" in Amendment 2, only while the finalized head moves. Nothing else in Amendment 2 changes.
+Status: Accepted, decided by the coordinator under the repository owner's delegation for technical decisions, 2026-12-31. Nothing is implemented by this amendment; its code is a separate change. It changes the clock rule of §3, and the sentence on the clock under "What stays" in Amendment 2, only while the finalized head moves. Nothing else in Amendment 2 changes.
 
 Context. The stop at the end of a lease follows the Agent's clock, with 2 minutes of tolerance (§3, and "What stays" in Amendment 2). A clock ahead by more than the tolerance stops the workload before its term is over on the chain's time. A clock behind stops it late. The chain's clock is the one the tenant pays by. A named volume or a database is kept for 7 days on the chain's clock after its lease ends. A VM's disk and a container's own layer are removed with the stop, so an early stop by the host's clock removes data while the tenant's term still runs.
 
