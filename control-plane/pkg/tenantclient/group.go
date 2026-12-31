@@ -71,6 +71,8 @@ type GroupSubmitOptions struct {
 	NoDeliver bool
 	// HTTPClient is the mailbox PUT transport (the default client when nil).
 	HTTPClient *http.Client
+	// LocatorClients gives a locator its own client (an https mailbox verified against its certificate).
+	LocatorClients map[string]*http.Client
 }
 
 // GroupReplica is one replica's outcome.
@@ -313,7 +315,7 @@ func SubmitGroup(ctx context.Context, c *Client, opts GroupSubmitOptions) (Group
 	var failures []error
 	for i := range leases {
 		replica, err := c.deliverGroupReplica(ctx, leases[i], specs[i], hashes[i], genesis,
-			opts.Params.DeliveryLocators, opts.NoDeliver, httpClient)
+			opts.Params.DeliveryLocators, opts.NoDeliver, httpClient, opts.LocatorClients)
 		if err != nil {
 			failures = append(failures, fmt.Errorf("replica %d (lease %d): %w", i, leases[i], err))
 			result.Replicas[i] = GroupReplica{LeaseID: leases[i]}
@@ -433,6 +435,7 @@ func (c *Client) deliverGroupReplica(
 	locators []string,
 	noDeliver bool,
 	httpClient *http.Client,
+	locatorClients map[string]*http.Client,
 ) (GroupReplica, error) {
 	replica := GroupReplica{SpecBytes: specBytes, SpecHash: specHash, LeaseID: leaseID}
 	lease, found, err := c.Lease(ctx, leaseID)
@@ -478,7 +481,11 @@ func (c *Client) deliverGroupReplica(
 	}
 	for _, locator := range locators {
 		outcome := LocatorResult{Locator: locator}
-		outcome.StatusCode, outcome.Err = PutEnvelope(ctx, httpClient, locator, leaseID, envelope, replica.Signature)
+		client := httpClient
+		if own := locatorClients[locator]; own != nil {
+			client = own
+		}
+		outcome.StatusCode, outcome.Err = PutEnvelope(ctx, client, locator, leaseID, envelope, replica.Signature)
 		replica.Locators = append(replica.Locators, outcome)
 	}
 	return replica, nil

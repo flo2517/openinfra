@@ -434,6 +434,12 @@ func run(args []string) error {
 	if err := checkDeliveryLocators(locators); err != nil {
 		return err
 	}
+	// An https mailbox is verified against its own --mailbox-ca certificate, for the envelope and for the grant,
+	// and a submit without it is refused here, before anything is paid.
+	locatorClients, err := mailboxClients(*mailboxesRaw, *mailboxCA)
+	if err != nil {
+		return fmt.Errorf("%w (refused before paying)", err)
+	}
 
 	var explicitSalt []byte
 	if *saltHex != "" {
@@ -736,14 +742,6 @@ func run(args []string) error {
 			if !won {
 				return errors.New("another submit with these flags saved its record at the same moment: nothing was paid by this run; run again with the same flags and --workload-id " + workload)
 			}
-		}
-	}
-	// An https mailbox is verified against its own --mailbox-ca certificate, for the envelope and for the grant.
-	var locatorClients map[string]*http.Client
-	if *mailboxCA != "" {
-		locatorClients, err = mailboxClients(*mailboxesRaw, *mailboxCA)
-		if err != nil {
-			return err
 		}
 	}
 	// A --logs submit checks the storage nodes before it pays: a grant needs two.
