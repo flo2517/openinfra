@@ -48,6 +48,3 @@ func TestAStopWhoseChainCallFailsForAnotherReasonStillRetries(t *testing.T) {
 		t.Fatalf("action = %q, want retry", store.action)
 	}
 }
-
-// LeaseIsActive: a Created lease is not Active on chain.
-func (createdLease) LeaseIsActive(context.Context, uint64) (bool, error) { return false, nil }
