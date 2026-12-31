@@ -11,6 +11,7 @@ mod security_group;
 mod tenant_network;
 pub mod usage_meter;
 pub mod vm;
+pub mod volume_owner;
 
 use agent_api::proto::{get_workload_status_response::State, DeployRequest};
 use agent_api::{DeployFinish, Executor, UsageSample, WorkloadStatus};
@@ -256,6 +257,13 @@ pub struct ContainerCounters {
 pub type ContainerExits = futures_util::stream::BoxStream<'static, Result<String, ExecutorError>>;
 
 #[async_trait]
+/// The label of the helper that gives a new volume to its image's user, and where it mounts the volume.
+const VOLUME_OWNER_HELPER_LABEL: &str = "openinfra.helper=volume-owner";
+const VOLUME_OWNER_MOUNT: &str = "/mnt";
+const VOLUME_OWNER_PIDS_LIMIT: i64 = 32;
+const VOLUME_OWNER_MEMORY_BYTES: i64 = 64 * 1024 * 1024;
+const VOLUME_OWNER_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub trait ContainerEngine: Send + Sync {
     /// Makes `image` present under its pinned digest before `create`. Called outside
     /// `operation_lock` (see `deploy_pulling_outside_lock`), so a slow pull does not hold up
@@ -519,6 +527,20 @@ pub trait ContainerEngine: Send + Sync {
         Err(ExecutorError::Engine(
             "this engine does not support Cinder volumes".to_string(),
         ))
+    }
+    /// The image's configured `User` (`uid`, `uid:gid` or a name), empty when it runs as root.
+    async fn image_configured_user(&self, _image: &str) -> Result<String, ExecutorError> {
+        Ok(String::new())
+    }
+    /// Gives a volume the Agent has just created to `owner`, through a short helper container
+    /// (see `volume_owner`). The default does nothing.
+    async fn give_volume_to_owner(
+        &self,
+        _name: &str,
+        _owner: volume_owner::VolumeOwner,
+        _helper_image: &str,
+    ) -> Result<(), ExecutorError> {
+        Ok(())
     }
     /// ADR-034 §6: securely deletes the named Docker volume -- overwrites
     /// its backing directory's contents before removing it (see
@@ -2540,6 +2562,154 @@ impl ContainerEngine for BollardEngine {
             tokio::time::timeout(IMAGE_HELD_CHECK_TIMEOUT, self.docker.inspect_image(image)).await,
             Ok(Ok(_))
         )
+    }
+
+    async fn image_configured_user(&self, image: &str) -> Result<String, ExecutorError> {
+        let inspected = self
+            .docker
+            .inspect_image(image)
+            .await
+            .map_err(|error| ExecutorError::Engine(error.to_string()))?;
+        Ok(inspected
+            .config
+            .and_then(|config| config.user)
+            .unwrap_or_default())
+    }
+
+    async fn give_volume_to_owner(
+        &self,
+        name: &str,
+        owner: volume_owner::VolumeOwner,
+        helper_image: &str,
+    ) -> Result<(), ExecutorError> {
+        let engine_error = |error: bollard::errors::Error| ExecutorError::Engine(error.to_string());
+        if !volume_owner::within_bounds(owner) {
+            return Err(ExecutorError::InvalidRequest(
+                "the image's user id is out of bounds".to_string(),
+            ));
+        }
+        // A helper left by a crash is removed first: it is labelled, and only this function makes one.
+        let leftovers = self
+            .docker
+            .list_containers(Some(bollard::container::ListContainersOptions::<String> {
+                all: true,
+                filters: HashMap::from([(
+                    "label".to_string(),
+                    vec![VOLUME_OWNER_HELPER_LABEL.to_string()],
+                )]),
+                ..Default::default()
+            }))
+            .await
+            .map_err(engine_error)?;
+        for leftover in leftovers {
+            if let Some(leftover_id) = leftover.id {
+                let _ = self
+                    .docker
+                    .remove_container(
+                        &leftover_id,
+                        Some(RemoveContainerOptions {
+                            force: true,
+                            ..Default::default()
+                        }),
+                    )
+                    .await;
+            }
+        }
+        let options = CreateContainerOptions {
+            name: format!("openinfra-volume-owner-{}", uuid::Uuid::new_v4()),
+            platform: None,
+        };
+        // The helper runs chown and nothing else: root in the helper only, no network, a read-only root,
+        // every capability but CHOWN, no privilege gain, and a small memory and process cap.
+        let config = Config {
+            image: Some(helper_image.to_string()),
+            entrypoint: Some(vec!["chown".to_string()]),
+            cmd: Some(vec![
+                format!("{}:{}", owner.uid, owner.gid),
+                VOLUME_OWNER_MOUNT.to_string(),
+            ]),
+            user: Some("0".to_string()),
+            labels: Some(HashMap::from([(
+                "openinfra.helper".to_string(),
+                "volume-owner".to_string(),
+            )])),
+            host_config: Some(HostConfig {
+                mounts: Some(vec![bollard::models::Mount {
+                    target: Some(VOLUME_OWNER_MOUNT.to_string()),
+                    source: Some(name.to_string()),
+                    typ: Some(bollard::models::MountTypeEnum::VOLUME),
+                    read_only: Some(false),
+                    volume_options: Some(bollard::models::MountVolumeOptions {
+                        // The volume is empty and must stay so: no copy of the image's folder.
+                        no_copy: Some(true),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }]),
+                network_mode: Some("none".to_string()),
+                readonly_rootfs: Some(true),
+                cap_drop: Some(vec!["ALL".to_string()]),
+                cap_add: Some(vec!["CHOWN".to_string()]),
+                security_opt: Some(vec!["no-new-privileges:true".to_string()]),
+                pids_limit: Some(VOLUME_OWNER_PIDS_LIMIT),
+                memory: Some(VOLUME_OWNER_MEMORY_BYTES),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let id = match self
+            .docker
+            .create_container(Some(options.clone()), config.clone())
+            .await
+        {
+            Ok(created) => created.id,
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => {
+                self.pull_image(helper_image).await?;
+                self.docker
+                    .create_container(Some(options), config)
+                    .await
+                    .map_err(engine_error)?
+                    .id
+            }
+            Err(error) => return Err(engine_error(error)),
+        };
+        let outcome = async {
+            self.docker
+                .start_container::<String>(&id, None)
+                .await
+                .map_err(engine_error)?;
+            let mut waits = self.docker.wait_container::<String>(&id, None);
+            let status = tokio::time::timeout(VOLUME_OWNER_TIMEOUT, waits.next())
+                .await
+                .map_err(|_| {
+                    ExecutorError::Engine("the volume owner helper timed out".to_string())
+                })?;
+            match status {
+                Some(Ok(response)) if response.status_code == 0 => Ok(()),
+                Some(Ok(response)) => Err(ExecutorError::Engine(format!(
+                    "the volume owner helper exited with status {}",
+                    response.status_code
+                ))),
+                Some(Err(error)) => Err(engine_error(error)),
+                None => Err(ExecutorError::Engine(
+                    "the volume owner helper ended without a status".to_string(),
+                )),
+            }
+        }
+        .await;
+        let _ = self
+            .docker
+            .remove_container(
+                &id,
+                Some(RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await;
+        outcome
     }
 
     async fn image_user_uid(&self, image: &str, user: &str) -> Result<Option<u32>, ExecutorError> {
@@ -7482,6 +7652,10 @@ impl DockerExecutor {
                         .note_volume_lease(&mount.volume_name, &record.lease_id)?;
                     let made = async {
                         // Recorded before the volume is made, so the disk it holds once kept is known.
+                        // A volume made here belongs to root until it is given to the image's user.
+                        if !self.engine.volume_exists(&mount.volume_name).await? {
+                            self.state.mark_volume_owner_pending(&mount.volume_name)?;
+                        }
                         if let Some(bytes) = volume_bytes {
                             if !self.engine.volume_exists(&mount.volume_name).await? {
                                 self.state.note_volume_size(&mount.volume_name, bytes)?;
@@ -7493,6 +7667,14 @@ impl DockerExecutor {
                     }
                     .await;
                     if let Err(error) = made {
+                        record.phase = WorkloadPhase::Failed;
+                        self.save_workload(&record)?;
+                        return Err(error.into());
+                    }
+                    if let Err(error) = self
+                        .settle_volume_owner(&request.image, &mount.volume_name)
+                        .await
+                    {
                         record.phase = WorkloadPhase::Failed;
                         self.save_workload(&record)?;
                         return Err(error.into());
@@ -8895,6 +9077,65 @@ impl Executor for DockerExecutor {
                 error.downcast_ref::<ExecutorError>(),
                 Some(ExecutorError::InvalidRequest(_))
             )
+    }
+
+    /// Gives a volume that this deploy created, or that a crash left without an owner, to the image's
+    /// own user before any container receives it. A volume that already existed is never marked, so a
+    /// kept volume or one restored from a snapshot is never changed. A root or unreadable owner leaves
+    /// the volume to root, with a message, and the deploy goes on.
+    async fn settle_volume_owner(&self, image: &str, volume: &str) -> Result<(), ExecutorError> {
+        if !self.state.volume_owner_is_pending(volume)? {
+            return Ok(());
+        }
+        if self.engine.volume_in_use(volume).await? {
+            // A container got the volume first, so its owner is not changed now.
+            self.state.clear_volume_owner_pending(volume)?;
+            return Ok(());
+        }
+        if let Some(owner) = self.image_volume_owner(image).await? {
+            self.engine
+                .give_volume_to_owner(volume, owner, &self.settings.isolation_probe_image)
+                .await?;
+        }
+        self.state.clear_volume_owner_pending(volume)?;
+        Ok(())
+    }
+
+    /// The numeric owner the image's configured user gives a volume. `None` leaves the volume to root.
+    async fn image_volume_owner(
+        &self,
+        image: &str,
+    ) -> Result<Option<volume_owner::VolumeOwner>, ExecutorError> {
+        use volume_owner::{configured_user, ConfiguredUser, VolumeOwner};
+        let spec = self.engine.image_configured_user(image).await?;
+        let owner = match configured_user(&spec) {
+            ConfiguredUser::Unset => return Ok(None),
+            ConfiguredUser::Numeric { uid, gid } => VolumeOwner { uid, gid },
+            ConfiguredUser::Named { user } => {
+                let uid = self.engine.image_user_uid(image, user).await?;
+                let gid = self.engine.image_user_gid(image, user).await?;
+                match (uid, gid) {
+                    (Some(uid), Some(gid)) => VolumeOwner { uid, gid },
+                    _ => {
+                        warn!("the image's user is not in its passwd: its volume stays with root");
+                        return Ok(None);
+                    }
+                }
+            }
+            ConfiguredUser::Unsupported => {
+                warn!("the image's user names a group: its volume stays with root");
+                return Ok(None);
+            }
+        };
+        if !volume_owner::within_bounds(owner) {
+            warn!(
+                uid = owner.uid,
+                gid = owner.gid,
+                "the image's user id is root or out of range: its volume stays with root"
+            );
+            return Ok(None);
+        }
+        Ok(Some(owner))
     }
 
     async fn deploy(&self, request: DeployRequest) -> Result<String> {
@@ -14677,6 +14918,250 @@ mod tests {
         let mut ipv6 = good();
         ipv6.enable_ipv6 = Some(true);
         assert!(check_tenant_network(&ipv6, tenant(1)).is_err());
+    }
+
+    /// Runs a shell script in a container, as `user` or else as the image's own user.
+    async fn run_script(
+        docker: &Docker,
+        container: &str,
+        user: Option<&str>,
+        script: &str,
+    ) -> (Option<i64>, String) {
+        let exec = docker
+            .create_exec(
+                container,
+                bollard::exec::CreateExecOptions {
+                    cmd: Some(vec!["sh".to_string(), "-c".to_string(), script.to_string()]),
+                    user: user.map(str::to_string),
+                    attach_stdout: Some(true),
+                    attach_stderr: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create exec");
+        let mut collected = String::new();
+        if let bollard::exec::StartExecResults::Attached { mut output, .. } =
+            docker.start_exec(&exec.id, None).await.expect("start exec")
+        {
+            while let Some(chunk) = output.next().await {
+                collected.push_str(&chunk.expect("exec output chunk").to_string());
+            }
+        }
+        let code = docker
+            .inspect_exec(&exec.id)
+            .await
+            .expect("inspect exec")
+            .exit_code;
+        (code, collected)
+    }
+
+    /// The owner rows need an image that runs as a named, non-root user, and a Docker that enforces
+    /// the disk quota. CI names both; locally these rows are skipped by their `#[ignore]`.
+    fn owner_test_images() -> (String, String) {
+        (
+            std::env::var("OPENINFRA_TEST_QUOTA_IMAGE").expect("OPENINFRA_TEST_QUOTA_IMAGE"),
+            std::env::var("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE")
+                .expect("OPENINFRA_TEST_ISOLATION_PROBE_IMAGE"),
+        )
+    }
+
+    /// A volume's owner is the image's own user, checked from inside the container as that user.
+    const OWNED_BY_IMAGE_USER: &str = r#"test "$(stat -c %u /data)" = "$(id -u)""#;
+
+    /// ADR-034 §2 (owner change): a non-root image owns the new volume it is given, so its own
+    /// user writes its data, and the quota still stops that user at the volume's limit.
+    #[tokio::test]
+    #[ignore = "real Docker: CI's real-Docker step runs it with its images named"]
+    async fn docker_integration_a_non_root_image_owns_its_new_volume() {
+        let (image, probe_image) = owner_test_images();
+        let directory = tempfile::tempdir().expect("directory");
+        let state = Arc::new(LocalState::open(directory.path()).expect("state"));
+        let settings = ExecutorSettings {
+            max_workloads: 1,
+            max_cpu_cores: 1.0,
+            max_memory_mb: 256,
+            max_container_disk_mb: 16,
+            max_volume_disk_mb: 16,
+            isolation_probe_image: probe_image,
+            ..Default::default()
+        };
+        let executor = DockerExecutor::connect(state, settings)
+            .await
+            .expect("connect Docker");
+        let docker = Docker::connect_with_local_defaults().expect("Docker client");
+        let mut request = volume_request("/data");
+        request.image = image;
+        request.limits = Some(ResourceLimits {
+            cpu_cores: 0.5,
+            memory_mb: 192,
+            egress_mbps: 0,
+            gpu_count: 0,
+        });
+        let container_id = executor.deploy(request.clone()).await.expect("deploy");
+
+        let (code, output) = run_script(&docker, &container_id, None, OWNED_BY_IMAGE_USER).await;
+        assert_eq!(
+            code,
+            Some(0),
+            "the volume is not the image's user's: {output}"
+        );
+        let (code, output) = run_script(
+            &docker,
+            &container_id,
+            None,
+            "dd if=/dev/zero of=/data/blob bs=1M count=1 2>&1",
+        )
+        .await;
+        assert_eq!(
+            code,
+            Some(0),
+            "1 MiB in /data as the image's user: {output}"
+        );
+        let (code, output) = run_script(
+            &docker,
+            &container_id,
+            None,
+            "dd if=/dev/zero of=/data/blob bs=1M count=64 2>&1",
+        )
+        .await;
+        assert_ne!(code, Some(0), "64 MiB in /data was not refused: {output}");
+        assert!(
+            output.contains("No space left on device") || output.contains("Disk quota exceeded"),
+            "64 MiB in /data was refused for another reason: {output}"
+        );
+
+        Executor::stop(&executor, &request.workload_id)
+            .await
+            .expect("stop");
+        Executor::delete_volume(&executor, &request.volumes[0].volume_id)
+            .await
+            .expect("delete volume");
+    }
+
+    /// A volume left by a crash (made, marked pending, never given an owner, no container yet) is given
+    /// to the image's user by the next deploy, before its container starts.
+    #[tokio::test]
+    #[ignore = "real Docker: CI's real-Docker step runs it with its images named"]
+    async fn docker_integration_a_pending_volume_is_given_to_the_image_user_after_a_crash() {
+        let (image, probe_image) = owner_test_images();
+        let directory = tempfile::tempdir().expect("directory");
+        let state = Arc::new(LocalState::open(directory.path()).expect("state"));
+        let settings = ExecutorSettings {
+            max_workloads: 1,
+            max_cpu_cores: 1.0,
+            max_memory_mb: 256,
+            max_container_disk_mb: 16,
+            max_volume_disk_mb: 16,
+            isolation_probe_image: probe_image,
+            ..Default::default()
+        };
+        let executor = DockerExecutor::connect(state.clone(), settings)
+            .await
+            .expect("connect Docker");
+        let docker = Docker::connect_with_local_defaults().expect("Docker client");
+        let mut request = volume_request("/data");
+        request.image = image;
+        request.limits = Some(ResourceLimits {
+            cpu_cores: 0.5,
+            memory_mb: 192,
+            egress_mbps: 0,
+            gpu_count: 0,
+        });
+        let volume = agent_core::local_state::docker_volume_name(&request.volumes[0].volume_id);
+        // The crash: the volume exists and belongs to root, and the mark for its owner was written.
+        docker
+            .create_volume(bollard::volume::CreateVolumeOptions {
+                name: volume.clone(),
+                driver: "local".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("create the volume");
+        state
+            .mark_volume_owner_pending(&volume)
+            .expect("mark the volume");
+
+        let container_id = executor.deploy(request.clone()).await.expect("deploy");
+        let (code, output) = run_script(&docker, &container_id, None, OWNED_BY_IMAGE_USER).await;
+        assert_eq!(
+            code,
+            Some(0),
+            "the pending volume was not given to the image's user: {output}"
+        );
+        assert!(
+            !state
+                .volume_owner_is_pending(&volume)
+                .expect("read the mark"),
+            "the mark is cleared once the owner is set"
+        );
+
+        Executor::stop(&executor, &request.workload_id)
+            .await
+            .expect("stop");
+        Executor::delete_volume(&executor, &request.volumes[0].volume_id)
+            .await
+            .expect("delete volume");
+    }
+
+    /// A volume that already exists and has no mark (kept, or restored) keeps the owner it has.
+    #[tokio::test]
+    #[ignore = "real Docker: CI's real-Docker step runs it with its images named"]
+    async fn docker_integration_a_volume_without_a_pending_mark_keeps_its_owner() {
+        let (image, probe_image) = owner_test_images();
+        let directory = tempfile::tempdir().expect("directory");
+        let state = Arc::new(LocalState::open(directory.path()).expect("state"));
+        let settings = ExecutorSettings {
+            max_workloads: 1,
+            max_cpu_cores: 1.0,
+            max_memory_mb: 256,
+            max_container_disk_mb: 16,
+            max_volume_disk_mb: 16,
+            isolation_probe_image: probe_image,
+            ..Default::default()
+        };
+        let executor = DockerExecutor::connect(state, settings)
+            .await
+            .expect("connect Docker");
+        let docker = Docker::connect_with_local_defaults().expect("Docker client");
+        let mut request = volume_request("/data");
+        request.image = image;
+        request.limits = Some(ResourceLimits {
+            cpu_cores: 0.5,
+            memory_mb: 192,
+            egress_mbps: 0,
+            gpu_count: 0,
+        });
+        let volume = agent_core::local_state::docker_volume_name(&request.volumes[0].volume_id);
+        docker
+            .create_volume(bollard::volume::CreateVolumeOptions {
+                name: volume.clone(),
+                driver: "local".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("create the volume");
+
+        let container_id = executor.deploy(request.clone()).await.expect("deploy");
+        let (code, output) = run_script(
+            &docker,
+            &container_id,
+            None,
+            r#"test "$(stat -c %u /data)" = 0"#,
+        )
+        .await;
+        assert_eq!(
+            code,
+            Some(0),
+            "a volume without a mark was changed: {output}"
+        );
+
+        Executor::stop(&executor, &request.workload_id)
+            .await
+            .expect("stop");
+        Executor::delete_volume(&executor, &request.volumes[0].volume_id)
+            .await
+            .expect("delete volume");
     }
 
     fn volume_request(mount_path: &str) -> DeployRequest {

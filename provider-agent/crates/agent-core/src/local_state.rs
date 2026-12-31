@@ -48,6 +48,8 @@ const LEASE_INDEX_KEY_PREFIX: &[u8] = b"lease_index/genesis/";
 const WORKLOAD_TREE: &str = "workloads-v1";
 const EVENT_HEAD_TREE: &str = "event_heads";
 const PENDING_ATTESTATION_TREE: &str = "pending_attestations";
+/// A tenant volume the Agent has created and not yet given to its image's user (see `volume_owner`).
+const VOLUME_OWNER_PENDING_TREE: &str = "volume_owner_pending";
 /// ADR-039 Amendment 7: running workloads the Agent stopped at the end of their
 /// term, whose signed STOPPED entry is not queued yet. Workload id -> lease id.
 const TERM_END_TREE: &str = "term-ends-v2";
@@ -908,6 +910,7 @@ pub struct LocalState {
     unowned: sled::Tree,
     gate_stops: sled::Tree,
     group_claims: sled::Tree,
+    volume_owner_pending: sled::Tree,
     workload_lock: Mutex<()>,
     fees: crate::fees::FeeReserve,
 }
@@ -961,6 +964,7 @@ impl LocalState {
         let unowned = database.open_tree(UNOWNED_TREE)?;
         let gate_stops = database.open_tree(GATE_STOP_TREE)?;
         let group_claims = database.open_tree(GROUP_CLAIM_TREE)?;
+        let volume_owner_pending = database.open_tree(VOLUME_OWNER_PENDING_TREE)?;
         Ok(Self {
             database,
             workloads,
@@ -999,6 +1003,7 @@ impl LocalState {
             unowned,
             gate_stops,
             group_claims,
+            volume_owner_pending,
             workload_lock: Mutex::new(()),
             fees: crate::fees::FeeReserve::default(),
         })
@@ -2883,6 +2888,27 @@ impl LocalState {
         self.group_claims.insert(key, workload_id.as_bytes())?;
         self.group_claims.flush()?;
         Ok(true)
+    }
+
+    /// Records that `volume` was created and has not yet been given to its image's user. Written before
+    /// the volume's owner is set, so a crash in between leaves the mark for the next deploy.
+    pub fn mark_volume_owner_pending(&self, volume: &str) -> Result<(), LocalStateError> {
+        self.volume_owner_pending
+            .insert(volume.as_bytes(), &[1u8][..])?;
+        self.volume_owner_pending.flush()?;
+        Ok(())
+    }
+
+    /// Whether `volume` is still waiting for its owner to be set.
+    pub fn volume_owner_is_pending(&self, volume: &str) -> Result<bool, LocalStateError> {
+        Ok(self.volume_owner_pending.contains_key(volume.as_bytes())?)
+    }
+
+    /// Clears the mark once the volume's owner is set, or once a container has received the volume.
+    pub fn clear_volume_owner_pending(&self, volume: &str) -> Result<(), LocalStateError> {
+        self.volume_owner_pending.remove(volume.as_bytes())?;
+        self.volume_owner_pending.flush()?;
+        Ok(())
     }
 
     /// ADR-075 Amendment 2: every (tenant, group id, database) this Agent holds, for the epoch timer.
