@@ -489,8 +489,9 @@ jobs:
       - name: Real-Docker security tests, which are ignored by a normal run
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent
-        # The eight tests are #[ignore]d so a normal run shows them as ignored. Here they run with their images named;
-        # a missing image fails them. Built as this user, run as root: nft and tc need it.
+        # The eight tests are #[ignore]d so a normal run shows them as ignored. Seven run here, with their images named;
+        # the disk-quota test runs in the last step of this job. A missing image fails them.
+        # Built as this user, run as root: nft and tc need it.
         run: |
           set -euo pipefail
           nginx=nginxinc/nginx-unprivileged:1.27-alpine
@@ -507,8 +508,8 @@ jobs:
           export OPENINFRA_TEST_SERVER_IMAGE="$OPENINFRA_TEST_DOCKER_IMAGE"
           export OPENINFRA_TEST_ISOLATION_PROBE_IMAGE="$(digest "$busybox")"
           export OPENINFRA_TEST_DOCKER_NETWORK_TOOLS_IMAGE="$(digest "$busybox")"
-          # The runner's own Docker has no XFS pquota, so it cannot enforce a disk quota. The quota test gets a second
-          # daemon: its data directory is a 4 GB XFS file system mounted with pquota, on its own socket.
+          # The runner's own Docker has no XFS pquota, so it cannot enforce a disk quota. The quota test runs in
+          # the last step of this job, on its own daemon.
           export OPENINFRA_TEST_DISK_QUOTA=unenforced
           cargo build --locked -p agent-cli
           sudo ./target/debug/agent-cli network-policy apply
@@ -523,28 +524,7 @@ jobs:
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' \
               cargo test --locked -p agent-executor --lib -- --ignored --exact "tests::$test" --nocapture | tee -a security-real.log
           done
-          sudo apt-get install -y -q xfsprogs >/dev/null
-          sudo truncate -s 4G /var/quota-docker.img
-          sudo mkfs.xfs -q /var/quota-docker.img
-          sudo mkdir -p /mnt/quota-docker
-          sudo mount -o loop,pquota /var/quota-docker.img /mnt/quota-docker
-          quota_docker=unix:///run/quota-docker.sock
-          sudo dockerd --host "$quota_docker" --data-root /mnt/quota-docker/data --exec-root /run/quota-docker-exec \
-            --pidfile /run/quota-docker.pid --bridge=none --iptables=false --ip-masq=false > quota-dockerd.log 2>&1 &
-          for _ in $(seq 60); do sudo docker -H "$quota_docker" info >/dev/null 2>&1 && break; sleep 1; done
-          # Refuse to run the quota test unless its daemon really enforces quotas.
-          grep -qE ' /mnt/quota-docker xfs .*(pquota|prjquota)' /proc/mounts \
-            || { echo "::error::/mnt/quota-docker is not an XFS mount with pquota"; exit 1; }
-          backing="$(sudo docker -H "$quota_docker" info --format '{{.Driver}} {{json .DriverStatus}}')"
-          case "$backing" in overlay2*'"Backing Filesystem"'*xfs*) ;; *)
-            echo "::error::the quota daemon does not run overlay2 on XFS: $backing"; exit 1 ;;
-          esac
-          sudo docker -H "$quota_docker" pull -q "$alertmanager"
-          DOCKER_HOST="$quota_docker" CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' \
-            cargo test --locked -p agent-executor --lib -- --ignored --exact \
-            tests::docker_integration_a_deployed_workload_cannot_write_past_its_quota --nocapture | tee -a security-real.log
-          sudo kill "$(cat /run/quota-docker.pid)" || true
-          test "$(grep -c 'test result: ok. 1 passed; 0 failed' security-real.log)" -eq 8
+          test "$(grep -c 'test result: ok. 1 passed; 0 failed' security-real.log)" -eq 7
       - name: Measure the egress limit of a workload in a network namespace (ADR-025)
         if: steps.guard.outputs.run == 'true'
         working-directory: provider-agent
@@ -589,6 +569,47 @@ jobs:
             | jq -r 'select(.target.name == "tunnel" and .executable != null) | .executable')"
           sudo env OPENINFRA_MESH_TEST_LINK=kernel OPENINFRA_MESH_TEST_IMAGE=alpine:3.20 \
             "$bin" --ignored
+
+      - name: Real-Docker disk-quota test on its own daemon (last, so it cannot break the other Docker tests)
+        if: steps.guard.outputs.run == 'true'
+        working-directory: provider-agent
+        # Its daemon's bridge leaves docker0 without its device for the tests that run after it (the mesh tunnel
+        # above failed that way), so this step is the last one of the job. The image starts under the Agent's
+        # posture (no setgroups), runs as a non-root user and declares /alertmanager; see #1921.
+        run: |
+          set -euo pipefail
+          alertmanager=prom/alertmanager:v0.27.0@sha256:e13b6ed5cb929eeaee733479dce55e10eb3bc2e9c4586c705a4e8da41e5eacf5
+          docker pull -q "$alertmanager"
+          busybox=busybox:1.36
+          docker pull -q "$busybox"
+          digest() { docker image inspect --format '{{index .RepoDigests 0}}' "$1"; }
+          export OPENINFRA_TEST_QUOTA_IMAGE="$(digest "$alertmanager")"
+          export OPENINFRA_TEST_ISOLATION_PROBE_IMAGE="$(digest "$busybox")"
+          export OPENINFRA_TEST_DISK_QUOTA=unenforced
+          cargo build --locked -p agent-cli
+          sudo ./target/debug/agent-cli network-policy apply
+          sudo apt-get install -y -q xfsprogs >/dev/null
+          sudo truncate -s 4G /var/quota-docker.img
+          sudo mkfs.xfs -q /var/quota-docker.img
+          sudo mkdir -p /mnt/quota-docker
+          sudo mount -o loop,pquota /var/quota-docker.img /mnt/quota-docker
+          quota_docker=unix:///run/quota-docker.sock
+          sudo dockerd --host "$quota_docker" --data-root /mnt/quota-docker/data --exec-root /run/quota-docker-exec \
+            --pidfile /run/quota-docker.pid --bridge=none --iptables=false --ip-masq=false > quota-dockerd.log 2>&1 &
+          for _ in $(seq 60); do sudo docker -H "$quota_docker" info >/dev/null 2>&1 && break; sleep 1; done
+          # Refuse to run the quota test unless its daemon really enforces quotas.
+          grep -qE ' /mnt/quota-docker xfs .*(pquota|prjquota)' /proc/mounts \
+            || { echo "::error::/mnt/quota-docker is not an XFS mount with pquota"; exit 1; }
+          backing="$(sudo docker -H "$quota_docker" info --format '{{.Driver}} {{json .DriverStatus}}')"
+          case "$backing" in overlay2*'"Backing Filesystem"'*xfs*) ;; *)
+            echo "::error::the quota daemon does not run overlay2 on XFS: $backing"; exit 1 ;;
+          esac
+          sudo docker -H "$quota_docker" pull -q "$alertmanager"
+          DOCKER_HOST="$quota_docker" CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='sudo -E' \
+            cargo test --locked -p agent-executor --lib -- --ignored --exact \
+            tests::docker_integration_a_deployed_workload_cannot_write_past_its_quota --nocapture | tee -a quota-real.log
+          sudo kill "$(cat /run/quota-docker.pid)" || true
+          test "$(grep -c 'test result: ok. 1 passed; 0 failed' quota-real.log)" -eq 1
 
   protocol:
     name: Protocol / Protobuf
