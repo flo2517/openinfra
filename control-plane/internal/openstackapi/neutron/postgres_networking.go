@@ -6,6 +6,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/openinfra/network/internal/openstackapi/createkey"
 	"net"
+	"sort"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -260,8 +261,19 @@ func (r *PostgresNetworkRepository) ListSubnets(ctx context.Context, networkID, 
 	return subnets, rows.Err()
 }
 
+// DeleteSubnet takes the same advisory lock on the subnet that createPortIn takes, so a port being created in this
+// subnet commits first (and this delete sees it), or waits for this delete and then finds the subnet gone.
 func (r *PostgresNetworkRepository) DeleteSubnet(ctx context.Context, subnetID, projectID string) error {
-	tag, err := r.pool.Exec(ctx, `
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, subnetID); err != nil {
+		return err
+	}
+	// A second statement: it takes its snapshot after the lock is granted, so it sees the ports committed while waiting.
+	tag, err := tx.Exec(ctx, `
 		UPDATE neutron_subnets SET deleted_at = now()
 		WHERE subnet_id = $1 AND project_id = $2 AND deleted_at IS NULL
 		  AND NOT EXISTS (SELECT 1 FROM neutron_ports p WHERE p.subnet_id = neutron_subnets.subnet_id AND p.deleted_at IS NULL)`,
@@ -270,12 +282,14 @@ func (r *PostgresNetworkRepository) DeleteSubnet(ctx context.Context, subnetID, 
 		return err
 	}
 	if tag.RowsAffected() == 1 {
-		return nil
+		return tx.Commit(ctx)
 	}
-	if _, err := r.GetSubnet(ctx, subnetID, projectID); errors.Is(err, ErrSubnetNotFound) {
-		return ErrSubnetNotFound
-	} else if err != nil {
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM neutron_subnets WHERE subnet_id = $1 AND project_id = $2 AND deleted_at IS NULL)`, subnetID, projectID).Scan(&exists); err != nil {
 		return err
+	}
+	if !exists {
+		return ErrSubnetNotFound
 	}
 	return ErrSubnetHasPorts
 }
@@ -586,8 +600,24 @@ func (r *PostgresSecurityGroupRepository) ListSecurityGroups(ctx context.Context
 	return groups, rows.Err()
 }
 
+// DeleteSecurityGroup locks the group row first. ReplacePortGroups takes that row FOR SHARE, so an attach that holds it
+// commits before this delete reads, and an attach that comes second waits and then finds the group deleted. The
+// NOT EXISTS is a second statement: it sees the attachments committed while the lock was waited for.
 func (r *PostgresSecurityGroupRepository) DeleteSecurityGroup(ctx context.Context, groupID, projectID string) error {
-	tag, err := r.pool.Exec(ctx, `
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var lockedID string
+	err = tx.QueryRow(ctx, `SELECT security_group_id FROM neutron_security_groups WHERE security_group_id = $1 AND project_id = $2 AND deleted_at IS NULL FOR UPDATE`, groupID, projectID).Scan(&lockedID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrSecurityGroupNotFound
+	}
+	if err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `
 		UPDATE neutron_security_groups SET deleted_at = now()
 		WHERE security_group_id = $1 AND project_id = $2 AND deleted_at IS NULL
 		  AND NOT EXISTS (
@@ -599,15 +629,10 @@ func (r *PostgresSecurityGroupRepository) DeleteSecurityGroup(ctx context.Contex
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 1 {
-		return nil
+	if tag.RowsAffected() != 1 {
+		return ErrSecurityGroupInUse
 	}
-	if _, err := r.GetSecurityGroup(ctx, groupID, projectID); errors.Is(err, ErrSecurityGroupNotFound) {
-		return ErrSecurityGroupNotFound
-	} else if err != nil {
-		return err
-	}
-	return ErrSecurityGroupInUse
+	return tx.Commit(ctx)
 }
 
 func (r *PostgresSecurityGroupRepository) CreateRule(ctx context.Context, rule SecurityGroupRule) (SecurityGroupRule, error) {
@@ -714,12 +739,24 @@ func (r *PostgresSecurityGroupRepository) ReplacePortGroups(ctx context.Context,
 	if !portExists {
 		return ErrPortNotFound
 	}
-	for _, groupID := range groupIDs {
-		var groupExists bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM neutron_security_groups WHERE security_group_id=$1 AND project_id=$2 AND deleted_at IS NULL)`, groupID, projectID).Scan(&groupExists); err != nil {
+	// Every requested group is locked FOR SHARE, in id order (the order DeleteSecurityGroup's lock would also use), so
+	// a concurrent delete of one of them waits for this replace and a delete that already committed is seen here.
+	ids := uniqueSortedIDs(groupIDs)
+	if len(ids) > 0 {
+		rows, err := tx.Query(ctx, `SELECT security_group_id FROM neutron_security_groups WHERE project_id = $1 AND deleted_at IS NULL AND security_group_id = ANY($2) ORDER BY security_group_id FOR SHARE`, projectID, ids)
+		if err != nil {
 			return err
 		}
-		if !groupExists {
+		found := 0
+		for rows.Next() {
+			found++
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return err
+		}
+		if found != len(ids) {
 			return ErrSecurityGroupNotFound
 		}
 	}
@@ -782,4 +819,18 @@ func (r *PostgresSecurityGroupRepository) ListGroupIDsForPort(ctx context.Contex
 		groupIDs = append(groupIDs, groupID)
 	}
 	return groupIDs, rows.Err()
+}
+
+// uniqueSortedIDs returns ids without duplicates, in ascending order.
+func uniqueSortedIDs(ids []string) []string {
+	out := append([]string(nil), ids...)
+	sort.Strings(out)
+	n := 0
+	for i, id := range out {
+		if i == 0 || id != out[n-1] {
+			out[n] = id
+			n++
+		}
+	}
+	return out[:n]
 }

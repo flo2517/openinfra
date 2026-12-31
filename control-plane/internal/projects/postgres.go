@@ -27,7 +27,8 @@ import (
 // CommittedUsage would need to acquire another one just to read through
 // it) -- uses the exact same list, not a second, hand-copied one that
 // could silently drift.
-var OpenWorkloadStates = []string{"LEASE_PENDING", "LEASED", "DEPLOYING", "STOPPING", "RUNNING"}
+// REQUESTED and SCHEDULING count too: a workload is reserved from the moment it is submitted, not only once it is leased.
+var OpenWorkloadStates = []string{"REQUESTED", "SCHEDULING", "LEASE_PENDING", "LEASED", "DEPLOYING", "STOPPING", "RUNNING"}
 
 // holdsOpenLeaseSQL mirrors workloadapi's holdsOpenLeaseSQL, the one rule for a
 // workload that still holds its provider's capacity and its owner's place: its

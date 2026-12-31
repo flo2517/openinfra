@@ -228,3 +228,27 @@ func TestPostgresQuotaTreatsCompletedAsTerminal(t *testing.T) {
 		t.Fatalf("a COMPLETED workload must not hold the only slot: %v", err)
 	}
 }
+
+// A project's workload limit counts requests still being scheduled, across its owners, and is checked in the same
+// transaction as the insert: the second owner's submission in the project is refused while the first is REQUESTED.
+func TestPostgresProjectWorkloadLimitCountsRequestedAcrossOwners(t *testing.T) {
+	ctx, pool := newCapacityTestPool(t)
+	repository := workloadapi.NewPostgresRepository(pool)
+	projectID := uuid.NewString()
+	if _, err := pool.Exec(ctx, `INSERT INTO projects (project_id, name, enabled) VALUES ($1, $2, true)`, projectID, "limit-"+projectID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO project_quotas (project_id, max_cpu_millicores, max_ram_mb, max_storage_gb, max_workloads, updated_at) VALUES ($1, 100000, 100000, 1000, 1, now())`, projectID); err != nil {
+		t.Fatal(err)
+	}
+	first := quotaCandidate(insertOwner(t, ctx, pool))
+	first.ProjectID = projectID
+	if _, err := repository.CreateOrGet(ctx, first, 10); err != nil {
+		t.Fatal(err)
+	}
+	second := quotaCandidate(insertOwner(t, ctx, pool))
+	second.ProjectID = projectID
+	if _, err := repository.CreateOrGet(ctx, second, 10); !errors.Is(err, workloadapi.ErrQuotaExceeded) {
+		t.Fatalf("second owner past the project's workload limit: err=%v", err)
+	}
+}
