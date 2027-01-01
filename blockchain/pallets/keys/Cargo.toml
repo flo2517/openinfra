@@ -14,7 +14,7 @@ sp-io = { workspace = true }
 sp-runtime = { workspace = true }
 
 [dev-dependencies]
-pallet-balances = { version = "=50.0.0" }
+pallet-balances = { version = "=50.0.1" }
 
 [features]
 default = ["std"]

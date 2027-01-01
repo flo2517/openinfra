@@ -11,7 +11,7 @@ frame-system = { version = "48.0.0", default-features = false }
 scale-info = { version = "2.11.6", default-features = false, features = ["derive"] }
 
 [dev-dependencies]
-pallet-balances = { version = "=50.0.0" }
+pallet-balances = { version = "=50.0.1" }
 sp-io = "48.0.0"
 sp-runtime = "48.0.0"
 
