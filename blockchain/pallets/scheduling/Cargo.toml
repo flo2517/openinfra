@@ -16,7 +16,7 @@ scale-info = { version = "2.11.6", default-features = false, features = ["derive
 pallet-openinfra-lease = { path = "../lease", default-features = false }
 
 [dev-dependencies]
-pallet-balances = { version = "=50.0.0" }
+pallet-balances = { version = "=50.0.1" }
 sp-io = "48.0.0"
 sp-runtime = "48.0.0"
 # Issue #229 slice 1 (ADR-045 §2): the cross-language spec-hash v2

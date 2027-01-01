@@ -20,7 +20,7 @@ scale-info = { workspace = true }
 # (via the runtime's polkadot-sdk umbrella pull) so this crate's test-only
 # dependency graph reuses the same frame-support/frame-system 48.0.0
 # instead of resolving a second, incompatible copy.
-pallet-balances = { version = "=50.0.0" }
+pallet-balances = { version = "=50.0.1" }
 sp-io = { version = "48.0.0" }
 sp-runtime = { version = "48.0.0" }
 

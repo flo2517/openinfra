@@ -35,7 +35,7 @@ frame-system = { version = "48.0.0", default-features = false }
 # validator set it reads is seeded through a runtime-implemented Config
 # method (no pallet-network-validator dependency here).
 # ADR-085: the authorities' suite signs a double vote.
-finality-grandpa = { version = "0.16.3", default-features = false, features = ["derive-codec"] }
+finality-grandpa = { version = "0.17.0", default-features = false, features = ["derive-codec"] }
 pallet-aura = { version = "48.0.0", default-features = false }
 pallet-authorities = { path = "../authorities", default-features = false }
 pallet-grandpa = { version = "49.0.0", default-features = false }
@@ -54,7 +54,7 @@ pallet-reputation = { path = "../reputation", default-features = false }
 pallet-resource-market = { path = "../resource-market", default-features = false }
 pallet-scheduling = { path = "../scheduling", default-features = false }
 pallet-timestamp = { version = "48.0.0", default-features = false }
-sp-core = { version = "43.0.0", default-features = false }
+sp-core = { version = "44.0.0", default-features = false }
 sp-io = { version = "48.0.0", default-features = false }
 pallet-gateway = { path = "../gateway", default-features = false }
 pallet-storage = { path = "../storage", default-features = false }

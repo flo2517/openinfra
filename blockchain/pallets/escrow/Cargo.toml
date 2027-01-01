@@ -15,7 +15,7 @@ frame-system = { version = "48.0.0", default-features = false }
 # verifies a provider's Ed25519 signature on-chain via
 # `sp_io::crypto::ed25519_verify`, so both crates are real, no_std
 # dependencies here, not dev-only.
-sp-core = { version = "43.0.0", default-features = false }
+sp-core = { version = "44.0.0", default-features = false }
 sp-io = { version = "48.0.0", default-features = false }
 sp-runtime = { version = "48.0.0", default-features = false }
 # ADR-036 §5: consumes pallet-provider-registry's ProviderBondInspector
@@ -28,7 +28,7 @@ pallet-provider-registry = { path = "../provider-registry", default-features = f
 # Pinned to the exact release already resolved elsewhere in this workspace
 # (via the runtime's polkadot-sdk umbrella pull), matching
 # pallet-network-validator's Cargo.toml.
-pallet-balances = { version = "=50.0.0" }
+pallet-balances = { version = "=50.0.1" }
 
 [features]
 default = ["std"]

@@ -10,7 +10,7 @@ fast-challenges = []
 
 [dependencies]
 fs2 = "0.4"
-prost = "0.13"
+prost = "0.14"
 agent-core = { path = "../agent-core" }
 schnorrkel = "0.11"
 zeroize = "1.9"
@@ -21,7 +21,7 @@ tonic = "0.12"
 # consumes.
 agent-mesh = { path = "../agent-mesh" }
 anyhow = "1.0"
-thiserror = "1.0"
+thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tracing = "0.1"
@@ -43,8 +43,8 @@ blake2-rfc = "0.2"
 # Extrinsic signing payload (codec.rs): the Agent's chain account IS its
 # Ed25519 identity key (ADR-044 §1.2/§7), signed with the same library
 # agent-core's identity manager uses.
-ed25519-dalek = { version = "2.1", features = ["rand_core"] }
-rand = "0.8"
+ed25519-dalek = { version = "3.0", features = ["rand_core"] }
+rand = "0.10"
 
 # ADR-045 §3 / ADR-050 §2 stage 0 (issue #229 slice 2): the hybrid HPKE
 # spec envelope (hybridkem.rs). ADR-050 §2 requires the implementing PR to
@@ -78,7 +78,7 @@ hpke = { version = "0.15.2", default-features = false, features = [
 # ADR-045 §2's spec_hash v2 (sha256("openinfra-spec-v2\0" || spec_bytes),
 # delivery.rs): the same sha2 major agent-api already resolves for its v1
 # canonical hash -- no new lockfile package.
-sha2 = "0.10"
+sha2 = "0.11"
 
 # ADR-045 §4's mailbox delivery channel (delivery.rs): the SAME reqwest edge
 # agent-executor already carries (default-features off + rustls-tls), so this
@@ -126,7 +126,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # a semver-compatible upstream release that broke this dependent (4.0.3 has
 # the module ungated and stays inside smoldot's `^4.0.1` requirement). This
 # is a lockfile-only pin: smoldot itself is unmodified, per the amendment.
-smoldot-light = { version = "=0.17.2", default-features = false, features = ["std"] }
+smoldot-light = { version = "=6.0.0", default-features = false, features = ["std"] }
 
 # ADR-048 §2 (operator-node source TLS): an EXPLICIT rustls CryptoProvider --
 # key exchange limited to X25519MLKEM768/X25519, ED25519-only verify schemes,
@@ -146,8 +146,8 @@ rustls-pemfile = "2"
 tokio = { version = "1.0", features = ["full", "test-util"] }
 tempfile = "3"
 # Certificates for the https mailbox tests (delivery.rs).
-rcgen = "0.13"
+rcgen = "0.14"
 
 [build-dependencies]
-tonic-build = "0.12"
+tonic-build = "0.14"
 protoc-bin-vendored = "3"
