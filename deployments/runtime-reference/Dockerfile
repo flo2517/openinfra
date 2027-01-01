@@ -13,7 +13,7 @@
 # The second builds the emergency runtime of a finality recovery
 # (docs/blockchain/finality-recovery.md): the same file for the same commit and
 # the same values, which is what lets each voter check what it approves.
-FROM rust:1.97-bookworm@sha256:705e294093973d7c10e83400393dce7b3611f8e03e55a80af7fff6d02ae1affb AS build
+FROM rust:1.101-bookworm@sha256:2c873f08f668851095c2df73442a1a3097ba696d5a3ad46b05b52b69cf6b2e19 AS build
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends clang libclang-dev llvm-dev cmake pkg-config libssl-dev protobuf-compiler \

@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
-FROM golang:1.27.5-bookworm@sha256:d1bc0f00c05a24cd683dedbfc646002be4721ad993f09ea3f3188e55c2bfe319 AS build
+FROM golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS build
 
 ARG GRPC_HEALTH_PROBE_VERSION=v0.4.41
 ENV CGO_ENABLED=0
@@ -32,7 +32,7 @@ RUN go build -trimpath -ldflags="-s -w" -o /out/networkvalidator ./cmd/networkva
 RUN go build -trimpath -ldflags="-s -w" -o /out/faucet ./cmd/faucet
 RUN GOBIN=/out go install github.com/grpc-ecosystem/grpc-health-probe@${GRPC_HEALTH_PROBE_VERSION}
 
-FROM gcr.io/distroless/static-debian12:nonroot@sha256:f5b485ea962d9bd1186b2f6b3a061191539b905b82ec395de78cbfae51f20e35
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 COPY --from=build /out/control-plane /usr/local/bin/control-plane
 COPY --from=build /out/controlplane-admin /usr/local/bin/controlplane-admin
 COPY --from=build /out/networkvalidator /usr/local/bin/networkvalidator
